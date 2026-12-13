@@ -63,19 +63,24 @@ pub fn canonical_zk_share_weight(
     (numer / denom).max(1) as u64
 }
 
-/// Computes the cryptographically proven computational weight of a `CpuVm` digest against a
-/// fractional `Q8.8` difficulty floor (`min_difficulty_q8`), normalizing excess zero bits relative
-/// to `(min_difficulty_q8 / 256).saturating_sub(10)` so century-scale difficulty growth beyond 36
-/// leading zero bits never hits a flat ceiling or overflows `u64`.
+/// Computes the cryptographically proven computational weight of a `CpuVm` digest admitted under
+/// `min_difficulty_q8` while normalizing excess zero bits relative to the epoch's undecayed
+/// `weight_base_q8` (`(weight_base_q8 / 256).saturating_sub(10)`).
 ///
-/// For `min_difficulty_q8 == min_zero_bits * 256` with `min_zero_bits <= 10` and `z < 64`, this
-/// produces bit-for-bit identical weights to [`canonical_cpu_share_weight`].
-pub fn canonical_cpu_share_weight_at_q8(digest: &Hash32, min_difficulty_q8: u32) -> u64 {
+/// Decoupling the admission floor (`min_difficulty_q8`) from the weight-normalization baseline
+/// (`weight_base_q8`) ensures that mid-epoch Dead-Man silence decay never multiplies an already-mined
+/// digest's `verified_weight` by `2^k`, allowing pre-decay and post-decay shares to coexist cleanly
+/// in one epoch seal (`C-4`).
+pub fn canonical_cpu_share_weight_at_q8_with_baseline(
+    digest: &Hash32,
+    min_difficulty_q8: u32,
+    weight_base_q8: u32,
+) -> u64 {
     if digest_difficulty_q8(digest) < min_difficulty_q8 {
         return 0;
     }
     let z = digest.leading_zeros();
-    let base_z = (min_difficulty_q8 / DIFFICULTY_Q8_ONE_BIT).saturating_sub(10);
+    let base_z = (weight_base_q8 / DIFFICULTY_Q8_ONE_BIT).saturating_sub(10);
     let rel_z = z.saturating_sub(base_z).min(36);
     let denom = if z < 64 {
         let top64 = u64::from_be_bytes(digest.0[0..8].try_into().unwrap());
@@ -85,6 +90,17 @@ pub fn canonical_cpu_share_weight_at_q8(digest: &Hash32, min_difficulty_q8: u32)
     };
     let numer = (100u128 * 256u128) << rel_z;
     (numer / denom).max(1) as u64
+}
+
+/// Computes the cryptographically proven computational weight of a `CpuVm` digest against a
+/// fractional `Q8.8` difficulty floor (`min_difficulty_q8`), normalizing excess zero bits relative
+/// to `(min_difficulty_q8 / 256).saturating_sub(10)` so century-scale difficulty growth beyond 36
+/// leading zero bits never hits a flat ceiling or overflows `u64`.
+///
+/// For `min_difficulty_q8 == min_zero_bits * 256` with `min_zero_bits <= 10` and `z < 64`, this
+/// produces bit-for-bit identical weights to [`canonical_cpu_share_weight`].
+pub fn canonical_cpu_share_weight_at_q8(digest: &Hash32, min_difficulty_q8: u32) -> u64 {
+    canonical_cpu_share_weight_at_q8_with_baseline(digest, min_difficulty_q8, min_difficulty_q8)
 }
 
 /// Computes the cryptographically proven computational weight of a `CpuVm` digest.

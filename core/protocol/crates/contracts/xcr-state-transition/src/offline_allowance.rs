@@ -304,7 +304,9 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             );
         }
         let daily = Amount::from_credits(ONBOARD_DAILY_LIMIT_CREDITS).unwrap_or(Amount::ZERO);
-        onboard = Some((p.recipient, pk, AccountState::new(paid_now, daily)));
+        let mut st = AccountState::new(paid_now, daily);
+        st.current_day = ctx.now_unix / 86_400;
+        onboard = Some((p.recipient, pk, st));
     }
 
     if conflict {
@@ -406,41 +408,60 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let (shares, dust) = share_remaining(remaining, &held_amounts);
 
     let mut credits: BTreeMap<Address, u128> = BTreeMap::new();
-    let mut burned = dust;
+    let burned = dust;
     let mut paid_to_held = Amount::ZERO;
     for (&i, share) in held_idx.iter().zip(&shares) {
         let c = &mut a.claims[i];
         c.status = CLAIM_SETTLED_AT_CLOSE;
         c.paid = *share;
-        if state.accounts.contains_key(&c.recipient) {
+        if !share.is_zero() {
+            if !state.accounts.contains_key(&c.recipient) {
+                return reject(
+                    state,
+                    *allowance_id,
+                    "a held offline payment recipient has no active Pocket; revive the account before closing",
+                );
+            }
             *credits.entry(c.recipient).or_default() += share.bits() as u128;
-            paid_to_held = paid_to_held.saturating_add(*share);
-        } else {
-            // Every recipient got an account when its payment was handed in; this can't
-            // happen, but money with nowhere to go is burned rather than created twice.
-            burned = burned.saturating_add(*share);
+            let Some(next_paid) = paid_to_held.checked_add(*share) else {
+                return reject(state, *allowance_id, "overflow");
+            };
+            paid_to_held = next_paid;
         }
     }
     let given: u128 = shares.iter().map(|s| s.bits() as u128).sum();
     let back_to_owner = (remaining.bits() as u128).saturating_sub(given + dust.bits() as u128);
     if back_to_owner > 0 {
-        if state.accounts.contains_key(&a.owner) {
-            *credits.entry(a.owner).or_default() += back_to_owner;
-        } else {
-            burned = burned.saturating_add(Amount::from_bits(back_to_owner as u64));
+        if !state.accounts.contains_key(&a.owner) {
+            return reject(
+                state,
+                *allowance_id,
+                "the allowance owner has no active Pocket; revive the account before closing",
+            );
         }
+        *credits.entry(a.owner).or_default() += back_to_owner;
     }
     let mut account_updates = Vec::with_capacity(credits.len());
     for (addr, add) in credits {
         let Some(cur) = state.accounts.get(&addr).map(|p| p.state.balance) else {
-            continue;
+            return reject(
+                state,
+                *allowance_id,
+                "missing Pocket for offline allowance payout",
+            );
         };
-        let Some(nb) = cur.checked_add(Amount::from_bits(add as u64)) else {
+        let Ok(add_bits) = u64::try_from(add) else {
+            return reject(state, *allowance_id, "overflow");
+        };
+        let Some(nb) = cur.checked_add(Amount::from_bits(add_bits)) else {
             return reject(state, *allowance_id, "overflow");
         };
         account_updates.push((addr, nb));
     }
-    a.paid_out = a.paid_out.saturating_add(paid_to_held);
+    let Some(next_paid_out) = a.paid_out.checked_add(paid_to_held) else {
+        return reject(state, *allowance_id, "overflow");
+    };
+    a.paid_out = next_paid_out;
     a.closed = true;
     let msg = format!(
         "offline allowance closed: {} paid to held payments, {} back to its owner",

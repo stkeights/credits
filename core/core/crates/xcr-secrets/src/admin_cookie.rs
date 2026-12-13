@@ -159,8 +159,10 @@ pub fn read_admin_token(dir_or_file: &Path) -> Option<[u8; 32]> {
     } else {
         dir_or_file.to_path_buf()
     };
-    let raw = read_owner_only_file(&candidate).ok()?;
-    parse_hex_32(std::str::from_utf8(&raw).ok()?)
+    let mut raw = read_owner_only_file(&candidate).ok()?;
+    let parsed = std::str::from_utf8(&raw).ok().and_then(parse_hex_32);
+    crate::wipe_vec(&mut raw);
+    parsed
 }
 
 /// The cookie at `dir_or_file`, if it may be sent to the node on `port`.
@@ -198,8 +200,10 @@ pub fn load_or_create_admin_token(data_dir: &Path) -> io::Result<[u8; 32]> {
         return Ok(existing);
     }
     let fresh = xcr_crypto::os_random_32();
-    let hex_line = encode_hex_32(&fresh);
-    write_owner_only_file(&cookie_path, hex_line.as_bytes())?;
+    let mut hex_bytes = encode_hex_32(&fresh).into_bytes();
+    let res = write_owner_only_file(&cookie_path, &hex_bytes);
+    crate::wipe_vec(&mut hex_bytes);
+    res?;
     Ok(fresh)
 }
 
@@ -212,22 +216,28 @@ pub fn load_or_create_admin_token(data_dir: &Path) -> io::Result<[u8; 32]> {
 /// copy: on Unix that includes having neither `XDG_RUNTIME_DIR` nor `HOME` set to an absolute
 /// path, since a shared temporary folder is never used. Commands can still name the cookie with
 /// `--admin-cookie`.
-pub fn register_local_admin_token(port: u16, token: [u8; 32]) -> io::Result<()> {
-    let hex_line = encode_hex_32(&token);
+pub fn register_local_admin_token(port: u16, mut token: [u8; 32]) -> io::Result<()> {
+    let mut hex_bytes = encode_hex_32(&token).into_bytes();
     if let Ok(mut guard) = local_tokens().lock() {
         guard.insert(port, ZeroizingSeed::new(token));
     }
+    crate::wipe_bytes(&mut token);
     let mut last_error = io::Error::new(
         io::ErrorKind::NotFound,
         "no private runtime folder: set XDG_RUNTIME_DIR or HOME",
     );
+    let mut wrote = false;
     for dir in user_admin_runtime_dirs() {
-        match write_runtime_cookie(&dir, port, hex_line.as_bytes()) {
-            Ok(()) => return Ok(()),
+        match write_runtime_cookie(&dir, port, &hex_bytes) {
+            Ok(()) => {
+                wrote = true;
+                break;
+            }
             Err(e) => last_error = e,
         }
     }
-    Err(last_error)
+    crate::wipe_vec(&mut hex_bytes);
+    if wrote { Ok(()) } else { Err(last_error) }
 }
 
 /// Writes one port's cookie into the runtime folder `dir`, which must be private to this user
@@ -274,7 +284,12 @@ pub fn resolve_admin_token_for_node(node_addr: SocketAddr) -> Option<[u8; 32]> {
         return None;
     }
     let env_val = env::var(ADMIN_COOKIE_ENV).ok();
-    resolve_admin_token_inner(node_addr, env_val.as_deref())
+    let result = resolve_admin_token_inner(node_addr, env_val.as_deref());
+    if let Some(s) = env_val {
+        let mut bytes = s.into_bytes();
+        crate::wipe_vec(&mut bytes);
+    }
+    result
 }
 
 fn resolve_admin_token_inner(node_addr: SocketAddr, env_cookie: Option<&str>) -> Option<[u8; 32]> {

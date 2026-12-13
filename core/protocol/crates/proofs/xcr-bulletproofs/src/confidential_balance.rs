@@ -108,31 +108,50 @@ impl ConfidentialTransferProof {
         for (idx, &(amt, bit_width)) in outputs.iter().enumerate() {
             out_sum += amt.bits() as u128;
             let idx_bytes = (idx as u32).to_le_bytes();
-            let out_blind =
+            let mut out_blind =
                 Scalar::hash_from_parts("XCR.ZK.CT_OUT_BLIND.V1", &[entropy_seed, &idx_bytes]);
             out_blind_sum = out_blind_sum + out_blind;
-            let sub_seed =
+            let mut sub_seed =
                 Scalar::hash_from_parts("XCR.ZK.CT_RANGE_SEED.V1", &[entropy_seed, &idx_bytes]).0;
-            let (commit, range_proof) = RangeProof64::prove(amt, out_blind, bit_width, &sub_seed)?;
+            let proved = RangeProof64::prove(amt, out_blind, bit_width, &sub_seed);
+            xcr_crypto::zeroize_bytes(&mut out_blind.0);
+            xcr_crypto::zeroize_bytes(&mut sub_seed);
+            let Some((commit, range_proof)) = proved else {
+                xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
+                xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
+                return None;
+            };
             output_bundles.push((commit, range_proof));
         }
 
         // Exact conservation check:
         if in_sum != out_sum {
+            xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
+            xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
             return None;
         }
 
         // Excess blinding `r_excess = sum(r_in) - sum(r_out)` satisfies `P_excess == r_excess * H`.
-        let r_excess = in_blind_sum - out_blind_sum;
+        let mut r_excess = in_blind_sum - out_blind_sum;
+        xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
+        xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
         let excess_pt = EdwardsPoint::mul_pedersen_h_ct(&r_excess);
 
-        let k = Scalar::hash_from_parts("XCR.ZK.CT_EXCESS_NONCE.V1", &[entropy_seed]);
+        let io_digest = ct_io_transcript_digest(&input_commits, &output_bundles);
+        let mut k = Scalar::hash_from_parts(
+            "XCR.ZK.CT_EXCESS_NONCE.V1",
+            &[
+                &r_excess.0,
+                &io_digest,
+                &public_fee.bits().to_le_bytes(),
+                entropy_seed,
+            ],
+        );
         let r_pt = EdwardsPoint::mul_pedersen_h_ct(&k);
         let packed = EdwardsPoint::batch_to_bytes(&[excess_pt, r_pt]);
         let excess_bytes = packed[0];
         let r_bytes = packed[1];
 
-        let io_digest = ct_io_transcript_digest(&input_commits, &output_bundles);
         let e = Scalar::hash_from_parts(
             "XCR.ZK.CT_EXCESS_CHAL.V1",
             &[
@@ -143,6 +162,8 @@ impl ConfidentialTransferProof {
             ],
         );
         let s = k + (e * r_excess);
+        xcr_crypto::zeroize_bytes(&mut k.0);
+        xcr_crypto::zeroize_bytes(&mut r_excess.0);
 
         Some(Self {
             inputs: input_commits,
@@ -207,7 +228,6 @@ impl ConfidentialTransferProof {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::borromean_range::RangeProof64;
@@ -252,5 +272,17 @@ mod tests {
         let mut non_canon_bit_s0 = ct.clone();
         non_canon_bit_s0.outputs[0].1.bits[0].s0 = Scalar([0xff; 32]);
         assert!(!non_canon_bit_s0.verify());
+
+        // Hedged Schnorr excess nonce must NOT repeat if the same `entropy_seed` is reused
+        // across transfers with different statements/fees:
+        let ct_alt_fee = ConfidentialTransferProof::create(
+            &[(Amount::from_bits(120), b1), (Amount::from_bits(80), b2)],
+            &[(Amount::from_bits(105), 8), (Amount::from_bits(80), 8)],
+            Amount::from_bits(15),
+            &[0x5a; 32],
+        )
+        .unwrap();
+        assert!(ct_alt_fee.verify());
+        assert_ne!(ct.excess_nonce_point, ct_alt_fee.excess_nonce_point);
     }
 }

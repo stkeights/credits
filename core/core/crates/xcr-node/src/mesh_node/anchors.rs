@@ -159,10 +159,10 @@ impl AnchorSet {
 
     /// Writes the anchors to `data_dir`, whole or not at all.
     pub(super) fn save(&self, data_dir: &Path) {
-        let tmp = data_dir.join(format!("{ANCHORS_FILE}.tmp"));
-        if fs::write(&tmp, self.to_text()).is_ok() {
-            let _ = fs::rename(&tmp, data_dir.join(ANCHORS_FILE));
-        }
+        let _ = xcr_durable_fs::replace_file_durably(
+            &data_dir.join(ANCHORS_FILE),
+            self.to_text().as_bytes(),
+        );
     }
 
     pub(super) fn addrs(&self) -> Vec<SocketAddr> {

@@ -282,6 +282,11 @@ impl CleanSet {
     /// bound to `tx`, and each output commitment appears exactly once in `pool` (the pool's note
     /// commitments in order, as any node serves them), at the position that is then added.
     ///
+    /// When `pool` is an in-era slice (`pool.len() <= 2^32`), outputs are recorded under `tx.era`.
+    /// When a spend crosses an era rollover (spending an earlier `tx.era` into a newer
+    /// `output_era`), call [`CleanSet::carry_forward_in_era`] with the explicit `output_era` and
+    /// that era's commitment slice so outputs are never misattributed to `tx.era`.
+    ///
     /// The caller must first have the network accept this very transaction (the wallet's
     /// `admit_innocent_payment` does), or a payer could carry forward outputs it then settles
     /// from another payment. Adding a payment's outputs a second time adds nothing. Returns how
@@ -318,6 +323,44 @@ impl CleanSet {
                         (tx.era, pos_u64 as u32)
                     };
                     outputs.push((note_era, out.cm, note_idx));
+                }
+                (None, _) => return Err(CarryError::OutputNotInPool),
+                (Some(_), Some(_)) => return Err(CarryError::AmbiguousOutput),
+            }
+        }
+        Ok(self.add_notes_resolved(&outputs))
+    }
+
+    /// Explicit-era [`CleanSet::carry_forward`]: records `tx`'s outputs in `output_era` at their
+    /// unique index inside `era_pool` (the commitment slice for `output_era`).
+    ///
+    /// Handles cross-era spends where `tx.era < output_era` without misattributing outputs to
+    /// `tx.era`. Rejects `output_era < tx.era`, `output_era > MAX_NOTE_ERA`, or indices `>= 2^32`.
+    pub fn carry_forward_in_era(
+        &mut self,
+        chain: &ChainDomain,
+        tx: &PoolTx,
+        poi: &PoolInnocence,
+        output_era: u32,
+        era_pool: &[Digest],
+    ) -> Result<usize, CarryError> {
+        if tx.deposit.is_some() {
+            return Err(CarryError::Innocence(
+                InnocenceError::UnscreenedPublicDeposit,
+            ));
+        }
+        verify_pool_innocence(chain, tx, poi, &self.roots).map_err(CarryError::Innocence)?;
+        if tx.era > MAX_NOTE_ERA || output_era > MAX_NOTE_ERA || output_era < tx.era {
+            return Err(CarryError::PositionOutOfRange);
+        }
+        let mut outputs = Vec::with_capacity(tx.outputs.len());
+        for out in &tx.outputs {
+            let mut at = era_pool.iter().enumerate().filter(|(_, cm)| **cm == out.cm);
+            match (at.next(), at.next()) {
+                (Some((pos, _)), None) => {
+                    let note_idx =
+                        u32::try_from(pos).map_err(|_| CarryError::PositionOutOfRange)?;
+                    outputs.push((output_era, out.cm, note_idx));
                 }
                 (None, _) => return Err(CarryError::OutputNotInPool),
                 (Some(_), Some(_)) => return Err(CarryError::AmbiguousOutput),

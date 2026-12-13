@@ -50,8 +50,10 @@ impl NodeState {
 
         // A seal round times out only after votes that have already arrived are checked.
         // Checking them afterwards is what drops a large committee's quorum (`CLAIM-NET-07`).
-        if let Flow::UpgradeRestart(path) = self.drain_waiting_datagrams()? {
-            return Ok(Flow::UpgradeRestart(path));
+        // Propagate BOTH `Flow::Stop` (e.g. `ShutdownDaemon`) and `Flow::UpgradeRestart`.
+        match self.drain_waiting_datagrams()? {
+            Flow::Continue => {}
+            other => return Ok(other),
         }
 
         if let Some(new_exe) = self.maintenance()? {

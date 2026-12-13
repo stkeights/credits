@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Dashboard shortcut dispatch, cursor navigation, and wallet/node action execution.
 
 use std::sync::mpsc::Sender;
@@ -10,8 +11,28 @@ use xcr_console_ui::{
     build_dashboard_canvas, container_bounds, overlay_modal,
 };
 use xcr_console_wallet::{self as wallet_ops, ReceiveInfo};
+use xcr_sdk::ZeroizingPassphrase;
 
 use crate::state::{ActiveModal, AppState, PendingWalletAction, WorkerCmd};
+
+fn watch_only_blocked_modal(action_label: &str) -> ActiveModal {
+    ActiveModal::Message {
+        title: format!("{action_label} Unavailable (Watch-Only)"),
+        tone: Tone::Warning,
+        lines: vec![
+            DialogLine::Chip(
+                Tone::Warning,
+                "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                    .to_owned(),
+            ),
+            DialogLine::Blank,
+            DialogLine::Text(
+                "Press [p] to switch to a full spending wallet profile, or use [1] Receive, [5] Pay this wallet, and [h] History (Cold Treasury Audit)."
+                    .to_owned(),
+            ),
+        ],
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_working_banner(
@@ -174,6 +195,10 @@ fn trigger_action_code(
             );
         }
         (AppTab::Wallet, "2") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Send"));
+                return;
+            }
             require_unlocked_or_prompt(
                 PendingWalletAction::Send,
                 app,
@@ -239,6 +264,10 @@ fn trigger_action_code(
             });
         }
         (AppTab::Wallet, "v") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Verify Backup"));
+                return;
+            }
             if wallet_ops::has_active_wallet(layout) && app.pin.is_none() {
                 require_unlocked_or_prompt(
                     PendingWalletAction::VerifyBackup,
@@ -261,6 +290,10 @@ fn trigger_action_code(
             }
         }
         (AppTab::Wallet, "s") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Sweep Node"));
+                return;
+            }
             require_unlocked_or_prompt(
                 PendingWalletAction::SweepNodeWallet,
                 app,
@@ -276,6 +309,17 @@ fn trigger_action_code(
             );
         }
         (AppTab::Wallet, "u") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(ActiveModal::Message {
+                    title: "Watch-Only Profile".to_owned(),
+                    tone: Tone::Primary,
+                    lines: vec![DialogLine::Text(
+                        "Watch-only profiles store zero spending keys on disk and stay open for auditing without a passphrase."
+                            .to_owned(),
+                    )],
+                });
+                return;
+            }
             if app.pin.is_some() {
                 app.pin = None;
                 app.who = if wallet_ops::has_active_wallet(layout) {
@@ -399,7 +443,7 @@ fn require_unlocked_or_prompt(
         });
         return;
     }
-    if app.pin.is_none() {
+    if app.pin.is_none() && !wallet_ops::is_active_profile_watch_only(layout) {
         app.modal = Some(ActiveModal::Unlock {
             buf: String::new(),
             error: None,
@@ -436,8 +480,15 @@ pub(crate) fn execute_wallet_action(
     mode: Mode,
     cmd_tx: &Sender<WorkerCmd>,
 ) {
-    let Some(pin) = app.pin.as_ref() else {
-        return;
+    let is_watch_only = wallet_ops::is_active_profile_watch_only(layout);
+    let empty_watch_pin = ZeroizingPassphrase::new(String::new());
+    let pin = if is_watch_only {
+        &empty_watch_pin
+    } else {
+        let Some(pin) = app.pin.as_ref() else {
+            return;
+        };
+        pin
     };
     match action {
         PendingWalletAction::None => {}
@@ -468,6 +519,10 @@ pub(crate) fn execute_wallet_action(
             });
         }
         PendingWalletAction::Send => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Send"));
+                return;
+            }
             app.modal = Some(ActiveModal::SendRecipient {
                 buf: String::new(),
                 error: None,
@@ -505,6 +560,45 @@ pub(crate) fn execute_wallet_action(
             });
         }
         PendingWalletAction::History => {
+            if is_watch_only {
+                paint_working_banner(
+                    "Cold Treasury Audit",
+                    "Scanning watched Account & Stealth outputs via local node…",
+                    app,
+                    snap,
+                    cols,
+                    rows,
+                    painter,
+                    backdrop_cache,
+                    rain,
+                    mode,
+                );
+                app.modal = Some(match xcr_console_node::local_rpc(layout) {
+                    Ok(node_addr) => match wallet_ops::watch_only_audit_lines(layout, node_addr) {
+                        Ok(audit_lines) => ActiveModal::Message {
+                            title: "Cold Treasury Audit (Watch-Only)".to_owned(),
+                            tone: Tone::Primary,
+                            lines: audit_lines
+                                .into_iter()
+                                .map(|line| {
+                                    DialogLine::Code(wallet_ops::sanitize_terminal_text(&line))
+                                })
+                                .collect(),
+                        },
+                        Err(err) => ActiveModal::Message {
+                            title: "Cold Treasury Audit (Watch-Only)".to_owned(),
+                            tone: Tone::Danger,
+                            lines: vec![DialogLine::Text(wallet_ops::sanitize_terminal_text(&err))],
+                        },
+                    },
+                    Err(err) => ActiveModal::Message {
+                        title: "Cold Treasury Audit (Watch-Only)".to_owned(),
+                        tone: Tone::Warning,
+                        lines: vec![DialogLine::Text(wallet_ops::sanitize_terminal_text(&err))],
+                    },
+                });
+                return;
+            }
             paint_working_banner(
                 "Wallet Activity",
                 "Decrypting local activity log & stealth memos…",
@@ -543,12 +637,20 @@ pub(crate) fn execute_wallet_action(
             });
         }
         PendingWalletAction::VerifyBackup => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Verify Backup"));
+                return;
+            }
             app.modal = Some(ActiveModal::VerifyBackup {
                 buf: String::new(),
                 error: None,
             });
         }
         PendingWalletAction::SweepNodeWallet => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Sweep Node"));
+                return;
+            }
             paint_working_banner(
                 "Sweep Node Wallet",
                 "Checking node.wallet balance & transferring available funds…",

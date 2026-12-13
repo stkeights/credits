@@ -278,7 +278,22 @@ fn main() {{
             }}
             std::process::exit(if out.status.success() {{ 0 }} else {{ 1 }});
         }}
-        let status = cmd.status().expect("test runner");
+        use std::io::{{BufRead, BufReader, Write}};
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("test runner");
+        if let Some(stdout) = child.stdout.take() {{
+            let out = std::io::stdout();
+            let mut out = out.lock();
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {{
+                if line.starts_with("SHADOW_") {{
+                    let _ = writeln!(out, "{{line}}");
+                    let _ = out.flush();
+                }}
+            }}
+        }}
+        let status = child.wait().expect("test runner");
         std::process::exit(status.code().unwrap_or(1));
     }}
     if let Ok(dir) = env::var("{ENV_SWARM_DIR}") {{

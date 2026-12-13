@@ -140,7 +140,9 @@ pub fn bundle(
                     );
                 }
                 stage.credit_asset(sender, asset_id, bought);
-                let _ = stage.credit_xcr(sender, Amount::from_bits(budget - spent));
+                if let Err(e) = stage.credit_xcr(sender, Amount::from_bits(budget - spent)) {
+                    return reject(state, *batch_id, e);
+                }
             }
             BundleOp::SellToken {
                 asset_id,
@@ -162,7 +164,9 @@ pub fn bundle(
                         "reverted: insufficient bid liquidity for exact bundle sell",
                     );
                 }
-                let _ = stage.credit_xcr(sender, Amount::from_bits(proceeds));
+                if let Err(e) = stage.credit_xcr(sender, Amount::from_bits(proceeds)) {
+                    return reject(state, *batch_id, e);
+                }
             }
         }
     }

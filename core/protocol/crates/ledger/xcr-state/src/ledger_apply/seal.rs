@@ -122,7 +122,10 @@ impl LedgerState {
         burned_fees: Amount,
         payouts: Vec<(Address, Amount)>,
         update_acc: bool,
-    ) {
+    ) -> bool {
+        let Some(next_miner_balances) = self.checked_miner_payouts(&payouts) else {
+            return false;
+        };
         let (next_circulating, next_burned) = if self.supply_floor_in_force(epoch) {
             // A settlement that would burn through the floor, or that cannot conserve
             // minted and burned supply, is not applied. Callers that append refuse it first.
@@ -130,7 +133,7 @@ impl LedgerState {
                 .guard_epoch_settlement(epoch, minted_emission, burned_fees)
                 .is_err()
             {
-                return;
+                return false;
             }
             let next_circulating = self
                 .circulating_supply
@@ -143,31 +146,32 @@ impl LedgerState {
                 .expect("settlement burn was checked");
             (next_circulating, next_burned)
         } else {
+            let Some(gross) = self.circulating_supply.checked_add(minted_emission) else {
+                return false;
+            };
+            let Some(next_burned) = self.total_burned.checked_add(burned_fees) else {
+                return false;
+            };
             (
-                self.circulating_supply
-                    .saturating_add(minted_emission)
-                    .checked_sub(burned_fees)
-                    .unwrap_or(Amount::ZERO),
-                self.total_burned.saturating_add(burned_fees),
+                gross.checked_sub(burned_fees).unwrap_or(Amount::ZERO),
+                next_burned,
             )
         };
         self.latest_epoch = epoch;
         self.circulating_supply = next_circulating;
         self.total_burned = next_burned;
-        for (addr, amt) in payouts {
+        for (addr, new_amt) in next_miner_balances {
             let old_amt = self
                 .miner_balances
-                .get(&addr)
-                .copied()
+                .insert(addr, new_amt)
                 .unwrap_or(Amount::ZERO);
-            let new_amt = old_amt.saturating_add(amt);
-            self.miner_balances.insert(addr, new_amt);
             if update_acc && new_amt != old_amt {
                 let old_h = (!old_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, old_amt));
                 let new_h = (!new_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, new_amt));
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }
+        true
     }
 
     #[allow(clippy::type_complexity)]
@@ -238,8 +242,24 @@ impl LedgerState {
         self.legacy_supply_floor_bps != 0 && epoch.0 >= self.legacy_supply_floor_from_epoch
     }
 
-    /// Refuses `record` when it is a settlement the supply floor will not apply. Other records
-    /// pass. Networks with `legacy_supply_floor_bps == 0` pass every settlement.
+    fn checked_miner_payouts(
+        &self,
+        payouts: &[(Address, Amount)],
+    ) -> Option<std::collections::BTreeMap<Address, Amount>> {
+        let mut next = std::collections::BTreeMap::new();
+        for &(addr, amt) in payouts {
+            let cur = next
+                .get(&addr)
+                .copied()
+                .or_else(|| self.miner_balances.get(&addr).copied())
+                .unwrap_or(Amount::ZERO);
+            next.insert(addr, cur.checked_add(amt)?);
+        }
+        Some(next)
+    }
+
+    /// Refuses `record` when it is a settlement the supply floor will not apply, or when any
+    /// miner payout or supply counter would overflow. Other records pass.
     pub fn refuse_epoch_settlement(
         &self,
         record: &crate::WalRecord,
@@ -248,11 +268,20 @@ impl LedgerState {
             epoch,
             minted_emission,
             burned_fees,
+            payouts,
             ..
         } = record
         else {
             return Ok(());
         };
+        if self.checked_miner_payouts(payouts).is_none()
+            || self.circulating_supply.checked_add(*minted_emission).is_none()
+            || self.total_burned.checked_add(*burned_fees).is_none()
+        {
+            return Err(EpochSettlementRefused(
+                "epoch settlement balance or supply overflow",
+            ));
+        }
         self.guard_epoch_settlement(*epoch, *minted_emission, *burned_fees)
     }
 

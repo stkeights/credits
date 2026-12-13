@@ -52,8 +52,8 @@ pub(super) const BTC_MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
 /// `VerifiableGenesisBeacon::from_mainnet_bitcoin_chain`.
 pub const BITCOIN_DNS_SEEDS: &[&str] = &[
     "seed.bitcoin.sipa.be:8333",
-    "dnsseed.bluematt.me:8333",
     "seed.bitcoinstats.com:8333",
+    "seed.btc.petertodd.net:8333",
 ];
 
 pub(super) fn write_btc_msg(
@@ -136,10 +136,13 @@ pub(super) fn fetch_from_single_btc_peer(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
     // Minimal 86-byte Bitcoin `version` handshake (`70016`, `NODE_NONE`, `relay = false`).
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(MAINNET_GENESIS_UNIX, |d| d.as_secs()) as i64;
     let mut ver = Vec::with_capacity(86);
     ver.extend_from_slice(&70016i32.to_le_bytes()); // protocol version
     ver.extend_from_slice(&0u64.to_le_bytes()); // services
-    ver.extend_from_slice(&(MAINNET_GENESIS_UNIX as i64).to_le_bytes()); // timestamp
+    ver.extend_from_slice(&now_unix.to_le_bytes()); // wall-clock timestamp
     ver.extend_from_slice(&[0u8; 26]); // addr_recv
     ver.extend_from_slice(&[0u8; 26]); // addr_from
     ver.extend_from_slice(&0x5843_5234_2027_0001u64.to_le_bytes()); // nonce
@@ -148,19 +151,25 @@ pub(super) fn fetch_from_single_btc_peer(
     ver.push(0); // relay = false
     write_btc_msg(&mut stream, b"version", &ver).ok()?;
 
-    let mut verack_done = false;
+    // Complete BOTH directions of the Bitcoin version/verack handshake regardless of peer
+    // message ordering (a peer may send `verack` before `version`).
+    let mut got_verack = false;
+    let mut sent_verack = false;
     for _ in 0..8 {
         let (cmd, payload) = read_btc_msg(&mut stream).ok()?;
         if &cmd[..7] == b"version" {
             write_btc_msg(&mut stream, b"verack", &[]).ok()?;
+            sent_verack = true;
         } else if &cmd[..6] == b"verack" {
-            verack_done = true;
-            break;
+            got_verack = true;
         } else if &cmd[..4] == b"ping" && payload.len() == 8 {
             let _ = write_btc_msg(&mut stream, b"pong", &payload);
         }
+        if got_verack && sent_verack {
+            break;
+        }
     }
-    if !verack_done {
+    if !(got_verack && sent_verack) {
         return None;
     }
 

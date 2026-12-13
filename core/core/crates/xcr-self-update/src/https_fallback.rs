@@ -212,14 +212,16 @@ impl HttpsFetch {
     }
 }
 
-pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 9] = [
+pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 11] = [
     "--proto",
     "=https",
     "--proto-redir",
     "=https",
     "--tlsv1.2",
+    "--max-redirs",
+    "0",
     "--globoff",
-    "-fsSL",
+    "-fsS",
     "--max-time",
     HTTPS_FETCH_MAX_SECS,
 ];
@@ -228,6 +230,8 @@ fn fetch(curl: &OsString, url: &str, tmp: &Path, max_bytes: u64) -> Result<Vec<u
     if !https_url_is_acceptable(url) {
         return Err("refused unacceptable HTTPS fallback URL".to_owned());
     }
+    crate::binary_swap::ensure_not_symlink(tmp)
+        .map_err(|e| format!("refused unsafe download temp path: {e}"))?;
     let status = Command::new(curl)
         .args(CURL_SAFE_HTTPS_FLAGS)
         .arg("--max-filesize")
@@ -244,7 +248,8 @@ fn fetch(curl: &OsString, url: &str, tmp: &Path, max_bytes: u64) -> Result<Vec<u
     if !status.success() {
         return Err(format!("curl failed: {status}"));
     }
-    let bytes = fs::read(tmp).map_err(|e| format!("read download: {e}"))?;
+    let bytes =
+        crate::binary_swap::read_regular_bytes(tmp).map_err(|e| format!("read download: {e}"))?;
     if bytes.len() as u64 > max_bytes {
         return Err("the download is larger than the signed binary".to_owned());
     }

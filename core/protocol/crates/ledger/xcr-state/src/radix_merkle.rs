@@ -84,7 +84,7 @@ pub fn smt_branch_hash(bit_idx: u8, left_hash: &Hash32, right_hash: &Hash32) -> 
 
 /// Extracts MSB-first bit `bit_idx` (`0..=255`, where `0` is byte 0 bit 7 and `255` is byte 31 bit 0).
 #[inline]
-fn bit_at(key: &Hash32, bit_idx: u8) -> bool {
+pub(crate) fn bit_at(key: &Hash32, bit_idx: u8) -> bool {
     let byte = key.0[(bit_idx >> 3) as usize];
     let shift = 7 - (bit_idx & 7);
     ((byte >> shift) & 1) != 0

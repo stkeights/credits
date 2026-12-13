@@ -45,7 +45,9 @@ use crate::share::{
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
-use crate::{canonical_cpu_share_weight_at_q8, canonical_zk_share_weight, execute_zk_fold_vm};
+use crate::{
+    canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight, execute_zk_fold_vm,
+};
 
 /// Deterministic epoch payout summary produced directly at Layer 1 without mining pools.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +96,10 @@ pub struct EpochShareDag {
     pub min_cpu_zero_bits: u32,
     /// Fractional `Q8.8` difficulty floor (`min_cpu_zero_bits * 256` unless scaled dynamically).
     pub min_difficulty_q8: u32,
+    /// Undecayed epoch baseline `Q8.8` difficulty used for `verified_weight` normalization (`C-4`).
+    /// Never lowered by mid-epoch Dead-Man silence decay so pre-decay and post-decay shares retain
+    /// one consistent weight scale.
+    pub weight_base_q8: u32,
     /// Maximum basis-point share (`0..=10_000`) that `RecursiveZkState` proofs may claim of epoch
     /// settlement & committee weight when CPU shares are present (`10_000` = uncapped).
     pub max_zk_share_bps: u16,
@@ -131,14 +137,16 @@ impl EpochShareDag {
         min_cpu_zero_bits: u32,
         vm_config: PoncVmConfig,
     ) -> Self {
+        let base_q8 = min_cpu_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT);
         Self {
             epoch,
             epoch_seed,
             min_cpu_zero_bits,
-            min_difficulty_q8: min_cpu_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT),
+            min_difficulty_q8: base_q8,
+            weight_base_q8: base_q8,
             max_zk_share_bps: 10_000,
             vm_config,
-            allow_recursive_zk: true,
+            allow_recursive_zk: false,
             shares: Vec::new(),
             id_index: BTreeMap::new(),
             retired_ids: BTreeSet::new(),
@@ -153,14 +161,32 @@ impl EpochShareDag {
         self
     }
 
-    /// Configures the fractional `Q8.8` CPU share difficulty floor for this epoch.
+    /// Configures the fractional `Q8.8` CPU share difficulty floor and undecayed weight baseline
+    /// for this epoch.
     pub const fn with_min_difficulty_q8(mut self, min_difficulty_q8: u32) -> Self {
         self.min_difficulty_q8 = min_difficulty_q8;
+        self.weight_base_q8 = min_difficulty_q8;
         self.min_cpu_zero_bits = min_difficulty_q8 / DIFFICULTY_Q8_ONE_BIT;
         self
     }
 
-    /// Updates the active `Q8.8` admission threshold in-place (used during Dead-Man silence decay).
+    /// Sets the undecayed epoch baseline `Q8.8` difficulty used for `verified_weight`
+    /// normalization without altering the active admission floor `min_difficulty_q8` (`C-4`).
+    pub const fn with_weight_base_q8(mut self, weight_base_q8: u32) -> Self {
+        self.weight_base_q8 = weight_base_q8;
+        self
+    }
+
+    /// Updates both the undecayed baseline `weight_base_q8` and active `min_difficulty_q8`
+    /// when initializing a new epoch's bounded difficulty (`SR-16`, `C-4`).
+    pub fn set_baseline_difficulty_q8(&mut self, baseline_q8: u32) {
+        self.weight_base_q8 = baseline_q8;
+        self.min_difficulty_q8 = baseline_q8;
+        self.min_cpu_zero_bits = baseline_q8 / DIFFICULTY_Q8_ONE_BIT;
+    }
+
+    /// Updates the active `Q8.8` admission threshold in-place (used during Dead-Man silence decay)
+    /// without lowering `weight_base_q8` so already-mined digests never shift weight (`C-4`).
     pub fn set_min_difficulty_q8(&mut self, min_difficulty_q8: u32) {
         self.min_difficulty_q8 = min_difficulty_q8;
         self.min_cpu_zero_bits = min_difficulty_q8 / DIFFICULTY_Q8_ONE_BIT;
@@ -248,7 +274,11 @@ impl EpochShareDag {
                         actual_zeros: digest.leading_zeros(),
                     });
                 }
-                let max_allowed = canonical_cpu_share_weight_at_q8(digest, self.min_difficulty_q8);
+                let max_allowed = canonical_cpu_share_weight_at_q8_with_baseline(
+                    digest,
+                    self.min_difficulty_q8,
+                    self.weight_base_q8,
+                );
                 require_exact_weight(share.verified_weight, max_allowed)?;
             }
             WorkProof::RecursiveZkState {
@@ -298,8 +328,9 @@ impl EpochShareDag {
         match &share.work {
             WorkProof::EarnOnlyCpu { .. } => return Err(ShareError::EarnOnlyRefused),
             WorkProof::CpuVm { nonce, digest } => {
-                let worker = share_worker(&share.author, share.reward.as_ref());
-                // Reject low-difficulty and invalid-weight spam BEFORE executing the 2 MiB VM:
+                // Reject mismatched IDs, low-difficulty, and invalid-weight spam BEFORE executing
+                // the 2 MiB PoNC VM (`M-9`, `C-4`):
+                Self::check_share_id(share, digest)?;
                 let diff_q8 = digest_difficulty_q8(digest);
                 if diff_q8 < self.min_difficulty_q8 {
                     return Err(ShareError::InsufficientDifficulty {
@@ -307,8 +338,13 @@ impl EpochShareDag {
                         actual_zeros: digest.leading_zeros(),
                     });
                 }
-                let max_allowed = canonical_cpu_share_weight_at_q8(digest, self.min_difficulty_q8);
+                let max_allowed = canonical_cpu_share_weight_at_q8_with_baseline(
+                    digest,
+                    self.min_difficulty_q8,
+                    self.weight_base_q8,
+                );
                 require_exact_weight(share.verified_weight, max_allowed)?;
+                let worker = share_worker(&share.author, share.reward.as_ref());
                 let expected = execute_ponc_vm(
                     &self.epoch_seed,
                     &worker,
@@ -319,7 +355,6 @@ impl EpochShareDag {
                 if &expected != digest {
                     return Err(ShareError::InvalidDigest);
                 }
-                Self::check_share_id(share, digest)?;
             }
             WorkProof::RecursiveZkState {
                 verified_tx_count,
@@ -333,6 +368,7 @@ impl EpochShareDag {
                 if *verified_tx_count == 0 {
                     return Err(ShareError::InvalidDigest);
                 }
+                Self::check_share_id(share, proof_digest)?;
                 let zeros = proof_digest.leading_zeros();
                 if zeros < MIN_ZK_ZERO_BITS {
                     return Err(ShareError::InsufficientDifficulty {
@@ -355,7 +391,6 @@ impl EpochShareDag {
                 if &expected != proof_digest {
                     return Err(ShareError::InvalidDigest);
                 }
-                Self::check_share_id(share, proof_digest)?;
             }
             WorkProof::EdgeRelay {
                 relayed_packets,
@@ -429,10 +464,13 @@ impl EpochShareDag {
 
     fn replace_share_at(&mut self, replace_idx: usize, new_share: ComputeShare) {
         debug_assert!(self.share_is_evictable_by(replace_idx, &new_share));
-        let author = new_share.author;
+        let new_author = new_share.author;
         let new_id = new_share.id;
+        let new_is_cpu = matches!(new_share.work, WorkProof::CpuVm { .. });
+        let new_is_zk = matches!(new_share.work, WorkProof::RecursiveZkState { .. });
         let nonce_key = Self::work_nonce_key(&new_share);
         let old_share = core::mem::replace(&mut self.shares[replace_idx], new_share);
+        let old_author = old_share.author;
 
         self.id_index.remove(&old_share.id);
         self.retired_ids.insert(old_share.id);
@@ -450,7 +488,34 @@ impl EpochShareDag {
                 entry.1 += 1;
             }
         }
-        if let Some(worker_entry) = self.worker_index.get_mut(&author) {
+        if old_author != new_author {
+            let mut remove_old = false;
+            if let Some(old_entry) = self.worker_index.get_mut(&old_author) {
+                match old_share.work {
+                    WorkProof::CpuVm { .. } => {
+                        old_entry.cpu_indices.retain(|&idx| idx != replace_idx);
+                    }
+                    WorkProof::RecursiveZkState { .. } => {
+                        old_entry.zk_indices.retain(|&idx| idx != replace_idx);
+                    }
+                    WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => {}
+                }
+                old_entry.recompute_total_weight(&self.shares);
+                remove_old = old_entry.cpu_indices.is_empty()
+                    && old_entry.zk_indices.is_empty()
+                    && old_entry.relay_weight == 0;
+            }
+            if remove_old {
+                self.worker_index.remove(&old_author);
+            }
+            let new_entry = self.worker_index.entry(new_author).or_default();
+            if new_is_cpu {
+                new_entry.cpu_indices.push(replace_idx);
+            } else if new_is_zk {
+                new_entry.zk_indices.push(replace_idx);
+            }
+            new_entry.recompute_total_weight(&self.shares);
+        } else if let Some(worker_entry) = self.worker_index.get_mut(&new_author) {
             worker_entry.recompute_total_weight(&self.shares);
         }
     }
@@ -534,40 +599,70 @@ impl EpochShareDag {
         }
 
         let beneficiary = share.reward.unwrap_or(share.author);
-        let replace_idx = if let Some(worker) = self.worker_index.get(&share.author) {
-            let slots = &worker.cpu_indices;
-            if slots.len() < MAX_CPU_SHARES_PER_WORKER {
-                if self.beneficiary_share_counts(&beneficiary).0 >= MAX_CPU_SHARES_PER_WORKER {
-                    return Ok(false);
-                }
+        let author_cpu_count = self
+            .worker_index
+            .get(&share.author)
+            .map_or(0, |w| w.cpu_indices.len());
+        let ben_cpu_count = self.beneficiary_share_counts(&beneficiary).0;
+
+        let replace_idx = match (
+            author_cpu_count >= MAX_CPU_SHARES_PER_WORKER,
+            ben_cpu_count >= MAX_CPU_SHARES_PER_WORKER,
+        ) {
+            (false, false) => {
                 self.submit_share(share)?;
                 return Ok(true);
             }
-            let Some(rep_idx) = slots
-                .iter()
-                .copied()
-                .filter(|&idx| self.share_is_evictable_by(idx, &share))
-                .min_by_key(|&idx| self.shares[idx].verified_weight)
-            else {
-                return Ok(false);
-            };
-            rep_idx
-        } else {
-            if self.beneficiary_share_counts(&beneficiary).0 >= MAX_CPU_SHARES_PER_WORKER {
-                return Ok(false);
+            (true, false) => {
+                let slots = &self.worker_index[&share.author].cpu_indices;
+                let Some(rep_idx) = slots
+                    .iter()
+                    .copied()
+                    .filter(|&idx| self.share_is_evictable_by(idx, &share))
+                    .min_by_key(|&idx| self.shares[idx].verified_weight)
+                else {
+                    return Ok(false);
+                };
+                rep_idx
             }
-            self.submit_share(share)?;
-            return Ok(true);
+            (false, true) => {
+                // C-3: Beneficiary slots are full across authors (e.g. unauthenticated griefing
+                // shares naming `reward = Some(victim)`). Evict the weakest childless CPU share
+                // sharing `beneficiary` across ALL authors if `share` has strictly higher weight!
+                let Some(rep_idx) = (0..self.shares.len())
+                    .filter(|&idx| {
+                        let s = &self.shares[idx];
+                        matches!(s.work, WorkProof::CpuVm { .. })
+                            && s.reward.unwrap_or(s.author) == beneficiary
+                            && self.share_is_evictable_by(idx, &share)
+                    })
+                    .min_by_key(|&idx| self.shares[idx].verified_weight)
+                else {
+                    return Ok(false);
+                };
+                rep_idx
+            }
+            (true, true) => {
+                // Both author and beneficiary are at capacity: replace the weakest childless CPU
+                // share belonging to `share.author` that also credits `beneficiary` so neither cap
+                // can be exceeded.
+                let slots = &self.worker_index[&share.author].cpu_indices;
+                let Some(rep_idx) = slots
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let s = &self.shares[idx];
+                        s.reward.unwrap_or(s.author) == beneficiary
+                            && self.share_is_evictable_by(idx, &share)
+                    })
+                    .min_by_key(|&idx| self.shares[idx].verified_weight)
+                else {
+                    return Ok(false);
+                };
+                rep_idx
+            }
         };
 
-        let old_beneficiary = self.shares[replace_idx]
-            .reward
-            .unwrap_or(self.shares[replace_idx].author);
-        if beneficiary != old_beneficiary
-            && self.beneficiary_share_counts(&beneficiary).0 >= MAX_CPU_SHARES_PER_WORKER
-        {
-            return Ok(false);
-        }
         if share.verified_weight <= self.shares[replace_idx].verified_weight {
             return Ok(false);
         }
@@ -604,24 +699,48 @@ impl EpochShareDag {
             return Ok(false);
         }
         let beneficiary = share.reward.unwrap_or(share.author);
-        let existing_idx = self
+        let author_zk_idx = self
             .worker_index
             .get(&share.author)
             .and_then(|w| w.zk_indices.first().copied());
-        let Some(idx) = existing_idx else {
-            if self.beneficiary_share_counts(&beneficiary).1 >= 1 {
-                return Ok(false);
+        let ben_zk_count = self.beneficiary_share_counts(&beneficiary).1;
+
+        let idx = match (author_zk_idx, ben_zk_count >= 1) {
+            (None, false) => {
+                self.submit_share(share)?;
+                return Ok(true);
             }
-            self.submit_share(share)?;
-            return Ok(true);
+            (Some(author_idx), false) => {
+                if !self.share_is_evictable_by(author_idx, &share) {
+                    return Ok(false);
+                }
+                author_idx
+            }
+            (None, true) => {
+                // C-3: Evict the weakest childless ZK share across ALL authors sharing `beneficiary`.
+                let Some(rep_idx) = (0..self.shares.len())
+                    .filter(|&i| {
+                        let s = &self.shares[i];
+                        matches!(s.work, WorkProof::RecursiveZkState { .. })
+                            && s.reward.unwrap_or(s.author) == beneficiary
+                            && self.share_is_evictable_by(i, &share)
+                    })
+                    .min_by_key(|&i| self.shares[i].verified_weight)
+                else {
+                    return Ok(false);
+                };
+                rep_idx
+            }
+            (Some(author_idx), true) => {
+                let s = &self.shares[author_idx];
+                if s.reward.unwrap_or(s.author) != beneficiary
+                    || !self.share_is_evictable_by(author_idx, &share)
+                {
+                    return Ok(false);
+                }
+                author_idx
+            }
         };
-        if !self.share_is_evictable_by(idx, &share) {
-            return Ok(false);
-        }
-        let old_beneficiary = self.shares[idx].reward.unwrap_or(self.shares[idx].author);
-        if beneficiary != old_beneficiary && self.beneficiary_share_counts(&beneficiary).1 >= 1 {
-            return Ok(false);
-        }
         if share.verified_weight <= self.shares[idx].verified_weight {
             return Ok(false);
         }
@@ -733,7 +852,7 @@ impl EpochShareDag {
                 let cap = if self.max_zk_share_bps == 0 {
                     0
                 } else {
-                    (raw_cpu_total * (self.max_zk_share_bps as u128))
+                    raw_cpu_total.saturating_mul(self.max_zk_share_bps as u128)
                         / ((10_000 - self.max_zk_share_bps) as u128)
                 };
                 (raw_zk_total > cap).then_some(cap)
@@ -746,7 +865,7 @@ impl EpochShareDag {
                 let sum_scaled: u128 = self
                     .worker_index
                     .values()
-                    .map(|entry| ((entry.zk_weight as u128) * cap) / raw_zk_total)
+                    .map(|entry| (entry.zk_weight as u128).saturating_mul(cap) / raw_zk_total)
                     .sum();
                 let rem = cap.saturating_sub(sum_scaled) as usize;
                 if rem == 0 {
@@ -772,7 +891,9 @@ impl EpochShareDag {
                 let eff_zk = match zk_cap_opt {
                     Some(0) => 0,
                     Some(cap) => {
-                        let scaled = (((entry.zk_weight as u128) * cap) / raw_zk_total) as u64;
+                        let scaled_u128 =
+                            (entry.zk_weight as u128).saturating_mul(cap) / raw_zk_total;
+                        let scaled = u64::try_from(scaled_u128).unwrap_or(u64::MAX);
                         if zk_top_bonus_addrs.contains(&addr) {
                             scaled.saturating_add(1)
                         } else {

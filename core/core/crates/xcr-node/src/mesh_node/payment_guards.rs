@@ -345,13 +345,8 @@ impl PaymentGuards {
     /// Writes the journal out afresh, holding exactly what is held now.
     fn rewrite(&mut self, data_dir: &Path) -> io::Result<()> {
         self.journal = None;
-        let tmp = data_dir.join(format!("{PAYMENT_GUARDS_FILE}.tmp"));
         let path = data_dir.join(PAYMENT_GUARDS_FILE);
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&self.encode())?;
-        file.sync_all()?;
-        drop(file);
-        xcr_durable_fs::rename_durably(&tmp, &path)?;
+        xcr_durable_fs::replace_file_durably(&path, &self.encode())?;
         self.journal = Some(fs::OpenOptions::new().append(true).open(&path)?);
         self.unsaved.clear();
         Ok(())

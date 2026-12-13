@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Background telemetry & sanitized `node.log` polling (`fetch_snapshot`) and rolling sparkline history.
 
 use std::fs::File;
@@ -215,21 +216,27 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
             miners: u64::from(active_miners),
         });
         via = Some(source);
-        account = address.and_then(|target_addr| {
-            match rpc_call(
-                addr,
-                &NodeRpcRequest::GetAccount {
-                    address: xcr_node::NodeAddress::from_bytes(*target_addr.as_bytes()),
-                },
-                RPC_TIMEOUT,
-            ) {
-                Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) => Some(Account {
-                    found,
-                    bits: if found { balance.bits() } else { 0 },
-                }),
-                _ => None,
-            }
-        });
+        // Privacy boundary: NEVER transmit the user's wallet `Address` over unencrypted UDP
+        // to remote public seed nodes; query `GetAccount` strictly against the local node.
+        account = if source == Via::Local {
+            address.and_then(|target_addr| {
+                match rpc_call(
+                    addr,
+                    &NodeRpcRequest::GetAccount {
+                        address: xcr_node::NodeAddress::from_bytes(*target_addr.as_bytes()),
+                    },
+                    RPC_TIMEOUT,
+                ) {
+                    Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) => Some(Account {
+                        found,
+                        bits: if found { balance.bits() } else { 0 },
+                    }),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
         break;
     }
 

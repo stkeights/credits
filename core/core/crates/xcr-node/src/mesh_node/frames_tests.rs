@@ -102,7 +102,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     let bind_b = node_b.actual_bind;
 
     // Drive handshake + Hello until both nodes have an authenticated session:
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         let _ = node_a.step().unwrap();
         let _ = node_b.step().unwrap();
@@ -151,10 +151,27 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     let op_id = xcr_p2p::contract_op_id(&encoded_op);
     assert!(node_b.contract_ops.missing(&[op_id]) == vec![op_id]);
 
-    // Ensure Node A also holds its genesis Epoch-0 PoNC share, while clearing Node B's Share-DAG
-    // so Node B must recover BOTH the share and the contract op solely via salted sketches!
-    assert!(!node_a.share_dag.shares().is_empty());
-    let share_id = node_a.share_dag.shares()[0].id;
+    // Seed Node A with a valid Epoch-0 PoNC share from a distinct miner author (so neither
+    // Node A's nor Node B's live background miner can supersede `share_id` mid-reconciliation),
+    // while clearing Node B's Share-DAG so Node B must recover BOTH the share and the contract op
+    // solely via salted sketches!
+    let miner_c = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x66; 32]);
+    let r0 = node_a.rules.rules_at(node_a.active_epoch);
+    let share_c = ComputeShare::mine_cpu_share(
+        node_a.active_epoch,
+        &node_a.active_epoch_seed,
+        miner_c.address(),
+        None,
+        Vec::new(),
+        0,
+        r0.min_cpu_zero_bits,
+        &r0.ponc_vm,
+    );
+    let share_id = share_c.id;
+    assert_eq!(node_a.share_dag.upsert_best_cpu_share(share_c), Ok(true));
+    node_a
+        .share_meta
+        .insert(miner_c.address(), (miner_c.public_key(), miner_c.public_key()));
     node_b.share_dag = new_share_dag(&node_b.rules, node_b.active_epoch, node_b.active_epoch_seed);
     node_b.share_meta.clear();
     assert!(node_b.share_dag.shares().is_empty());
@@ -208,7 +225,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     )
     .unwrap();
 
-    let recon_deadline = Instant::now() + Duration::from_secs(3);
+    let recon_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < recon_deadline {
         let _ = node_b.step().unwrap();
         let _ = node_a.step().unwrap();

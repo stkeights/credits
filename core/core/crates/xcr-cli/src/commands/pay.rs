@@ -90,13 +90,23 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
         wallet_path,
         amount_override,
         chips,
+        chips_given,
         recipient,
         memo,
         ..
     } = opts.clone();
     let resolved_amount = || -> Amount {
-        amount_override
-            .unwrap_or_else(|| Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow")))
+        if let Some(amt) = amount_override {
+            return amt;
+        }
+        if !chips_given
+            && xcr_sdk::PaymentRequestUri::parse(&recipient)
+                .and_then(|req| req.amount)
+                .is_some_and(|a| !a.is_zero())
+        {
+            return Amount::ZERO;
+        }
+        Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow"))
     };
     {
         let amount = resolved_amount();
@@ -258,13 +268,11 @@ pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
         if voucher_uri.trim().is_empty() {
             fail("pass `--voucher \"xcr://claim#<64-hex>...\"`");
         }
-        let os_ent = xcr_crypto::os_random_32();
-        let fallback_seed = domain_hash(
-            "XCR.CLI.VOUCHER_NEW_WALLET.V1",
-            &[&os_ent, wallet_path.to_string_lossy().as_bytes()],
-        )
-        .0;
-        match cli_claim_bearer_voucher(&wallet_path, &voucher_uri, fallback_seed, node_addr) {
+        let mut fallback_seed = xcr_sdk::new_master_seed();
+        let claim_res =
+            cli_claim_bearer_voucher(&wallet_path, &voucher_uri, fallback_seed, node_addr);
+        xcr_sdk::wipe_bytes(&mut fallback_seed);
+        match claim_res {
             Ok((
                 account_addr,
                 v_memo,

@@ -66,8 +66,7 @@ fn ct_select_scalar(a: &Scalar, b: &Scalar, choice: u64) -> Scalar {
 
 #[inline]
 fn zeroize_scalar(s: &mut Scalar) {
-    s.0.fill(0);
-    black_box(&mut s.0);
+    xcr_crypto::zeroize_bytes(&mut s.0);
 }
 
 #[inline]
@@ -234,8 +233,8 @@ impl InnerProductProof {
             let (g_l, g_r) = g.split_at(half);
             let (h_l, h_r) = h.split_at(half);
 
-            let c_l = inner_product(a_l, b_r);
-            let c_r = inner_product(a_r, b_l);
+            let mut c_l = inner_product(a_l, b_r);
+            let mut c_r = inner_product(a_r, b_l);
 
             let mut l_terms = Vec::with_capacity(2 * half);
             let mut r_terms = Vec::with_capacity(2 * half);
@@ -249,6 +248,14 @@ impl InnerProductProof {
                 EdwardsPoint::vartime_multiscalar_mul_with_tables(&[(c_l, &u_tbl)], &l_terms);
             let r_pt =
                 EdwardsPoint::vartime_multiscalar_mul_with_tables(&[(c_r, &u_tbl)], &r_terms);
+            zeroize_scalar(&mut c_l);
+            zeroize_scalar(&mut c_r);
+            for (s, _) in &mut l_terms {
+                zeroize_scalar(s);
+            }
+            for (s, _) in &mut r_terms {
+                zeroize_scalar(s);
+            }
 
             let lr_bytes = EdwardsPoint::batch_to_bytes(&[l_pt, r_pt]);
             let l_bytes = lr_bytes[0];
@@ -284,6 +291,8 @@ impl InnerProductProof {
                 ));
             }
 
+            zeroize_scalars(&mut a);
+            zeroize_scalars(&mut b);
             a = next_a;
             b = next_b;
             g = next_g;
@@ -611,8 +620,15 @@ impl BulletproofRange64 {
         let one = Scalar::from_u64(1);
         let neg_one = -one;
 
-        secrets.alpha = Scalar::hash_from_parts("XCR.BP.ALPHA.V1", &[entropy_seed, &v_bytes]);
-        secrets.rho = Scalar::hash_from_parts("XCR.BP.RHO.V1", &[entropy_seed, &v_bytes]);
+        let width_byte = [bit_width as u8];
+        secrets.alpha = Scalar::hash_from_parts(
+            "XCR.BP.ALPHA.V1",
+            &[entropy_seed, &v_bytes, &width_byte, secrets.gamma.as_bytes()],
+        );
+        secrets.rho = Scalar::hash_from_parts(
+            "XCR.BP.RHO.V1",
+            &[entropy_seed, &v_bytes, &width_byte, secrets.gamma.as_bytes()],
+        );
 
         let mut a_pt = EdwardsPoint::mul_pedersen_h_ct(&secrets.alpha);
         let mut s_pt = b_blind_table.mul_ct(&secrets.rho);
@@ -627,10 +643,26 @@ impl BulletproofRange64 {
             a_pt = a_pt + term;
 
             let idx_bytes = (i as u32).to_le_bytes();
-            let mut sl_i =
-                Scalar::hash_from_parts("XCR.BP.SL.V1", &[entropy_seed, &v_bytes, &idx_bytes]);
-            let mut sr_i =
-                Scalar::hash_from_parts("XCR.BP.SR.V1", &[entropy_seed, &v_bytes, &idx_bytes]);
+            let mut sl_i = Scalar::hash_from_parts(
+                "XCR.BP.SL.V1",
+                &[
+                    entropy_seed,
+                    &v_bytes,
+                    &width_byte,
+                    secrets.gamma.as_bytes(),
+                    &idx_bytes,
+                ],
+            );
+            let mut sr_i = Scalar::hash_from_parts(
+                "XCR.BP.SR.V1",
+                &[
+                    entropy_seed,
+                    &v_bytes,
+                    &width_byte,
+                    secrets.gamma.as_bytes(),
+                    &idx_bytes,
+                ],
+            );
             s_pt = s_pt + gens.g_tables[i].mul_ct(&sl_i) + gens.h_tables[i].mul_ct(&sr_i);
             secrets.s_l[i] = sl_i;
             secrets.s_r[i] = sr_i;
@@ -642,7 +674,6 @@ impl BulletproofRange64 {
         let a_commit = as_bytes[0];
         let s_commit = as_bytes[1];
 
-        let width_byte = [bit_width as u8];
         let mut y = Scalar::hash_from_parts(
             "XCR.BP.CHAL_Y.V1",
             &[&width_byte, &v_bytes, &a_commit, &s_commit],
@@ -672,8 +703,26 @@ impl BulletproofRange64 {
             + inner_product(&secrets.s_l[..bit_width], &secrets.r0[..bit_width]);
         let mut t2 = inner_product(&secrets.s_l[..bit_width], &secrets.r1[..bit_width]);
 
-        secrets.tau1 = Scalar::hash_from_parts("XCR.BP.TAU1.V1", &[entropy_seed, &a_commit]);
-        secrets.tau2 = Scalar::hash_from_parts("XCR.BP.TAU2.V1", &[entropy_seed, &s_commit]);
+        secrets.tau1 = Scalar::hash_from_parts(
+            "XCR.BP.TAU1.V1",
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                secrets.gamma.as_bytes(),
+                &a_commit,
+            ],
+        );
+        secrets.tau2 = Scalar::hash_from_parts(
+            "XCR.BP.TAU2.V1",
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                secrets.gamma.as_bytes(),
+                &s_commit,
+            ],
+        );
 
         let t1_pt = EdwardsPoint::mul_double_ct(&t1, &secrets.tau1);
         let t2_pt = EdwardsPoint::mul_double_ct(&t2, &secrets.tau2);
@@ -938,14 +987,14 @@ impl BulletproofRange64 {
         bit_width: usize,
         batch_entropy: &[u8; 32],
     ) -> bool {
+        if !bit_width.is_power_of_two() || !(8..=MAX_BP_BITS).contains(&bit_width) {
+            return false;
+        }
         if items.is_empty() {
             return true;
         }
         if items.len() == 1 {
             return items[0].1.verify(items[0].0, bit_width);
-        }
-        if !bit_width.is_power_of_two() || !(8..=MAX_BP_BITS).contains(&bit_width) {
-            return false;
         }
         let rounds = bit_width.trailing_zeros() as usize;
         let gens = bp_generators();
@@ -1377,8 +1426,15 @@ mod tests {
         let mut s_r = Vec::with_capacity(bit_width);
         let one = Scalar::from_u64(1);
 
-        let alpha = Scalar::hash_from_parts("XCR.BP.ALPHA.V1", &[entropy_seed, &v_bytes]);
-        let rho = Scalar::hash_from_parts("XCR.BP.RHO.V1", &[entropy_seed, &v_bytes]);
+        let width_byte = [bit_width as u8];
+        let alpha = Scalar::hash_from_parts(
+            "XCR.BP.ALPHA.V1",
+            &[entropy_seed, &v_bytes, &width_byte, gamma_blinding.as_bytes()],
+        );
+        let rho = Scalar::hash_from_parts(
+            "XCR.BP.RHO.V1",
+            &[entropy_seed, &v_bytes, &width_byte, gamma_blinding.as_bytes()],
+        );
 
         let mut a_pt = b_blind_table.mul_ct(&alpha);
         let mut s_fixed_terms: Vec<(Scalar, &PrecomputedPointTable)> =
@@ -1395,11 +1451,23 @@ mod tests {
 
             let sl_i = Scalar::hash_from_parts(
                 "XCR.BP.SL.V1",
-                &[entropy_seed, &v_bytes, &(i as u32).to_le_bytes()],
+                &[
+                    entropy_seed,
+                    &v_bytes,
+                    &width_byte,
+                    gamma_blinding.as_bytes(),
+                    &(i as u32).to_le_bytes(),
+                ],
             );
             let sr_i = Scalar::hash_from_parts(
                 "XCR.BP.SR.V1",
-                &[entropy_seed, &v_bytes, &(i as u32).to_le_bytes()],
+                &[
+                    entropy_seed,
+                    &v_bytes,
+                    &width_byte,
+                    gamma_blinding.as_bytes(),
+                    &(i as u32).to_le_bytes(),
+                ],
             );
             s_fixed_terms.push((sl_i, &gens.g_tables[i]));
             s_fixed_terms.push((sr_i, &gens.h_tables[i]));
@@ -1411,7 +1479,6 @@ mod tests {
         let a_commit = a_pt.to_bytes();
         let s_commit = s_pt.to_bytes();
 
-        let width_byte = [bit_width as u8];
         let mut y = Scalar::hash_from_parts(
             "XCR.BP.CHAL_Y.V1",
             &[&width_byte, &v_bytes, &a_commit, &s_commit],
@@ -1443,8 +1510,26 @@ mod tests {
         let t1 = inner_product(&l0, &r1) + inner_product(&l1, &r0);
         let t2 = inner_product(&l1, &r1);
 
-        let tau1 = Scalar::hash_from_parts("XCR.BP.TAU1.V1", &[entropy_seed, &a_commit]);
-        let tau2 = Scalar::hash_from_parts("XCR.BP.TAU2.V1", &[entropy_seed, &s_commit]);
+        let tau1 = Scalar::hash_from_parts(
+            "XCR.BP.TAU1.V1",
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                gamma_blinding.as_bytes(),
+                &a_commit,
+            ],
+        );
+        let tau2 = Scalar::hash_from_parts(
+            "XCR.BP.TAU2.V1",
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                gamma_blinding.as_bytes(),
+                &s_commit,
+            ],
+        );
 
         let t1_commit = (b_val_table.mul_ct(&t1) + b_blind_table.mul_ct(&tau1)).to_bytes();
         let t2_commit = (b_val_table.mul_ct(&t2) + b_blind_table.mul_ct(&tau2)).to_bytes();
@@ -1936,5 +2021,17 @@ mod tests {
             64,
             &[0x13; 32]
         ));
+
+        // Empty batches must still reject invalid bit widths:
+        assert!(BulletproofRange64::verify_batch(&[], 64, &[0x13; 32]));
+        assert!(!BulletproofRange64::verify_batch(&[], 7, &[0x13; 32]));
+        assert!(!BulletproofRange64::verify_batch(&[], 0, &[0x13; 32]));
+
+        // Blinding derivation binds `bit_width` so reusing `entropy_seed` across widths produces
+        // distinct blinding commitments:
+        let (_, p8) = BulletproofRange64::prove(Amount::from_bits(42), gamma, 8, &[0x61; 32]).unwrap();
+        let (_, p64) = BulletproofRange64::prove(Amount::from_bits(42), gamma, 64, &[0x61; 32]).unwrap();
+        assert_ne!(p8.a_commit, p64.a_commit);
+        assert_ne!(p8.s_commit, p64.s_commit);
     }
 }

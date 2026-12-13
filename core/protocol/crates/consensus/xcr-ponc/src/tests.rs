@@ -43,7 +43,8 @@ use xcr_primitives::{Address, Amount, EpochId, Hash32, SecurityEndurancePool};
 #[test]
 fn solo_laptops_and_zk_server_earn_proportional_pool_free_rewards() {
     let seed = domain_hash("TEST.SEED", &[b"epoch-0"]);
-    let mut dag = EpochShareDag::new(EpochId(0), seed, 3, PoncVmConfig::devnet_profile());
+    let mut dag = EpochShareDag::new(EpochId(0), seed, 3, PoncVmConfig::devnet_profile())
+        .with_recursive_zk(true);
 
     let laptop_a = Address::from_bytes([1u8; 32]);
     let laptop_b = Address::from_bytes([2u8; 32]);
@@ -204,13 +205,13 @@ fn signal_bits_are_bound_into_the_work_and_the_id() {
     let mut dag = EpochShareDag::new(EpochId(7), seed, 3, cfg);
     dag.submit_share(signalling.clone()).unwrap();
 
-    // Flipped bits with the original id: the id no longer matches.
+    // Flipped bits with the original id: the id no longer matches (caught BEFORE PoNC VM execution).
     let mut flipped = signalling.clone();
     flipped.signal_bits = 0b001;
-    let mut dag = EpochShareDag::new(EpochId(7), seed, 3, cfg);
+    let mut dag = EpochShareDag::new(EpochId(7), seed, 3, cfg).with_recursive_zk(true);
     assert_eq!(
         dag.submit_share(flipped.clone()),
-        Err(ShareError::InvalidDigest)
+        Err(ShareError::IdMismatch)
     );
     // Flipped bits with a recomputed id: the work no longer verifies.
     flipped.id = compute_share_id(EpochId(7), &miner, &[], &digest, 0b001);
@@ -232,6 +233,14 @@ fn signal_bits_are_bound_into_the_work_and_the_id() {
     );
     let mut zk_flipped = zk.clone();
     zk_flipped.signal_bits = 1;
+    assert_eq!(
+        dag.submit_share(zk_flipped.clone()),
+        Err(ShareError::IdMismatch)
+    );
+    let WorkProof::RecursiveZkState { proof_digest, .. } = zk_flipped.work else {
+        unreachable!();
+    };
+    zk_flipped.id = compute_share_id(EpochId(7), &miner, &[], &proof_digest, 1);
     assert_eq!(dag.submit_share(zk_flipped), Err(ShareError::InvalidDigest));
     dag.submit_share(zk).unwrap();
 }
@@ -266,7 +275,7 @@ fn reward_address_is_bound_into_the_work() {
     for honest in [cpu, zk] {
         let mut swapped = honest.clone();
         swapped.reward = Some(thief);
-        let mut dag = EpochShareDag::new(EpochId(3), seed, 3, cfg);
+        let mut dag = EpochShareDag::new(EpochId(3), seed, 3, cfg).with_recursive_zk(true);
         assert_eq!(
             dag.submit_share(swapped.clone()),
             Err(ShareError::InvalidDigest)
@@ -778,6 +787,7 @@ fn q8_dynamic_difficulty_dead_man_decay_relative_z_and_zk_cap_invariants() {
     // 4. `max_zk_share_bps = 3_000` (30% cap) protects a solo laptop against a massive ZK farm:
     let seed = domain_hash("TEST.ZK.CAP", &[b"ep0"]);
     let mut dag = EpochShareDag::new(EpochId(0), seed, 2, PoncVmConfig::devnet_profile())
+        .with_recursive_zk(true)
         .with_max_zk_share_bps(3_000);
     let laptop = Address::from_bytes([0x11; 32]);
     let zk_farm = Address::from_bytes([0x22; 32]);
@@ -827,7 +837,9 @@ fn q8_dynamic_difficulty_dead_man_decay_relative_z_and_zk_cap_invariants() {
 fn duplicate_parents_sybil_zk_cap_and_reward_account_slot_bounds() {
     let seed = domain_hash("TEST.CONS10.15", &[b"ep0"]);
     let cfg = PoncVmConfig::devnet_profile();
-    let mut dag = EpochShareDag::new(EpochId(0), seed, 2, cfg).with_max_zk_share_bps(3_000);
+    let mut dag = EpochShareDag::new(EpochId(0), seed, 2, cfg)
+        .with_recursive_zk(true)
+        .with_max_zk_share_bps(3_000);
     let laptop = Address::from_bytes([0x11; 32]);
     let miner_b = Address::from_bytes([0x12; 32]);
 
@@ -903,7 +915,194 @@ fn duplicate_parents_sybil_zk_cap_and_reward_account_slot_bounds() {
             2,
             &cfg,
         );
-        let accepted = reward_dag.upsert_best_cpu_share(sh).unwrap();
-        assert_eq!(accepted, (idx as usize) < MAX_CPU_SHARES_PER_WORKER);
+        let _ = reward_dag.upsert_best_cpu_share(sh).unwrap();
+        assert!(reward_dag.shares().len() <= MAX_CPU_SHARES_PER_WORKER);
     }
+    assert_eq!(reward_dag.shares().len(), MAX_CPU_SHARES_PER_WORKER);
+}
+
+#[test]
+fn c3_reward_beneficiary_griefing_is_evicted_by_victims_stronger_share() {
+    let seed = domain_hash("TEST.C3.GRIEF", &[b"ep0"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let victim = Address::from_bytes([0xaa; 32]);
+    let eve1 = Address::from_bytes([0xe1; 32]);
+    let eve2 = Address::from_bytes([0xe2; 32]);
+
+    // Helper: mine a CPU share with exact leading zeros in `[min_z, max_z]`.
+    let mine_in_band = |author: Address, reward: Option<Address>, min_z: u32, max_z: u32| {
+        let mut nonce = 0u64;
+        loop {
+            let sh = ComputeShare::mine_cpu_share(
+                EpochId(0),
+                &seed,
+                author,
+                reward,
+                vec![],
+                nonce,
+                min_z,
+                &cfg,
+            );
+            let WorkProof::CpuVm {
+                nonce: found_nonce,
+                digest,
+            } = sh.work
+            else {
+                unreachable!()
+            };
+            if digest.leading_zeros() <= max_z {
+                return sh;
+            }
+            nonce = found_nonce.wrapping_add(1);
+        }
+    };
+
+    let mut dag = EpochShareDag::new(EpochId(0), seed, 2, cfg);
+    // Attacker Eve fills both beneficiary slots for `victim` with minimum-difficulty (2-bit) shares
+    // from throwaway author keys `eve1` and `eve2`:
+    let weak1 = mine_in_band(eve1, Some(victim), 2, 2);
+    let weak2 = mine_in_band(eve2, Some(victim), 2, 2);
+    assert_eq!(dag.upsert_best_cpu_share(weak1.clone()), Ok(true));
+    assert_eq!(dag.upsert_best_cpu_share(weak2.clone()), Ok(true));
+    assert_eq!(dag.shares().len(), MAX_CPU_SHARES_PER_WORKER);
+
+    // Victim submits a strictly stronger (>= 6-bit) share paying `victim` (`reward = None` or `Some(victim)`):
+    let strong_victim = mine_in_band(victim, None, 6, 32);
+    assert!(strong_victim.verified_weight > weak1.verified_weight);
+    assert!(strong_victim.verified_weight > weak2.verified_weight);
+    assert_eq!(dag.upsert_best_cpu_share(strong_victim.clone()), Ok(true));
+    assert_eq!(dag.shares().len(), MAX_CPU_SHARES_PER_WORKER);
+    assert_eq!(dag.worker_weight(&victim), strong_victim.verified_weight);
+
+    // The weakest of Eve's two throwaway authors was cleanly evicted (`worker_weight == 0`).
+    let (evicted_eve, surviving_eve) = if weak1.verified_weight <= weak2.verified_weight {
+        (eve1, eve2)
+    } else {
+        (eve2, eve1)
+    };
+    assert_eq!(dag.worker_weight(&evicted_eve), 0);
+    assert!(dag.worker_weight(&surviving_eve) > 0);
+
+    // Victim's second strong share evicts Eve's remaining weak share as well!
+    let strong_victim2 = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        victim,
+        None,
+        vec![],
+        match strong_victim.work {
+            WorkProof::CpuVm { nonce, .. } => nonce + 1,
+            _ => 1,
+        },
+        6,
+        &cfg,
+    );
+    assert_eq!(dag.upsert_best_cpu_share(strong_victim2.clone()), Ok(true));
+    assert_eq!(dag.worker_weight(&eve1), 0);
+    assert_eq!(dag.worker_weight(&eve2), 0);
+    assert_eq!(
+        dag.worker_weight(&victim),
+        strong_victim.verified_weight + strong_victim2.verified_weight
+    );
+    assert_eq!(dag.shares().len(), MAX_CPU_SHARES_PER_WORKER);
+
+    // Same cross-author eviction works for ZK shares when recursive ZK is enabled:
+    let mut zk_dag = EpochShareDag::new(EpochId(0), seed, 2, cfg).with_recursive_zk(true);
+    let weak_zk = ComputeShare::new_zk_prover_share(
+        EpochId(0),
+        &seed,
+        eve1,
+        Some(victim),
+        vec![],
+        1,
+        Hash32([0x11; 32]),
+    );
+    let strong_zk = ComputeShare::new_zk_prover_share(
+        EpochId(0),
+        &seed,
+        victim,
+        None,
+        vec![],
+        5_000,
+        Hash32([0x22; 32]),
+    );
+    assert!(strong_zk.verified_weight > weak_zk.verified_weight);
+    assert_eq!(zk_dag.upsert_best_zk_share(weak_zk), Ok(true));
+    assert_eq!(zk_dag.upsert_best_zk_share(strong_zk.clone()), Ok(true));
+    assert_eq!(zk_dag.worker_weight(&eve1), 0);
+    assert_eq!(zk_dag.worker_weight(&victim), strong_zk.verified_weight);
+}
+
+#[test]
+fn c4_silence_decay_keeps_weight_baseline_invariant_across_pre_and_post_decay_shares() {
+    let seed = domain_hash("TEST.C4.DECAY", &[b"ep1"]);
+    let cfg = PoncVmConfig {
+        scratchpad_words: 64,
+        rounds: 64,
+    };
+    let base_q8 = 13 * DIFFICULTY_Q8_ONE_BIT;
+    let decayed_q8 = 12 * DIFFICULTY_Q8_ONE_BIT;
+    let alice = Address::from_bytes([0xa1; 32]);
+    let bob = Address::from_bytes([0xb2; 32]);
+
+    // Pre-decay share meets 13-bit baseline:
+    let pre_share = ComputeShare::mine_cpu_share_with_baseline(
+        EpochId(1),
+        &seed,
+        alice,
+        None,
+        vec![],
+        0,
+        0,
+        base_q8,
+        base_q8,
+        &cfg,
+    );
+    // Post-decay share meets 12-bit decayed floor (< 13 bits) with weight still normalized to base_q8:
+    let mut nonce = 0u64;
+    let post_share = loop {
+        let sh = ComputeShare::mine_cpu_share_with_baseline(
+            EpochId(1),
+            &seed,
+            bob,
+            None,
+            vec![],
+            nonce,
+            0,
+            decayed_q8,
+            base_q8,
+            &cfg,
+        );
+        let WorkProof::CpuVm {
+            nonce: found_nonce,
+            digest,
+        } = sh.work
+        else {
+            unreachable!()
+        };
+        if digest_difficulty_q8(&digest) < base_q8 {
+            break sh;
+        }
+        nonce = found_nonce.wrapping_add(1);
+    };
+
+    let mut dag = EpochShareDag::new(EpochId(1), seed, 13, cfg);
+    dag.submit_share(pre_share.clone()).unwrap();
+    // Before decay, the 12-bit share is rejected:
+    assert!(matches!(
+        dag.submit_share(post_share.clone()),
+        Err(ShareError::InsufficientDifficulty { .. })
+    ));
+    // Mid-epoch silence decay lowers admission floor without altering `weight_base_q8`:
+    dag.set_min_difficulty_q8(decayed_q8);
+    assert_eq!(dag.weight_base_q8, base_q8);
+    assert_eq!(dag.min_difficulty_q8, decayed_q8);
+    dag.submit_share(post_share.clone()).unwrap();
+    // Pre-decay share still verifies identically on a fresh decayed DAG with the same baseline:
+    let mut verify_dag = EpochShareDag::new(EpochId(1), seed, 13, cfg)
+        .with_min_difficulty_q8(decayed_q8)
+        .with_weight_base_q8(base_q8);
+    verify_dag.submit_share(pre_share.clone()).unwrap();
+    verify_dag.submit_share(post_share.clone()).unwrap();
+    assert!(pre_share.verified_weight > post_share.verified_weight);
 }

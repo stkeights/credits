@@ -60,12 +60,15 @@ fn main() -> ExitCode {
                     out.join(format!("{name}.svg")),
                     xcr_sim::to_svg(name, &rows),
                 );
-                let last = rows.last().expect("at least one year");
-                println!(
-                    "{name}: {years} years, {} XCR circulating, {} XCR in the pool",
-                    last.circulating_bits / 1_000_000,
-                    last.pool_bits / 1_000_000
-                );
+                if let Some(last) = rows.last() {
+                    println!(
+                        "{name}: {years} years, {} XCR circulating, {} XCR in the pool",
+                        last.circulating_bits / 1_000_000,
+                        last.pool_bits / 1_000_000
+                    );
+                } else {
+                    println!("{name}: {years} years (0 simulated rows)");
+                }
             }
             Err(v) => {
                 eprintln!("{}: epoch {}: {}", scenario.name(), v.epoch, v.what);

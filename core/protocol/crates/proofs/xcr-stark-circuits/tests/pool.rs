@@ -242,15 +242,11 @@ fn every_public_field_is_bound_to_the_proof() {
     // Another wallet's keys can't build a spend of Alice's note.
     let bob = SpendingKey::from_seed(&[0x52; 32]);
     let stolen = SpendInput {
+        note: create_note(&alice.address(), 40, b"", &[1; 32]).unwrap().0,
+        position,
+        path: tree.path(position).unwrap(),
         ask: bob.ask,
         nk: bob.nk,
-        ..SpendInput {
-            note: create_note(&alice.address(), 40, b"", &[1; 32]).unwrap().0,
-            position,
-            path: tree.path(position).unwrap(),
-            ask: alice.ask,
-            nk: alice.nk,
-        }
     };
     let (o, _) = create_note(&bob.address(), 40, b"", &[4; 32]).unwrap();
     assert!(prove_spend(tree.root(), &[stolen], &[o], [9; 32], [3; 32]).is_err());

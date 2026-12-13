@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Unified 40–60 FPS event-driven console application, Wallet, Miner/Node, and Headless Server
 //! entrypoint for `xcr-console`.
 //!

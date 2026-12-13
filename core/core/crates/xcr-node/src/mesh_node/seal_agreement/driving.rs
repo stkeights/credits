@@ -70,7 +70,10 @@ impl NodeState {
             let Some(round) = self.seal.round.as_mut() else {
                 return Ok(());
             };
-            let actions = match load_seal_safety_state(&self.cfg.data_dir) {
+            // H-5: Fail closed if `seal_votes.bin` exists but is corrupt/unreadable so this
+            // validator refuses to vote rather than risking equivocation.
+            let safety = load_seal_safety_state(&self.cfg.data_dir)?;
+            let actions = match safety {
                 Some(state) if state.epoch == round.engine.epoch() => round.engine.resume(&state),
                 _ => round.engine.start(),
             };
@@ -387,7 +390,7 @@ impl NodeState {
             self.last_epoch_difficulty_q8,
             &self.last_seal_shares,
         );
-        self.share_dag.set_min_difficulty_q8(next_bounded_q8);
+        self.share_dag.set_baseline_difficulty_q8(next_bounded_q8);
         self.after_seal_pool_spends(epoch)?;
         self.ledger.commit_group()?;
         self.seal_chain.append(link, &self.validator_bundles)?;

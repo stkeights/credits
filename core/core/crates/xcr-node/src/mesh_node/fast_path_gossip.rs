@@ -54,12 +54,48 @@ impl NodeState {
         {
             if self.committee.is_some() {
                 if self.ledger.finalized_txs.contains(&tx.id) {
-                    self.vote_queue.push(QueuedVote {
-                        reply_to: Some(src),
-                        request_id,
-                        tx_id: tx.id,
-                    });
-                    self.vote_queue_since.get_or_insert_with(Instant::now);
+                    // M-4: Only re-sign quorum votes for active, non-expired transactions, and
+                    // rate-limit per `(src, tx.id)` so a peer cannot force unbounded ML-DSA-65
+                    // signing on ancient/repeated finalized txs.
+                    const VOTE_REISSUE_COOLDOWN: Duration = Duration::from_millis(500);
+                    const MAX_VOTE_REISSUE_ENTRIES: usize = 4_096;
+                    if tx.check_expiry_at(self.active_epoch).is_ok() {
+                        let now = Instant::now();
+                        let key = (src, tx.id);
+                        let throttled = self.vote_reissue_guard.get(&key).is_some_and(|last| {
+                            now.saturating_duration_since(*last) < VOTE_REISSUE_COOLDOWN
+                        });
+                        if !throttled
+                            && !self
+                                .vote_queue
+                                .iter()
+                                .any(|q| q.reply_to == Some(src) && q.tx_id == tx.id)
+                        {
+                            if !self.vote_reissue_guard.contains_key(&key)
+                                && self.vote_reissue_guard.len() >= MAX_VOTE_REISSUE_ENTRIES
+                            {
+                                self.vote_reissue_guard.retain(|_, t| {
+                                    now.saturating_duration_since(*t) < VOTE_REISSUE_COOLDOWN
+                                });
+                                if self.vote_reissue_guard.len() >= MAX_VOTE_REISSUE_ENTRIES
+                                    && let Some(oldest) = self
+                                        .vote_reissue_guard
+                                        .iter()
+                                        .min_by_key(|(_, t)| **t)
+                                        .map(|(k, _)| *k)
+                                {
+                                    self.vote_reissue_guard.remove(&oldest);
+                                }
+                            }
+                            self.vote_reissue_guard.insert(key, now);
+                            self.vote_queue.push(QueuedVote {
+                                reply_to: Some(src),
+                                request_id,
+                                tx_id: tx.id,
+                            });
+                            self.vote_queue_since.get_or_insert(now);
+                        }
+                    }
                 } else if let Some(slot) = fast_path_slot(&tx) {
                     let missing_prior = match &tx.kind {
                         TransactionKind::FastTransfer { from, nonce, .. }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Floating dimmed-backdrop modal overlay (`overlay_modal`) with secret `•` masking and cursor tracking.
 
 use xcr_console_render::{
@@ -106,10 +107,10 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
     } else {
         footer_y.saturating_sub(1)
     };
-    let avail_body = body_bottom_excl.saturating_sub(body_top);
 
-    let start_idx = rendered.len().saturating_sub(avail_body);
-    for (i, row) in rendered[start_idx..].iter().enumerate() {
+    // Anchor modal content to the top so 24-word backup cards and primary headings are never
+    // cropped off the top on compact 24-row terminals.
+    for (i, row) in rendered.iter().enumerate() {
         let ry = body_top + i;
         if ry >= body_bottom_excl {
             break;

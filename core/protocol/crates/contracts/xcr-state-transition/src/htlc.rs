@@ -466,7 +466,7 @@ mod state_02_tests {
         };
         assert_eq!(
             rejected_message(claim(&req, &open.state, &open.ctx)),
-            "rejected: HTLC claim balance overflow"
+            "rejected: HTLC claim does not fit in the recipient balance"
         );
         assert_eq!(balance(&open.state, &open.recipient), recipient_balance);
         assert_eq!(open.state.htlcs[&open.escrow_id].status, 0);
@@ -512,7 +512,7 @@ mod state_02_tests {
         };
         assert_eq!(
             rejected_message(refund(&req, &open.state, &later)),
-            "rejected: HTLC refund balance overflow"
+            "rejected: HTLC refund does not fit in the sender balance"
         );
         assert_eq!(balance(&open.state, &open.sender), topped);
         assert_eq!(open.state.htlcs[&open.escrow_id].status, 0);

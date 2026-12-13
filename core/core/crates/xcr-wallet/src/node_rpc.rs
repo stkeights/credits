@@ -47,7 +47,7 @@ use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
-use xcr_state::{StateInclusionProof, StateLeaf};
+use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
 use crate::wallet_file::{
     cli_network, cli_read_activity_history, load_wallet_seed, network_file_name,
@@ -675,12 +675,6 @@ fn verify_light_account_proof_response(
         ));
     }
 
-    let branch = StateInclusionProof::from_bytes(&inclusion_proof_bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed StateInclusionProof bytes",
-        )
-    })?;
     let leaf = StateLeaf {
         address,
         balance,
@@ -690,7 +684,7 @@ fn verify_light_account_proof_response(
         current_day,
         key_record_commitment,
     };
-    if !branch.verify(&leaf, &authenticated_root) {
+    if !verify_account_inclusion_proof(&inclusion_proof_bytes, &leaf, &authenticated_root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SECURITY ALERT: untrusted RPC returned forged balance failing Merkle verification!",
@@ -759,20 +753,19 @@ fn inspect_response_merkle_verified(resp: &NodeRpcResponse) -> bool {
             ..
         } => {
             *authenticated_root != Hash32::ZERO
-                && StateInclusionProof::from_bytes(inclusion_proof_bytes).is_some_and(|branch| {
-                    branch.verify(
-                        &StateLeaf {
-                            address: *address,
-                            balance: *balance,
-                            nonce: *nonce,
-                            daily_limit: *daily_limit,
-                            daily_spent: *daily_spent,
-                            current_day: *current_day,
-                            key_record_commitment: *key_record_commitment,
-                        },
-                        authenticated_root,
-                    )
-                })
+                && verify_account_inclusion_proof(
+                    inclusion_proof_bytes,
+                    &StateLeaf {
+                        address: *address,
+                        balance: *balance,
+                        nonce: *nonce,
+                        daily_limit: *daily_limit,
+                        daily_spent: *daily_spent,
+                        current_day: *current_day,
+                        key_record_commitment: *key_record_commitment,
+                    },
+                    authenticated_root,
+                )
         }
         // `kind: 2` reports a finalized transaction summary without a Merkle inclusion branch.
         NodeRpcResponse::InspectResult { kind: 2, .. } => false,

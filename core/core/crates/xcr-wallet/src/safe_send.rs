@@ -42,9 +42,14 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 
 use crate::deposit_filter;
+use crate::free_transfers::{
+    free_transfer_ineligible_before_signing, send_single_free_transfer_to_address,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::prices::cli_free_transfer_with_seed;
-use crate::transfers::{cli_send_bulletproof_payment_with_memo_with_seed, lookup_onchain_handle};
+use crate::transfers::{
+    cli_send_bulletproof_payment_with_memo_with_seed, lookup_onchain_handle_for_seed,
+};
 
 /// How [`cli_send_to_recipient_with_seed`] delivered a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,25 +117,72 @@ pub fn cli_send_to_recipient_with_seed(
         }
     }
 
-    // Handles get the fee-free daily transfer first, as Credits Desktop always has; the node
-    // only accepts it for a registered handle, so a typo can't land anywhere.
-    if let Recipient::Handle(h) = recipient
-        && let Ok(NodeRpcResponse::ContractReceipt {
-            accepted: true,
-            message,
-            ..
-        }) = cli_free_transfer_with_seed(seed, h, amount, now_unix, node_addr)
-    {
-        return Ok(SafeSendOutcome::FreeTransfer { message });
-    }
-
-    // Everything except a raw public account is paid privately at the address the shared
-    // resolver returns.
+    // For `@handle` recipients: resolve + enforce TOFU key pinning ONCE up front before signing
+    // anything, then check free-transfer eligibility BEFORE signing. If a `FreeDailyTransfer` IS
+    // signed & submitted, NEVER silently fall through to a paid stealth payment on rejection or
+    // timeout (that would allow a hostile RPC to trigger a 2×–4× double-spend!).
     let stealth_uri = match recipient {
         Recipient::Account(_) => None,
+        Recipient::Handle(h) => {
+            let canon = xcr_sdk::normalize_xcr_handle(h).ok_or_else(|| {
+                SafeSendError::Rejected(format!("invalid @handle `{}`", h.trim()))
+            })?;
+            let resp = crate::handles::cli_resolve_onchain_handle(h, node_addr)
+                .map_err(SafeSendError::Network)?;
+            let NodeRpcResponse::HandleResolution {
+                found: true,
+                owner,
+                stealth_uri,
+                ..
+            } = resp
+            else {
+                return Err(SafeSendError::Rejected(format!("{h} isn't registered")));
+            };
+            crate::handles::check_or_record_seed_handle_tofu_pin(seed, &canon, &owner, &stealth_uri)
+                .map_err(|e| SafeSendError::Rejected(e.to_string()))?;
+
+            let free_ineligible =
+                free_transfer_ineligible_before_signing(seed, amount, now_unix, node_addr)
+                    .map_err(SafeSendError::Network)?;
+            if free_ineligible.is_none() {
+                match send_single_free_transfer_to_address(
+                    seed,
+                    h,
+                    owner,
+                    amount,
+                    now_unix,
+                    node_addr,
+                )
+                .map_err(SafeSendError::Network)?
+                {
+                    NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        message,
+                        ..
+                    } => return Ok(SafeSendOutcome::FreeTransfer { message }),
+                    NodeRpcResponse::ContractReceipt { message, .. } => {
+                        return Err(SafeSendError::Rejected(format!(
+                            "Free transfer was submitted but not confirmed by the node ({message}); not retrying as a paid transfer to prevent double-spend."
+                        )));
+                    }
+                    other => {
+                        return Err(SafeSendError::Rejected(format!(
+                            "Free transfer returned an unexpected reply ({other:?}); not retrying as a paid transfer to prevent double-spend."
+                        )));
+                    }
+                }
+            }
+            Some(stealth_uri)
+        }
         _ => {
-            let mut lookup = |name: &str| lookup_onchain_handle(name, node_addr);
-            match xcr_sdk::resolve_stealth_target(recipient.as_str(), None, &mut lookup) {
+            let mut lookup =
+                |name: &str| lookup_onchain_handle_for_seed(seed, None, name, node_addr);
+            match xcr_sdk::resolve_stealth_target_for_network(
+                recipient.as_str(),
+                None,
+                Some(crate::cli_chain().chain_id),
+                &mut lookup,
+            ) {
                 Ok(t) => Some(t.meta.to_uri()),
                 Err(xcr_sdk::ResolveError::Lookup(_, e)) => return Err(SafeSendError::Network(e)),
                 Err(e) => return Err(SafeSendError::Rejected(e.to_string())),

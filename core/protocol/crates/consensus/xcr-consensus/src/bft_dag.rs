@@ -226,6 +226,9 @@ impl BftDagEngine {
             return false;
         }
         if vertex.round > 0 {
+            let prev_round = vertex.round - 1;
+            let mut prev_authors = BTreeSet::new();
+            let mut prev_weight: u128 = 0;
             for p in &vertex.parents {
                 let Some(pv) = self.vertices.get(p) else {
                     return false;
@@ -233,17 +236,27 @@ impl BftDagEngine {
                 if pv.round >= vertex.round {
                     return false;
                 }
+                if pv.round == prev_round
+                    && prev_authors.insert(pv.author)
+                    && let Some(w) = self.member_weight(&pv.author)
+                {
+                    prev_weight += u128::from(w);
+                }
+            }
+            // H-1: Every `round > 0` vertex must reference a `>= 2f + 1` quorum of distinct
+            // authors from round `r - 1`.
+            if prev_weight < u128::from(self.committee.quorum_threshold()) {
+                return false;
             }
         }
         let slot = (vertex.round, vertex.author);
-        if self.equivocators.contains(&slot) {
-            return false;
-        }
         if let Some(&existing_id) = self.author_round_vertex.get(&slot) {
             if existing_id == vertex.id {
                 return true;
             }
-            // Reject conflicting second vertex from the same `(round, author)` (`CONS-04`).
+            // Reject conflicting second vertex from the same `(round, author)` (`CONS-04`),
+            // recording the equivocation without retroactively invalidating the already-admitted
+            // first vertex so committed anchors remain monotonic (`H-1`).
             self.equivocators.insert(slot);
             return false;
         }
@@ -257,21 +270,22 @@ impl BftDagEngine {
     }
 
     /// Checks whether `anchor_id` at round `r` has achieved `2f + 1` quorum support across
-    /// distinct non-equivocating Round-1 (`r + 1`) and Round-2 (`r + 2`) committee authors.
+    /// distinct Round-1 (`r + 1`) and Round-2 (`r + 2`) committee authors.
+    ///
+    /// Because [`Self::insert_vertex`] admits at most one vertex per `(round, author)` and rejects
+    /// conflicting follow-ups, already-admitted vertices are never retroactively excluded by late
+    /// equivocations, keeping committed anchors strictly monotonic (`H-1`).
     pub fn has_2f_plus_1_round2_support(&self, anchor_id: &Hash32) -> bool {
         let Some(anchor) = self.vertices.get(anchor_id) else {
             return false;
         };
-        if self.equivocators.contains(&(anchor.round, anchor.author)) {
-            return false;
-        }
         let Some(r1_round) = anchor.round.checked_add(1) else {
             return false;
         };
         let Some(r2_round) = anchor.round.checked_add(2) else {
             return false;
         };
-        let threshold = self.committee.quorum_threshold();
+        let threshold = u128::from(self.committee.quorum_threshold());
 
         // Round r+1 vertices directly referencing `anchor_id` (deduplicated by validator author).
         let Some(r1_ids) = self.by_round.get(&r1_round) else {
@@ -279,16 +293,15 @@ impl BftDagEngine {
         };
         let mut r1_supporter_ids = BTreeSet::new();
         let mut r1_authors = BTreeSet::new();
-        let mut r1_weight = 0u64;
+        let mut r1_weight: u128 = 0;
         for id in r1_ids {
             if let Some(v) = self.vertices.get(id)
-                && !self.equivocators.contains(&(v.round, v.author))
                 && v.parents.contains(anchor_id)
                 && let Some(w) = self.member_weight(&v.author)
             {
                 r1_supporter_ids.insert(v.id);
                 if r1_authors.insert(v.author) {
-                    r1_weight = r1_weight.saturating_add(w);
+                    r1_weight += u128::from(w);
                 }
             }
         }
@@ -301,15 +314,14 @@ impl BftDagEngine {
             return false;
         };
         let mut r2_authors = BTreeSet::new();
-        let mut r2_weight = 0u64;
+        let mut r2_weight: u128 = 0;
         for id in r2_ids {
             if let Some(v) = self.vertices.get(id)
-                && !self.equivocators.contains(&(v.round, v.author))
                 && v.parents.iter().any(|p| r1_supporter_ids.contains(p))
                 && let Some(w) = self.member_weight(&v.author)
                 && r2_authors.insert(v.author)
             {
-                r2_weight = r2_weight.saturating_add(w);
+                r2_weight += u128::from(w);
             }
         }
 

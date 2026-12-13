@@ -38,19 +38,32 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use xcr_cli::{ReleaseArtifact, ReleaseDetails, cli_release_sign_manifest};
+use xcr_cli::{
+    ReleaseArtifact, ReleaseDetails, cli_release_sign_manifest,
+    cli_release_sign_manifest_with_seed,
+};
 
 use crate::{CliOpts, fail};
+
+fn prompt_launch_signing_seed(opts: &CliOpts) -> xcr_sdk::ZeroizingSeed {
+    let phrase = opts
+        .passphrases
+        .next("Launch key phrase: ")
+        .unwrap_or_else(|e| fail(&format!("--from-phrase failed: {e}")));
+    xcr_cli::release_phrase::derive_launch_signing_seed(phrase.as_str())
+        .unwrap_or_else(|e| fail(&format!("--from-phrase failed: {e}")))
+}
 
 /// `xcr-cli release-sign`.
 pub(crate) fn cmd_release_sign(opts: &CliOpts) {
     let CliOpts {
         wallet_path,
+        from_phrase,
         bundle_path,
         memo,
         query_arg,
-        param_key,
-        param_value,
+        param_key_override,
+        param_value_override,
         multisig_policy_uri,
         protocol_version_arg,
         required_by_epoch_arg,
@@ -66,32 +79,38 @@ pub(crate) fn cmd_release_sign(opts: &CliOpts) {
         })
         .collect();
     {
-        let ver = if param_key == "min_relay_fee_bits" {
-            xcr_primitives::FULL_VERSION
-        } else {
-            param_key.as_str()
-        };
-        let bnum = if param_value == 500 {
-            xcr_primitives::BUILD_NUMBER
-        } else {
-            param_value
-        };
-        match cli_release_sign_manifest(
-            &wallet_path,
-            &bundle_path,
-            &ReleaseDetails {
-                version: ver,
-                build_number: bnum,
-                download_url: &query_arg,
-                notes: &memo,
-                protocol: xcr_sdk::ReleaseProtocol {
-                    protocol_version: protocol_version_arg.max(1),
-                    required_by_epoch: required_by_epoch_arg,
-                },
-                artifacts: &artifacts,
+        let ver = param_key_override
+            .as_deref()
+            .unwrap_or(xcr_primitives::FULL_VERSION);
+        let bnum = param_value_override.unwrap_or(xcr_primitives::BUILD_NUMBER);
+        let details = ReleaseDetails {
+            version: ver,
+            build_number: bnum,
+            download_url: &query_arg,
+            notes: &memo,
+            protocol: xcr_sdk::ReleaseProtocol {
+                protocol_version: protocol_version_arg.max(1),
+                required_by_epoch: required_by_epoch_arg,
             },
-            Some(&multisig_policy_uri),
-        ) {
+            artifacts: &artifacts,
+        };
+        let res = if from_phrase {
+            let seed = prompt_launch_signing_seed(opts);
+            cli_release_sign_manifest_with_seed(
+                seed.as_bytes(),
+                &bundle_path,
+                &details,
+                Some(&multisig_policy_uri),
+            )
+        } else {
+            cli_release_sign_manifest(
+                &wallet_path,
+                &bundle_path,
+                &details,
+                Some(&multisig_policy_uri),
+            )
+        };
+        match res {
             Ok((_pk_hex, manifest_txt)) => {
                 print!("{manifest_txt}");
             }
@@ -100,11 +119,12 @@ pub(crate) fn cmd_release_sign(opts: &CliOpts) {
     }
 }
 
-/// `xcr-cli release-archives-sign --wallet <file> --tag <tag> --channel <channel>
+/// `xcr-cli release-archives-sign --wallet <file> | --from-phrase --tag <tag> --channel <channel>
 /// --archive <target> <file> [--archive ...] [--policy <xcrmsig1_...>] [--out <file>]`.
 pub(crate) fn cmd_release_archives_sign(opts: &CliOpts) {
     let CliOpts {
         wallet_path,
+        from_phrase,
         release_tag,
         release_channel,
         release_archives,
@@ -116,13 +136,25 @@ pub(crate) fn cmd_release_archives_sign(opts: &CliOpts) {
         .iter()
         .map(|(target, path)| (target.as_str(), path.as_path()))
         .collect();
-    match xcr_cli::cli_release_archives_sign(
-        wallet_path,
-        release_tag,
-        release_channel,
-        &archives,
-        Some(multisig_policy_uri),
-    ) {
+    let res = if *from_phrase {
+        let seed = prompt_launch_signing_seed(opts);
+        xcr_cli::cli_release_archives_sign_with_seed(
+            seed.as_bytes(),
+            release_tag,
+            release_channel,
+            &archives,
+            Some(multisig_policy_uri),
+        )
+    } else {
+        xcr_cli::cli_release_archives_sign(
+            wallet_path,
+            release_tag,
+            release_channel,
+            &archives,
+            Some(multisig_policy_uri),
+        )
+    };
+    match res {
         Ok(text) => match out_path {
             Some(path) => {
                 std::fs::write(path, &text)
@@ -178,14 +210,27 @@ pub(crate) fn cmd_release_key_change(
         .filter(|s| !s.trim().is_empty())
         .count();
     let need = xcr_sdk::release_group_change_threshold(current).unwrap_or(threshold);
-    match xcr_cli::release_cli::cli_release_policy_rotation(
-        &opts.replaces_authority,
-        threshold,
-        &members,
-        Some(&classical),
-        &memo,
-        &opts.wallet_path,
-    ) {
+    let res = if opts.from_phrase {
+        let seed = prompt_launch_signing_seed(opts);
+        xcr_cli::release_cli::cli_release_policy_rotation_with_seed(
+            &opts.replaces_authority,
+            threshold,
+            &members,
+            Some(&classical),
+            &memo,
+            Some(seed.as_bytes()),
+        )
+    } else {
+        xcr_cli::release_cli::cli_release_policy_rotation(
+            &opts.replaces_authority,
+            threshold,
+            &members,
+            Some(&classical),
+            &memo,
+            &opts.wallet_path,
+        )
+    };
+    match res {
         Ok(text) => match &opts.out_path {
             Some(path) => {
                 std::fs::write(path, &text)
@@ -216,14 +261,27 @@ pub(crate) fn cmd_release_policy(opts: &CliOpts) {
         ..
     } = opts.clone();
     if !replaces_authority.trim().is_empty() {
-        match xcr_cli::release_cli::cli_release_policy_rotation(
-            &replaces_authority,
-            threshold,
-            &multisig_members_csv,
-            Some(&pubkey_hex),
-            &memo,
-            &wallet_path,
-        ) {
+        let res = if opts.from_phrase {
+            let seed = prompt_launch_signing_seed(opts);
+            xcr_cli::release_cli::cli_release_policy_rotation_with_seed(
+                &replaces_authority,
+                threshold,
+                &multisig_members_csv,
+                Some(&pubkey_hex),
+                &memo,
+                Some(seed.as_bytes()),
+            )
+        } else {
+            xcr_cli::release_cli::cli_release_policy_rotation(
+                &replaces_authority,
+                threshold,
+                &multisig_members_csv,
+                Some(&pubkey_hex),
+                &memo,
+                &wallet_path,
+            )
+        };
+        match res {
             Ok(text) => match out_path {
                 Some(path) => {
                     std::fs::write(&path, &text).unwrap_or_else(|e| {
@@ -267,15 +325,26 @@ pub(crate) fn release_manifest_arg(opts: &CliOpts, cmd: &str) -> PathBuf {
         .unwrap_or_else(|| fail(&format!("{cmd} needs --manifest <file>")))
 }
 
-/// `xcr-cli release-cosign --wallet <file> --policy <xcrmsig1_...> --manifest <file>`.
+/// `xcr-cli release-cosign --wallet <file> | --from-phrase --policy <xcrmsig1_...> --manifest <file>`.
 pub(crate) fn cmd_release_cosign(opts: &CliOpts) {
     let manifest = release_manifest_arg(opts, "release-cosign");
-    match xcr_cli::release_cli::cli_release_cosign(
-        &opts.wallet_path,
-        &opts.multisig_policy_uri,
-        &manifest,
-        Some(&opts.pubkey_hex),
-    ) {
+    let res = if opts.from_phrase {
+        let seed = prompt_launch_signing_seed(opts);
+        xcr_cli::release_cli::cli_release_cosign_with_seed(
+            seed.as_bytes(),
+            &opts.multisig_policy_uri,
+            &manifest,
+            Some(&opts.pubkey_hex),
+        )
+    } else {
+        xcr_cli::release_cli::cli_release_cosign(
+            &opts.wallet_path,
+            &opts.multisig_policy_uri,
+            &manifest,
+            Some(&opts.pubkey_hex),
+        )
+    };
+    match res {
         Ok((description, share_uri)) => {
             println!("Signed as a member of the release policy:");
             println!("{description}");
@@ -376,46 +445,54 @@ pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
     }
     let CliOpts {
         wallet_path,
+        from_phrase,
         bundle_path,
         target_arg,
-        param_key,
-        param_value,
+        param_key_override,
+        param_value_override,
         protocol_version_arg,
         required_by_epoch_arg,
-        grace_epochs,
+        grace_epochs_override,
         query_arg,
         memo,
         out_path,
         manifest_path,
         ..
     } = opts.clone();
-    let ver = if param_key == "min_relay_fee_bits" {
-        xcr_primitives::FULL_VERSION
+    let ver = param_key_override
+        .as_deref()
+        .unwrap_or(xcr_primitives::FULL_VERSION);
+    let bnum = param_value_override.unwrap_or(xcr_primitives::BUILD_NUMBER);
+    let window = grace_epochs_override.unwrap_or(1_440);
+    let res = if from_phrase {
+        let seed = prompt_launch_signing_seed(opts);
+        xcr_cli::node_update_cli::cli_node_release_sign_with_seed(
+            seed.as_bytes(),
+            &bundle_path,
+            &target_arg,
+            ver,
+            bnum,
+            protocol_version_arg,
+            required_by_epoch_arg,
+            window,
+            &query_arg,
+            &memo,
+        )
     } else {
-        param_key.as_str()
+        xcr_cli::node_update_cli::cli_node_release_sign(
+            &wallet_path,
+            &bundle_path,
+            &target_arg,
+            ver,
+            bnum,
+            protocol_version_arg,
+            required_by_epoch_arg,
+            window,
+            &query_arg,
+            &memo,
+        )
     };
-    let bnum = if param_value == 500 {
-        xcr_primitives::BUILD_NUMBER
-    } else {
-        param_value
-    };
-    let window = if grace_epochs == xcr_sdk::DEFAULT_LEGACY_GRACE_EPOCHS {
-        1_440
-    } else {
-        grace_epochs
-    };
-    match xcr_cli::node_update_cli::cli_node_release_sign(
-        &wallet_path,
-        &bundle_path,
-        &target_arg,
-        ver,
-        bnum,
-        protocol_version_arg,
-        required_by_epoch_arg,
-        window,
-        &query_arg,
-        &memo,
-    ) {
+    match res {
         Ok(summary) => {
             let dest = manifest_path.or(out_path);
             if let Some(path) = dest {
@@ -590,6 +667,7 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
     let mut pubkey_hex: Option<String> = None;
     let mut authority_hex: Option<String> = None;
     let mut target_arg: Option<String> = None;
+    let mut require_mainnet_ready = false;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -620,7 +698,11 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
                 target_arg = Some(rest[i + 1].clone());
                 i += 2;
             }
-            "--testnet" | "--mainnet" | "--devnet" => {
+            "--mainnet" => {
+                require_mainnet_ready = true;
+                i += 1;
+            }
+            "--testnet" | "--devnet" => {
                 i += 1;
             }
             arg if !arg.starts_with('-') => {
@@ -647,6 +729,25 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
         );
         return 2;
     };
+
+    if require_mainnet_ready {
+        match xcr_cli::release_cli::release_authority_from_args(
+            pubkey_hex.as_deref(),
+            authority_hex.as_deref(),
+        ) {
+            Ok(auth) if auth.is_mainnet_ready() => {}
+            Ok(_) => {
+                eprintln!(
+                    "error: release authority is not mainnet-ready (OFFICIAL_RELEASE_AUTHORITY_KEY_HEX is not pinned and no complete mainnet-ready --pubkey/--authority was provided)"
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
 
     let res = if cmd == "release-verify" {
         xcr_cli::cli_release_verify_manifest(

@@ -41,7 +41,7 @@ use xcr_consensus::{QuorumCommittee, RuleSchedule};
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
 use xcr_ponc::{
     ComputeShare, DIFFICULTY_Q8_ONE_BIT, EpochSettlement, EpochShareDag, MAX_CPU_SHARES_PER_WORKER,
-    WorkProof, canonical_cpu_share_weight_at_q8, digest_difficulty_q8,
+    WorkProof, digest_difficulty_q8,
 };
 use xcr_primitives::{
     Address, Amount, ChainDomain, EpochId, FeeSplit, Hash32, SecurityEndurancePool,
@@ -725,10 +725,6 @@ pub fn verify_seal_shares_with_bounded_decay(
             None
         }
     });
-    let first_cpu = sealed_shares.iter().find_map(|(sh, _, _)| match &sh.work {
-        WorkProof::CpuVm { digest, .. } => Some((digest, sh.verified_weight)),
-        _ => None,
-    });
     let max_k = max_silent_intervals.min(64);
     let candidate_q8 = |k: u64| match effective_prev_q8 {
         Some(prev_q8) => {
@@ -736,15 +732,14 @@ pub fn verify_seal_shares_with_bounded_decay(
         }
         None => derive_decayed_difficulty_q8(r_sealing, last_seal_shares, k),
     };
-    let verify_q8 = match first_cpu {
-        Some((digest, claimed_weight)) if max_k > 0 => (0..=max_k)
-            .map(candidate_q8)
-            .find(|&q8| canonical_cpu_share_weight_at_q8(digest, q8) == claimed_weight)
-            .unwrap_or_else(|| candidate_q8(max_k)),
-        _ => candidate_q8(max_k),
-    };
-    let mut verified_dag =
-        new_share_dag(rules, sealing_epoch, *epoch_seed).with_min_difficulty_q8(verify_q8);
+    // C-4: Keep the undecayed epoch baseline `base_q8` for `verified_weight` normalization while
+    // using the decayed `effective_q8` strictly as the admission floor, so pre-decay and post-decay
+    // shares verify side-by-side in one seal without `2^k` weight divergence.
+    let base_q8 = candidate_q8(0);
+    let effective_q8 = candidate_q8(max_k);
+    let mut verified_dag = new_share_dag(rules, sealing_epoch, *epoch_seed)
+        .with_min_difficulty_q8(effective_q8)
+        .with_weight_base_q8(base_q8);
     let mut directory = Vec::with_capacity(sealed_shares.len());
     let mut reward_pks: BTreeMap<Address, PublicKey> = BTreeMap::new();
 
@@ -1505,7 +1500,8 @@ mod tests {
         let floor_q8 = rd.min_cpu_zero_bits * DIFFICULTY_Q8_ONE_BIT; // 1.0 bit = 256
         let mut burst_digest = [0xffu8; 32];
         burst_digest[0] = 0; // >= 8 leading zero bits (vs 1-bit parent floor)
-        let parent_weight = canonical_cpu_share_weight_at_q8(&Hash32(burst_digest), floor_q8);
+        let parent_weight =
+            xcr_ponc::canonical_cpu_share_weight_at_q8(&Hash32(burst_digest), floor_q8);
         let parent_burst: Vec<(ComputeShare, PublicKey, PublicKey)> = (0
             ..xcr_ponc::DEFAULT_TARGET_EPOCH_SHARES)
             .map(|i| {
@@ -1763,5 +1759,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn c4_mixed_pre_and_post_silence_decay_shares_verify_in_one_seal() {
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.dynamic_ponc_difficulty = true;
+                r.min_cpu_zero_bits = 13;
+                r.ponc_vm = xcr_ponc::PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .expect("dynamic 13-bit test schedule");
+        let r1 = schedule.rules_at(EpochId(1));
+        let base_q8 = 13 * DIFFICULTY_Q8_ONE_BIT;
+        let decayed_q8 = 12 * DIFFICULTY_Q8_ONE_BIT;
+        let seed = Hash32([0xc4; 32]);
+
+        let kp_pre = Keypair::from_seed(SignatureScheme::Ed25519, [0x11; 32]);
+        let kp_post = Keypair::from_seed(SignatureScheme::Ed25519, [0x22; 32]);
+        let kp_low = Keypair::from_seed(SignatureScheme::Ed25519, [0x33; 32]);
+
+        // Pre-decay share meeting the 13-bit baseline:
+        let pre_share = ComputeShare::mine_cpu_share_with_baseline(
+            EpochId(1),
+            &seed,
+            kp_pre.address(),
+            None,
+            vec![],
+            0,
+            0,
+            base_q8,
+            base_q8,
+            &r1.ponc_vm,
+        );
+        // Post-decay share in [12 bits, 13 bits) with weight normalized to undecayed 13-bit base_q8:
+        let mut nonce = 0u64;
+        let post_share = loop {
+            let sh = ComputeShare::mine_cpu_share_with_baseline(
+                EpochId(1),
+                &seed,
+                kp_post.address(),
+                None,
+                vec![],
+                nonce,
+                0,
+                decayed_q8,
+                base_q8,
+                &r1.ponc_vm,
+            );
+            let WorkProof::CpuVm {
+                nonce: found_nonce,
+                digest,
+            } = sh.work
+            else {
+                unreachable!()
+            };
+            if digest_difficulty_q8(&digest) < base_q8 {
+                break sh;
+            }
+            nonce = found_nonce.wrapping_add(1);
+        };
+        // Below-decayed-floor share (< 12 bits) that must still be rejected at 1 silent interval:
+        let mut low_nonce = 0u64;
+        let low_share = loop {
+            let sh = ComputeShare::mine_cpu_share_with_baseline(
+                EpochId(1),
+                &seed,
+                kp_low.address(),
+                None,
+                vec![],
+                low_nonce,
+                0,
+                11 * DIFFICULTY_Q8_ONE_BIT,
+                base_q8,
+                &r1.ponc_vm,
+            );
+            let WorkProof::CpuVm {
+                nonce: found_nonce,
+                digest,
+            } = sh.work
+            else {
+                unreachable!()
+            };
+            if digest_difficulty_q8(&digest) < decayed_q8 {
+                break sh;
+            }
+            low_nonce = found_nonce.wrapping_add(1);
+        };
+
+        let mixed = vec![
+            (pre_share.clone(), kp_pre.public_key(), kp_pre.public_key()),
+            (
+                post_share.clone(),
+                kp_post.public_key(),
+                kp_post.public_key(),
+            ),
+        ];
+        // Both orderings (`[pre, post]` and `[post, pre]`) MUST verify cleanly at 1 silent interval!
+        let verified_a =
+            verify_seal_shares_with_decay(&schedule, EpochId(1), &seed, &[], &mixed, 1)
+                .expect("mixed pre-decay (13-bit) + post-decay (12-bit) seal must verify");
+        assert_eq!(verified_a.dag.shares().len(), 2);
+        assert_eq!(
+            verified_a.author_weight(&kp_pre.address()),
+            pre_share.verified_weight
+        );
+        assert_eq!(
+            verified_a.author_weight(&kp_post.address()),
+            post_share.verified_weight
+        );
+
+        let mixed_rev = vec![mixed[1].clone(), mixed[0].clone()];
+        let verified_b =
+            verify_seal_shares_with_decay(&schedule, EpochId(1), &seed, &[], &mixed_rev, 1)
+                .expect("reversed post+pre seal must verify identically");
+        assert_eq!(verified_b.dag.shares().len(), 2);
+
+        // Without silence decay (`max_silent_intervals = 0`), the 12-bit share is rejected:
+        assert!(verify_seal_shares_with_decay(&schedule, EpochId(1), &seed, &[], &mixed, 0).is_err());
+
+        // An 11-bit share is still rejected at `max_silent_intervals = 1`:
+        let with_low = vec![
+            mixed[0].clone(),
+            (low_share, kp_low.public_key(), kp_low.public_key()),
+        ];
+        assert!(
+            verify_seal_shares_with_decay(&schedule, EpochId(1), &seed, &[], &with_low, 1).is_err()
+        );
     }
 }

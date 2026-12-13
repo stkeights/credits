@@ -448,9 +448,8 @@ impl NodeSwarmUpdater {
     }
 }
 
-/// Writes `text` to `path` through a temporary file, so a crash leaves the old or the new file.
+/// Writes `text` to `path` through a synced unique temporary file, refusing symlinks, so a crash
+/// leaves either the old or the complete new file.
 fn durable_write(path: &Path, text: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    crate::binary_swap::write_regular_file_atomically(path, text.as_bytes())
 }

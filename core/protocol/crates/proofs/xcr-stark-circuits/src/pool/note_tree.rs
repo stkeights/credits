@@ -221,16 +221,23 @@ impl NoteFrontier {
         for filled in self.filled.iter_mut() {
             if idx & 1 == 0 {
                 *filled = node;
-                break;
+                self.len += 1;
+                return Some(pos);
             }
             node = rpo::merge(filled, &node);
             idx >>= 1;
         }
+        // All `TREE_DEPTH` bits of `pos` were 1 (`pos == u32::MAX`), so `node` is the full-tree
+        // root of all `2^TREE_DEPTH` leaves. Persist it in `filled[0]` and zero `filled[1..]`
+        // so `root()`, `to_bytes()`, and `from_bytes()` preserve it across era rollover.
+        self.filled = [[Fp::ZERO; 4]; TREE_DEPTH];
+        self.filled[0] = node;
         self.len += 1;
         Some(pos)
     }
 
-    /// `len (8) ‖ 32 x 32-byte filled nodes`.
+    /// `len (8) ‖ 32 x 32-byte filled nodes` (when `len == 1 << TREE_DEPTH`, `filled[0]` holds
+    /// the full-tree root and `filled[1..]` are zero).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = self.len.to_le_bytes().to_vec();
         self.filled
@@ -248,14 +255,23 @@ impl NoteFrontier {
             return None;
         }
         let len = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+        if len > (1u64 << TREE_DEPTH) {
+            return None;
+        }
         let mut filled = [[Fp::ZERO; 4]; TREE_DEPTH];
         for (f, c) in filled.iter_mut().zip(bytes[8..].as_chunks::<32>().0) {
             *f = digest_from_bytes(c)?;
         }
-        (len <= 1 << TREE_DEPTH).then_some(Self { len, filled })
+        if len == (1u64 << TREE_DEPTH) && filled[1..].iter().any(|d| *d != [Fp::ZERO; 4]) {
+            return None;
+        }
+        Some(Self { len, filled })
     }
 
     pub fn root(&self) -> Digest {
+        if self.len == (1u64 << TREE_DEPTH) {
+            return self.filled[0];
+        }
         let empty = NoteTree::empty_roots();
         let mut node = empty[0];
         for (d, e) in empty.iter().enumerate().take(TREE_DEPTH) {
@@ -355,5 +371,60 @@ mod tests {
         let copy = grown.clone();
         grown.append([Fp::new(999); 4]);
         assert_ne!(copy.root(), grown.root());
+    }
+
+    #[test]
+    fn full_tree_era_rollover_preserves_real_root_in_frozen_era_roots() {
+        // Construct a depth-32 frontier holding 2^32 - 1 identical leaves `L`:
+        // every level `d` has complete left subtree digest `uniform[d]` of `2^d` copies of `L`.
+        let leaf = [Fp::new(7), Fp::new(11), Fp::new(13), Fp::new(17)];
+        let mut uniform = [[Fp::ZERO; 4]; TREE_DEPTH];
+        uniform[0] = leaf;
+        for d in 1..TREE_DEPTH {
+            uniform[d] = rpo::merge(&uniform[d - 1], &uniform[d - 1]);
+        }
+
+        let frontier = NoteFrontier {
+            len: (1u64 << TREE_DEPTH) - 1,
+            filled: uniform,
+        };
+        let empty_tree_root = NoteTree::new().root();
+        // Before the 2^32-th leaf, position `u32::MAX` is still empty (`[0; 4]`).
+        assert_eq!(
+            frontier.root(),
+            root_from_path(&[Fp::ZERO; 4], u32::MAX, &uniform)
+        );
+
+        let mut forest = MultiEraNoteForest {
+            active_era: 0,
+            frozen_era_roots: Vec::new(),
+            active_frontier: frontier,
+        };
+
+        // Append the 2^32-th leaf (index `u32::MAX`) to fill era 0 completely.
+        let last_leaf = [Fp::new(99), Fp::new(100), Fp::new(101), Fp::new(102)];
+        let expected_full_root = root_from_path(&last_leaf, u32::MAX, &uniform);
+        assert_ne!(expected_full_root, empty_tree_root);
+
+        assert_eq!(forest.append(last_leaf), Some((0, u32::MAX)));
+        assert_eq!(forest.active_era, 0);
+        assert_eq!(forest.active_frontier.len(), 1u64 << TREE_DEPTH);
+        assert_eq!(forest.active_frontier.root(), expected_full_root);
+        assert_ne!(forest.active_frontier.root(), empty_tree_root);
+
+        // Full frontier must round-trip through `to_bytes` / `from_bytes` preserving `full_root`.
+        let encoded = forest.active_frontier.to_bytes();
+        let decoded = NoteFrontier::from_bytes(&encoded).expect("full frontier decodes");
+        assert_eq!(decoded, forest.active_frontier);
+        assert_eq!(decoded.root(), expected_full_root);
+
+        // Next append rolls over to era 1 and freezes the real era-0 full-tree root.
+        let era1_leaf = [Fp::new(201), Fp::new(202), Fp::new(203), Fp::new(204)];
+        assert_eq!(forest.append(era1_leaf), Some((1, 0)));
+        assert_eq!(forest.active_era, 1);
+        assert_eq!(forest.frozen_era_roots, vec![expected_full_root]);
+        assert!(forest.accepts_root(&expected_full_root));
+        assert!(!forest.accepts_root(&empty_tree_root));
+        assert!(forest.accepts_root(&forest.active_frontier.root()));
     }
 }

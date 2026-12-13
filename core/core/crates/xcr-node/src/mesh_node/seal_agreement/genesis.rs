@@ -194,14 +194,14 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         let now_unix = current_unix_secs();
-        let opened_unix = now_unix.saturating_sub(self.epoch_started_at.elapsed().as_secs());
+        let open_for = self.epoch_started_at.elapsed();
         let authors = author_shares(&shares, |author| verified.author_weight(author));
         if judge_genesis_seal(
             time_unix,
             &verified,
             &authors,
             now_unix,
-            opened_unix,
+            open_for,
             self.cfg.epoch_interval,
             &self.seal.known_work,
             &self.share_dag,

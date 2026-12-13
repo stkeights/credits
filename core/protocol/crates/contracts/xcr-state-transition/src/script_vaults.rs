@@ -209,7 +209,10 @@ pub fn spend(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         let Some(cur) = held else {
             return reject(state, *vault_id, "a payout has no Pocket to be paid into");
         };
-        bal_map.insert(*dest, cur.saturating_add(*amt));
+        let Some(next_bal) = cur.checked_add(*amt) else {
+            return reject(state, *vault_id, "CredScript payout balance overflow");
+        };
+        bal_map.insert(*dest, next_bal);
     }
     let updates: Vec<_> = bal_map.into_iter().collect();
     let mut spent_vault = existing.clone();

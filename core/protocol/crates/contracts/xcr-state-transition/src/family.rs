@@ -130,6 +130,9 @@ fn adjust_limited_key(
     if a.expiry_unix > ctx.now_unix.saturating_add(MAX_LIMITED_KEY_LIFETIME_SECS) {
         return reject(state, a.tx_id, "end date more than a year away");
     }
+    if (a.max_spend, a.expiry_unix) == crate::session_keys::effective_limits(state, &grant) {
+        return reject(state, a.tx_id, "limited key already has those limits");
+    }
     Change::receipt(
         vec![WalRecord::UpsertLimitedKeyLimits {
             tx_id: a.tx_id,

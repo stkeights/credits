@@ -89,7 +89,12 @@ impl PersistentRpcChannel {
         let mut pending: Option<NodeRpcResponse> = None;
         let mut need_send = true;
         let mut cookie_retries = 0usize;
+        let mut first_attempt = true;
         loop {
+            if !first_attempt && Instant::now() >= deadline {
+                return pending.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
+            }
+            first_attempt = false;
             if need_send {
                 self.ep.send_1rtt_raw(
                     self.node_addr,
@@ -317,7 +322,12 @@ pub fn rpc_call(
     let mut deadline = started + timeout;
     let mut pending: Option<NodeRpcResponse> = None;
     let mut cookie_retries = 0usize;
+    let mut first_attempt = true;
     loop {
+        if !first_attempt && Instant::now() >= deadline {
+            return pending.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
+        }
+        first_attempt = false;
         ep.send_1rtt_raw(node_addr, ChannelTag::ClientRpcRequest, &payload)?;
         match ep.recv_packet() {
             Ok((src, pkt)) => {

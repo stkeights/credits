@@ -68,10 +68,11 @@ use xcr_ponc::{ComputeShare, WorkProof};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool};
 use xcr_wire_protocol::p2p::{SealHeader, SealReserves};
 
-use crate::epoch::consensus_silence_intervals;
+use crate::epoch::prolonged_silence_elapsed_intervals;
 use crate::seal::{
     SealShares, SupplyBeforeSeal, committee_root, seal_body_digest, seal_body_digest_v2,
-    seal_header_id, seal_outcome, verify_seal_shares, verify_seal_shares_with_decay,
+    seal_header_id, seal_outcome, seal_outcome_with_context, verify_seal_shares,
+    verify_seal_shares_with_decay,
 };
 
 /// Canonical Mainnet `Epoch 0` seal pin (`None` prior to launch; set in the first post-launch
@@ -209,16 +210,14 @@ impl ChainTip {
 
     /// The tip after `link`, which must already have been checked against this tip.
     pub fn after(chain: &ChainDomain, link: &SealLink) -> Self {
+        // C-6: Only verified Epoch 0 PoNC shares contribute to `cumulative_work`; certified and
+        // handover links carry unverified self-declared committee weights and contribute `0`.
         let link_work: u128 = match &link.proof {
             SealProof::Genesis(shares) => shares
                 .iter()
                 .map(|(sh, _, _)| u128::from(sh.verified_weight))
                 .sum(),
-            SealProof::Certified(_) | SealProof::Handover(_) => link
-                .next_committee
-                .iter()
-                .map(|&(_, _, w)| u128::from(w))
-                .sum(),
+            SealProof::Certified(_) | SealProof::Handover(_) => 0,
         };
         Self {
             next_epoch: EpochId(link.header.epoch.0.saturating_add(1)),
@@ -339,12 +338,14 @@ pub fn check_seal_link_after_prolonged_silence(
         None
     };
     let silence_context = match &link.proof {
-        SealProof::Certified(certificate) => {
-            let silent_intervals = consensus_silence_intervals(
+        SealProof::Certified(_certificate) => {
+            // C-2: Compute prolonged silence strictly from monotonic wall-clock timestamps —
+            // NEVER from `certificate.round`, which a minority could spoof in 1 second to bypass
+            // the 72-hour gate or trigger emergency difficulty decay.
+            let silent_intervals = prolonged_silence_elapsed_intervals(
                 tip.time_unix,
                 link.header.time_unix,
                 epoch_interval_secs,
-                certificate.round,
             );
             let verified = verify_seal_shares_with_decay(
                 rules,
@@ -355,6 +356,45 @@ pub fn check_seal_link_after_prolonged_silence(
                 silent_intervals,
             )
             .map_err(|r| ChainRejected(r.0))?;
+            // C-2: Cryptographically bind `recovery_shares` to `link.header.body_digest`,
+            // `link.header.next_epoch_seed`, and `link.header.next_committee_root` so detached
+            // shares cannot authorize an arbitrary header or fabricated committee weights.
+            let outcome = seal_outcome_with_context(
+                rules,
+                link.header.epoch,
+                &link.header.epoch_seed,
+                Amount::ZERO,
+                SupplyBeforeSeal::default(),
+                &verified,
+                SecurityEndurancePool {
+                    balance: tip.endurance,
+                },
+                tip.committee.as_ref(),
+                None,
+            );
+            let expected_body = if outcome.uses_supply_line_body_v2 {
+                seal_body_digest_v2(
+                    &[],
+                    &SealReserves::default(),
+                    Amount::ZERO,
+                    recovery_shares,
+                    outcome.trailing_fee_ems_after_bits,
+                )
+            } else {
+                seal_body_digest(&[], &SealReserves::default(), Amount::ZERO, recovery_shares)
+            };
+            if link.header.body_digest != expected_body {
+                return Err(ChainRejected(
+                    "a recovery seal's body digest does not match its verified shares",
+                ));
+            }
+            if outcome.next_epoch_seed != link.header.next_epoch_seed
+                || committee_root(&outcome.next_committee) != link.header.next_committee_root
+            {
+                return Err(ChainRejected(
+                    "a recovery seal does not lead where its verified shares dictate",
+                ));
+            }
             let verified_cpu_shares = verified
                 .dag
                 .shares()
@@ -566,7 +606,8 @@ fn check_seal_link_inner(
                     "a seal's certificate is not signed by a quorum of its committee",
                 ));
             }
-            u128::from(committee.total_weight())
+            // C-6: Do not inflate `cumulative_work` with unchecked self-declared committee weights.
+            0
         }
         (SealProof::Handover(handover), Some(committee)) => {
             if handover.from_epoch.0.checked_add(1) != Some(tip.next_epoch.0)
@@ -583,7 +624,8 @@ fn check_seal_link_inner(
                     "a handover is not signed by a quorum of the checkpoint committee",
                 ));
             }
-            u128::from(committee.total_weight())
+            // C-6: Do not inflate `cumulative_work` with unchecked self-declared committee weights.
+            0
         }
         (SealProof::Genesis(_), Some(_)) => {
             return Err(ChainRejected("only Epoch 0's seal is proven by work"));
@@ -911,17 +953,20 @@ impl SealChain {
                 let Some(candidate_last) = candidate_tips.last() else {
                     return Err(err);
                 };
-                let has_certified_followup = incoming
-                    .iter()
-                    .any(|l| matches!(l.proof, SealProof::Certified(_) | SealProof::Handover(_)));
+                // C-6: Never abandon a provisional Epoch 0 chain for a rival genesis unless > 1/3
+                // of our own Epoch 0 committee cryptographically signed the rival chain
+                // (`backs_rival_genesis`), preventing costless Sybil Epoch 0 chain hijacks even
+                // when the rival appends self-certified follow-up links.
                 let own_backs = self
                     .tips
                     .first()
                     .and_then(|t| t.committee.as_ref())
-                    .is_some_and(|own| backs_rival_genesis(&self.chain, own, incoming));
-                if candidate_last.cumulative_work > self.cumulative_work
-                    && (has_certified_followup || own_backs || incoming.len() == 1)
-                {
+                    .is_some_and(|own| {
+                        let mut own_with_bundles = own.clone();
+                        attach_bundles(&mut own_with_bundles, bundles);
+                        backs_rival_genesis(&self.chain, &own_with_bundles, incoming)
+                    });
+                if own_backs {
                     self.cumulative_work = candidate_last.cumulative_work;
                     self.links = incoming.to_vec();
                     self.tips = candidate_tips;
@@ -1006,37 +1051,52 @@ mod prolonged_silence_chain_tests {
             })
             .collect();
 
-        // Build an elected committee from the first 4 recovery miners (each capped <= 1/3).
-        let mut next_members: Vec<QuorumMember> = recovery_shares[..4]
-            .iter()
-            .map(|(sh, pk, _)| QuorumMember {
-                address: sh.author,
-                public_key: *pk,
-                weight: 10,
-                wan_rtt_ms: 40,
-            })
-            .collect();
-        next_members.sort_by_key(|m| m.address);
-        let next_comm = QuorumCommittee::new(EpochId(2), next_members);
-
-        // Round corresponding to 72h + 4 steps (96h): threshold drops from 401 -> 401 - 5*25 = 276,
-        // so 3 of 6 surviving members (`weight = 300 > 276`) suffice, while 2 of 6 (`200 <= W/3`) fail!
+        // Build the canonical recovery outcome and header cryptographically bound to `recovery_shares`.
         let silent_intervals =
             PROLONGED_SILENCE_START_INTERVALS + 4 * PROLONGED_SILENCE_STEP_INTERVALS;
-        let round = (silent_intervals as u32) * 4;
-        let header = SealHeader {
-            epoch: EpochId(1),
-            epoch_seed: tip.next_epoch_seed,
-            prev_seal_id: tip.seal_id,
-            time_unix: tip.time_unix + 180,
-            body_digest: domain_hash("XCR.TEST", &[b"body"]),
-            next_epoch_seed: domain_hash("XCR.TEST", &[b"seed2"]),
-            next_committee_root: committee_root(&next_comm),
-            endurance_after: Amount::ZERO,
-        };
+        let real_elapsed_secs = silent_intervals * 60; // 96 real wall-clock hours
+        let verified_recovery = verify_seal_shares_with_decay(
+            &fast_rules,
+            EpochId(1),
+            &tip.next_epoch_seed,
+            &[],
+            &recovery_shares,
+            silent_intervals,
+        )
+        .expect("recovery shares verify");
+        let outcome = seal_outcome_with_context(
+            &fast_rules,
+            EpochId(1),
+            &tip.next_epoch_seed,
+            Amount::ZERO,
+            SupplyBeforeSeal::default(),
+            &verified_recovery,
+            SecurityEndurancePool {
+                balance: tip.endurance,
+            },
+            tip.committee.as_ref(),
+            None,
+        );
+        let next_comm = outcome.next_committee.clone();
+        let header = crate::seal::seal_header(
+            EpochId(1),
+            &tip.next_epoch_seed,
+            &tip.seal_id,
+            tip.time_unix + real_elapsed_secs,
+            &[],
+            &SealReserves::default(),
+            Amount::ZERO,
+            &recovery_shares,
+            &outcome,
+        );
         let seal_id = seal_header_id(&chain, &header);
 
-        let sign_with = |count: usize, keys: &mut [Keypair]| -> SealCertificate {
+        let sign_header_with = |hdr: &SealHeader,
+                                round: u32,
+                                count: usize,
+                                keys: &mut [Keypair]|
+         -> SealCertificate {
+            let sid = seal_header_id(&chain, hdr);
             let root = domain_hash("XCR.TEST", &[b"state"]);
             let precommits = keys[..count]
                 .iter_mut()
@@ -1046,41 +1106,50 @@ mod prolonged_silence_chain_tests {
                         EpochId(1),
                         round,
                         SealVoteKind::Precommit,
-                        Some(&seal_id),
+                        Some(&sid),
                         &root,
                     );
                     SealPrecommit {
                         validator: kp.address(),
                         state_root: root,
                         signature: kp.sign(msg.as_bytes()).to_bytes(),
-                reported_unix: None,
+                        reported_unix: None,
                     }
                 })
                 .collect();
             SealCertificate {
                 epoch: EpochId(1),
                 round,
-                seal_id,
+                seal_id: sid,
                 precommits,
             }
         };
 
-        let cert_half = sign_with(3, &mut keys); // weight 300 (50%)
-        let cert_third = sign_with(2, &mut keys); // weight 200 (1/3)
+        // 6 equal-weight members (`W = 600`): strict 2/3+1 = 401 (5 members), >1/2 floor = 301 (4 members).
+        // 4 of 6 (`weight = 400`) < strict 401 and >= 301 floor; 3 of 6 (`300 == W/2`) and 2 of 6 (`200`) fail!
+        let cert_majority = sign_header_with(&header, 0, 4, &mut keys); // weight 400 (> 50%, < 2/3+1)
+        let cert_half = sign_header_with(&header, 0, 3, &mut keys); // weight 300 (== 50%, <= floor-1)
+        let cert_third = sign_header_with(&header, 0, 2, &mut keys); // weight 200 (1/3)
+        let _ = seal_id;
 
         // 1. Header-only `check_seal_link` ALWAYS enforces strict 2/3 + 1 (`401`).
-        let link_half = SealLink {
+        let link_majority = SealLink {
             header: header.clone(),
-            proof: SealProof::Certified(cert_half.clone()),
+            proof: SealProof::Certified(cert_majority.clone()),
             next_committee: SealLink::seats_of(&next_comm),
         };
         assert!(
-            check_seal_link(&chain, &fast_rules, 3, &tip, &link_half, &BTreeMap::new()).is_err()
+            check_seal_link(&chain, &fast_rules, 3, &tip, &link_majority, &BTreeMap::new())
+                .is_err()
         );
 
-        // 2. `< 72h` or `< 64` CPU shares rejects `cert_half`.
+        // 2. `< 72h` or `< 64` CPU shares rejects `cert_majority`.
         assert!(!verify_certificate_after_silence(
-            &chain, &committee, &cert_half, 1_440, 64
+            &chain,
+            &committee,
+            &cert_majority,
+            1_440,
+            64
         ));
         assert!(
             check_seal_link_after_prolonged_silence(
@@ -1088,7 +1157,7 @@ mod prolonged_silence_chain_tests {
                 &fast_rules,
                 3,
                 &tip,
-                &link_half,
+                &link_majority,
                 &BTreeMap::new(),
                 60,
                 &[],
@@ -1097,32 +1166,29 @@ mod prolonged_silence_chain_tests {
             .is_err()
         );
 
-        // 3. `>= 72h` (here 96h) + `64` verified CPU shares accepts `cert_half` (`weight = 300`).
+        // 3. Real `>= 72h` (96h wall-clock) + `64` bound CPU shares accepts `cert_majority` (`weight = 400`).
         let next_tip = check_seal_link_after_prolonged_silence(
             &chain,
             &fast_rules,
             3,
             &tip,
-            &link_half,
+            &link_majority,
             &BTreeMap::new(),
             60,
             &[],
             &recovery_shares,
         )
-        .expect("50% surviving committee must recover after >= 72h with 64 verified CPU shares");
+        .expect(">50% surviving committee must recover after >= 72h with 64 bound CPU shares");
         assert_eq!(next_tip.next_epoch, EpochId(2));
 
-        // 4. `<= 1/3` minority (`weight = 200 <= 600 / 3`) is NEVER accepted at any silence duration.
-        assert!(!verify_certificate_after_silence(
-            &chain,
-            &committee,
-            &cert_third,
-            u64::MAX,
-            128
-        ));
-        let link_third = SealLink {
-            header,
-            proof: SealProof::Certified(cert_third),
+        // 4. C-2 negative test: short wall-clock time (`tip + 180s`) with spoofed `round = 40_000`
+        //    MUST be REJECTED (round spoofing can never bypass the 72h wall-clock gate)!
+        let mut spoofed_header = header.clone();
+        spoofed_header.time_unix = tip.time_unix + 180;
+        let cert_spoofed_round = sign_header_with(&spoofed_header, 40_000, 4, &mut keys);
+        let link_spoofed = SealLink {
+            header: spoofed_header,
+            proof: SealProof::Certified(cert_spoofed_round),
             next_committee: SealLink::seats_of(&next_comm),
         };
         assert!(
@@ -1131,13 +1197,76 @@ mod prolonged_silence_chain_tests {
                 &fast_rules,
                 3,
                 &tip,
-                &link_third,
+                &link_spoofed,
                 &BTreeMap::new(),
                 60,
                 &[],
                 &recovery_shares,
             )
-            .is_err()
+            .is_err(),
+            "spoofed round=40_000 at tip+180s must never bypass 72h prolonged-silence gate"
         );
+
+        // 5. C-2 negative test: detached/tampered `body_digest` not bound to `recovery_shares` is REJECTED.
+        let mut tampered_header = header.clone();
+        tampered_header.body_digest = domain_hash("XCR.TEST", &[b"detached-body"]);
+        let cert_tampered = sign_header_with(&tampered_header, 0, 4, &mut keys);
+        let link_tampered = SealLink {
+            header: tampered_header,
+            proof: SealProof::Certified(cert_tampered),
+            next_committee: SealLink::seats_of(&next_comm),
+        };
+        assert!(
+            check_seal_link_after_prolonged_silence(
+                &chain,
+                &fast_rules,
+                3,
+                &tip,
+                &link_tampered,
+                &BTreeMap::new(),
+                60,
+                &[],
+                &recovery_shares,
+            )
+            .is_err(),
+            "recovery link with body_digest not bound to recovery_shares must be rejected"
+        );
+
+        // 6. `<= 1/2` (`weight = 300`) and `<= 1/3` (`weight = 200`) are NEVER accepted at any silence duration.
+        assert!(!verify_certificate_after_silence(
+            &chain,
+            &committee,
+            &cert_half,
+            u64::MAX,
+            128
+        ));
+        assert!(!verify_certificate_after_silence(
+            &chain,
+            &committee,
+            &cert_third,
+            u64::MAX,
+            128
+        ));
+        for weak_cert in [cert_half, cert_third] {
+            let link_weak = SealLink {
+                header: header.clone(),
+                proof: SealProof::Certified(weak_cert),
+                next_committee: SealLink::seats_of(&next_comm),
+            };
+            assert!(
+                check_seal_link_after_prolonged_silence(
+                    &chain,
+                    &fast_rules,
+                    3,
+                    &tip,
+                    &link_weak,
+                    &BTreeMap::new(),
+                    60,
+                    &[],
+                    &recovery_shares,
+                )
+                .is_err()
+            );
+        }
     }
 }

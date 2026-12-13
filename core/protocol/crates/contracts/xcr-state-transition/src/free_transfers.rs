@@ -83,7 +83,12 @@ pub fn transfer(
             return reject(state, *tx_id, "invalid FreeDailyTransfer signature");
         }
         let cur_day = now_unix / 86_400;
-        if utc_day.abs_diff(cur_day) > 1 {
+        let off_day = if state.seal_clock().is_some() {
+            utc_day.abs_diff(cur_day) > 1
+        } else {
+            *utc_day != cur_day
+        };
+        if off_day {
             return reject(state, *tx_id, "utc_day outside active window");
         }
         let used = state

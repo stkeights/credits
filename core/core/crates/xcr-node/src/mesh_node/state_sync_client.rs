@@ -36,6 +36,7 @@
 //! reconciliation, and contract record parsing/import.
 
 use super::*;
+use xcr_epoch_kernel::seal_chain::{ChainTip, backs_rival_genesis, check_seal_link};
 
 /// The contents of the seal a snapshot was taken right after: its epoch, contract operations,
 /// reserves, settled fees and shares.
@@ -68,6 +69,33 @@ pub(super) struct InFlightWanSync {
     /// Bytes of sync items kept for this snapshot, whether applied or still waiting.
     /// See [`MAX_UNCERTIFIED_SYNC_BYTES`].
     pub(super) held_bytes: usize,
+    /// Wire bytes of `SealLink`s (and the `ValidatorKeyBundle`s they elect) already
+    /// cryptographically verified during streaming. Deducted from [`Self::held_bytes`] when
+    /// enforcing [`MAX_PRE_CERT_SYNC_BYTES`] so long Mainnet chains (>78 hybrid links) stream
+    /// without tripping `OverLimit` while unverified bytes stay bounded by 4 MiB (`C-1`).
+    pub(super) verified_link_bytes: usize,
+    /// Framed wire length of each absorbed `SealLink` in [`Self::links`], 1:1 by index.
+    pub(super) link_framed_lens: Vec<usize>,
+    /// Framed wire length of each first-seen `ValidatorKeyBundle` not yet credited by a
+    /// verified `SealLink`, keyed by validator address.
+    pub(super) unverified_bundle_bytes: BTreeMap<Address, usize>,
+    /// Validator addresses elected in at least one verified `SealLink`.
+    pub(super) elected_verified_addrs: BTreeSet<Address>,
+    /// Validator addresses whose `ValidatorKeyBundle` wire bytes have already been credited once
+    /// (preventing duplicate-bundle spam from bypassing the unverified budget).
+    pub(super) credited_bundle_addrs: BTreeSet<Address>,
+    /// Number of leading entries in [`Self::links`] already cryptographically verified (or
+    /// matched against a locally trusted seal).
+    pub(super) verified_links: usize,
+    /// Running [`ChainTip`] after `links[..verified_links]`.
+    pub(super) verified_tip: Option<ChainTip>,
+    /// Whether `verified_tip` is anchored to a trusted tip (or rival genesis backed by >1/3 of
+    /// our provisional committee). Unbacked rival-genesis chains are not credited against
+    /// `MAX_PRE_CERT_SYNC_BYTES` until `backs_rival_genesis` holds.
+    pub(super) verified_matches_trusted: bool,
+    /// Indices of links verified on a provisional rival-genesis branch awaiting
+    /// `backs_rival_genesis` before their bytes are credited.
+    pub(super) deferred_credit_links: Vec<usize>,
     /// Pages asked for and not yet received, with when they were last asked for.
     pub(super) requested: BTreeMap<u32, Instant>,
     pub(super) last_progress_at: Option<Instant>,
@@ -190,7 +218,11 @@ impl InFlightWanSync {
             if snapshot_id == 0 || page != 0 {
                 return SyncProgress::Ignored;
             }
-            if total_pages == 0 || total_pages > max_pages || page_bytes > max_bytes {
+            if total_pages == 0
+                || total_pages > max_pages
+                || page_bytes > max_bytes
+                || page_bytes > MAX_UNCERTIFIED_SYNC_BYTES
+            {
                 return SyncProgress::OverLimit;
             }
             self.restart_on_snapshot(snapshot_id, total_pages);
@@ -200,7 +232,9 @@ impl InFlightWanSync {
             || page.saturating_sub(self.next_apply) >= SYNC_PAGE_WINDOW as u32
         {
             return SyncProgress::Ignored;
-        } else if self.held_bytes.saturating_add(page_bytes) > max_bytes {
+        } else if self.unverified_bytes().saturating_add(page_bytes) > max_bytes
+            || self.held_bytes.saturating_add(page_bytes) > MAX_UNCERTIFIED_SYNC_BYTES
+        {
             return SyncProgress::OverLimit;
         }
         self.held_bytes = self.held_bytes.saturating_add(page_bytes);
@@ -253,10 +287,152 @@ impl InFlightWanSync {
         out
     }
 
+    /// Bytes held for this snapshot that have not yet been cryptographically verified by a
+    /// streaming `SealLink` check (`C-1`).
+    pub(super) fn unverified_bytes(&self) -> usize {
+        self.held_bytes.saturating_sub(self.verified_link_bytes)
+    }
+
+    /// Credits `link_idx`'s wire bytes and any `ValidatorKeyBundle`s for members it elects
+    /// toward [`Self::verified_link_bytes`], deducting them from [`Self::unverified_bytes`].
+    fn credit_verified_link(&mut self, link_idx: usize) {
+        if let Some(&len) = self.link_framed_lens.get(link_idx) {
+            self.verified_link_bytes = self.verified_link_bytes.saturating_add(len);
+        }
+        if let Some(link) = self.links.get(link_idx) {
+            for (addr, _, _) in &link.next_committee {
+                self.elected_verified_addrs.insert(*addr);
+                if let Some(bundle_len) = self.unverified_bundle_bytes.remove(addr)
+                    && self.credited_bundle_addrs.insert(*addr)
+                {
+                    self.verified_link_bytes = self.verified_link_bytes.saturating_add(bundle_len);
+                }
+            }
+        }
+    }
+
+    /// Incrementally verifies newly absorbed `SealLink`s against the running [`ChainTip`] as
+    /// pages stream in, deducting verified link/bundle bytes from [`Self::unverified_bytes`]
+    /// (`C-1`).
+    ///
+    /// Pauses (returning `Ok`) if a link references a hybrid signer whose `ValidatorKeyBundle`
+    /// has not arrived yet (preserving backward compatibility with peers that send bundles after
+    /// links), leaving those bytes counted against [`MAX_PRE_CERT_SYNC_BYTES`]. Returns `Err` if
+    /// a link with all required bundles fails verification or forks an applied seal.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_pending_links<'a, F>(
+        &mut self,
+        chain: &ChainDomain,
+        rules: &RuleSchedule,
+        min_quorum_peers: usize,
+        trusted: &[ChainTip],
+        provisional_own: Option<&QuorumCommittee>,
+        local_link_at: F,
+    ) -> Result<usize, &'static str>
+    where
+        F: Fn(EpochId) -> Option<&'a SealLink>,
+    {
+        let has_only_provisional_genesis = provisional_own.is_some();
+        let mut newly_verified = 0usize;
+        while self.verified_links < self.links.len() {
+            let idx = self.verified_links;
+            let link = &self.links[idx];
+            let Some(link_next_epoch) = link.header.epoch.0.checked_add(1).map(EpochId) else {
+                return Err("seal epoch overflow");
+            };
+            let link_id = link.seal_id(chain);
+
+            // Fast path: link matches one of our trusted tips (latest applied or last checkpoint).
+            if let Some(trusted_tip) = trusted
+                .iter()
+                .find(|t| t.next_epoch != EpochId(0) && t.next_epoch == link_next_epoch)
+            {
+                if link_id == trusted_tip.seal_id {
+                    self.verified_tip = Some(trusted_tip.clone());
+                    self.verified_matches_trusted = true;
+                    let deferred = std::mem::take(&mut self.deferred_credit_links);
+                    for prev_idx in deferred {
+                        self.credit_verified_link(prev_idx);
+                    }
+                    self.credit_verified_link(idx);
+                    self.verified_links += 1;
+                    newly_verified += 1;
+                    continue;
+                }
+                if !(has_only_provisional_genesis && link.header.epoch == EpochId(0)) {
+                    return Err("the chain forks from the seals this node has applied");
+                }
+            }
+
+            // Fast path: link matches an earlier seal already recorded locally.
+            if let Some(local) = local_link_at(link.header.epoch) {
+                if local.seal_id(chain) == link_id {
+                    self.verified_tip = Some(ChainTip::after(chain, local));
+                    self.credit_verified_link(idx);
+                    self.verified_links += 1;
+                    newly_verified += 1;
+                    continue;
+                }
+                if !(has_only_provisional_genesis && link.header.epoch == EpochId(0)) {
+                    return Err("the chain forks from the seals this node has applied");
+                }
+            }
+
+            let base_tip = if let Some(tip) = self.verified_tip.as_ref() {
+                tip
+            } else if let Some(genesis) = trusted.iter().find(|t| t.next_epoch == EpochId(0)) {
+                genesis
+            } else {
+                return Err("the chain does not reach the last seal this node trusts");
+            };
+
+            if missing_required_bundle(base_tip, link, &self.validator_bundles) {
+                break;
+            }
+
+            let next_tip = check_seal_link(
+                chain,
+                rules,
+                min_quorum_peers,
+                base_tip,
+                link,
+                &self.validator_bundles,
+            )
+            .map_err(|rejected| rejected.0)?;
+
+            if self.verified_links == 0
+                && trusted.len() == 1
+                && trusted[0].next_epoch == EpochId(0)
+            {
+                self.verified_matches_trusted = true;
+            } else if !self.verified_matches_trusted
+                && let Some(own) = provisional_own
+                && backs_rival_genesis(chain, own, &self.links[..=idx])
+            {
+                self.verified_matches_trusted = true;
+                let deferred = std::mem::take(&mut self.deferred_credit_links);
+                for prev_idx in deferred {
+                    self.credit_verified_link(prev_idx);
+                }
+            }
+
+            self.verified_tip = Some(next_tip);
+            if self.verified_matches_trusted {
+                self.credit_verified_link(idx);
+            } else {
+                self.deferred_credit_links.push(idx);
+            }
+            self.verified_links += 1;
+            newly_verified += 1;
+        }
+        Ok(newly_verified)
+    }
+
     /// Adds one page's items to the state being gathered.
     pub(super) fn absorb(&mut self, items: Vec<SyncItem>) {
         let digest = self.items_digest.get_or_insert_with(SnapshotDigest::new);
         for item in items {
+            let item_len = item.framed_len();
             if SnapshotDigest::covers(&item) || matches!(item, SyncItem::KeyBundle { .. }) {
                 self.saw_state_item = true;
             }
@@ -305,8 +481,16 @@ impl InFlightWanSync {
                     self.key_bundles.insert(address, bundle);
                 }
                 SyncItem::ValidatorKeyBundle(bundle) => {
-                    self.validator_bundles
-                        .insert(seal_chain_store::bundle_address(&bundle), bundle);
+                    let addr = seal_chain_store::bundle_address(&bundle);
+                    self.validator_bundles.insert(addr, bundle);
+                    if self.elected_verified_addrs.contains(&addr)
+                        && self.credited_bundle_addrs.insert(addr)
+                    {
+                        self.verified_link_bytes =
+                            self.verified_link_bytes.saturating_add(item_len);
+                    } else if !self.credited_bundle_addrs.contains(&addr) {
+                        self.unverified_bundle_bytes.entry(addr).or_insert(item_len);
+                    }
                 }
                 SyncItem::ContractRecord(rec) => self.contract_records.push(rec),
                 SyncItem::MinerBalance { address, amount } => {
@@ -324,7 +508,10 @@ impl InFlightWanSync {
                 link @ (SyncItem::GenesisSealLink { .. }
                 | SyncItem::SealLink { .. }
                 | SyncItem::HandoverSealLink { .. }) => {
-                    self.links.extend(seal_chain_store::item_link(link));
+                    if let Some(parsed) = seal_chain_store::item_link(link) {
+                        self.links.push(parsed);
+                        self.link_framed_lens.push(item_len);
+                    }
                 }
                 // State this release can't read: importing without it would leave this node
                 // with wrong state, so the sync is refused once complete (`on_sync_chunk_response`).
@@ -341,6 +528,34 @@ impl InFlightWanSync {
                 } => {}
             }
         }
+    }
+}
+
+/// Whether `link` carries a signature from a hybrid member of `tip.committee` whose
+/// `HybridKeyBundle` has not yet arrived in `bundles`.
+fn missing_required_bundle(
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> bool {
+    let Some(committee) = &tip.committee else {
+        return false;
+    };
+    let missing: BTreeSet<Address> = committee
+        .members_missing_key_bundles()
+        .into_iter()
+        .filter(|addr| !bundles.contains_key(addr))
+        .collect();
+    if missing.is_empty() {
+        return false;
+    }
+    match &link.proof {
+        SealProof::Genesis(_) => false,
+        SealProof::Certified(cert) => cert
+            .precommits
+            .iter()
+            .any(|p| missing.contains(&p.validator)),
+        SealProof::Handover(ho) => ho.signatures.iter().any(|s| missing.contains(&s.validator)),
     }
 }
 

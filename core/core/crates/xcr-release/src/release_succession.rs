@@ -242,8 +242,13 @@ impl ReleasePolicyRotation {
         let Some(need) = release_group_change_threshold(policy.members().len()) else {
             return false;
         };
+        let classical_rotated = self.next_classical_pubkey != *self.previous.classical_pubkey();
         shares.len() >= usize::from(need)
-            && one_member_change(policy.members(), self.next_policy.members())
+            && allowed_group_change(
+                policy.members(),
+                self.next_policy.members(),
+                classical_rotated,
+            )
     }
 
     /// Attaches the previous policy's combined signature (`MultisigPolicy::combine` of `k`
@@ -358,11 +363,17 @@ impl ReleasePolicyRotation {
     }
 }
 
-/// `true` when `next` adds one member, removes one member, or replaces one member.
-fn one_member_change(previous: &[xcr_crypto::PublicKey], next: &[xcr_crypto::PublicKey]) -> bool {
+/// `true` when `next` adds one member, removes one member, replaces one member, or keeps the
+/// exact same members while rotating the classical release key.
+fn allowed_group_change(
+    previous: &[xcr_crypto::PublicKey],
+    next: &[xcr_crypto::PublicKey],
+    classical_rotated: bool,
+) -> bool {
     let removed = previous.iter().filter(|m| !next.contains(m)).count();
     let added = next.iter().filter(|m| !previous.contains(m)).count();
     matches!((removed, added), (0, 1) | (1, 0) | (1, 1))
+        || (classical_rotated && removed == 0 && added == 0)
 }
 
 /// The release authorities in order, from the one this build pinned to the one that signs now.
@@ -606,5 +617,26 @@ mod tests {
         assert_eq!(release_approval_threshold(8), Some(5));
         assert_eq!(release_group_change_threshold(8), Some(6));
         assert_eq!(release_approval_threshold(9), None);
+    }
+
+    #[test]
+    fn classical_key_only_rotation_with_same_members_is_allowed() {
+        let current = policy(2, &[1, 2, 3]);
+        let root = ReleaseAuthority::threshold(classical(7), &current).unwrap();
+        // Same members, same classical key -> refused at draft time.
+        assert!(ReleasePolicyRotation::draft(root, classical(7), current.clone(), "noop").is_none());
+        // Same members, rotated classical key -> accepted once group-change threshold signs.
+        let mut rotation = ReleasePolicyRotation::draft(
+            root,
+            classical(8),
+            current.clone(),
+            "rotate classical key",
+        )
+        .unwrap();
+        signed_by(&mut rotation, &current, &[1, 2, 3]);
+        assert!(rotation.verify());
+        let mut chain = ReleaseAuthorityChain::new(root);
+        assert_eq!(chain.extend(rotation, 10), Ok(true));
+        assert_eq!(chain.head().classical_pubkey(), &classical(8));
     }
 }

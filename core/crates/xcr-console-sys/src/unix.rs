@@ -1,15 +1,19 @@
-//! Native POSIX `termios`, `poll`, `TIOCGWINSZ`, `/proc`, and `kill` FFI (zero `stty` / `/bin/kill`).
+// SPDX-License-Identifier: Apache-2.0
+//! Native POSIX `termios`, `poll`, `TIOCGWINSZ`, `/proc`, `kill`, and async-signal-safe terminal
+//! restoration FFI (zero `stty` / `/bin/kill`).
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_uchar, c_uint, c_ulong, c_void};
 use std::fs;
-use std::io::{self, BufRead};
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::Event;
-use crate::ansi_input::parse_unix_input_bytes;
+use crate::ansi_input::UnixInputDecoder;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -76,8 +80,36 @@ const VTIME: usize = 17;
 
 const TCSANOW: i32 = 0;
 const O_RDWR: i32 = 2;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const O_CLOEXEC: i32 = 0x0100_0000;
+#[cfg(target_os = "freebsd")]
+const O_CLOEXEC: i32 = 0x0010_0000;
+#[cfg(target_os = "openbsd")]
+const O_CLOEXEC: i32 = 0x0001_0000;
+#[cfg(target_os = "netbsd")]
+const O_CLOEXEC: i32 = 0x0040_0000;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+const O_CLOEXEC: i32 = 0;
+
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+
 const POLLIN: i16 = 0x0001;
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
+const SIG_DFL: usize = 0;
+const SIG_ERR: usize = usize::MAX;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 type Nfds = c_ulong;
@@ -122,19 +154,133 @@ struct PollFd {
 
 unsafe extern "C" {
     fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn open(path: *const c_char, oflag: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn raise(sig: i32) -> i32;
+}
+
+/// Async-signal-safe saved terminal state (`0 = idle`, `1 = updating`, `2 = active`).
+struct SignalTermState {
+    state: AtomicU8,
+    fd: UnsafeCell<i32>,
+    alt_screen: UnsafeCell<bool>,
+    orig: UnsafeCell<Termios>,
+}
+
+// SAFETY: Access to the inner cells is strictly serialized by `state` transitions (`0 -> 1 -> 2 -> 0`)
+// on the main thread before signal handlers observe `state == 2` with `Ordering::Acquire`.
+unsafe impl Sync for SignalTermState {}
+
+static SIGNAL_TERM_STATE: SignalTermState = SignalTermState {
+    state: AtomicU8::new(0),
+    fd: UnsafeCell::new(-1),
+    alt_screen: UnsafeCell::new(false),
+    orig: UnsafeCell::new(Termios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        c_line: 0,
+        c_cc: [0; NCCS],
+        _pad: [0; 64],
+    }),
+};
+
+extern "C" fn restore_terminal_on_signal(sig: i32) {
+    // SAFETY: Uses only async-signal-safe POSIX functions (`tcsetattr`, `write`, `signal`, `raise`)
+    // and reads `SIGNAL_TERM_STATE` only after observing `state == 2` with acquire ordering.
+    unsafe {
+        if SIGNAL_TERM_STATE.state.load(Ordering::Acquire) == 2 {
+            let fd = *SIGNAL_TERM_STATE.fd.get();
+            let alt = *SIGNAL_TERM_STATE.alt_screen.get();
+            if alt {
+                let reset = b"\x1b[0m\x1b[?25h\x1b[?1049l";
+                let _ = write(1, reset.as_ptr().cast(), reset.len());
+            }
+            if fd >= 0 {
+                let _ = tcsetattr(fd, TCSANOW, SIGNAL_TERM_STATE.orig.get().cast_const());
+            }
+        }
+        let _ = signal(sig, SIG_DFL);
+        let _ = raise(sig);
+    }
+}
+
+struct PrevHandlers {
+    installed: bool,
+    sigint: usize,
+    sigterm: usize,
+    sighup: usize,
+}
+
+impl PrevHandlers {
+    fn install(fd: i32, orig: Termios, alt_screen: bool) -> Self {
+        if SIGNAL_TERM_STATE
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Self {
+                installed: false,
+                sigint: SIG_ERR,
+                sigterm: SIG_ERR,
+                sighup: SIG_ERR,
+            };
+        }
+        // SAFETY: Exclusive state `1` guarantees no signal handler reads these cells concurrently.
+        unsafe {
+            *SIGNAL_TERM_STATE.fd.get() = fd;
+            *SIGNAL_TERM_STATE.alt_screen.get() = alt_screen;
+            *SIGNAL_TERM_STATE.orig.get() = orig;
+            SIGNAL_TERM_STATE.state.store(2, Ordering::Release);
+            let handler_addr = restore_terminal_on_signal as *const () as usize;
+            let sigint = signal(SIGINT, handler_addr);
+            let sigterm = signal(SIGTERM, handler_addr);
+            let sighup = signal(SIGHUP, handler_addr);
+            Self {
+                installed: true,
+                sigint,
+                sigterm,
+                sighup,
+            }
+        }
+    }
+
+    fn uninstall(&mut self) {
+        if !self.installed {
+            return;
+        }
+        self.installed = false;
+        // SAFETY: Restores previous handlers and clears state so no future signal restores stale state.
+        unsafe {
+            if self.sigint != SIG_ERR {
+                let _ = signal(SIGINT, self.sigint);
+            }
+            if self.sigterm != SIG_ERR {
+                let _ = signal(SIGTERM, self.sigterm);
+            }
+            if self.sighup != SIG_ERR {
+                let _ = signal(SIGHUP, self.sighup);
+            }
+        }
+        SIGNAL_TERM_STATE.state.store(0, Ordering::Release);
+    }
 }
 
 pub(crate) struct SavedTermios {
     pub(crate) fd: i32,
     owns_fd: bool,
     orig: Termios,
+    signals: PrevHandlers,
 }
 
 pub(crate) fn query_size() -> Option<(usize, usize)> {
@@ -150,11 +296,12 @@ pub(crate) fn query_size() -> Option<(usize, usize)> {
 }
 
 pub(crate) fn enter_raw_mode() -> Option<SavedTermios> {
-    // SAFETY: Opens `/dev/tty` (falling back to stdin fd 0), snapshots `Termios` with generous
-    // trailing padding, disables canonical/echo/signal/XON flags, and applies `TCSANOW`.
+    // SAFETY: Opens `/dev/tty` with `O_CLOEXEC` (falling back to stdin fd 0), snapshots `Termios`,
+    // installs async-signal-safe restore handlers, disables canonical/echo/signal/XON flags, and applies `TCSANOW`.
     unsafe {
-        let opened = open(c"/dev/tty".as_ptr(), O_RDWR);
+        let opened = open(c"/dev/tty".as_ptr(), O_RDWR | O_CLOEXEC);
         let (fd, owns_fd) = if opened >= 0 {
+            let _ = fcntl(opened, F_SETFD, FD_CLOEXEC);
             (opened, true)
         } else {
             (0, false)
@@ -166,33 +313,51 @@ pub(crate) fn enter_raw_mode() -> Option<SavedTermios> {
             }
             return None;
         }
+        let mut signals = PrevHandlers::install(fd, orig, true);
         let mut raw = orig;
         raw.c_iflag &= !IXON;
         raw.c_lflag &= !(ICANON | ECHO | ISIG);
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 0;
         if tcsetattr(fd, TCSANOW, &raw const raw) != 0 {
+            signals.uninstall();
             if owns_fd {
                 let _ = close(fd);
             }
             return None;
         }
-        Some(SavedTermios { fd, owns_fd, orig })
+        Some(SavedTermios {
+            fd,
+            owns_fd,
+            orig,
+            signals,
+        })
     }
 }
 
-pub(crate) fn restore_raw_mode(saved: SavedTermios) {
-    // SAFETY: Restores original `Termios` on `saved.fd` and closes `/dev/tty` if we opened it.
+pub(crate) fn restore_raw_mode(mut saved: SavedTermios) {
+    // SAFETY: Restores original `Termios` on `saved.fd`, uninstalls signal handlers, and closes `/dev/tty`.
     unsafe {
         let _ = tcsetattr(saved.fd, TCSANOW, &raw const saved.orig);
+        saved.signals.uninstall();
         if saved.owns_fd {
             let _ = close(saved.fd);
         }
     }
 }
 
-pub(crate) fn poll_tty_events(fd: i32, timeout: Duration, queue: &mut VecDeque<Event>) {
-    let timeout_ms = timeout.as_millis().min(1000) as i32;
+pub(crate) fn poll_tty_events(
+    fd: i32,
+    timeout: Duration,
+    decoder: &mut UnixInputDecoder,
+    queue: &mut VecDeque<Event>,
+) {
+    let effective_timeout = if decoder.has_pending() {
+        timeout.min(Duration::from_millis(25))
+    } else {
+        timeout
+    };
+    let timeout_ms = effective_timeout.as_millis().min(1000) as i32;
     let mut pfd = PollFd {
         fd,
         events: POLLIN,
@@ -200,14 +365,51 @@ pub(crate) fn poll_tty_events(fd: i32, timeout: Duration, queue: &mut VecDeque<E
     };
     // SAFETY: Single-fd `poll` on valid tty descriptor `fd`.
     let rc = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
-    if rc <= 0 || (pfd.revents & POLLIN) == 0 {
+    if rc == 0 {
+        decoder.flush_pending(queue);
+        return;
+    }
+    if rc < 0 || (pfd.revents & POLLIN) == 0 {
         return;
     }
     let mut buf = [0u8; 64];
     // SAFETY: Reads up to 64 bytes from non-blocking `fd` into stack buffer `buf`.
     let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     if n > 0 {
-        parse_unix_input_bytes(&buf[..n as usize], queue);
+        decoder.push_bytes(&buf[..n as usize], queue);
+    }
+}
+
+/// Reads a single line directly from fd 0 byte-by-byte without `BufReader` buffering so secret
+/// passphrases are never copied into Rust's `StdinLock` buffer.
+pub(crate) fn read_fd0_line() -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(64);
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: Reads one byte from stdin fd 0 into stack variable `byte`.
+        let n = unsafe { read(0, (&raw mut byte).cast(), 1) };
+        if n == 1 {
+            let b = byte;
+            byte = 0;
+            raw.push(b);
+            if b == b'\n' {
+                return Some(raw);
+            }
+            if raw.len() >= 16 * 1024 {
+                return Some(raw);
+            }
+        } else if n == 0 {
+            if raw.is_empty() {
+                return None;
+            }
+            return Some(raw);
+        } else {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            xcr_secrets::wipe_vec(&mut raw);
+            return None;
+        }
     }
 }
 
@@ -215,38 +417,39 @@ pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
     struct EchoGuard {
         fd: i32,
         orig: Termios,
+        signals: PrevHandlers,
     }
     impl Drop for EchoGuard {
         fn drop(&mut self) {
-            // SAFETY: Restores original `Termios` (re-enabling `ECHO`) even on EOF/error.
+            // SAFETY: Restores original `Termios` (re-enabling `ECHO`) and signal handlers even on EOF/error.
             unsafe {
                 let _ = tcsetattr(self.fd, TCSANOW, &raw const self.orig);
             }
+            self.signals.uninstall();
         }
     }
 
-    // SAFETY: Disables `ECHO` on stdin fd 0 via `tcgetattr`/`tcsetattr`.
+    // SAFETY: Disables `ECHO` on stdin fd 0 via `tcgetattr`/`tcsetattr` with signal-safe restore.
     let _guard = unsafe {
         let mut orig = Termios::default();
         if tcgetattr(0, &raw mut orig) != 0 {
             return None;
         }
+        let mut signals = PrevHandlers::install(0, orig, false);
         let mut no_echo = orig;
         no_echo.c_lflag &= !ECHO;
         if tcsetattr(0, TCSANOW, &raw const no_echo) != 0 {
+            signals.uninstall();
             return None;
         }
-        EchoGuard { fd: 0, orig }
+        EchoGuard {
+            fd: 0,
+            orig,
+            signals,
+        }
     };
 
-    let mut raw = Vec::new();
-    match io::stdin().lock().read_until(b'\n', &mut raw) {
-        Ok(0) | Err(_) => {
-            xcr_secrets::wipe_vec(&mut raw);
-            None
-        }
-        Ok(_) => Some(raw),
-    }
+    read_fd0_line()
 }
 
 pub(crate) fn process_image_name(pid: u32) -> Option<String> {

@@ -218,15 +218,30 @@ impl NodeSwarmUpdater {
                 continue;
             }
             let b = manifest.build_number;
+            if dir.join("rejected.txt").exists() {
+                self.rejected_builds.insert(b);
+                continue;
+            }
+            // Remove any leftover staging temp files from an interrupted pre-flight run.
+            if let Ok(files) = fs::read_dir(&dir) {
+                for f in files.flatten() {
+                    if f.file_name().to_string_lossy().starts_with(".staging.") {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+            }
             for (&target, art) in &manifest.artifacts {
                 let bin_path = dir.join(Self::binary_file_name(target));
-                if let Ok(bytes) = fs::read(&bin_path)
+                if let Ok(bytes) = crate::binary_swap::read_regular_bytes(&bin_path)
                     && art.verify_complete_binary(&bytes)
                     && let Some(tree) = BinaryChunkTree::build(&bytes)
                 {
                     self.seeded_binaries
                         .insert((b, target), SeededArtifact { bytes, tree });
-                    if Some(target) == PlatformTarget::current() && b > self.current_build {
+                    if self.mode != AutoUpdateMode::Off
+                        && Some(target) == PlatformTarget::current()
+                        && b > self.current_build
+                    {
                         self.staged_verified_exes.insert(b, bin_path);
                     }
                 }

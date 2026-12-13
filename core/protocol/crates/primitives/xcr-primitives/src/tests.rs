@@ -663,3 +663,33 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
     assert_eq!(vault_tx.required_min_fee_bits(10), 10);
     assert_eq!(vault_tx.check_expiry_at(EpochId(999_999)), Ok(()));
 }
+
+#[test]
+fn debit_contract_is_atomic_on_error_across_day_rollover_and_display_uses_account() {
+    let mut account = AccountState::new(Amount::from_bits(50), Amount::from_bits(100));
+    account.debit_contract(Amount::from_bits(20), 3).unwrap();
+    let snapshot = account.clone();
+    assert_eq!(account.current_day, 3);
+    assert_eq!(account.daily_spent, Amount::from_bits(20));
+
+    // Failing on InsufficientBalance on a later day must NOT mutate current_day or daily_spent.
+    let err_bal = account
+        .debit_contract(Amount::from_bits(40), 10)
+        .unwrap_err();
+    assert!(matches!(err_bal, AccountError::InsufficientBalance { .. }));
+    assert_eq!(account, snapshot);
+
+    // Failing on DailyAccountLimitExceeded on a later day must NOT mutate current_day or daily_spent.
+    let err_lim = account
+        .debit_contract(Amount::from_bits(101), 10)
+        .unwrap_err();
+    assert!(matches!(
+        err_lim,
+        AccountError::DailyAccountLimitExceeded { .. }
+    ));
+    assert_eq!(account, snapshot);
+    assert!(
+        err_lim.to_string().contains("daily Account tap limit"),
+        "expected 'daily Account tap limit', got: {err_lim}"
+    );
+}

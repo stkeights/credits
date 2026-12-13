@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Multi-profile wallet path resolution, profile switching, and `<wallet>.pending_handle` /
 //! `<wallet>.claimed_handle` sidecar lifecycle.
 
@@ -136,7 +137,7 @@ pub(crate) fn write_active_profile(layout: &Layout, slug: &str) -> Result<(), St
 }
 
 /// Normalizes a profile identifier (`"default"`, `"@sam.xcr"`, `"sam.xcr"`, or `"sam"`) into a
-/// safe filesystem slug with zero path-traversal characters.
+/// safe filesystem slug with zero path-traversal characters, unified with [`Layout::normalize_profile_name`].
 pub(crate) fn normalize_profile_slug(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -145,26 +146,10 @@ pub(crate) fn normalize_profile_slug(raw: &str) -> Result<String, String> {
     if trimmed.eq_ignore_ascii_case(DEFAULT_PROFILE) {
         return Ok(DEFAULT_PROFILE.to_owned());
     }
-    if let Some(norm) = xcr_sdk::normalize_xcr_handle(trimmed) {
-        return Ok(norm);
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.len() <= 32
-        && lower
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        && lower
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        Ok(lower)
-    } else {
-        Err(
-            "Invalid profile or @handle.xcr name. Use lowercase letters, digits, hyphens, or underscores."
-                .to_owned(),
-        )
-    }
+    Layout::normalize_profile_name(trimmed).ok_or_else(|| {
+        "Invalid profile or @handle.xcr name. Use 3-24 lowercase letters, digits, hyphens, or underscores starting with a letter or digit."
+            .to_owned()
+    })
 }
 
 pub(crate) fn pending_handle_path(wallet_path: &Path) -> PathBuf {

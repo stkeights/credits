@@ -156,18 +156,20 @@ impl NodeState {
         if src.ip().is_loopback() {
             return false;
         }
+        let key = rate_limit_ip_key(src.ip());
         self.pool_bad_proof_sources
             .retain(|_, since| since.elapsed() < BAD_POOL_PROOF_QUARANTINE);
-        self.pool_bad_proof_sources.contains_key(&src.ip())
+        self.pool_bad_proof_sources.contains_key(&key)
     }
 
     fn count_inflight_pool_jobs_for_ip(&self, ip: std::net::IpAddr) -> usize {
         if ip.is_loopback() {
             return 0;
         }
+        let key = rate_limit_ip_key(ip);
         self.in_flight_pool_spends
             .values()
-            .filter(|p| p.source_ips.contains(&ip))
+            .filter(|p| p.source_ips.contains(&key))
             .count()
     }
 
@@ -220,9 +222,22 @@ impl NodeState {
             };
             if !proof_ok {
                 let now = Instant::now();
+                self.pool_bad_proof_sources
+                    .retain(|_, since| since.elapsed() < BAD_POOL_PROOF_QUARANTINE);
                 for ip in pending.source_ips {
-                    if !ip.is_loopback() && self.pool_bad_proof_sources.len() < 4_096 {
-                        self.pool_bad_proof_sources.insert(ip, now);
+                    if !ip.is_loopback() {
+                        let key = rate_limit_ip_key(ip);
+                        if !self.pool_bad_proof_sources.contains_key(&key)
+                            && self.pool_bad_proof_sources.len() >= 4_096
+                            && let Some(oldest) = self
+                                .pool_bad_proof_sources
+                                .iter()
+                                .min_by_key(|(_, since)| **since)
+                                .map(|(k, _)| *k)
+                        {
+                            self.pool_bad_proof_sources.remove(&oldest);
+                        }
+                        self.pool_bad_proof_sources.insert(key, now);
                     }
                 }
                 for client in pending.rpc_clients {
@@ -385,7 +400,7 @@ impl NodeState {
                         frozen_candidate: false,
                         rpc_clients: vec![src],
                         p2p_waiters: Vec::new(),
-                        source_ips: vec![src.ip()],
+                        source_ips: vec![rate_limit_ip_key(src.ip())],
                     },
                 );
             }
@@ -549,8 +564,9 @@ impl NodeState {
                 {
                     inflight.p2p_waiters.push((src, request_id));
                 }
-                if !inflight.source_ips.contains(&src.ip()) {
-                    inflight.source_ips.push(src.ip());
+                let src_key = rate_limit_ip_key(src.ip());
+                if !inflight.source_ips.contains(&src_key) {
+                    inflight.source_ips.push(src_key);
                 }
                 return Ok(Flow::Continue);
             }
@@ -596,7 +612,7 @@ impl NodeState {
                         frozen_candidate,
                         rpc_clients: Vec::new(),
                         p2p_waiters: vec![(src, request_id)],
-                        source_ips: vec![src.ip()],
+                        source_ips: vec![rate_limit_ip_key(src.ip())],
                     },
                 );
             }

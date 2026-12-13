@@ -198,7 +198,7 @@ pub(super) fn judge_genesis_seal(
     verified: &VerifiedSeal,
     authors: &BTreeMap<Address, AuthorShares>,
     now_unix: u64,
-    opened_unix: u64,
+    open_for: Duration,
     epoch_interval: Duration,
     known: &KnownWork,
     dag: &EpochShareDag,
@@ -224,9 +224,9 @@ pub(super) fn judge_genesis_seal(
     if verdict != Verdict::Valid {
         return verdict;
     }
-    // Epoch 0 runs its full time on this node before any seal of it is followed.
-    let open_for_ms = now_unix.saturating_sub(opened_unix).saturating_mul(1_000);
-    if open_for_ms < epoch_interval_ms(epoch_interval) {
+    // Epoch 0 runs its full time on this node before any seal of it is followed (using
+    // millisecond-accurate `open_for` so sub-second dev/test epochs never truncate to 0s).
+    if open_for < epoch_interval {
         Verdict::Invalid
     } else {
         Verdict::Valid

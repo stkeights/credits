@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Local AEAD-encrypted wallet activity log (`<wallet>.history`) and decrypted stealth memo feed
 //! with strict terminal-escape sanitization (`sanitize_terminal_text`).
 

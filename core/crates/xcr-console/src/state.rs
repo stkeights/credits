@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Application state, scoped background telemetry worker, and always-live 40-FPS render/event loop.
 
 use std::io::{self, Write};
@@ -21,10 +22,11 @@ use crate::modals::{build_modal_view, handle_modal_key};
 
 const FRAME_BUDGET: Duration = Duration::from_millis(25);
 const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) enum WorkerCmd {
     Refresh,
-    ResetWallet(Option<(Address, ZeroizingPassphrase)>),
+    ResetWallet(Option<(Address, Option<ZeroizingPassphrase>)>),
     Stop,
 }
 
@@ -125,7 +127,8 @@ impl ActiveModal {
             | Self::NewPinFirst { buf, .. }
             | Self::NewPinConfirm { buf, .. }
             | Self::RestoreWords { buf, .. }
-            | Self::VerifyBackup { buf, .. } => wipe_string(buf),
+            | Self::VerifyBackup { buf, .. }
+            | Self::BackupWords { buf, .. } => wipe_string(buf),
             _ => {}
         }
         if let Self::NewPinFirst {
@@ -165,17 +168,24 @@ pub(crate) fn open_identity_label(
 ) -> Result<(String, Address), String> {
     let (payable_addr, address) = wallet_ops::account_identity(layout, pin)?;
     let profile = wallet_ops::active_profile_name(layout);
+    let watch_tag = if wallet_ops::is_active_profile_watch_only(layout) {
+        " [watch-only]"
+    } else {
+        ""
+    };
     let label = if let Some(handle) = wallet_ops::active_handle_badge(layout) {
         format!(
-            "{} · profile: {}\n{}",
+            "{} · profile: {}{}\n{}",
             wallet_ops::sanitize_terminal_text(&handle),
             wallet_ops::sanitize_terminal_text(&profile),
+            watch_tag,
             payable_addr
         )
-    } else if profile != wallet_ops::DEFAULT_PROFILE {
+    } else if profile != wallet_ops::DEFAULT_PROFILE || !watch_tag.is_empty() {
         format!(
-            "Profile: {}\n{}",
+            "Profile: {}{}\n{}",
             wallet_ops::sanitize_terminal_text(&profile),
+            watch_tag,
             payable_addr
         )
     } else {
@@ -188,13 +198,33 @@ pub(crate) struct AppState {
     pub(crate) tab: AppTab,
     pub(crate) selected_action: usize,
     pub(crate) pin: Option<ZeroizingPassphrase>,
+    pub(crate) watch_only: bool,
+    pub(crate) watch_address: Option<Address>,
     pub(crate) who: Identity,
     pub(crate) modal: Option<ActiveModal>,
+    pub(crate) last_activity: Instant,
     pub(crate) should_quit: bool,
 }
 
 impl AppState {
     pub(crate) fn new(layout: &Layout, initial_tab: AppTab) -> Self {
+        let now = Instant::now();
+        if wallet_ops::is_active_profile_watch_only(layout) {
+            let empty_pin = ZeroizingPassphrase::new(String::new());
+            if let Ok((text, addr)) = open_identity_label(layout, &empty_pin) {
+                return Self {
+                    tab: initial_tab,
+                    selected_action: 0,
+                    pin: None,
+                    watch_only: true,
+                    watch_address: Some(addr),
+                    who: Identity::Open { text },
+                    modal: None,
+                    last_activity: now,
+                    should_quit: false,
+                };
+            }
+        }
         let has_wallet = wallet_ops::has_active_wallet(layout);
         let who = if has_wallet {
             Identity::Locked
@@ -214,8 +244,11 @@ impl AppState {
             tab: initial_tab,
             selected_action: 0,
             pin: None,
+            watch_only: false,
+            watch_address: None,
             who,
             modal,
+            last_activity: now,
             should_quit: false,
         }
     }
@@ -225,6 +258,45 @@ impl AppState {
             self.tab = next;
             self.selected_action = 0;
         }
+    }
+
+    pub(crate) fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    /// Automatically wipes the unlocked passphrase from RAM after `IDLE_LOCK_TIMEOUT` of user
+    /// inactivity (skipped while viewing a one-time `BackupWords` card or on watch-only profiles).
+    pub(crate) fn maybe_auto_lock(
+        &mut self,
+        layout: &Layout,
+        now: Instant,
+        cmd_tx: &Sender<WorkerCmd>,
+    ) -> bool {
+        if self.watch_only || self.pin.is_none() {
+            return false;
+        }
+        if matches!(self.modal, Some(ActiveModal::BackupWords { .. })) {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_activity) < IDLE_LOCK_TIMEOUT {
+            return false;
+        }
+        self.pin = None;
+        self.who = if wallet_ops::has_active_wallet(layout) {
+            Identity::Locked
+        } else {
+            Identity::Missing
+        };
+        let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+        self.modal = Some(ActiveModal::Message {
+            title: "Session Auto-Locked".to_owned(),
+            tone: Tone::Warning,
+            lines: vec![DialogLine::Text(
+                "Wallet automatically locked after 15 minutes of inactivity and passphrase was wiped from memory. Press [u] to unlock."
+                    .to_owned(),
+            )],
+        });
+        true
     }
 }
 
@@ -247,17 +319,21 @@ pub fn run_tui(initial_tab: AppTab) -> ExitCode {
 
         let shared = Mutex::new(LiveSnapshot::empty(layout.network_name()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let initial_watch_addr = app.watch_address;
 
         std::thread::scope(|scope| {
             let shared_ref = &shared;
             let layout_ref = &layout;
             scope.spawn(move || {
-                let mut tracked_wallet: Option<(Address, ZeroizingPassphrase)> = None;
+                let mut tracked_wallet: Option<(Address, Option<ZeroizingPassphrase>)> =
+                    initial_watch_addr.map(|addr| (addr, None));
                 let mut claim_tick = 0usize;
                 loop {
-                    if let Some((_, ref pin)) = tracked_wallet {
+                    if let Some((_, Some(ref pin))) = tracked_wallet {
                         if claim_tick == 0 && xcr_console_node::local_rpc(layout_ref).is_ok() {
-                            let _ = wallet_ops::balance_line(layout_ref, pin);
+                            // Passive scan only: claim incoming stealth UTXOs without silently
+                            // spending XCR on handle registrations during background polling.
+                            let _ = wallet_ops::balance_line_passive(layout_ref, pin);
                         }
                         claim_tick = (claim_tick + 1) % 15;
                     }
@@ -303,6 +379,7 @@ pub fn run_tui(initial_tab: AppTab) -> ExitCode {
                 let now = Instant::now();
                 let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.08);
                 last_tick = now;
+                app.maybe_auto_lock(&layout, now, &cmd_tx);
 
                 let (cur_c, cur_r) = xcr_console_sys::size();
                 if (cur_c, cur_r) != (cols, rows) {
@@ -400,14 +477,20 @@ pub fn run_tui(initial_tab: AppTab) -> ExitCode {
 }
 
 fn run_plain_snapshot(layout: &Layout, tab: AppTab) -> ExitCode {
-    let data = fetch_snapshot(layout, None);
+    let (who, watch_addr) = if wallet_ops::is_active_profile_watch_only(layout) {
+        let empty = ZeroizingPassphrase::new(String::new());
+        match open_identity_label(layout, &empty) {
+            Ok((text, addr)) => (Identity::Open { text }, Some(addr)),
+            Err(_) => (Identity::Locked, None),
+        }
+    } else if wallet_ops::has_active_wallet(layout) {
+        (Identity::Locked, None)
+    } else {
+        (Identity::Missing, None)
+    };
+    let data = fetch_snapshot(layout, watch_addr.as_ref());
     let mut snap = LiveSnapshot::empty(layout.network_name());
     snap.apply(data);
-    let who = if wallet_ops::has_active_wallet(layout) {
-        Identity::Locked
-    } else {
-        Identity::Missing
-    };
     let mut cache = BackdropCache::new();
     let canvas = build_dashboard_canvas(
         tab,
@@ -448,6 +531,7 @@ fn handle_event(
             app.should_quit = true;
         }
         Event::Key(key) => {
+            app.touch_activity();
             if app.modal.is_some() {
                 handle_modal_key(
                     key,
@@ -497,5 +581,41 @@ mod tests {
         st.set_tab(AppTab::Node);
         assert_eq!(st.tab, AppTab::Node);
         assert_eq!(st.selected_action, 0);
+    }
+
+    #[test]
+    fn watch_only_auto_opens_without_unlock_prompt_and_idle_auto_lock_wipes_pin() {
+        let src_tmp = TempLayout::new("state-watch-src");
+        let dst_tmp = TempLayout::new("state-watch-dst");
+        let _w = wallet_ops::create_profile_wallet(
+            &src_tmp.layout,
+            Some("@cold.xcr"),
+            "cold-secret-pass1",
+            false,
+        )
+        .unwrap();
+        let uri = wallet_ops::export_active_watch_descriptor(&src_tmp.layout, "cold-secret-pass1")
+            .unwrap();
+        wallet_ops::import_watch_only_profile(&dst_tmp.layout, "cold", &uri).unwrap();
+
+        let watch_state = AppState::new(&dst_tmp.layout, AppTab::Wallet);
+        assert!(watch_state.watch_only);
+        assert!(watch_state.pin.is_none());
+        assert!(watch_state.modal.is_none());
+        assert!(matches!(watch_state.who, Identity::Open { .. }));
+
+        // Full spending wallet auto-locks after IDLE_LOCK_TIMEOUT:
+        let mut full_state = AppState::new(&src_tmp.layout, AppTab::Wallet);
+        full_state.pin = Some(ZeroizingPassphrase::new("cold-secret-pass1".to_owned()));
+        full_state.who = Identity::Open {
+            text: "address:test".to_owned(),
+        };
+        full_state.modal = None;
+        let (tx, rx) = mpsc::channel();
+        let future = full_state.last_activity + IDLE_LOCK_TIMEOUT + Duration::from_secs(1);
+        assert!(full_state.maybe_auto_lock(&src_tmp.layout, future, &tx));
+        assert!(full_state.pin.is_none());
+        assert!(matches!(full_state.who, Identity::Locked));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ResetWallet(None))));
     }
 }

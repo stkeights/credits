@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # Install unified xcr-console (Wallet + Miner/Node tabs in one app) for the current user.
 set -eu
 
@@ -6,18 +7,28 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$script_dir"
 
 prefix="${PREFIX:-$HOME/.local/bin}"
-src="$script_dir/target/release/xcr-console"
+target_dir="${CARGO_TARGET_DIR:-$script_dir/target}"
+src="$target_dir/release/xcr-console"
 
 if [ "${CREDITS_SKIP_BUILD:-}" = "1" ] && [ -f "$src" ]; then
     :
 else
-    cargo build --release --bin xcr-console
+    cargo build --release --locked --bin xcr-console
+fi
+
+if [ ! -f "$src" ]; then
+    printf '%s\n' "Missing release binary: ${src}" >&2
+    exit 1
 fi
 
 mkdir -p "$prefix"
-cp "$src" "$prefix/.xcr-console.tmp.$$"
-chmod 755 "$prefix/.xcr-console.tmp.$$"
-mv -f "$prefix/.xcr-console.tmp.$$" "$prefix/xcr-console"
+tmp_bin=$(mktemp "$prefix/.xcr-console.tmp.XXXXXX")
+trap 'rm -f "${tmp_bin:-}"' EXIT INT TERM
+
+cp "$src" "$tmp_bin"
+chmod 755 "$tmp_bin"
+mv -f "$tmp_bin" "$prefix/xcr-console"
+tmp_bin=""
 
 printf '%s\n' "Installed unified xcr-console (Wallet + Miner/Node) into ${prefix}."
 for arg in "$@"; do

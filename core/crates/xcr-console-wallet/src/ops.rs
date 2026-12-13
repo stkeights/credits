@@ -1,15 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Sealed `wallet.xcr` / multi-profile creation, recovery, compact `xcrsid1_...` stealth short
 //! codes, `@handle.xcr` auto-claim, stealth auto-sweep, `node.wallet` sweep, and RPC payment dispatch.
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
-use xcr_console_sys::sanitize_terminal_text;
+use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
 use xcr_crypto::{
     PublicKey, StealthKeypair, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo,
 };
@@ -32,6 +33,10 @@ use crate::rpc_fast::rpc_call_bounded_patience;
 pub const ACCOUNT_LATER: &str =
     "The account registers once the node is running. Start it from the Node tab.";
 
+/// Shown when a wallet is created on Mainnet (no miner faucet grant; receiving XCR activates the account).
+pub const MAINNET_ACCOUNT_NOTE: &str =
+    "Your wallet is ready. Receiving XCR activates your account on Mainnet.";
+
 const PAY_TO_OWNER_FILE: &str = "pay_to.owner";
 const PAY_TO_HANDLE_FILE: &str = "pay_to";
 const PAY_TO_POLICY_FILE: &str = "pay_to.policy";
@@ -39,7 +44,8 @@ const NODE_WALLET_FILE: &str = "node.wallet";
 const LEGACY_MINER_WALLET_FILE: &str = "miner.wallet";
 
 /// A wallet that was just created. `words` is the 24-word phrase, shown once.
-#[derive(Clone, Debug)]
+/// Secret fields (`words`, `card`) are redacted in `Debug` output and wiped on `Drop`.
+#[derive(Clone)]
 pub struct NewWallet {
     pub words: String,
     pub card: String,
@@ -48,6 +54,84 @@ pub struct NewWallet {
     pub short_code: Option<String>,
     pub handle: Option<String>,
     pub note: String,
+}
+
+impl core::fmt::Debug for NewWallet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NewWallet")
+            .field("words", &"[REDACTED]")
+            .field("card", &"[REDACTED]")
+            .field("address", &self.address)
+            .field("stealth", &self.stealth)
+            .field("short_code", &self.short_code)
+            .field("handle", &self.handle)
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+impl Drop for NewWallet {
+    fn drop(&mut self) {
+        let mut words_bytes = std::mem::take(&mut self.words).into_bytes();
+        xcr_sdk::wipe_vec(&mut words_bytes);
+        let mut card_bytes = std::mem::take(&mut self.card).into_bytes();
+        xcr_sdk::wipe_vec(&mut card_bytes);
+    }
+}
+
+/// Atomically seals `seed` under `pin` into `path` without ever deleting an existing wallet file
+/// prior to committing the newly sealed replacement.
+pub(crate) fn save_wallet_seed_atomic(
+    path: &Path,
+    pin: &ZeroizingPassphrase,
+    seed: &[u8; 32],
+    replace: bool,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
+    }
+    if !wallet_present(path) {
+        let wallet = xcr_wallet::WalletFile::with_passphrase(path, pin.clone());
+        return xcr_wallet::save_wallet_seed(&wallet, seed).map_err(|e| e.to_string());
+    }
+    if !replace {
+        return Err("A wallet already exists. It was left as it is.".to_owned());
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Wallet path has no file name.".to_owned())?;
+    let mut nonce = [0u8; 8];
+    xcr_crypto::os_random_fill(&mut nonce);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".{:016x}.new", u64::from_le_bytes(nonce)));
+    let tmp_path: PathBuf = parent.join(tmp_name);
+
+    let tmp_wallet = xcr_wallet::WalletFile::with_passphrase(&tmp_path, pin.clone());
+    if let Err(e) = xcr_wallet::save_wallet_seed(&tmp_wallet, seed) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    let mut sealed = match xcr_sdk::owner_only::read_owner_only_file(&tmp_path) {
+        Ok(bytes) => {
+            let _ = fs::remove_file(&tmp_path);
+            bytes
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+    };
+    let write_res = xcr_sdk::owner_only::write_owner_only_file(path, &sealed);
+    xcr_sdk::wipe_vec(&mut sealed);
+    write_res.map_err(|e| e.to_string())
 }
 
 /// Payable address, compact `xcrsid1_...` stealth short code, full stealth URI, and `@handle.xcr`.
@@ -71,26 +155,20 @@ pub fn create_wallet(layout: &Layout, pin: &str, replace: bool) -> Result<NewWal
         xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
     let watch_path = crate::watch_only::watch_sidecar_path(&path);
-    if wallet_present(&path) || wallet_present(&watch_path) {
-        if !replace {
-            return Err(
-                "A wallet already exists. It was left as it is. Restore is not required."
-                    .to_owned(),
-            );
-        }
-        if wallet_present(&path) {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-        if wallet_present(&watch_path) {
-            fs::remove_file(&watch_path).map_err(|e| e.to_string())?;
-        }
+    if (wallet_present(&path) || wallet_present(&watch_path)) && !replace {
+        return Err(
+            "A wallet already exists. It was left as it is. Restore is not required.".to_owned(),
+        );
     }
     let mut seed = xcr_sdk::new_master_seed();
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
-    let wallet = xcr_wallet::WalletFile::with_passphrase(&path, passphrase);
-    let save_res = xcr_wallet::save_wallet_seed(&wallet, &seed);
+    let save_res = save_wallet_seed_atomic(&path, &passphrase, &seed, replace);
     xcr_sdk::wipe_bytes(&mut seed);
-    save_res.map_err(|e| e.to_string())?;
+    save_res?;
+    if wallet_present(&watch_path) {
+        let _ = fs::remove_file(&watch_path);
+    }
+    let wallet = xcr_wallet::WalletFile::with_passphrase(&path, passphrase);
     let (words, card) = xcr_wallet::cli_export_backup_words(&wallet).map_err(|_| {
         "The wallet was saved, but the 24 words could not be shown. Restore is not possible from this screen.".to_owned()
     })?;
@@ -121,7 +199,7 @@ pub fn create_profile_wallet(
 
     let normalized_handle = match desired_handle.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(xcr_sdk::normalize_xcr_handle(raw).ok_or_else(|| {
-            "Invalid @handle.xcr. Use 1-32 lowercase letters, digits, hyphens, or underscores."
+            "Invalid @handle.xcr. Use 3-24 lowercase letters, digits, hyphens, or underscores."
                 .to_owned()
         })?),
         None => None,
@@ -140,26 +218,24 @@ pub fn create_profile_wallet(
     }
 
     let watch_path = crate::watch_only::watch_sidecar_path(&path);
-    if wallet_present(&path) || wallet_present(&watch_path) {
-        if !replace {
-            return Err(format!(
-                "A wallet already exists for profile '{slug}'. It was left as it is."
-            ));
-        }
-        if wallet_present(&path) {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-        if wallet_present(&watch_path) {
-            fs::remove_file(&watch_path).map_err(|e| e.to_string())?;
-        }
-        let _ = fs::remove_file(pending_handle_path(&path));
-        let _ = fs::remove_file(claimed_handle_path(&path));
+    let replacing_existing = wallet_present(&path) || wallet_present(&watch_path);
+    if replacing_existing && !replace {
+        return Err(format!(
+            "A wallet already exists for profile '{slug}'. It was left as it is."
+        ));
     }
 
     let seed = ZeroizingSeed::new(xcr_sdk::new_master_seed());
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
+    save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
+    if replacing_existing {
+        if wallet_present(&watch_path) {
+            let _ = fs::remove_file(&watch_path);
+        }
+        let _ = fs::remove_file(pending_handle_path(&path));
+        let _ = fs::remove_file(claimed_handle_path(&path));
+    }
     let wallet = xcr_wallet::WalletFile::with_passphrase(&path, passphrase);
-    xcr_wallet::save_wallet_seed(&wallet, seed.as_bytes()).map_err(|e| e.to_string())?;
 
     let (words, card) = xcr_wallet::cli_export_backup_words(&wallet).map_err(|_| {
         "The wallet was saved, but the 24 words could not be shown. Restore is not possible from this screen.".to_owned()
@@ -201,8 +277,9 @@ pub fn restore_wallet(
     replace: bool,
 ) -> Result<ReceiveInfo, String> {
     parse_pin(pin)?;
-    let mut check_seed = xcr_sdk::decode_mnemonic_24(words).map_err(|e| e.to_string())?;
-    xcr_sdk::wipe_bytes(&mut check_seed);
+    let mut raw_seed = xcr_sdk::decode_mnemonic_24(words).map_err(|e| e.to_string())?;
+    let seed = ZeroizingSeed::new(raw_seed);
+    xcr_sdk::wipe_bytes(&mut raw_seed);
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let path = active_wallet_path(layout);
     if let Some(parent) = path.parent()
@@ -211,25 +288,15 @@ pub fn restore_wallet(
         xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
     let watch_path = crate::watch_only::watch_sidecar_path(&path);
-    if wallet_present(&path) || wallet_present(&watch_path) {
-        if !replace {
-            return Err("A wallet already exists. It was left as it is.".to_owned());
-        }
-        if wallet_present(&path) {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-        if wallet_present(&watch_path) {
-            fs::remove_file(&watch_path).map_err(|e| e.to_string())?;
-        }
+    if (wallet_present(&path) || wallet_present(&watch_path)) && !replace {
+        return Err("A wallet already exists. It was left as it is.".to_owned());
     }
-    let wallet =
-        xcr_wallet::WalletFile::with_passphrase(&path, ZeroizingPassphrase::new(pin.to_owned()));
-    let network = layout.network_profile();
-    with_network_lock(network, || {
-        xcr_wallet::cli_recover_from_words(&wallet, words)
-    })
-    .map_err(|e| e.to_string())?;
-    receive_address(layout, &ZeroizingPassphrase::new(pin.to_owned()))
+    let passphrase = ZeroizingPassphrase::new(pin.to_owned());
+    save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
+    if wallet_present(&watch_path) {
+        let _ = fs::remove_file(&watch_path);
+    }
+    receive_address(layout, &passphrase)
 }
 
 /// Derives the payable address, compact `xcrsid1_...` stealth short code, full stealth URI, and
@@ -326,6 +393,21 @@ pub fn account_identity(
 /// incoming `StealthUtxo`s belonging to this wallet, and auto-registers any pending `@handle.xcr`
 /// once the wallet holds sufficient balance (`>= 0.10 XCR` + base fee).
 pub fn balance_line(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String, String> {
+    balance_line_inner(layout, pin, true)
+}
+
+/// Passive balance & incoming stealth scan used by background TUI polling: claims incoming
+/// `StealthUtxo`s and promotes already-registered handles on-chain, without ever silently
+/// spending XCR to submit a new `@handle.xcr` registration transaction.
+pub fn balance_line_passive(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String, String> {
+    balance_line_inner(layout, pin, false)
+}
+
+fn balance_line_inner(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    allow_handle_spend: bool,
+) -> Result<String, String> {
     let addr = require_node_for_wallet(layout)?;
     if crate::watch_only::is_active_profile_watch_only(layout) {
         return crate::watch_only::watch_only_balance_line(layout, addr);
@@ -368,10 +450,12 @@ pub fn balance_line(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String
             account_addr,
             balance,
             addr,
+            allow_handle_spend,
         );
     }
 
     Ok(format_balance_with_stealth(
+        network,
         response,
         pending_stealth_bits,
         settled_stealth_bits,
@@ -399,11 +483,14 @@ pub fn send_payment(
                 .to_owned(),
         );
     }
-    if to.chars().any(char::is_control)
-        || amount.chars().any(char::is_control)
-        || memo.chars().any(char::is_control)
+    if to.chars().any(is_unsafe_terminal_char)
+        || amount.chars().any(is_unsafe_terminal_char)
+        || memo.chars().any(is_unsafe_terminal_char)
     {
-        return Err("Payment fields cannot contain control characters.".to_owned());
+        return Err(
+            "Payment fields cannot contain control, BiDi, or hidden formatting characters."
+                .to_owned(),
+        );
     }
     let trimmed = to.trim();
     if trimmed.is_empty() {
@@ -417,12 +504,18 @@ pub fn send_payment(
     let wallet = open_wallet_for_layout(layout, pin)?;
     let network = layout.network_profile();
 
-    // 1. Public `address:...` routing when pool deposits are closed (Mainnet Day-1 / public mode):
+    // 1. Public `address:...` routing when pool deposits are closed (Mainnet Day-1 / public mode).
+    // Fail closed on RPC error so a transient node fault never silently downgrades privacy.
     if xcr_crypto::parse_payable_address(trimmed).is_some() {
         let pool_open = with_network_lock(network, || {
             xcr_wallet::private_default::cli_pool_deposits_open(addr)
         })
-        .unwrap_or(false);
+        .map_err(|e| {
+            format!(
+                "Could not verify shielded-pool status with the local node (refusing public fallback): {}",
+                sanitize_terminal_text(&e.to_string())
+            )
+        })?;
         if !pool_open {
             let resp = with_network_lock(network, || {
                 xcr_wallet::cli_free_transfer(&wallet, trimmed, amount, now_unix(), addr)
@@ -536,7 +629,14 @@ pub fn pay_this_wallet_with_override(
     force_owner: bool,
 ) -> Result<String, String> {
     let pk = if crate::watch_only::is_active_profile_watch_only(layout) {
-        crate::watch_only::load_active_watch_descriptor(layout)?.account_pubkey
+        let desc = crate::watch_only::load_active_watch_descriptor(layout)?;
+        if desc.account_pubkey.to_address() != desc.account_address {
+            return Err(
+                "Refused reward target: watch-only descriptor public key does not match account address."
+                    .to_owned(),
+            );
+        }
+        desc.account_pubkey
     } else {
         let wallet = open_wallet_for_layout(layout, pin)?;
         let master = ZeroizingSeed::new(
@@ -567,7 +667,7 @@ pub fn pay_this_wallet_with_override(
 /// `@handle.xcr` when local or seed RPC is reachable.
 pub fn watch_and_mine_handle(layout: &Layout, raw_handle: &str) -> Result<String, String> {
     let norm = xcr_sdk::normalize_xcr_handle(raw_handle).ok_or_else(|| {
-        "Invalid @handle.xcr. Use 1-32 lowercase letters, digits, hyphens, or underscores."
+        "Invalid @handle.xcr. Use 3-24 lowercase letters, digits, hyphens, or underscores."
             .to_owned()
     })?;
     let canonical = xcr_sdk::format_xcr_handle(&norm);
@@ -768,6 +868,9 @@ fn require_node_for_wallet(layout: &Layout) -> Result<SocketAddr, String> {
 }
 
 fn register_note(layout: &Layout, pin: &str) -> String {
+    if layout.network_profile() == NetworkProfile::Mainnet {
+        return MAINNET_ACCOUNT_NOTE.to_owned();
+    }
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
     match xcr_console_node::local_rpc(layout) {
         Ok(addr) => {
@@ -922,14 +1025,14 @@ fn scan_and_auto_claim_stealth(
     let mut latest_balance = None;
 
     for (one_time_address, utxo_amt, ephemeral_pub, view_tag, enc_memo, kem_ct) in &outputs {
-        let Some((stealth_tweak, dec_memo)) =
+        let Some((mut stealth_tweak, dec_memo)) =
             match_stealth_record(&stealth_kp, one_time_address, ephemeral_pub, *view_tag, enc_memo, kem_ct)
         else {
             continue;
         };
 
         let sig64 = stealth_kp.sign_claim(&chain, one_time_address, &account_addr);
-        let req = NodeRpcRequest::ClaimStealthUtxo {
+        let mut req = NodeRpcRequest::ClaimStealthUtxo {
             one_time_address: *one_time_address,
             claimant_account: account_addr,
             claimant_pubkey: account_pk,
@@ -937,8 +1040,18 @@ fn scan_and_auto_claim_stealth(
             stealth_tweak,
             claim_signature: sig64,
         };
+        xcr_crypto::zeroize_bytes(&mut stealth_tweak);
 
-        match rpc_call_bounded_patience(node_addr, &req, Duration::from_millis(250)) {
+        let reply = rpc_call_bounded_patience(node_addr, &req, Duration::from_millis(250));
+        if let NodeRpcRequest::ClaimStealthUtxo {
+            ref mut stealth_tweak,
+            ..
+        } = req
+        {
+            xcr_crypto::zeroize_bytes(stealth_tweak);
+        }
+
+        match reply {
             Ok(NodeRpcResponse::StealthClaimReceipt {
                 accepted: true,
                 claimed_amount,
@@ -992,10 +1105,11 @@ fn match_stealth_record(
         view_tag,
         one_time_address: *one_time_address,
     };
-    let (stealth_tweak, memo_key) = stealth_kp.scan_and_open_with_memo_key(&candidate)?;
+    let (stealth_tweak, mut memo_key) = stealth_kp.scan_and_open_with_memo_key(&candidate)?;
     let dec_memo = open_stealth_memo(&memo_key, enc_memo)
         .or_else(|| open_legacy_stealth_memo_v1(&memo_key, enc_memo))
         .or_else(|| open_legacy_stealth_memo_v1(&stealth_tweak, enc_memo));
+    xcr_crypto::zeroize_bytes(&mut memo_key);
     Some((stealth_tweak, dec_memo))
 }
 
@@ -1006,6 +1120,7 @@ fn maybe_auto_claim_pending_handle(
     account_addr: Address,
     balance: Amount,
     node_addr: SocketAddr,
+    allow_handle_spend: bool,
 ) {
     let Some(pending_norm) = read_pending_handle_norm(wallet_path) else {
         return;
@@ -1019,6 +1134,10 @@ fn maybe_auto_claim_pending_handle(
         if owner == account_addr {
             let _ = promote_pending_handle(wallet_path, &pending_norm);
         }
+        return;
+    }
+
+    if !allow_handle_spend {
         return;
     }
 
@@ -1061,11 +1180,14 @@ fn register_account(
     pin: &ZeroizingPassphrase,
     addr: SocketAddr,
 ) -> Result<String, String> {
+    let network = layout.network_profile();
+    if network == NetworkProfile::Mainnet {
+        return Ok(MAINNET_ACCOUNT_NOTE.to_owned());
+    }
     let wallet = open_wallet_for_layout(layout, pin)?;
     let master = ZeroizingSeed::new(
         xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
     );
-    let network = layout.network_profile();
     let keys = ZeroizingSeed::new(xcr_sdk::network_seed(master.as_bytes(), network));
     let grant = Amount::from_credits(20).expect("20 XCR fits in Amount");
     let daily = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
@@ -1111,6 +1233,7 @@ fn format_exact_xcr(amount: Amount) -> String {
 }
 
 fn format_balance_with_stealth(
+    network: NetworkProfile,
     response: NodeRpcResponse,
     pending_stealth_bits: u64,
     settled_stealth_bits: u64,
@@ -1144,6 +1267,9 @@ fn format_balance_with_stealth(
                     format_exact_xcr(Amount::ZERO),
                     format_exact_xcr(Amount::from_bits(pending_stealth_bits))
                 )
+            } else if network == NetworkProfile::Mainnet {
+                "Balance: 0.000000 XCR (account not yet active on-chain — receiving XCR activates it)."
+                    .to_owned()
             } else {
                 "Balance: no account yet. It registers once the node is running.".to_owned()
             }
@@ -1155,7 +1281,7 @@ fn format_balance_with_stealth(
 
 #[cfg(test)]
 fn format_balance(response: NodeRpcResponse) -> String {
-    format_balance_with_stealth(response, 0, 0)
+    format_balance_with_stealth(NetworkProfile::TestnetBeta, response, 0, 0)
 }
 
 fn describe_sent(sent: &PaySent) -> String {
@@ -1164,8 +1290,11 @@ fn describe_sent(sent: &PaySent) -> String {
         NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
             let mut line = "Sent publicly.".to_owned();
             if let PayRoute::Public { why: Some(why) } = sent.route {
-                line.push(' ');
-                line.push_str(why);
+                let clean_why = sanitize_terminal_text(why);
+                if !clean_why.is_empty() {
+                    line.push(' ');
+                    line.push_str(&clean_why);
+                }
             }
             line
         }
@@ -1183,8 +1312,11 @@ fn describe_sent(sent: &PaySent) -> String {
         _ => "The node answered, but the payment result was not a receipt.".to_owned(),
     };
     if let Some(extra) = sent.shield.as_ref().and_then(|shield| shield.line()) {
-        line.push(' ');
-        line.push_str(&extra);
+        let clean_extra = sanitize_terminal_text(&extra);
+        if !clean_extra.is_empty() {
+            line.push(' ');
+            line.push_str(&clean_extra);
+        }
     }
     line
 }
@@ -1344,6 +1476,7 @@ mod tests {
 
         // Verify pending stealth claim formatting matches specification:
         let formatted = format_balance_with_stealth(
+            NetworkProfile::TestnetBeta,
             NodeRpcResponse::AccountInfo {
                 found: true,
                 balance: Amount::from_credits(10).unwrap(),
@@ -1628,5 +1761,45 @@ mod tests {
             confirmed_in: Duration::from_secs(0),
         };
         assert_eq!(describe_sent(&private), "Sent privately.");
+    }
+
+    #[test]
+    fn mainnet_skips_faucet_note_new_wallet_debug_redacts_and_send_rejects_bidi() {
+        let tmp = TempLayout::new("mainnet-security");
+        let layout = &tmp.layout;
+        layout.set_network_name("mainnet").unwrap();
+
+        let created = create_wallet(layout, "mainnet-passphrase-1", false).unwrap();
+        assert_eq!(created.note, MAINNET_ACCOUNT_NOTE);
+        let debug_str = format!("{created:?}");
+        assert!(debug_str.contains("[REDACTED]"), "debug={debug_str}");
+        assert!(!debug_str.contains(&created.words));
+        assert!(!debug_str.contains(&created.card));
+
+        let unreg = format_balance_with_stealth(
+            NetworkProfile::Mainnet,
+            NodeRpcResponse::AccountInfo {
+                found: false,
+                balance: Amount::ZERO,
+                nonce: 0,
+                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+            },
+            0,
+            0,
+        );
+        assert!(unreg.contains("receiving XCR activates"), "unreg={unreg}");
+        assert!(!unreg.contains("registers once the node is running"));
+
+        let pin = ZeroizingPassphrase::new("mainnet-passphrase-1".to_owned());
+        assert!(
+            send_payment(layout, &pin, "@alice.xcr", "1.0", "ok\u{202e}spoof")
+                .unwrap_err()
+                .contains("BiDi")
+        );
+        assert!(
+            send_payment(layout, &pin, "@alice.xcr", "1.0", "tag\u{e0041}")
+                .unwrap_err()
+                .contains("BiDi")
+        );
     }
 }

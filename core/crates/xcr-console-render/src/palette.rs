@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Credits website dark-theme colour tokens (`credits.css`), terminal capability detection,
 //! and ANSI SGR colour writers.
 

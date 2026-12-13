@@ -228,7 +228,7 @@ pub(super) fn certify(
 pub(super) fn book(w: &PoolWorld, member: usize) -> PoolSpendBook {
     let dir = w.dir.join(format!("member{member}"));
     fs::create_dir_all(&dir).unwrap();
-    PoolSpendBook::open(&dir)
+    PoolSpendBook::open(&dir).expect("fresh or valid pool_spend_votes.bin")
 }
 
 /// What a member does with a vote request: check, hold, and vote if its book allows.
@@ -489,4 +489,23 @@ fn a_seal_that_omits_a_certified_spend_is_refused_and_the_spend_still_applies() 
     );
     let _ = pq_nullifier_key;
     let _: Option<PoolTx> = None;
+}
+
+#[test]
+fn corrupt_pool_spend_votes_file_fails_closed() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_pool_spend_corrupt_h5_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // Fresh directory with no votes file opens cleanly.
+    assert!(PoolSpendBook::open(&dir).is_ok());
+    // H-5: A corrupt existing `pool_spend_votes.bin` must fail CLOSED (`InvalidData`).
+    fs::write(dir.join("pool_spend_votes.bin"), b"corrupt-votes-bytes").unwrap();
+    let err = PoolSpendBook::open(&dir)
+        .err()
+        .expect("corrupt pool_spend_votes.bin must return Err");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let _ = fs::remove_dir_all(&dir);
 }

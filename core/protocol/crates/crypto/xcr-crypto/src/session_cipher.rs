@@ -63,7 +63,7 @@ fn ratchet_session_key(session_id: &Hash32, current_key: &[u8; 32], next_epoch: 
 
 /// Directional AEAD session cipher with a 1,024-packet (`[u64; 16]`) anti-replay sliding window
 /// and automatic forward-secret symmetric key ratcheting every `REKEY_INTERVAL` (`1 << 20`) packets.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionCipher {
     pub session_id: Hash32,
     tx_key: [u8; 32],
@@ -74,6 +74,29 @@ pub struct SessionCipher {
     next_tx_nonce: u64,
     highest_rx_nonce: u64,
     rx_window_bitmap: [u64; 16],
+}
+
+impl core::fmt::Debug for SessionCipher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SessionCipher")
+            .field("session_id", &self.session_id)
+            .field("tx_key", &"[REDACTED]")
+            .field("tx_epoch", &self.tx_epoch)
+            .field("rx_key", &"[REDACTED]")
+            .field("rx_epoch", &self.rx_epoch)
+            .field("has_prev_rx_key", &self.prev_rx_key.is_some())
+            .field("next_tx_nonce", &self.next_tx_nonce)
+            .field("highest_rx_nonce", &self.highest_rx_nonce)
+            .finish()
+    }
+}
+
+struct ZeroizeKey([u8; 32]);
+
+impl Drop for ZeroizeKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
 }
 
 impl Drop for SessionCipher {
@@ -105,20 +128,23 @@ impl SessionCipher {
     fn advance_tx_ratchet(&mut self, target_epoch: u64) {
         while self.tx_epoch < target_epoch {
             let next_epoch = self.tx_epoch + 1;
-            let next_key = ratchet_session_key(&self.session_id, &self.tx_key, next_epoch);
-            crate::zeroize_slice(&mut self.tx_key[..]);
+            let mut next_key = ratchet_session_key(&self.session_id, &self.tx_key, next_epoch);
+            zeroize_bytes(&mut self.tx_key);
             self.tx_key = next_key;
+            zeroize_bytes(&mut next_key);
             self.tx_epoch = next_epoch;
         }
     }
 
-    /// Encrypts `plaintext` into `[nonce: 8B][ciphertext: NB][tag: 16B]` with
-    /// ChaCha20-Poly1305 (RFC 8439). The 12-byte AEAD nonce is four zero bytes then the
-    /// packet nonce, and the session id is the associated data, so a packet can't be moved
-    /// between sessions.
-    pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+    /// Fallible version of [`Self::seal`]: returns `None` once the 64-bit transmit nonce space is
+    /// exhausted so a nonce is never wrapped back to 0 or reused under any session key.
+    pub fn try_seal(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
         let nonce = self.next_tx_nonce;
-        self.next_tx_nonce = self.next_tx_nonce.wrapping_add(1);
+        if nonce == 0 {
+            return None;
+        }
+        // Mark the counter exhausted (`0`) after emitting `u64::MAX`; never wrap back to 1.
+        self.next_tx_nonce = nonce.checked_add(1).unwrap_or(0);
         let target_epoch = nonce / REKEY_INTERVAL;
         if target_epoch > self.tx_epoch {
             self.advance_tx_ratchet(target_epoch);
@@ -134,7 +160,20 @@ impl SessionCipher {
             &mut out[8..],
         );
         out.extend_from_slice(&tag);
-        out
+        Some(out)
+    }
+
+    /// Encrypts `plaintext` into `[nonce: 8B][ciphertext: NB][tag: 16B]` with
+    /// ChaCha20-Poly1305 (RFC 8439). The 12-byte AEAD nonce is four zero bytes then the
+    /// packet nonce, and the session id is the associated data, so a packet can't be moved
+    /// between sessions.
+    ///
+    /// # Panics
+    /// Panics if the 64-bit transmit nonce space (`2^64 - 1` packets) is exhausted, refusing to
+    /// wrap and reuse nonces. Callers that prefer fallible handling may use [`Self::try_seal`].
+    pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        self.try_seal(plaintext)
+            .expect("SessionCipher tx nonce space exhausted; re-handshake required")
     }
 
     /// Authenticates, checks the 1,024-packet anti-replay window, ratchets across `REKEY_INTERVAL`
@@ -165,28 +204,26 @@ impl SessionCipher {
 
         // 2. Resolve epoch key without mutating state until Poly1305 tag succeeds:
         let pkt_epoch = nonce / REKEY_INTERVAL;
-        let mut stepped_prev: Option<(u64, [u8; 32])> = None;
+        let mut stepped_prev: Option<(u64, ZeroizeKey)> = None;
         let candidate_key = if pkt_epoch == self.rx_epoch {
-            self.rx_key
+            ZeroizeKey(self.rx_key)
         } else if pkt_epoch < self.rx_epoch {
             let (prev_ep, prev_k) = self.prev_rx_key?;
             if prev_ep != pkt_epoch {
                 return None;
             }
-            prev_k
+            ZeroizeKey(prev_k)
         } else {
             if pkt_epoch - self.rx_epoch > MAX_SKIPPED_REKEY_EPOCHS {
                 return None;
             }
             let mut cur_ep = self.rx_epoch;
-            let mut cur_k = self.rx_key;
+            let mut cur_k = ZeroizeKey(self.rx_key);
             while cur_ep < pkt_epoch {
                 let next_ep = cur_ep + 1;
-                let next_k = ratchet_session_key(&self.session_id, &cur_k, next_ep);
+                let next_k = ZeroizeKey(ratchet_session_key(&self.session_id, &cur_k.0, next_ep));
                 if next_ep == pkt_epoch {
                     stepped_prev = Some((cur_ep, cur_k));
-                } else {
-                    crate::zeroize_slice(&mut cur_k[..]);
                 }
                 cur_k = next_k;
                 cur_ep = next_ep;
@@ -196,25 +233,28 @@ impl SessionCipher {
 
         let mut plaintext = packet[8..ct_end].to_vec();
         if !crate::chacha20poly1305::open_in_place(
-            &candidate_key,
+            &candidate_key.0,
             &aead_nonce(nonce),
             self.session_id.as_bytes(),
             &mut plaintext,
             &tag,
         ) {
+            crate::zeroize_vec(&mut plaintext);
             return None;
         }
 
         // 3. Commit ratcheted key epoch (only after authentication):
         if pkt_epoch > self.rx_epoch {
             if let Some((_, ref mut old_prev)) = self.prev_rx_key {
-                crate::zeroize_slice(&mut old_prev[..]);
+                zeroize_bytes(old_prev);
             }
-            self.prev_rx_key = stepped_prev;
-            crate::zeroize_slice(&mut self.rx_key[..]);
-            self.rx_key = candidate_key;
+            self.prev_rx_key = stepped_prev.as_ref().map(|(ep, k)| (*ep, k.0));
+            zeroize_bytes(&mut self.rx_key);
+            self.rx_key = candidate_key.0;
             self.rx_epoch = pkt_epoch;
         }
+        drop(stepped_prev);
+        drop(candidate_key);
 
         // 4. Update sliding 1,024-bit (`[u64; 16]`) replay bitmap:
         if nonce > self.highest_rx_nonce {
@@ -246,10 +286,12 @@ impl SessionCipher {
 
         // 5. Erase `prev_rx_key` once the 1,024-packet replay window has completely passed the epoch boundary:
         if self.rx_epoch > 0
-            && self.highest_rx_nonce >= (self.rx_epoch * REKEY_INTERVAL) + REPLAY_WINDOW_PACKETS
+            && self.highest_rx_nonce
+                >= (self.rx_epoch.saturating_mul(REKEY_INTERVAL))
+                    .saturating_add(REPLAY_WINDOW_PACKETS)
             && let Some((_, ref mut old_prev)) = self.prev_rx_key
         {
-            crate::zeroize_slice(&mut old_prev[..]);
+            zeroize_bytes(old_prev);
             self.prev_rx_key = None;
         }
 
@@ -263,7 +305,6 @@ fn aead_nonce(nonce: u64) -> [u8; 12] {
     n
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +402,34 @@ mod tests {
         let p_past_window = tx.seal(b"window-past-boundary");
         assert_eq!(rx.open(&p_past_window).unwrap(), b"window-past-boundary");
         assert!(rx.prev_rx_key.is_none());
+    }
+
+    #[test]
+    fn debug_redacts_session_keys_and_nonce_exhaustion_never_wraps() {
+        let sid = Hash32::from_bytes([0x11; 32]);
+        let tx_key = [0xab; 32];
+        let rx_key = [0xcd; 32];
+        let mut tx = SessionCipher::new(sid, tx_key, rx_key);
+        let dbg = format!("{tx:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("171")); // 0xab decimal
+        assert!(!dbg.contains("205")); // 0xcd decimal
+
+        // Simulate final valid nonce (`u64::MAX`); next seal must refuse to wrap back to 0/1.
+        tx.tx_epoch = u64::MAX / REKEY_INTERVAL;
+        tx.next_tx_nonce = u64::MAX;
+        let last = tx.try_seal(b"final").expect("u64::MAX packet succeeds");
+        assert_eq!(&last[..8], &u64::MAX.to_le_bytes());
+        assert!(tx.try_seal(b"wrapped").is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "tx nonce space exhausted")]
+    fn seal_panics_instead_of_wrapping_tx_nonce() {
+        let mut tx = SessionCipher::new(Hash32::from_bytes([0x22; 32]), [0x33; 32], [0x44; 32]);
+        tx.tx_epoch = u64::MAX / REKEY_INTERVAL;
+        tx.next_tx_nonce = u64::MAX;
+        let _ = tx.seal(b"last");
+        let _ = tx.seal(b"must-not-wrap");
     }
 }

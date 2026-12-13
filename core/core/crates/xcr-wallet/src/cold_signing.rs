@@ -284,7 +284,7 @@ pub fn cold_prepare(
 
     let (target_meta, uri_amt, uri_memo) =
         resolve_recipient_destination(None, recipient_str, node_addr)?;
-    let final_amount = uri_amt.filter(|a| !a.is_zero()).unwrap_or(amount);
+    let final_amount = crate::transfers::reconcile_uri_amount(uri_amt, amount)?;
     let final_memo = if !memo.trim().is_empty() {
         memo.trim().to_owned()
     } else {

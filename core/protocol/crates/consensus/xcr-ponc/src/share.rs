@@ -40,7 +40,8 @@ use xcr_primitives::{Address, EpochId, Hash32};
 
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_core};
 use crate::{
-    canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
+    canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8,
+    canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight,
     execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash,
 };
 
@@ -243,6 +244,124 @@ impl ComputeShare {
             }
         });
         (share, next_nonce)
+    }
+
+    /// Evaluates up to `max_hashes` nonces against the active admission floor `min_difficulty_q8`
+    /// while normalizing `verified_weight` to the epoch's undecayed `weight_base_q8` (`C-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mine_cpu_share_budget_with_baseline(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce: u64,
+        max_hashes: u32,
+        signal_bits: u32,
+        min_difficulty_q8: u32,
+        weight_base_q8: u32,
+        cfg: &PoncVmConfig,
+    ) -> (Option<Self>, u64) {
+        let worker = share_worker(&author, reward.as_ref());
+        let words = cfg.scratchpad_words.max(64).next_power_of_two();
+        let (found, next_nonce) = PONC_PAD.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < words {
+                buf.resize(words, 0);
+            }
+            let mut nonce = start_nonce;
+            let mut best: Option<(u64, Hash32, u64)> = None;
+            for _ in 0..max_hashes {
+                let digest = execute_ponc_vm_core(
+                    epoch_seed,
+                    &worker,
+                    nonce,
+                    signal_bits,
+                    cfg.rounds,
+                    &mut buf[..words],
+                );
+                let weight = canonical_cpu_share_weight_at_q8_with_baseline(
+                    &digest,
+                    min_difficulty_q8,
+                    weight_base_q8,
+                );
+                if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
+                    best = Some((nonce, digest, weight));
+                }
+                nonce = nonce.wrapping_add(1);
+            }
+            (best, nonce)
+        });
+        let share = found.map(|(nonce, digest, weight)| {
+            let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
+            Self {
+                id,
+                epoch,
+                author,
+                parents,
+                work: WorkProof::CpuVm { nonce, digest },
+                verified_weight: weight,
+                signal_bits,
+                reward,
+            }
+        });
+        (share, next_nonce)
+    }
+
+    /// Mines a valid `CpuVm` share admitted at `min_difficulty_q8` with `verified_weight`
+    /// normalized against the epoch's undecayed `weight_base_q8` (`C-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mine_cpu_share_with_baseline(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce: u64,
+        signal_bits: u32,
+        min_difficulty_q8: u32,
+        weight_base_q8: u32,
+        cfg: &PoncVmConfig,
+    ) -> Self {
+        let worker = share_worker(&author, reward.as_ref());
+        let words = cfg.scratchpad_words.max(64).next_power_of_two();
+        let (nonce, digest, weight) = PONC_PAD.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < words {
+                buf.resize(words, 0);
+            }
+            let mut nonce = start_nonce;
+            loop {
+                let digest = execute_ponc_vm_core(
+                    epoch_seed,
+                    &worker,
+                    nonce,
+                    signal_bits,
+                    cfg.rounds,
+                    &mut buf[..words],
+                );
+                let weight = canonical_cpu_share_weight_at_q8_with_baseline(
+                    &digest,
+                    min_difficulty_q8,
+                    weight_base_q8,
+                );
+                if weight > 0 {
+                    return (nonce, digest, weight);
+                }
+                nonce = nonce.wrapping_add(1);
+            }
+        });
+        let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
+        Self {
+            id,
+            epoch,
+            author,
+            parents,
+            work: WorkProof::CpuVm { nonce, digest },
+            verified_weight: weight,
+            signal_bits,
+            reward,
+        }
     }
 
     /// Returns `true` iff `self.id` equals the canonical domain-separated hash of its epoch,

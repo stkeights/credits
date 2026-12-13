@@ -107,7 +107,8 @@ pub fn pay_with_receipt(
     node: SocketAddr,
 ) -> Result<PaidWithReceipt, String> {
     let link = read_receipt_link(p.to)?;
-    let amount = link.amount.filter(|a| !a.is_zero()).unwrap_or(p.amount);
+    let amount = crate::transfers::reconcile_uri_amount(link.amount, p.amount)
+        .map_err(|e| e.to_string())?;
     if amount.is_zero() {
         return Err(String::from("Enter an amount."));
     }
@@ -237,12 +238,17 @@ pub fn pay_with_receipt(
 /// Resolves a private address, short code or `@handle` to the address it names.
 pub(super) fn resolve_meta(text: &str, node: SocketAddr) -> Result<StealthMetaAddress, String> {
     let mut lookup = |name: &str| lookup_onchain_handle(name, node);
-    xcr_sdk::resolve_stealth_target(text.trim(), None, &mut lookup)
-        .map(|t| t.meta)
-        .map_err(|e| match e {
-            xcr_sdk::ResolveError::Lookup(_, e) => net_err(&e),
-            other => other.to_string(),
-        })
+    xcr_sdk::resolve_stealth_target_for_network(
+        text.trim(),
+        None,
+        Some(crate::cli_chain().chain_id),
+        &mut lookup,
+    )
+    .map(|t| t.meta)
+    .map_err(|e| match e {
+        xcr_sdk::ResolveError::Lookup(_, e) => net_err(&e),
+        other => other.to_string(),
+    })
 }
 
 /// Pays `meta` privately and returns the evidence a receipt carries.
@@ -260,14 +266,16 @@ pub(super) fn pay_private(
         address: None,
     };
     crate::recipient_shield::gate(seed, &shield_to, amount).map_err(|e| e.to_string())?;
-    let eph = domain_hash(
-        "XCR.RECEIPT.PAYMENT_EPHEMERAL.V1",
-        &[seed, &xcr_crypto::os_random_32()],
-    )
-    .0;
-    let (output, _stealth_tweak, memo_key) = derive_stealth_output_with_memo_key(meta, &eph)
-        .ok_or("The recipient's private address has an invalid key.")?;
+    let mut os_ent = xcr_crypto::os_random_32();
+    let mut eph = domain_hash("XCR.RECEIPT.PAYMENT_EPHEMERAL.V1", &[seed, &os_ent]).0;
+    xcr_sdk::wipe_bytes(&mut os_ent);
+    let (output, mut stealth_tweak, mut memo_key) =
+        derive_stealth_output_with_memo_key(meta, &eph)
+            .ok_or("The recipient's private address has an invalid key.")?;
+    xcr_sdk::wipe_bytes(&mut eph);
+    xcr_sdk::wipe_bytes(&mut stealth_tweak);
     let sealed_memo = seal_stealth_memo(&memo_key, note);
+    xcr_sdk::wipe_bytes(&mut memo_key);
     let evidence = submit_private(seed, &output, sealed_memo, amount, node)?;
     crate::recipient_shield::remember_paid(seed, &shield_to);
     Ok(evidence)

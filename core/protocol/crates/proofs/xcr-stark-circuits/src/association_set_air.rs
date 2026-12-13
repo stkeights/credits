@@ -261,8 +261,8 @@ impl CleanOriginStatement {
 }
 
 /// Private prover witness `(ask, nk, value, rcv, pool_position, position, merkle_siblings)`.
-/// Zeroized automatically on `Drop`.
-#[derive(Clone, Debug)]
+/// Redacted in `Debug` output and zeroized automatically on `Drop`.
+#[derive(Clone)]
 pub struct CleanOriginWitness {
     pub ask: [Fp; 4],
     pub nk: [Fp; 4],
@@ -276,6 +276,21 @@ pub struct CleanOriginWitness {
     /// The note's leaf position in the clean association set.
     pub position: u32,
     pub merkle_siblings: Vec<Digest>,
+}
+
+impl core::fmt::Debug for CleanOriginWitness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CleanOriginWitness")
+            .field("ask", &"[REDACTED]")
+            .field("nk", &"[REDACTED]")
+            .field("value", &self.value)
+            .field("rcv", &"[REDACTED]")
+            .field("pool_position", &self.pool_position)
+            .field("pool_era", &self.pool_era)
+            .field("position", &self.position)
+            .field("merkle_siblings_len", &self.merkle_siblings.len())
+            .finish()
+    }
 }
 
 impl CleanOriginWitness {
@@ -316,14 +331,11 @@ impl Drop for CleanOriginWitness {
     fn drop(&mut self) {
         zeroize_fp4(&mut self.ask);
         zeroize_fp4(&mut self.nk);
-        self.rcv.fill(Fp::ZERO);
-        self.value = 0;
-        self.pool_position = 0;
-        self.pool_era = 0;
-        self.position = 0;
-        std::hint::black_box(&mut self.rcv);
-        std::hint::black_box(&mut self.value);
-        std::hint::black_box(&mut self.position);
+        xcr_crypto::zeroize_slice(&mut self.rcv);
+        xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.value));
+        xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.pool_position));
+        xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.pool_era));
+        xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.position));
     }
 }
 

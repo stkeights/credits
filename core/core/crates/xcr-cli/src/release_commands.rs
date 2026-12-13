@@ -42,14 +42,14 @@ use std::io;
 use std::path::Path;
 
 use xcr_primitives::Hash32;
-use xcr_wallet::{load_master_seed, save_wallet_seed};
+use xcr_wallet::save_wallet_seed;
 
 use crate::release_cli::{self, invalid_input};
 
 /// Loads or creates an offline release-signing wallet and returns its `64-hex` Curve25519 public
 /// key. [`release_cli::cli_release_authority`] gives the wallet's quantum-safe key as well.
 pub fn cli_release_keygen(wallet_path: &WalletFile) -> io::Result<String> {
-    let seed = if wallet_path.exists() {
+    let mut seed = if wallet_path.exists() {
         // A release key from an earlier build is guessable, and whoever guesses it can sign
         // updates that every installed app would trust.
         release_cli::load_release_seed(wallet_path)?
@@ -64,6 +64,7 @@ pub fn cli_release_keygen(wallet_path: &WalletFile) -> io::Result<String> {
         fresh
     };
     let (_, pub_bytes) = xcr_sdk::derive_release_signing_keypair(&seed);
+    xcr_sdk::wipe_bytes(&mut seed);
     Ok(Hash32(pub_bytes).to_hex())
 }
 
@@ -158,6 +159,26 @@ pub fn cli_release_sign_manifest(
     release: &ReleaseDetails<'_>,
     policy_uri: Option<&str>,
 ) -> io::Result<(String, String)> {
+    let mut seed = release_cli::load_release_seed(wallet_path)?;
+    let res = cli_release_sign_manifest_with_seed(&seed, binary_path, release, policy_uri);
+    xcr_sdk::wipe_bytes(&mut seed);
+    res
+}
+
+/// In-memory seed variant of [`cli_release_sign_manifest`] (used by `--from-phrase` with zero
+/// wallet files written to disk).
+pub fn cli_release_sign_manifest_with_seed(
+    seed: &[u8; 32],
+    binary_path: &Path,
+    release: &ReleaseDetails<'_>,
+    policy_uri: Option<&str>,
+) -> io::Result<(String, String)> {
+    if !xcr_sdk::is_current_seed(seed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "release signing seed was made by an earlier build and its key can be guessed",
+        ));
+    }
     let ReleaseDetails {
         version,
         build_number,
@@ -166,7 +187,6 @@ pub fn cli_release_sign_manifest(
         protocol,
         artifacts,
     } = *release;
-    let seed = load_master_seed(wallet_path)?;
     let bin_bytes = fs::read(binary_path)?;
     if bin_bytes.len() < 4096 {
         return Err(io::Error::new(
@@ -179,7 +199,7 @@ pub fn cli_release_sign_manifest(
             return Err(invalid_input("invalid xcrmsig1_ policy"));
         }
         let (mut manifest, pub_bytes) = xcr_sdk::DesktopUpdateManifest::sign_classical_for_binary(
-            &seed,
+            seed,
             version,
             build_number,
             download_url,
@@ -189,12 +209,12 @@ pub fn cli_release_sign_manifest(
         );
         if !attach_release_artifacts(&mut manifest, artifacts)?.is_empty() {
             // The policy's members then sign the digest that covers every platform.
-            manifest.resign_classical(&seed);
+            manifest.resign_classical(seed);
         }
         return Ok((Hash32(pub_bytes).to_hex(), manifest.to_manifest_text()));
     }
     let (mut manifest, authority) = xcr_sdk::DesktopUpdateManifest::sign_for_binary_with_protocol(
-        &seed,
+        seed,
         version,
         build_number,
         download_url,
@@ -204,7 +224,7 @@ pub fn cli_release_sign_manifest(
     );
     let attached = attach_release_artifacts(&mut manifest, artifacts)?;
     if !attached.is_empty() {
-        manifest.resign_multi_os(&seed);
+        manifest.resign_multi_os(seed);
     }
     if !manifest.verify_downloaded_binary(&authority, &bin_bytes)
         || !attached.iter().all(|(os, arch, bytes)| {
@@ -238,6 +258,26 @@ pub fn cli_release_archives_sign(
     archives: &[(&str, &Path)],
     policy_uri: Option<&str>,
 ) -> io::Result<String> {
+    let mut seed = release_cli::load_release_seed(wallet_path)?;
+    let res = cli_release_archives_sign_with_seed(&seed, tag, channel, archives, policy_uri);
+    xcr_sdk::wipe_bytes(&mut seed);
+    res
+}
+
+/// In-memory seed variant of [`cli_release_archives_sign`] (used by `--from-phrase`).
+pub fn cli_release_archives_sign_with_seed(
+    seed: &[u8; 32],
+    tag: &str,
+    channel: &str,
+    archives: &[(&str, &Path)],
+    policy_uri: Option<&str>,
+) -> io::Result<String> {
+    if !xcr_sdk::is_current_seed(seed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "release signing seed was made by an earlier build and its key can be guessed",
+        ));
+    }
     let mut listed = Vec::with_capacity(archives.len());
     let mut contents = Vec::with_capacity(archives.len());
     for &(target, path) in archives {
@@ -264,15 +304,14 @@ pub fn cli_release_archives_sign(
             "need --tag, --channel and at least one --archive <target> <file>; tags, channels, targets and file names may use only letters, digits, `.`, `_` and `-`, and no target or file may appear twice",
         )
     })?;
-    let seed = release_cli::load_release_seed(wallet_path)?;
     if let Some(policy_uri) = policy_uri.map(str::trim).filter(|s| !s.is_empty()) {
         if xcr_sdk::policy_from_uri(policy_uri).is_none() {
             return Err(invalid_input("invalid xcrmsig1_ policy"));
         }
-        manifest.sign_classical(&seed);
+        manifest.sign_classical(seed);
         return Ok(manifest.to_manifest_text());
     }
-    let authority = manifest.sign_single(&seed);
+    let authority = manifest.sign_single(seed);
     let all_check = contents.iter().all(|(target, bytes)| {
         let expect = xcr_sdk::ArchiveExpectation {
             target,

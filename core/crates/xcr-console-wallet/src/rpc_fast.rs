@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded-patience local UDP RPC helper so `balance_line` never stalls for 60–150 seconds waiting
 //! for an epoch seal when submitting background stealth claims or handle auto-registrations.
 

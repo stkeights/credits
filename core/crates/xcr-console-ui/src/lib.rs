@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pure zero-I/O dashboard views (`Wallet` ⇄ `Miner & Node`) and floating dimmed-backdrop
 //! modal overlays for `xcr-console`.
 //!
@@ -259,5 +260,58 @@ mod tests {
         assert!(plain.contains("[p] Profiles"), "{plain}");
         assert!(plain.contains("[v] Verify backup"), "{plain}");
         assert!(plain.contains("[s] Sweep node"), "{plain}");
+    }
+
+    #[test]
+    fn backup_modal_anchors_to_top_so_all_24_words_stay_visible_on_24_row_terminal() {
+        let snap = sample_snapshot();
+        let mut cache = BackdropCache::new();
+        let mut canvas = build_dashboard_canvas(
+            AppTab::Wallet,
+            "testnet",
+            &Identity::Locked,
+            &snap,
+            0,
+            80,
+            24,
+            &mut cache,
+            None,
+        );
+        let card = concat!(
+            " 1. alpha    7. golf    13. mike    19. sierra\n",
+            " 2. bravo    8. hotel   14. novem   20. tango\n",
+            " 3. charlie  9. india   15. oscar   21. uniform\n",
+            " 4. delta   10. juliet  16. papa    22. victor\n",
+            " 5. echo    11. kilo    17. quebec  23. whiskey\n",
+            " 6. foxtrot 12. lima    18. romeo   24. xray"
+        );
+        let lines = vec![
+            DialogLine::Chip(Tone::Warning, "Write these 24 words on paper in order.".to_owned()),
+            DialogLine::Code(card.to_owned()),
+            DialogLine::Blank,
+            DialogLine::Code("xcrsid1_short_code".to_owned()),
+            DialogLine::Address(format!("address:{}", "ab12".repeat(16))),
+            DialogLine::Muted("Extra trailing note line 1\nExtra trailing note line 2\nExtra trailing note line 3".to_owned()),
+        ];
+        let _ = overlay_modal(
+            &mut canvas,
+            &ModalView {
+                title: "Backup Your 24 Recovery Words",
+                tone: Tone::Warning,
+                lines: &lines,
+                input: Some(ModalInput {
+                    label: "Written down?",
+                    value: "",
+                    secret: false,
+                    placeholder: "type yes once written on paper",
+                }),
+                footer_hint: "Type 'yes' + [Enter] to finish",
+            },
+        );
+        let plain = canvas.render_full(Mode::Plain, None);
+        assert!(plain.contains("1. alpha"), "row 1 clipped on 80x24:\n{plain}");
+        assert!(plain.contains("19. sierra"), "col 4 clipped on 80x24:\n{plain}");
+        assert!(plain.contains("6. foxtrot"), "row 6 clipped on 80x24:\n{plain}");
+        assert!(plain.contains("24. xray"), "word 24 clipped on 80x24:\n{plain}");
     }
 }

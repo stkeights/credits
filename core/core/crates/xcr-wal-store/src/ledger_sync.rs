@@ -176,13 +176,13 @@ impl PersistentLedger {
             tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             Ok(seq)
         })();
-        match write_res {
-            Ok(seq) => self.next_seq = seq,
+        let seq = match write_res {
+            Ok(seq) => seq,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(e);
             }
-        }
+        };
         // Remove stale `.parity` and `.pending` sidecars from the replaced WAL BEFORE reopening
         // (`NODE-05`), then generate fresh RAID-6 parity syndromes for the newly imported WAL.
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
@@ -191,6 +191,8 @@ impl PersistentLedger {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
+        // H-1: Advance `next_seq` only after `rename_durably` succeeds.
+        self.next_seq = seq;
         let wal_path = self.wal_path.clone();
         *self = Self::open(&wal_path)?;
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
@@ -674,23 +676,51 @@ impl PersistentLedger {
                 || !self.state.total_burned.is_zero()
                 || !self.state.miner_balances.is_empty()
             {
+                // H-4: Chunk `miner_balances` payouts into slices of <= 65_536 entries so a WAL
+                // frame never overflows `MAX_WAL_PAYLOAD_LEN` past ~419k lifetime miners. Put
+                // emission/burns only in the first chunk.
+                const MAX_PAYOUTS_PER_SETTLEMENT_FRAME: usize = 65_536;
                 let payouts: Vec<(Address, Amount)> = self
                     .miner_balances
                     .iter()
                     .map(|(&a, &amt)| (a, amt))
                     .collect();
-                let rec = WalRecord::RecordEpochSettlement {
-                    epoch: self.state.latest_epoch,
-                    minted_emission: self
-                        .state
-                        .circulating_supply
-                        .saturating_add(self.state.total_burned),
-                    worker_fees: Amount::ZERO,
-                    burned_fees: self.state.total_burned,
-                    payouts,
-                };
-                write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
-                seq += 1;
+                let minted_emission = self
+                    .state
+                    .circulating_supply
+                    .saturating_add(self.state.total_burned);
+                if payouts.is_empty() {
+                    let rec = WalRecord::RecordEpochSettlement {
+                        epoch: self.state.latest_epoch,
+                        minted_emission,
+                        worker_fees: Amount::ZERO,
+                        burned_fees: self.state.total_burned,
+                        payouts: Vec::new(),
+                    };
+                    write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                    seq += 1;
+                } else {
+                    for (idx, chunk) in payouts.chunks(MAX_PAYOUTS_PER_SETTLEMENT_FRAME).enumerate()
+                    {
+                        let rec = WalRecord::RecordEpochSettlement {
+                            epoch: self.state.latest_epoch,
+                            minted_emission: if idx == 0 {
+                                minted_emission
+                            } else {
+                                Amount::ZERO
+                            },
+                            worker_fees: Amount::ZERO,
+                            burned_fees: if idx == 0 {
+                                self.state.total_burned
+                            } else {
+                                Amount::ZERO
+                            },
+                            payouts: chunk.to_vec(),
+                        };
+                        write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                        seq += 1;
+                    }
+                }
             }
 
             let mut utxo_iter = self.state.stealth_utxos.iter().map(|(&a, &amt)| (a, amt));
@@ -764,17 +794,22 @@ impl PersistentLedger {
             tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             Ok(seq)
         })();
-        match write_res {
-            Ok(seq) => self.next_seq = seq,
+        let seq = match write_res {
+            Ok(seq) => seq,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(e);
             }
-        }
+        };
+        // H-1: Remove stale `.parity` and `.pending` sidecars for the replaced WAL and only
+        // advance `self.next_seq` after `rename_durably` succeeds.
+        let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
+        let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         if let Err(e) = xcr_durable_fs::rename_durably(&tmp_path, &self.wal_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
+        self.next_seq = seq;
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&self.wal_path);
         self.wal_file = OpenOptions::new()
             .read(true)

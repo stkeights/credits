@@ -96,7 +96,9 @@ pub(crate) fn wots_chain_advance(
         w1[5] = u32::from_be_bytes([chain_idx, step, 0x80, 0x00]);
         sha256_compress_words(&mut state, &mut w1);
         cur = state_to_bytes(&state);
+        crate::zeroize_slice(&mut state);
     }
+    crate::zeroize_bytes(&mut block0[32..64]);
     cur
 }
 

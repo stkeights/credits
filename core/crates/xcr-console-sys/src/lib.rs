@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native OS console geometry, raw non-blocking input/resize polling, secret prompt,
 //! and zero-subprocess process inspection/termination (`kernel32` on Windows, `libc` on Unix).
 //!
@@ -11,10 +12,12 @@ mod unix;
 #[cfg(windows)]
 mod win;
 
-pub use sanitize::sanitize_terminal_text;
+pub use sanitize::{
+    is_unsafe_terminal_char, sanitize_terminal_preserve_spaces, sanitize_terminal_text,
+};
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Once;
 use std::time::Duration;
 
@@ -105,12 +108,16 @@ pub struct RawSession {
     #[cfg(unix)]
     unix_state: Option<unix::SavedTermios>,
     #[cfg(unix)]
+    unix_decoder: ansi_input::UnixInputDecoder,
+    #[cfg(unix)]
     last_size: (usize, usize),
 }
 
 impl RawSession {
     /// Enters raw full-screen mode when `enable_fullscreen && is_interactive_tty()`.
     pub fn enter(enable_fullscreen: bool) -> Self {
+        #[cfg(windows)]
+        win::snapshot_initial_console();
         init_console();
         let want_active = enable_fullscreen && is_interactive_tty();
         if !want_active {
@@ -124,18 +131,20 @@ impl RawSession {
                 #[cfg(unix)]
                 unix_state: None,
                 #[cfg(unix)]
+                unix_decoder: ansi_input::UnixInputDecoder::new(),
+                #[cfg(unix)]
                 last_size: size(),
             };
         }
-
-        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
-        let _ = io::stdout().flush();
 
         #[cfg(windows)]
         let win_state = win::enter_raw_mode();
 
         #[cfg(unix)]
         let unix_state = unix::enter_raw_mode();
+
+        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+        let _ = io::stdout().flush();
 
         Self {
             active: true,
@@ -146,6 +155,8 @@ impl RawSession {
             high_surrogate: None,
             #[cfg(unix)]
             unix_state,
+            #[cfg(unix)]
+            unix_decoder: ansi_input::UnixInputDecoder::new(),
             #[cfg(unix)]
             last_size: size(),
         }
@@ -189,7 +200,7 @@ impl RawSession {
                 }
             }
             if let Some(ref saved) = self.unix_state {
-                unix::poll_tty_events(saved.fd, timeout, &mut self.queue);
+                unix::poll_tty_events(saved.fd, timeout, &mut self.unix_decoder, &mut self.queue);
             } else if !timeout.is_zero() {
                 std::thread::sleep(timeout.min(Duration::from_millis(50)));
             }
@@ -213,6 +224,12 @@ impl RawSession {
 
 impl Drop for RawSession {
     fn drop(&mut self) {
+        if self.active {
+            // Emit alternate-screen & cursor restore BEFORE restoring console output mode so
+            // VT escape processing is still enabled on Windows.
+            print!("\x1b[0m\x1b[?25h\x1b[?1049l");
+            let _ = io::stdout().flush();
+        }
         #[cfg(windows)]
         if let Some(saved) = self.win_state.take() {
             win::restore_raw_mode(saved);
@@ -220,10 +237,6 @@ impl Drop for RawSession {
         #[cfg(unix)]
         if let Some(saved) = self.unix_state.take() {
             unix::restore_raw_mode(saved);
-        }
-        if self.active {
-            print!("\x1b[0m\x1b[?25h\x1b[?1049l");
-            let _ = io::stdout().flush();
         }
     }
 }
@@ -238,20 +251,32 @@ pub(crate) fn push_coalesced_resize(queue: &mut VecDeque<Event>, cols: usize, ro
 }
 
 /// Reads a single passphrase line for non-TUI CLI subcommands (`address` / `balance`) without
-/// spawning `powershell.exe` or `stty`. Echo is suppressed via native console modes and always
-/// restored by an RAII guard; temporary byte buffers are wiped before returning.
+/// spawning `powershell.exe` or `stty`, and without copying secret bytes through `BufReader`.
+/// Echo is suppressed via native console modes and always restored by an RAII guard and
+/// Ctrl-C/signal handlers; temporary byte buffers are wiped before returning.
 pub fn read_secret_line_plain(prompt: &str) -> Option<ZeroizingPassphrase> {
     if !io::stdin().is_terminal() {
-        let mut raw = Vec::new();
-        return match io::stdin().lock().read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => {
-                xcr_secrets::wipe_vec(&mut raw);
-                None
+        #[cfg(windows)]
+        let raw = win::read_stdin_line()?;
+        #[cfg(unix)]
+        let raw = unix::read_fd0_line()?;
+        #[cfg(not(any(windows, unix)))]
+        let raw = {
+            use std::io::BufRead;
+            let mut buf = Vec::new();
+            match io::stdin().lock().read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => {
+                    xcr_secrets::wipe_vec(&mut buf);
+                    return None;
+                }
+                Ok(_) => buf,
             }
-            Ok(_) => trim_line_zeroizing(raw),
         };
+        return trim_line_zeroizing(raw);
     }
 
+    #[cfg(windows)]
+    win::snapshot_initial_console();
     init_console();
     let prompt_to_stdout = io::stdout().is_terminal();
     if !prompt.is_empty() {
@@ -284,7 +309,7 @@ pub fn read_secret_line_plain(prompt: &str) -> Option<ZeroizingPassphrase> {
 fn trim_line_zeroizing(mut raw: Vec<u8>) -> Option<ZeroizingPassphrase> {
     let parsed = std::str::from_utf8(&raw)
         .ok()
-        .map(|s| ZeroizingPassphrase::new(s.trim().to_owned()));
+        .map(|s| ZeroizingPassphrase::new(s.trim_end_matches(&['\r', '\n'][..]).to_owned()));
     xcr_secrets::wipe_vec(&mut raw);
     parsed
 }
@@ -359,5 +384,13 @@ mod tests {
         assert!(me.is_some_and(|s| !s.is_empty()));
         assert_eq!(process_image_name(0), None);
         assert_eq!(process_image_name(u32::MAX), None);
+    }
+
+    #[test]
+    fn trim_line_zeroizing_preserves_leading_and_trailing_passphrase_spaces() {
+        let pass = trim_line_zeroizing(b"  correct horse  \r\n".to_vec()).expect("valid utf8");
+        assert_eq!(pass.as_str(), "  correct horse  ");
+        let lf = trim_line_zeroizing(b" lead\n".to_vec()).expect("valid utf8");
+        assert_eq!(lf.as_str(), " lead");
     }
 }

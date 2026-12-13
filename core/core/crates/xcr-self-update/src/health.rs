@@ -328,10 +328,11 @@ impl NodeSwarmUpdater {
             }
         })?;
         fs::create_dir_all(self.releases_dir())?;
-        let mut list =
-            fs::read_to_string(self.releases_dir().join(ROLLED_BACK_FILE)).unwrap_or_default();
+        let rolled_back_path = self.releases_dir().join(ROLLED_BACK_FILE);
+        crate::binary_swap::ensure_not_symlink(&rolled_back_path)?;
+        let mut list = fs::read_to_string(&rolled_back_path).unwrap_or_default();
         list.push_str(&format!("{}\n", self.current_build));
-        fs::write(self.releases_dir().join(ROLLED_BACK_FILE), list)?;
+        crate::binary_swap::write_regular_file_atomically(&rolled_back_path, list.as_bytes())?;
         let _ = fs::remove_file(self.watch_path());
         self.safeguards.watch = None;
         eprintln!(

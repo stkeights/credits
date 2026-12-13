@@ -39,13 +39,33 @@
 use super::*;
 
 /// One input note and the secrets to spend it.
-#[derive(Clone, Debug)]
+/// Secret fields (`ask`, `nk`) are redacted in `Debug` output and zeroized on `Drop`.
+#[derive(Clone)]
 pub struct SpendInput {
     pub note: Note,
     pub position: u32,
     pub path: Vec<Digest>,
     pub ask: [Fp; 4],
     pub nk: [Fp; 4],
+}
+
+impl core::fmt::Debug for SpendInput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpendInput")
+            .field("note", &self.note)
+            .field("position", &self.position)
+            .field("path_len", &self.path.len())
+            .field("ask", &"[REDACTED]")
+            .field("nk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for SpendInput {
+    fn drop(&mut self) {
+        crate::pool::zeroize_fp4(&mut self.ask);
+        crate::pool::zeroize_fp4(&mut self.nk);
+    }
 }
 
 /// Builds the statement and trace for a spend, checking the witness along the way.
@@ -386,11 +406,9 @@ mod cheating {
             (w.alice.ask, mallory.nk),
             (mallory.ask, mallory.nk),
         ] {
-            let input = SpendInput {
-                ask,
-                nk,
-                ..w.input.clone()
-            };
+            let mut input = w.input.clone();
+            input.ask = ask;
+            input.nk = nk;
             let st = SpendStatement {
                 nullifiers: vec![nullifier(&w.input.note.commitment(), &nk, w.input.position)],
                 ..honest_statement(&w, &outs, 10)
@@ -408,10 +426,8 @@ mod cheating {
         let outs = [note(w.alice.owner(), 90, 50)];
         // A note that was never added to the tree.
         let fake = note(w.alice.owner(), 1_000_000, 99);
-        let input = SpendInput {
-            note: fake.clone(),
-            ..w.input.clone()
-        };
+        let mut input = w.input.clone();
+        input.note = fake.clone();
         let st = SpendStatement {
             nullifiers: vec![nullifier(&fake.commitment(), &w.alice.nk, w.input.position)],
             ..honest_statement(&w, &outs, 1_000_000 - 90)
@@ -434,10 +450,8 @@ mod cheating {
             StarkError::ConstraintsNotSatisfied
         );
         // A forged path position (claiming another leaf's place) breaks the root.
-        let input = SpendInput {
-            position: w.input.position + 1,
-            ..w.input.clone()
-        };
+        let mut input = w.input.clone();
+        input.position = w.input.position + 1;
         let st = SpendStatement {
             nullifiers: vec![nullifier(
                 &w.input.note.commitment(),
@@ -477,10 +491,8 @@ mod cheating {
         let w = world();
         let fake_nk = [Fp::new(5); 4];
         let real_nkc = nullifier_key_commitment(&w.alice.nk);
-        let input = SpendInput {
-            nk: fake_nk,
-            ..w.input.clone()
-        };
+        let mut input = w.input.clone();
+        input.nk = fake_nk;
         let outs = [note(w.alice.owner(), 90, 50)];
         let st = SpendStatement {
             nullifiers: vec![nullifier(
@@ -601,12 +613,10 @@ mod cheating {
         let w = world();
         let fake = note(w.alice.owner(), 1_000_000, 99);
         let leaf0 = [Fp::new(77); 4];
-        let input = SpendInput {
-            note: fake.clone(),
-            position: 0,
-            path: w.tree.path(0).unwrap(),
-            ..w.input.clone()
-        };
+        let mut input = w.input.clone();
+        input.note = fake.clone();
+        input.position = 0;
+        input.path = w.tree.path(0).unwrap();
         let outs = [note(w.alice.owner(), 90, 50)];
         let st = SpendStatement {
             nullifiers: vec![nullifier(&fake.commitment(), &w.alice.nk, 0)],

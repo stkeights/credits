@@ -48,7 +48,9 @@ use xcr_crypto::{
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
-use xcr_sdk::{EncryptedActivityLog, HandleLookup, LocalHandleBook, resolve_stealth_target};
+use xcr_sdk::{
+    EncryptedActivityLog, HandleLookup, LocalHandleBook, resolve_stealth_target_for_network,
+};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
@@ -81,9 +83,32 @@ pub fn cli_send_bulletproof_payment(
     cli_send_bulletproof_payment_with_memo(wallet_path, recipient_tag, amount, fee, "", node_addr)
 }
 
-/// Resolves a recipient to a stealth address via [`xcr_sdk::resolve_stealth_target`], the one
-/// resolver every wallet shares, supplying the wallet's saved contacts and an on-chain
-/// `@handle` lookup against `node_addr`.
+/// Reconciles an optional payment-request URI amount against an explicit caller-supplied amount.
+/// If BOTH are non-zero and differ, refuses with `InvalidInput` instead of letting an untrusted
+/// URI silently override the amount the caller explicitly specified.
+pub(crate) fn reconcile_uri_amount(
+    uri_amount: Option<Amount>,
+    explicit_amount: Amount,
+) -> io::Result<Amount> {
+    match uri_amount.filter(|a| !a.is_zero()) {
+        Some(uri_amt) if !explicit_amount.is_zero() && uri_amt != explicit_amount => {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "payment link asks for {}, which conflicts with the explicit amount {}; remove one or make them match",
+                    uri_amt.format_display(),
+                    explicit_amount.format_display(),
+                ),
+            ))
+        }
+        Some(uri_amt) => Ok(uri_amt),
+        None => Ok(explicit_amount),
+    }
+}
+
+/// Resolves a recipient to a stealth address via [`xcr_sdk::resolve_stealth_target_for_network`],
+/// the one resolver every wallet shares, supplying the wallet's saved contacts, active chain ID,
+/// and an on-chain `@handle` lookup against `node_addr`.
 ///
 /// Unrecognised text is an error (`InvalidInput`); it is never hashed into an address. Public
 /// `address:…` / raw-hex accounts are paid with `pay-free` ([`cli_free_transfer_with_seed`]).
@@ -94,7 +119,30 @@ pub fn resolve_recipient_destination(
 ) -> io::Result<(StealthMetaAddress, Option<Amount>, Option<String>)> {
     let contacts = wallet_path.map(|wp| LocalHandleBook::load(&cli_sidecar_path(wp, "aliases")));
     let mut lookup = |name: &str| lookup_onchain_handle_with_pins(wallet_path, name, node_addr);
-    let t = resolve_stealth_target(recipient_str, contacts.as_ref(), &mut lookup)?;
+    let t = resolve_stealth_target_for_network(
+        recipient_str,
+        contacts.as_ref(),
+        Some(crate::cli_chain().chain_id),
+        &mut lookup,
+    )?;
+    Ok((t.meta, t.amount, t.memo))
+}
+
+pub(crate) fn resolve_recipient_destination_for_seed(
+    seed: &[u8; 32],
+    wallet_path: Option<&Path>,
+    recipient_str: &str,
+    node_addr: SocketAddr,
+) -> io::Result<(StealthMetaAddress, Option<Amount>, Option<String>)> {
+    let contacts = wallet_path.map(|wp| LocalHandleBook::load(&cli_sidecar_path(wp, "aliases")));
+    let mut lookup =
+        |name: &str| lookup_onchain_handle_for_seed(seed, wallet_path, name, node_addr);
+    let t = resolve_stealth_target_for_network(
+        recipient_str,
+        contacts.as_ref(),
+        Some(crate::cli_chain().chain_id),
+        &mut lookup,
+    )?;
     Ok((t.meta, t.amount, t.memo))
 }
 
@@ -108,6 +156,26 @@ pub fn lookup_onchain_handle(name: &str, node_addr: SocketAddr) -> io::Result<Ha
 /// [`lookup_onchain_handle`] with Trust-On-First-Use (`TOFU`) `@handle.xcr` key pinning against
 /// `<wallet>.handlepins` whenever `wallet_path_opt` is supplied.
 pub fn lookup_onchain_handle_with_pins(
+    wallet_path_opt: Option<&Path>,
+    name: &str,
+    node_addr: SocketAddr,
+) -> io::Result<HandleLookup> {
+    lookup_onchain_handle_inner(None, wallet_path_opt, name, node_addr)
+}
+
+/// Like [`lookup_onchain_handle_with_pins`], also enforcing in-memory TOFU handle key pinning
+/// bound to `seed` when no on-disk `<wallet>.handlepins` file is present.
+pub(crate) fn lookup_onchain_handle_for_seed(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    name: &str,
+    node_addr: SocketAddr,
+) -> io::Result<HandleLookup> {
+    lookup_onchain_handle_inner(Some(seed), wallet_path_opt, name, node_addr)
+}
+
+fn lookup_onchain_handle_inner(
+    seed_opt: Option<&[u8; 32]>,
     wallet_path_opt: Option<&Path>,
     name: &str,
     node_addr: SocketAddr,
@@ -143,6 +211,13 @@ pub fn lookup_onchain_handle_with_pins(
                     &owner,
                     &stealth_uri,
                     owner_since_epoch,
+                )?;
+            } else if let Some(seed) = seed_opt {
+                crate::handles::check_or_record_seed_handle_tofu_pin(
+                    seed,
+                    &canon,
+                    &owner,
+                    &stealth_uri,
                 )?;
             }
             Ok(HandleLookup::Found { stealth_uri })
@@ -289,8 +364,8 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         ))
     })?;
     let (target_meta, uri_amount, uri_memo) =
-        resolve_recipient_destination(wallet_path_opt, recipient, node_addr)?;
-    let final_amount = uri_amount.filter(|a| !a.is_zero()).unwrap_or(amount);
+        resolve_recipient_destination_for_seed(master, wallet_path_opt, recipient, node_addr)?;
+    let final_amount = reconcile_uri_amount(uri_amount, amount)?;
     let private_address = target_meta.to_uri();
     let shield_to = crate::recipient_shield::ShieldTo {
         text: Some(recipient),
@@ -533,8 +608,8 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
         ))
     })?;
     let (target_meta, uri_amount, uri_memo) =
-        resolve_recipient_destination(wallet_path_opt, recipient, node_addr)?;
-    let final_amount = uri_amount.filter(|a| !a.is_zero()).unwrap_or(amount);
+        resolve_recipient_destination_for_seed(master, wallet_path_opt, recipient, node_addr)?;
+    let final_amount = reconcile_uri_amount(uri_amount, amount)?;
     let private_address = target_meta.to_uri();
     let shield_to = crate::recipient_shield::ShieldTo {
         text: Some(recipient),
@@ -939,5 +1014,24 @@ mod tests {
         assert_eq!(history[0].amount, Amount::from_bits(75_000));
         assert_eq!(history[0].memo, "compact fast memo");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflicting_payment_uri_amount_and_explicit_amount_is_rejected() {
+        let uri_amt = Amount::from_credits(100).unwrap();
+        let explicit_amt = Amount::from_credits(5).unwrap();
+        let err = reconcile_uri_amount(Some(uri_amt), explicit_amt).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Matching amounts, URI-only (explicit=0), or explicit-only (uri=None/0) all succeed.
+        assert_eq!(reconcile_uri_amount(Some(uri_amt), uri_amt).unwrap(), uri_amt);
+        assert_eq!(
+            reconcile_uri_amount(Some(uri_amt), Amount::ZERO).unwrap(),
+            uri_amt
+        );
+        assert_eq!(reconcile_uri_amount(None, explicit_amt).unwrap(), explicit_amt);
+        assert_eq!(
+            reconcile_uri_amount(Some(Amount::ZERO), explicit_amt).unwrap(),
+            explicit_amt
+        );
     }
 }

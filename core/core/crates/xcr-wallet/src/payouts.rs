@@ -55,6 +55,30 @@ use crate::stealth::cli_stealth_address;
 use crate::transfers::resolve_recipient_destination;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 
+/// Splits a single multi-payout leg `dest:amount_xcr[:memo]` without breaking on the scheme colon
+/// inside `address:...`, `address/private:...`, `address/shielded:...`, or `xcr:...` destinations.
+fn split_payout_leg(item: &str) -> (&str, &str, &str) {
+    let prefix_skip = [
+        "address/private:",
+        "address/shielded:",
+        "address:",
+        "xcr:",
+    ]
+    .iter()
+    .find_map(|prefix| item.starts_with(prefix).then_some(prefix.len()))
+    .unwrap_or(0);
+    let Some(rel_sep) = item[prefix_skip..].find(':') else {
+        return (item.trim(), "", "");
+    };
+    let sep = prefix_skip + rel_sep;
+    let dest = item[..sep].trim();
+    let rest = &item[sep + 1..];
+    match rest.split_once(':') {
+        Some((amt_s, note)) => (dest, amt_s.trim(), note.trim()),
+        None => (dest, rest.trim(), ""),
+    }
+}
+
 /// Multi-recipient batch payout (`"dest1:4.50:Coffee,dest2:0.50:Tip"`), pre-validating total balance
 /// and proving all `672B` Bulletproofs in parallel across CPU cores before pipelining over 1 socket!
 pub fn cli_send_multi_payout(
@@ -68,10 +92,7 @@ pub fn cli_send_multi_payout(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut parts = item.splitn(3, ':');
-        let dest = parts.next().unwrap_or("").trim();
-        let amt_s = parts.next().unwrap_or("").trim();
-        let note = parts.next().unwrap_or("").trim();
+        let (dest, amt_s, note) = split_payout_leg(item);
         let amt = parse_decimal_xcr(amt_s)
             .filter(|a| !a.is_zero())
             .ok_or_else(|| {

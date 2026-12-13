@@ -171,7 +171,15 @@ pub fn take_peer_share(
     {
         return false;
     }
+    let beneficiary = share.reward.unwrap_or(share.author);
     share_meta.insert(share.author, (author_pk, reward_pk));
+    // C-3: Prune evicted authors sharing `beneficiary` whose weight dropped to 0 so `share_meta`
+    // stays consistent with `share_dag` after cross-author beneficiary eviction.
+    share_meta.retain(|addr, (_, rew_pk)| {
+        *addr == share.author
+            || share_dag.worker_weight(addr) > 0
+            || rew_pk.to_address() != beneficiary
+    });
     true
 }
 
@@ -324,6 +332,26 @@ pub const fn consensus_silence_intervals(
     } else {
         by_rounds
     }
+}
+
+/// Computes monotonic wall-clock silence intervals elapsed between `last_seal_time_unix` and
+/// `seal_time_unix` (`SR-20`, `C-2`), ignoring `certificate.round` so a malicious subset cannot
+/// spoof a high round number to bypass the 72-hour prolonged-silence quorum step-down or trigger
+/// emergency difficulty decay.
+pub const fn prolonged_silence_elapsed_intervals(
+    last_seal_time_unix: u64,
+    seal_time_unix: u64,
+    epoch_interval_secs: u64,
+) -> u64 {
+    if last_seal_time_unix == 0 || seal_time_unix <= last_seal_time_unix {
+        return 0;
+    }
+    let interval = if epoch_interval_secs == 0 {
+        1
+    } else {
+        epoch_interval_secs
+    };
+    seal_time_unix.saturating_sub(last_seal_time_unix) / interval
 }
 
 /// An empty Share-DAG for `epoch`, checking shares with the PoNC difficulty, work-class cap, and

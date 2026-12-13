@@ -612,7 +612,7 @@ impl LedgerState {
                         nonce: leaf.nonce.max(stub.nonce_floor),
                         daily_spent: Amount::ZERO,
                         daily_limit: leaf.daily_limit,
-                        current_day: 0,
+                        current_day: self.seal_clock.map_or(0, |clock| clock.day),
                         aux_commitment: leaf.aux_commitment,
                     },
                 };
@@ -722,13 +722,89 @@ impl LedgerState {
             return Vec::new();
         }
         let cap = max_batch.clamp(1, MAX_ARCHIVE_BATCH);
-        let handle_owners: BTreeSet<Address> = self.handles.values().map(|h| h.owner).collect();
-        let order_makers: BTreeSet<Address> = self
-            .book_orders
-            .values()
-            .filter(|o| !o.closed && o.remaining_units > 0)
-            .map(|o| o.maker)
-            .collect();
+        let mut protected: BTreeSet<Address> = BTreeSet::new();
+        for h in self.handles.values() {
+            protected.insert(h.owner);
+        }
+        for o in self.book_orders.values() {
+            if !o.closed && o.remaining_units > 0 {
+                protected.insert(o.maker);
+            }
+        }
+        for a in self.offline_allowances.values() {
+            if !a.closed {
+                protected.insert(a.owner);
+                for c in &a.claims {
+                    protected.insert(c.recipient);
+                }
+            }
+        }
+        for h in self.htlcs.values() {
+            if h.status == 0 {
+                protected.insert(h.sender);
+                protected.insert(h.recipient);
+            }
+        }
+        for ch in self.pay_channels.values() {
+            if !ch.closed {
+                protected.insert(ch.payer);
+                protected.insert(ch.payee);
+            }
+        }
+        for m in self.recurring_mandates.values() {
+            if !m.closed {
+                protected.insert(m.payer);
+                protected.insert(m.payee);
+            }
+        }
+        for s in self.cancellable_sends.values() {
+            if s.is_pending() {
+                protected.insert(s.sender);
+                protected.insert(s.recipient);
+            }
+        }
+        for hp in self.held_payments.values() {
+            if !hp.closed {
+                protected.insert(hp.sender);
+                protected.insert(hp.recipient);
+            }
+        }
+        for d in self.drops.values() {
+            if d.remaining_claims > 0 {
+                protected.insert(d.creator);
+            }
+        }
+        for gp in self.group_pledges.values() {
+            if gp.status == 0 {
+                protected.insert(gp.creator);
+                protected.insert(gp.beneficiary);
+                for (backer, _) in &gp.pledges {
+                    protected.insert(*backer);
+                }
+            }
+        }
+        for mp in self.milestone_pledges.values() {
+            if mp.held_bits() > 0 || mp.status == 0 {
+                protected.insert(mp.creator);
+                protected.insert(mp.beneficiary);
+                for (backer, _) in &mp.pledges {
+                    protected.insert(*backer);
+                }
+                for (backer, _) in &mp.owed {
+                    protected.insert(*backer);
+                }
+            }
+        }
+        for (&(owner, _), &units) in &self.asset_balances {
+            if units > 0 {
+                protected.insert(owner);
+            }
+        }
+        for (&(provider, _), &shares) in &self.amm_lp_shares {
+            if shares > 0 {
+                protected.insert(provider);
+            }
+        }
         let mut out = Vec::new();
         for (&addr, sp) in &self.accounts {
             if out.len() >= cap {
@@ -738,19 +814,20 @@ impl LedgerState {
                 || self.vaults.contains_key(&addr)
                 || self.legacy_states.contains_key(&addr)
                 || self.estate_escrows.contains_key(&addr)
-                || handle_owners.contains(&addr)
-                || order_makers.contains(&addr)
+                || protected.contains(&addr)
             {
                 continue;
             }
-            let last_spend_ends_unix = if sp.state.current_day == 0 {
-                0
-            } else {
-                sp.state
-                    .current_day
-                    .saturating_add(1)
-                    .saturating_mul(86_400)
-            };
+            // Accounts with uninitialized `current_day == 0` lack an onboarding/activity day
+            // and must never be treated as dormant since 1970-01-01.
+            if sp.state.current_day == 0 {
+                continue;
+            }
+            let last_spend_ends_unix = sp
+                .state
+                .current_day
+                .saturating_add(1)
+                .saturating_mul(86_400);
             let inactive_enough = if sp.state.balance.is_zero() && empty_account_epochs > 0 {
                 empty_ready && seal_time_unix >= last_spend_ends_unix.saturating_add(empty_secs)
             } else {
@@ -994,11 +1071,13 @@ mod tests {
         let limit = Amount::from_bits(1_000_000);
 
         let (empty_idle, pk1) = test_pubkey(1);
+        let mut empty_idle_state = AccountState::new(Amount::ZERO, limit);
+        empty_idle_state.current_day = 1;
         state.apply_in_memory(
             WalRecord::UpsertAccount {
                 address: empty_idle,
                 public_key: pk1,
-                state: AccountState::new(Amount::ZERO, limit),
+                state: empty_idle_state,
             },
             true,
         );
@@ -1016,11 +1095,13 @@ mod tests {
         );
 
         let (empty_with_vault, pk3) = test_pubkey(3);
+        let mut empty_vault_state = AccountState::new(Amount::ZERO, limit);
+        empty_vault_state.current_day = 1;
         state.apply_in_memory(
             WalRecord::UpsertAccount {
                 address: empty_with_vault,
                 public_key: pk3,
-                state: AccountState::new(Amount::ZERO, limit),
+                state: empty_vault_state,
             },
             true,
         );
@@ -1030,11 +1111,13 @@ mod tests {
         );
 
         let (funded_idle, pk4) = test_pubkey(4);
+        let mut funded_idle_state = AccountState::new(Amount::from_bits(1), limit);
+        funded_idle_state.current_day = 1;
         state.apply_in_memory(
             WalRecord::UpsertAccount {
                 address: funded_idle,
                 public_key: pk4,
-                state: AccountState::new(Amount::from_bits(1), limit),
+                state: funded_idle_state,
             },
             true,
         );
@@ -1043,22 +1126,23 @@ mod tests {
         let empty_30d = 43_200u64;
         let excluded = BTreeSet::new();
 
-        // At 30 days: empty_idle is eligible, while empty_recent (active on day 10),
+        // At 32 days (past day 2 + 30 days): empty_idle is eligible, while empty_recent (active on day 10),
         // empty_with_vault, and funded_idle are spared.
-        let at_30d = state.dormant_archivable_accounts_with_empty_window(
-            empty_30d,
-            empty_30d * 60,
+        let epoch_32d = 46_080u64;
+        let at_32d = state.dormant_archivable_accounts_with_empty_window(
+            epoch_32d,
+            epoch_32d * 60,
             dormancy_25y,
             empty_30d,
             MAX_ARCHIVE_BATCH,
             &excluded,
         );
-        assert_eq!(at_30d, vec![empty_idle]);
+        assert_eq!(at_32d, vec![empty_idle]);
         assert!(
             state
                 .dormant_archivable_accounts(
-                    empty_30d,
-                    empty_30d * 60,
+                    epoch_32d,
+                    epoch_32d * 60,
                     dormancy_25y,
                     MAX_ARCHIVE_BATCH,
                     &excluded
@@ -1081,12 +1165,13 @@ mod tests {
         );
         assert_eq!(at_42d, expected_42d);
 
-        // At 25 years: funded_idle becomes eligible alongside the empty Accounts; Vault owner stays hot.
+        // At 25 years + 2 days: funded_idle becomes eligible alongside the empty Accounts; Vault owner stays hot.
+        let epoch_25y = dormancy_25y + 2_880;
         let mut expected_25y = vec![empty_idle, empty_recent, funded_idle];
         expected_25y.sort();
         let at_25y = state.dormant_archivable_accounts_with_empty_window(
-            dormancy_25y,
-            dormancy_25y * 60,
+            epoch_25y,
+            epoch_25y * 60,
             dormancy_25y,
             empty_30d,
             MAX_ARCHIVE_BATCH,
@@ -1157,11 +1242,13 @@ mod tests {
         let dormant = dormant_pk.to_address();
         let bundle = kp.hybrid_key_bundle().expect("hybrid bundle").clone();
         let dormant_balance = Amount::from_bits(42_000);
+        let mut dormant_state = AccountState::new(dormant_balance, limit);
+        dormant_state.current_day = 1;
         state.apply_in_memory(
             WalRecord::UpsertAccount {
                 address: dormant,
                 public_key: dormant_pk,
-                state: AccountState::new(dormant_balance, limit),
+                state: dormant_state,
             },
             true,
         );
@@ -1175,7 +1262,7 @@ mod tests {
 
         let (recent, recent_pk) = test_pubkey(2);
         let mut recent_state = AccountState::new(Amount::from_bits(7_000), limit);
-        recent_state.current_day = 1;
+        recent_state.current_day = 3;
         state.apply_in_memory(
             WalRecord::UpsertAccount {
                 address: recent,
@@ -1187,9 +1274,11 @@ mod tests {
 
         let dormancy = 1_000u64;
         let excluded = BTreeSet::new();
+        // Seal is at day 2 + 1_000 epochs (= 232_800s): past dormant's day 1 end (172_800s) + 60_000s,
+        // before recent's day 3 end (345_600s).
         let planned = state.dormant_archivable_accounts(
             dormancy,
-            dormancy * 60,
+            2 * 86_400 + dormancy * 60,
             dormancy,
             MAX_ARCHIVE_BATCH,
             &excluded,
@@ -1234,5 +1323,240 @@ mod tests {
             bundle.commitment()
         );
         assert_eq!(state.accounts[&recent].state.balance, recent_before);
+    }
+
+    #[test]
+    fn current_day_zero_and_active_contract_accounts_are_never_archived_h2() {
+        let mut state = LedgerState::new();
+        let limit = Amount::from_bits(1_000_000);
+        let seal_unix = 1_900_000_000u64;
+        let epoch = 100_000u64;
+        let empty_30d = 43_200u64;
+        let dormancy_25y = 13_140_000u64;
+        let excluded = BTreeSet::new();
+
+        // 1. Brand-new account with `current_day == 0` must NOT be treated as dormant since 1970.
+        let (uninit, uninit_pk) = test_pubkey(50);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: uninit,
+                public_key: uninit_pk,
+                state: AccountState::new(Amount::ZERO, limit),
+            },
+            true,
+        );
+        assert!(
+            state
+                .dormant_archivable_accounts_with_empty_window(
+                    epoch,
+                    seal_unix,
+                    dormancy_25y,
+                    empty_30d,
+                    MAX_ARCHIVE_BATCH,
+                    &excluded,
+                )
+                .is_empty(),
+            "current_day == 0 must not be immediately archived"
+        );
+
+        // 2. Old empty accounts (current_day = 1) that participate in any active contract or
+        //    hold tokens/LP shares must all be spared from archival.
+        fn add_old_empty(
+            state: &mut LedgerState,
+            limit: Amount,
+            tag: u8,
+        ) -> (Address, PublicKey) {
+            let (addr, pk) = test_pubkey(tag);
+            let mut st = AccountState::new(Amount::ZERO, limit);
+            st.current_day = 1;
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: addr,
+                    public_key: pk,
+                    state: st,
+                },
+                true,
+            );
+            (addr, pk)
+        }
+
+        let (oa_owner, oa_pk) = add_old_empty(&mut state, limit, 60);
+        let (oa_recip, _) = add_old_empty(&mut state, limit, 61);
+        state.offline_allowances.insert(
+            Hash32([60; 32]),
+            crate::offline_allowances::StoredOfflineAllowance {
+                allowance_id: Hash32([60; 32]),
+                owner: oa_owner,
+                owner_pubkey: oa_pk,
+                amount: Amount::from_bits(1_000),
+                pay_until_unix: seal_unix,
+                claims_until_unix: seal_unix,
+                paid_out: Amount::ZERO,
+                double_spent: true,
+                closed: false,
+                claims: vec![crate::offline_allowances::StoredOfflineClaim {
+                    payment_id: Hash32([61; 32]),
+                    recipient: oa_recip,
+                    counter: 1,
+                    slice_start: Amount::ZERO,
+                    amount: Amount::from_bits(500),
+                    status: crate::offline_allowances::CLAIM_HELD,
+                    paid: Amount::ZERO,
+                }],
+            },
+        );
+
+        let (htlc_s, _) = add_old_empty(&mut state, limit, 62);
+        let (htlc_r, _) = add_old_empty(&mut state, limit, 63);
+        state.htlcs.insert(
+            Hash32([62; 32]),
+            crate::StoredHtlc {
+                escrow_id: Hash32([62; 32]),
+                sender: htlc_s,
+                recipient: htlc_r,
+                amount: Amount::from_bits(100),
+                hashlock: Hash32([1; 32]),
+                expiry_unix: seal_unix,
+                status: 0,
+                revealed_preimage: None,
+            },
+        );
+
+        let (pc_payer, pc_pk) = add_old_empty(&mut state, limit, 64);
+        let (pc_payee, _) = add_old_empty(&mut state, limit, 65);
+        state.pay_channels.insert(
+            Hash32([64; 32]),
+            crate::StoredPayChannel {
+                channel_id: Hash32([64; 32]),
+                payer: pc_payer,
+                payer_pubkey: pc_pk,
+                payee: pc_payee,
+                deposit: Amount::from_bits(100),
+                expiry_unix: seal_unix,
+                closed: false,
+                settled_amount: Amount::ZERO,
+            },
+        );
+
+        let (rm_payer, rm_pk) = add_old_empty(&mut state, limit, 66);
+        let (rm_payee, _) = add_old_empty(&mut state, limit, 67);
+        state.recurring_mandates.insert(
+            Hash32([66; 32]),
+            crate::StoredRecurringMandate {
+                mandate_id: Hash32([66; 32]),
+                payer: rm_payer,
+                payer_pubkey: rm_pk,
+                payee: rm_payee,
+                max_amount_per_period: Amount::from_bits(100),
+                period_secs: 60,
+                created_unix: 1,
+                expires_unix: seal_unix,
+                undo_window_secs: 0,
+                deposit_bond: Amount::from_bits(100),
+                last_pulled_period: None,
+                escrowed_pull: None,
+                closed: false,
+            },
+        );
+
+        let (cs_s, _) = add_old_empty(&mut state, limit, 68);
+        let (cs_r, _) = add_old_empty(&mut state, limit, 69);
+        state.cancellable_sends.insert(
+            Hash32([68; 32]),
+            crate::StoredCancellableSend {
+                send_id: Hash32([68; 32]),
+                sender: cs_s,
+                recipient: cs_r,
+                amount: Amount::from_bits(100),
+                cancel_until_unix: seal_unix,
+                status: crate::CANCELLABLE_PENDING,
+                copilot_at_creation: None,
+            },
+        );
+
+        let (hp_s, _) = add_old_empty(&mut state, limit, 70);
+        let (hp_r, _) = add_old_empty(&mut state, limit, 71);
+        state.held_payments.insert(
+            Hash32([70; 32]),
+            crate::StoredHeldPayment {
+                claim_id: Hash32([70; 32]),
+                sender: hp_s,
+                recipient: hp_r,
+                amount: Amount::from_bits(100),
+                expiry_unix: seal_unix,
+                closed: false,
+            },
+        );
+
+        let (drop_creator, _) = add_old_empty(&mut state, limit, 72);
+        state.drops.insert(
+            Hash32([72; 32]),
+            crate::StoredDrop {
+                drop_id: Hash32([72; 32]),
+                creator: drop_creator,
+                each_amount: Amount::from_bits(100),
+                remaining_claims: 1,
+                claim_key_root: Hash32([2; 32]),
+                expiry_unix: seal_unix,
+                claimants: Vec::new(),
+            },
+        );
+
+        let (gp_creator, _) = add_old_empty(&mut state, limit, 73);
+        let (gp_ben, _) = add_old_empty(&mut state, limit, 74);
+        let (gp_backer, _) = add_old_empty(&mut state, limit, 75);
+        state.group_pledges.insert(
+            Hash32([73; 32]),
+            crate::StoredGroupPledge {
+                group_pledge_id: Hash32([73; 32]),
+                creator: gp_creator,
+                beneficiary: gp_ben,
+                title: "gp".to_owned(),
+                goal_amount: Amount::from_bits(1_000),
+                deadline_unix: seal_unix,
+                status: 0,
+                pledges: vec![(gp_backer, Amount::from_bits(100))],
+            },
+        );
+
+        let (mp_creator, _) = add_old_empty(&mut state, limit, 76);
+        let (mp_ben, _) = add_old_empty(&mut state, limit, 77);
+        let (mp_backer, _) = add_old_empty(&mut state, limit, 78);
+        state.milestone_pledges.insert(
+            Hash32([76; 32]),
+            crate::StoredMilestonePledge {
+                group_pledge_id: Hash32([76; 32]),
+                creator: mp_creator,
+                beneficiary: mp_ben,
+                title: "mp".to_owned(),
+                goal_amount: Amount::from_bits(1_000),
+                deadline_unix: seal_unix,
+                status: crate::MILESTONE_OPEN,
+                tranches: Vec::new(),
+                released_tranches: 0,
+                pledges: vec![(mp_backer, Amount::from_bits(100))],
+                vetoes: Vec::new(),
+                owed: Vec::new(),
+                closed_unix: 0,
+            },
+        );
+
+        let (tok_holder, _) = add_old_empty(&mut state, limit, 79);
+        state.asset_balances.insert((tok_holder, Hash32([79; 32])), 1);
+
+        let (lp_holder, _) = add_old_empty(&mut state, limit, 80);
+        state.amm_lp_shares.insert((lp_holder, Hash32([80; 32])), 1);
+
+        let (truly_idle, _) = add_old_empty(&mut state, limit, 81);
+
+        let candidates = state.dormant_archivable_accounts_with_empty_window(
+            epoch,
+            seal_unix,
+            dormancy_25y,
+            empty_30d,
+            MAX_ARCHIVE_BATCH,
+            &excluded,
+        );
+        assert_eq!(candidates, vec![truly_idle]);
     }
 }

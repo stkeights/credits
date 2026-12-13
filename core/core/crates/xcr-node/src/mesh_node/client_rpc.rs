@@ -126,43 +126,26 @@ impl NodeState {
                     *inner,
                 ),
                 NodeRpcRequest::WithCookie { cookie, inner } => {
-                    (false, self.endpoint.verify_cookie(src, &cookie), *inner)
+                    let ok = self.endpoint.verify_cookie(src, &cookie);
+                    if ok {
+                        self.endpoint.note_rpc_cookie_verified(src);
+                    }
+                    (false, ok, *inner)
                 }
                 other => (false, false, other),
             };
-            // Stateless anti-amplification and anti-spoofing guard. A stealth-address lookup
-            // fans out to every peer on a miss, so it always needs a cookie. Other requests
-            // that trigger multi-packet replies, verifier queues, or per-IP limits need a
-            // cookie unless the datagram was received on loopback.
+            // C-4: Strict allowlist for cookie-free non-loopback RPCs. Only tiny fixed-size
+            // status/account/telemetry probes are permitted without a return-routability cookie;
+            // ALL contract operations (which preflight-clone the ledger), `ClaimStealthUtxo`,
+            // `GetPoolSpendStatus`, `LookupStealthAddress` (always, even on loopback, because a
+            // miss fans out to peers), and all other queries/mutations require a valid cookie.
             let needs_cookie = matches!(req, NodeRpcRequest::LookupStealthAddress { .. })
                 || (!src.ip().is_loopback()
-                    && matches!(
+                    && !matches!(
                         &req,
-                        NodeRpcRequest::RegisterAccount { .. }
-                            | NodeRpcRequest::SubmitBulletproofFastPay { .. }
-                            | NodeRpcRequest::PqPoolTransact { .. }
-                            | NodeRpcRequest::PublishStealthAddress { .. }
-                            | NodeRpcRequest::AnnounceStealthOutput { .. }
-                            | NodeRpcRequest::AnnounceStealthOutputV2 { .. }
-                            | NodeRpcRequest::PostSwapOffer { .. }
-                            | NodeRpcRequest::GetPqPoolNotes { .. }
-                            | NodeRpcRequest::GetStealthOutputs
-                            | NodeRpcRequest::GetStealthOutputsV2
-                            | NodeRpcRequest::GetStealthOutputsAfter { .. }
-                            | NodeRpcRequest::GetLightAccountProof { .. }
-                            | NodeRpcRequest::InspectQuery { .. }
-                            | NodeRpcRequest::GetFinalizedLegacies { .. }
-                            | NodeRpcRequest::ListOfflineAllowances { .. }
-                            | NodeRpcRequest::GetOfflineAllowances { .. }
-                            | NodeRpcRequest::GetLimitedKeyStates { .. }
-                            | NodeRpcRequest::GetHtlcs
-                            | NodeRpcRequest::GetPayChannels
-                            | NodeRpcRequest::GetSwapOffers
-                            | NodeRpcRequest::GetOrderBook { .. }
-                            | NodeRpcRequest::GetPoolsAndPrices
-                            | NodeRpcRequest::GetPollSummary
-                            | NodeRpcRequest::GetSupplyAndContractsSummary
-                            | NodeRpcRequest::GetPeers { .. }
+                        NodeRpcRequest::GetStatus
+                            | NodeRpcRequest::GetAccount { .. }
+                            | NodeRpcRequest::GetNetworkTelemetry
                     ));
             if needs_cookie && !cookie_verified {
                 let cookie = self.endpoint.cookie_for(src);

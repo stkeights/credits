@@ -2,7 +2,8 @@ name: Build and release xcr-console
 
 # Builds the Credits Console binary from this repository. The protocol and node
 # crates are already in the tree, so this job does not clone another repository.
-# A tag named v* also publishes the archives on that GitHub release.
+# A tag named v* also publishes the archives on that GitHub release after passing
+# the Mainnet pin readiness gate on non-testnet tags.
 # The Windows archive is the unsigned xcr-console.exe. Authenticode is not
 # required for this console release. The older node release under core/.github
 # does not run here.
@@ -24,6 +25,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  readiness:
+    name: Mainnet release pin gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify Mainnet genesis checkpoint and release authority pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          strict=0
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              case "${GITHUB_REF_NAME:-}" in
+                *testnet*|*devnet*)
+                  echo "Pre-mainnet tag (${GITHUB_REF_NAME}); Mainnet pin checks run in warning mode."
+                  ;;
+                *)
+                  strict=1
+                  ;;
+              esac
+              ;;
+          esac
+          set +e
+          cargo test --manifest-path protocol/Cargo.toml --locked -p xcr-consensus --lib -- --ignored --exact \
+            btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned
+          btc=$?
+          cargo test --manifest-path core/Cargo.toml --locked -p xcr-release --lib -- --ignored --exact \
+            release_authority::tests::official_release_authority_is_pinned
+          rel=$?
+          set -e
+          if [ "$btc" -ne 0 ] || [ "$rel" -ne 0 ]; then
+            msg="Mainnet release blocked: Bitcoin genesis checkpoint (rc=$btc) and official release authority (rc=$rel) must both be pinned before publishing a non-testnet v* release."
+            if [ "$strict" -eq 1 ]; then
+              echo "::error title=Mainnet pins missing::$msg"
+              exit 1
+            fi
+            echo "::warning title=Mainnet pins not yet pinned::$msg"
+          fi
+
   linux:
     name: xcr-console (linux-x86_64)
     runs-on: ubuntu-22.04
@@ -89,6 +142,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Test the console workspace
+        run: cargo test --locked --workspace
+
       - name: Build release xcr-console
         run: cargo build --release --locked -p xcr-console --bin xcr-console
 
@@ -119,7 +175,7 @@ jobs:
 
   release:
     name: Publish the console release
-    needs: [linux, windows]
+    needs: [linux, windows, readiness]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:

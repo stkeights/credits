@@ -188,10 +188,9 @@ fn a_claim_at_a_seal_takes_what_was_reserved_and_gives_the_rest_back() {
     else {
         panic!("open, claim, remainder: {:?}", change.records);
     };
-    assert_eq!(
-        opened,
-        &AccountState::new(Amount::ZERO, DEFAULT_ACCOUNT_DAILY_LIMIT)
-    );
+    let mut expected_opened = AccountState::new(Amount::ZERO, DEFAULT_ACCOUNT_DAILY_LIMIT);
+    expected_opened.current_day = 1_900_000_000 / 86_400;
+    assert_eq!(opened, &expected_opened);
     assert_eq!(*new_account_balance, net);
     assert_eq!(*amount, xcr(4));
     assert_eq!(state.stealth_utxos[&one_time_address], xcr(4));

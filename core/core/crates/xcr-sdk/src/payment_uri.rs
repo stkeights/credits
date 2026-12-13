@@ -197,11 +197,27 @@ impl PaymentRequestUri {
 /// `secret`. Anyone who scans the QR code or opens the link can sweep the funds into their
 /// own sovereign `Account` in `~250 ms` without prior wallet registration (and the creator can
 /// reclaim unclaimed funds using the same link).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BearerVoucher {
     pub secret: [u8; 32],
     pub amount: Option<Amount>,
     pub memo: Option<String>,
+}
+
+impl core::fmt::Debug for BearerVoucher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BearerVoucher")
+            .field("secret", &"[redacted]")
+            .field("amount", &self.amount)
+            .field("memo", &self.memo)
+            .finish()
+    }
+}
+
+impl Drop for BearerVoucher {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.secret);
+    }
 }
 
 impl BearerVoucher {

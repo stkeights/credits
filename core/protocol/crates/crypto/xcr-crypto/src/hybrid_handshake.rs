@@ -98,9 +98,10 @@ impl PeerIdentity {
     pub fn from_seed(master_seed: [u8; 32]) -> Self {
         let static_secret = domain_hash("XCR.P2P.NOISE_STATIC_SK.V1", &[&master_seed]).0;
         let static_pub = x25519_basepoint(&static_secret);
-        let val_seed = domain_hash("XCR.P2P.VALIDATOR_SK.V1", &[&master_seed]).0;
+        let mut val_seed = domain_hash("XCR.P2P.VALIDATOR_SK.V1", &[&master_seed]).0;
         // Validators sign votes with hybrid Schnorr + ML-DSA-65 keys (`docs/QUANTUM_READINESS.md` §6.3).
         let validator_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, val_seed);
+        zeroize_bytes(&mut val_seed);
         Self {
             master_seed,
             static_secret,
@@ -476,7 +477,7 @@ impl Drop for SessionKeys {
 fn derive_session_keys(
     secret: &[u8; 32],
     transcript: &Hash32,
-    mut static_dh: [[u8; 32]; 3],
+    static_dh: &mut [[u8; 32]; 3],
 ) -> Option<SessionKeys> {
     let low_order = static_dh
         .iter()
@@ -492,7 +493,7 @@ fn derive_session_keys(
         ],
     )
     .0;
-    for dh in &mut static_dh {
+    for dh in static_dh.iter_mut() {
         zeroize_bytes(dh);
     }
     let keys = SessionKeys {
@@ -633,17 +634,14 @@ impl InitiatorHandshake {
             &auth.key_bundle,
         );
         let transcript = signed_transcript(&signed, auth);
-        let keys = derive_session_keys(
-            &awaiting.secret,
-            &transcript,
-            [
-                x25519(&self.eph_secret, &auth.static_pub),
-                x25519(&local.static_secret, &awaiting.responder_ephemeral),
-                x25519(&local.static_secret, &auth.static_pub),
-            ],
-        )
-        .filter(|keys| ct_eq_slice(&keys.confirm, &auth.confirm))
-        .ok_or(HandshakeAuthError::NotForThisHandshake)?;
+        let mut static_dh = [
+            x25519(&self.eph_secret, &auth.static_pub),
+            x25519(&local.static_secret, &awaiting.responder_ephemeral),
+            x25519(&local.static_secret, &auth.static_pub),
+        ];
+        let keys = derive_session_keys(&awaiting.secret, &transcript, &mut static_dh)
+            .filter(|keys| ct_eq_slice(&keys.confirm, &auth.confirm))
+            .ok_or(HandshakeAuthError::NotForThisHandshake)?;
         let peer = verify_identity(&signed, auth).ok_or(HandshakeAuthError::BadProof)?;
         Ok((
             SessionCipher::new(keys.session_id, keys.i2r, keys.r2i),
@@ -759,7 +757,7 @@ impl ResponderHandshake {
         );
         let peer = verify_identity(&signed, auth).ok_or(HandshakeAuthError::BadProof)?;
         let after_initiator = signed_transcript(&signed, auth);
-        let static_dh = [
+        let mut static_dh = [
             x25519(&local.static_secret, &self.initiator_ephemeral),
             x25519(&self.eph_secret, &auth.static_pub),
             x25519(&local.static_secret, &auth.static_pub),
@@ -767,11 +765,14 @@ impl ResponderHandshake {
         // A static key that gives an all-zero result adds nothing to the keys: refuse it
         // before signing anything.
         if static_dh.iter().any(|dh| ct_eq_slice(dh, &[0u8; 32])) {
+            for dh in &mut static_dh {
+                zeroize_bytes(dh);
+            }
             return Err(HandshakeAuthError::BadProof);
         }
 
         let (mut reply, transcript) = prove_identity(local, Role::Responder, &after_initiator);
-        let keys = derive_session_keys(&self.secret, &transcript, static_dh)
+        let keys = derive_session_keys(&self.secret, &transcript, &mut static_dh)
             .ok_or(HandshakeAuthError::BadProof)?;
         reply.confirm = keys.confirm;
         // The responder transmits with the `r2i` key and receives with the `i2r` key.
@@ -840,14 +841,15 @@ mod tests {
         mut reply: HandshakeAuth,
     ) -> HandshakeAuth {
         let signed = flight4_signed(pending, flight3, &reply.static_pub, &reply.key_bundle);
+        let mut static_dh = [
+            x25519(&me.static_secret, &pending.initiator_ephemeral),
+            x25519(&pending.eph_secret, &flight3.static_pub),
+            x25519(&me.static_secret, &flight3.static_pub),
+        ];
         let keys = derive_session_keys(
             &pending.secret,
             &signed_transcript(&signed, &reply),
-            [
-                x25519(&me.static_secret, &pending.initiator_ephemeral),
-                x25519(&pending.eph_secret, &flight3.static_pub),
-                x25519(&me.static_secret, &flight3.static_pub),
-            ],
+            &mut static_dh,
         )
         .unwrap();
         reply.confirm = keys.confirm;

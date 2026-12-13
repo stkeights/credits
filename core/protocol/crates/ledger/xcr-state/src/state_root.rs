@@ -100,6 +100,32 @@ impl LedgerState {
         )
     }
 
+    /// Generates an `O(log N)` [`crate::RadixAccountProof`] binding `address`'s account state
+    /// directly to [`Self::state_merkle_root`] (`XCR.STORAGE.STATE_ROOT.V3`).
+    pub fn prove_account(
+        &self,
+        address: &xcr_primitives::Address,
+    ) -> Option<(crate::StateLeaf, crate::RadixAccountProof)> {
+        let sp = self.accounts.get(address)?;
+        let leaf = crate::StateLeaf::of_account(*address, &sp.state);
+        let key = account_leaf_hash(address, &sp.state);
+        let radix_proof = self.state_tree.prove(&key)?;
+        let steps = radix_proof
+            .steps
+            .into_iter()
+            .map(|s| (s.bit_idx, s.sibling_hash))
+            .collect();
+        Some((
+            leaf,
+            crate::RadixAccountProof {
+                latest_epoch: self.latest_epoch.0,
+                circulating_supply_bits: self.circulating_supply.bits(),
+                total_burned_bits: self.total_burned.bits(),
+                steps,
+            },
+        ))
+    }
+
     pub fn recompute_state_tree(&mut self) {
         self.mark_state_dirty();
         let approx_leaves = self.accounts.len()

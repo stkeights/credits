@@ -5,30 +5,48 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   fail-on-vendored-rs-drift:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
       - name: Resolve pinned revs
         id: revs
         run: |
+          protocol=$(grep -hE '^[0-9a-f]{40}$' contrib/repro/xcr-protocol.rev 2>/dev/null | head -n1 || true)
           core=$(grep -hE '^[0-9a-f]{40}$' contrib/repro/xcr-core.rev 2>/dev/null | head -n1 || true)
+          echo "protocol=$protocol" >> "$GITHUB_OUTPUT"
           echo "core=$core" >> "$GITHUB_OUTPUT"
-      - name: Clone canonical core
+
+      - name: Clone canonical protocol and core
         run: |
           set -euo pipefail
+          git clone https://github.com/xcr-org/xcr-protocol.git _canonical/protocol
+          if [ -n "$PROTOCOL" ]; then git -C _canonical/protocol checkout "$PROTOCOL"; fi
           git clone https://github.com/xcr-org/xcr-core.git _canonical/core
           if [ -n "$CORE" ]; then git -C _canonical/core checkout "$CORE"; fi
         env:
+          PROTOCOL: ${{ steps.revs.outputs.protocol }}
           CORE: ${{ steps.revs.outputs.core }}
-      - name: Diff vendored .rs trees
+
+      - name: Diff vendored protocol/crates and core/crates trees
         run: |
           set -euo pipefail
           fail=0
           compare() {
             local label=$1 left=$2 right=$3
-            [ -d "$left" ] && [ -d "$right" ] || return 0
+            if [ ! -d "$left" ] || [ ! -d "$right" ]; then
+              echo "::error::Missing directory for $label ($left vs $right)"
+              fail=1
+              return
+            fi
             mapfile -t diffs < <(diff -qr "$left" "$right" | grep '\.rs' || true)
             if [ ${#diffs[@]} -gt 0 ]; then
               echo "::error::Vendored drift in $label"
@@ -36,7 +54,7 @@ jobs:
               fail=1
             fi
           }
-          compare core/xcr-wal-store core/crates/xcr-wal-store _canonical/core/crates/xcr-wal-store
-          compare core/xcr-node core/crates/xcr-node _canonical/core/crates/xcr-node
+          compare protocol/crates protocol/crates _canonical/protocol/crates
+          compare core/crates core/crates _canonical/core/crates
           if [ "$fail" -ne 0 ]; then exit 1; fi
-          echo "No .rs drift in gated vendor crates."
+          echo "No .rs drift across protocol/crates or core/crates."

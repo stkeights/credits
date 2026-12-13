@@ -210,7 +210,8 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             ),
         )
     } else {
-        let st = AccountState::new(each, xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
+        let mut st = AccountState::new(each, xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
+        st.current_day = ctx.now_unix / 86_400;
         (
             Some((*claimant, *claimant_pubkey, st)),
             Vec::new(),
@@ -240,7 +241,7 @@ pub fn reclaim(
     else {
         unreachable!("dispatched by request type")
     };
-    let reclaim_tx = drop_claim_tx_id(drop_id, creator);
+    let reclaim_tx = drop_reclaim_tx_id(drop_id, creator);
     if state.spent_nullifiers.contains(&reclaim_tx) {
         return unchanged(state, reclaim_tx, Amount::ZERO, "drop reclaimed");
     }
@@ -290,12 +291,20 @@ pub fn reclaim(
     write_drop_record(reclaim_tx, rp, None, vec![(*creator, new_bal)], refund, msg)
 }
 
-/// Id recorded for one Account's claim (or the creator's reclaim) of a drop, so a retried
-/// request is answered as already done.
+/// Id recorded for one Account's claim of a drop, so a retried request is answered as already done.
 fn drop_claim_tx_id(drop_id: &Hash32, actor: &Address) -> Hash32 {
     domain_hash(
         "XCR.DROP.CLAIM_TX.V1",
         &[drop_id.as_bytes(), actor.as_bytes()],
+    )
+}
+
+/// Id recorded for the creator's reclaim of an expired drop, domain-separated from
+/// [`drop_claim_tx_id`] so a creator who self-claimed one share can still reclaim the remainder.
+fn drop_reclaim_tx_id(drop_id: &Hash32, creator: &Address) -> Hash32 {
+    domain_hash(
+        "XCR.DROP.RECLAIM_TX.V1",
+        &[drop_id.as_bytes(), creator.as_bytes()],
     )
 }
 

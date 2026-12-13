@@ -209,16 +209,16 @@ impl SealSnapshotWriter {
     }
 }
 
+impl Drop for SealSnapshotWriter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 fn write_snapshot(dir: &Path, snapshot: &SealSnapshot) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let path = snapshot_path(dir, snapshot.epoch);
-    let tmp = dir.join(format!("{}.bin.tmp", snapshot.epoch.0));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&encode_snapshot(snapshot))?;
-        f.sync_all()?;
-    }
-    xcr_durable_fs::rename_durably(&tmp, &path)
+    xcr_durable_fs::replace_file_durably(&path, &encode_snapshot(snapshot))
 }
 
 fn drop_snapshots_except(dir: &Path, keep: &[EpochId]) {

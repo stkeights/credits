@@ -62,6 +62,9 @@ pub const WORD_NODE: &str = "node";
 
 const DOMAIN: &str = "XCR.ADDRESS.TEXT.V1";
 const CHECKSUM_HEX_LEN: usize = 8;
+/// Hard ceiling on the hex+checksum payload portion of any `<word>:<hex><checksum>` string,
+/// preventing unbounded heap allocation in `decode_hex_vec` on untrusted inputs.
+const MAX_ADDRESS_TEXT_REST_LEN: usize = 2 * crate::stealth::STEALTH_META_ADDRESS_BYTES + 32;
 
 /// First four bytes of `domain_hash("XCR.ADDRESS.TEXT.V1", [word, value])`.
 pub fn address_text_checksum(word: &str, value: &[u8]) -> [u8; 4] {
@@ -103,7 +106,11 @@ pub fn format_shielded_address(pool_bytes: &[u8]) -> String {
 pub fn parse_address_text(word: &str, text: &str) -> Option<Vec<u8>> {
     let t = text.trim();
     let rest = strip_word_prefix(word, t)?;
-    if !rest.is_ascii() || rest.len() < CHECKSUM_HEX_LEN + 2 || (rest.len() % 2) != 0 {
+    if !rest.is_ascii()
+        || rest.len() < CHECKSUM_HEX_LEN + 2
+        || rest.len() > MAX_ADDRESS_TEXT_REST_LEN
+        || (rest.len() % 2) != 0
+    {
         return None;
     }
     let value_hex_len = rest.len() - CHECKSUM_HEX_LEN;
@@ -253,5 +260,15 @@ mod tests {
             assert!(parse_address_text(WORD_PRIVATE, input).is_none());
             assert!(parse_address_text(WORD_SHIELDED, input).is_none());
         }
+    }
+
+    #[test]
+    fn oversized_address_text_is_rejected_before_allocation() {
+        let huge = format!("address/private:{}", "aa".repeat(4096));
+        assert!(parse_address_text(WORD_PRIVATE, &huge).is_none());
+        // Maximum legitimate stealth meta-address (1,248 bytes) still parses cleanly.
+        let max_stealth = vec![0x5au8; crate::stealth::STEALTH_META_ADDRESS_BYTES];
+        let encoded = format_private_address(&max_stealth);
+        assert_eq!(parse_address_text(WORD_PRIVATE, &encoded), Some(max_stealth));
     }
 }

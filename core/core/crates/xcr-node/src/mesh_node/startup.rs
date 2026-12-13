@@ -399,6 +399,7 @@ pub(super) fn build_mesh_node_state(
         own_share_reward(rules.rules_at(active_epoch), &local_reward_pk),
         rules.share_signal_bits_at(active_epoch),
         share_dag.min_difficulty_q8,
+        share_dag.weight_base_q8,
         rules.rules_at(active_epoch),
         !standby_locked && !awaiting_initial_sync,
     );
@@ -521,7 +522,7 @@ pub(super) fn build_mesh_node_state(
     let verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)> = BTreeMap::new();
     let in_flight_peer_votes: BTreeMap<Hash32, Vec<(SocketAddr, u64)>> = BTreeMap::new();
     let in_flight_client_txs: BTreeSet<Hash32> = BTreeSet::new();
-    let pool_book = PoolSpendBook::open(&cfg.data_dir);
+    let pool_book = PoolSpendBook::open(&cfg.data_dir)?;
     let mut commit_tracker = CommitTracker::open(&cfg.data_dir)?;
     commit_tracker.note_epoch_opened(active_epoch, last_seal_time_unix);
     let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir)?;
@@ -677,6 +678,8 @@ pub(super) fn build_mesh_node_state(
         non_equivocation_locks,
         peers_seen,
         pending_handshakes,
+        pending_hole_punch_plans: BTreeMap::new(),
+        hole_punch_rendezvous_limits: BTreeMap::new(),
         pending_votes,
         pending_pool_votes: BTreeMap::new(),
         pending_stealth_gossip: VecDeque::new(),
@@ -716,6 +719,7 @@ pub(super) fn build_mesh_node_state(
         validator_bundles,
         verified_cache,
         vote_cache,
+        vote_reissue_guard: BTreeMap::new(),
         vote_queue,
         vote_queue_since,
         wan_sync,

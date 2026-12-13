@@ -54,10 +54,12 @@ impl PeerDescriptor {
     }
 
     pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
-        let addr_slice = bytes.get(*pos..*pos + 32)?;
-        *pos += 32;
-        let x_slice = bytes.get(*pos..*pos + 32)?;
-        *pos += 32;
+        let addr_end = pos.checked_add(32)?;
+        let addr_slice = bytes.get(*pos..addr_end)?;
+        *pos = addr_end;
+        let x_end = pos.checked_add(32)?;
+        let x_slice = bytes.get(*pos..x_end)?;
+        *pos = x_end;
         let socket_addr = decode_socket_addr(bytes, pos)?;
         Some(Self {
             address: Address::from_bytes(addr_slice.try_into().ok()?),
@@ -84,20 +86,24 @@ pub fn encode_socket_addr(addr: &SocketAddr, out: &mut Vec<u8>) {
 
 pub fn decode_socket_addr(bytes: &[u8], pos: &mut usize) -> Option<SocketAddr> {
     let family = *bytes.get(*pos)?;
-    *pos += 1;
+    *pos = pos.checked_add(1)?;
     match family {
         4 => {
-            let ip_b: [u8; 4] = bytes.get(*pos..*pos + 4)?.try_into().ok()?;
-            *pos += 4;
-            let port = u16::from_le_bytes(bytes.get(*pos..*pos + 2)?.try_into().ok()?);
-            *pos += 2;
+            let ip_end = pos.checked_add(4)?;
+            let ip_b: [u8; 4] = bytes.get(*pos..ip_end)?.try_into().ok()?;
+            *pos = ip_end;
+            let port_end = pos.checked_add(2)?;
+            let port = u16::from_le_bytes(bytes.get(*pos..port_end)?.try_into().ok()?);
+            *pos = port_end;
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip_b)), port))
         }
         6 => {
-            let ip_b: [u8; 16] = bytes.get(*pos..*pos + 16)?.try_into().ok()?;
-            *pos += 16;
-            let port = u16::from_le_bytes(bytes.get(*pos..*pos + 2)?.try_into().ok()?);
-            *pos += 2;
+            let ip_end = pos.checked_add(16)?;
+            let ip_b: [u8; 16] = bytes.get(*pos..ip_end)?.try_into().ok()?;
+            *pos = ip_end;
+            let port_end = pos.checked_add(2)?;
+            let port = u16::from_le_bytes(bytes.get(*pos..port_end)?.try_into().ok()?);
+            *pos = port_end;
             Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_b)), port))
         }
         _ => None,

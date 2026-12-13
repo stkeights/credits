@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Wallet passphrase & legacy 6-digit PIN validation rules.
 
 /// Minimum passphrase length required when sealing a new or restored wallet.

@@ -144,7 +144,7 @@ fn regular_file_status(path: &Path) -> io::Result<Option<()>> {
     }
 }
 
-fn read_regular_bytes(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_regular_bytes(path: &Path) -> io::Result<Vec<u8>> {
     if regular_file_status(path)?.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -282,9 +282,58 @@ pub(super) fn write_regular_file_atomically(dest: &Path, bytes: &[u8]) -> io::Re
     place_temp_over_dest(dest, &tmp)
 }
 
+/// Creates a unique executable temp file inside `dir` preserving `binary_name` at the end
+/// (including `.exe` on Windows) with `create_new`, `0o755`, and `sync_all`.
+pub(super) fn create_unique_staging_exe(
+    dir: &Path,
+    binary_name: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let pid = std::process::id();
+    for seq in 0..256u32 {
+        let tmp = dir.join(format!(".staging.{pid}.{seq}.{binary_name}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let res = (|| -> io::Result<()> {
+                    file.write_all(bytes)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+                    }
+                    file.sync_all()
+                })();
+                drop(file);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate staging file inside {}",
+            dir.display()
+        ),
+    ))
+}
+
 /// `tmp` already holds a complete, synced image. `dest` stays where it is until that write has
 /// finished. A failed replacement puts `dest` back.
-fn place_temp_over_dest(dest: &Path, tmp: &Path) -> io::Result<()> {
+pub(super) fn place_temp_over_dest(dest: &Path, tmp: &Path) -> io::Result<()> {
     match fs::rename(tmp, dest) {
         Ok(()) => {
             sync_parent_dir_best_effort(dest);
@@ -407,7 +456,7 @@ pub fn stage_atomic_binary_swap(
             data_dir.display(),
             backup_dir.display()
         );
-        fs::create_dir_all(&backup_dir)?;
+        xcr_secrets::ensure_owner_only_dir(&backup_dir)?;
         if let Ok(entries) = fs::read_dir(data_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -415,10 +464,20 @@ pub fn stage_atomic_binary_swap(
                 let name_s = fname.to_string_lossy();
                 if matches!(
                     name_s.as_ref(),
-                    "node_identity.bin" | "node.wallet" | "miner.wallet" | "peers.txt" | "releases"
+                    "node_identity.bin" | "node.wallet" | "miner.wallet"
                 ) {
-                    if p.is_file() {
-                        let _ = fs::copy(&p, backup_dir.join(&fname));
+                    if let Ok(mut secret_bytes) = read_regular_bytes(&p) {
+                        let _ = xcr_secrets::write_owner_only_file(
+                            &backup_dir.join(&fname),
+                            &secret_bytes,
+                        );
+                        xcr_secrets::wipe_vec(&mut secret_bytes);
+                    }
+                    continue;
+                }
+                if matches!(name_s.as_ref(), "peers.txt" | "releases") {
+                    if let Ok(bytes) = read_regular_bytes(&p) {
+                        let _ = write_regular_file_atomically(&backup_dir.join(&fname), &bytes);
                     }
                     continue;
                 }

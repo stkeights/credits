@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use std::process::ExitCode;
 
 /// Runs `console_main` on a 16 MiB stack so post-quantum ML-DSA-87 / ML-KEM-1024 / STARK

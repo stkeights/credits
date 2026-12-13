@@ -64,34 +64,36 @@ impl ConsensusClock {
     }
 
     /// Advances `current_mtp_unix` from deduplicated validator samples reaching `quorum_threshold`.
+    /// Refuses stale/duplicate epochs (`epoch <= self.last_epoch`) and accumulates weights in
+    /// `u128` so large committee weights never saturate (`M-9`).
     pub fn advance_from_quorum(
         &mut self,
         epoch: EpochId,
         samples: &[ValidatorTimeSample],
         quorum_threshold: u64,
     ) -> Option<u64> {
-        if quorum_threshold == 0 || samples.is_empty() {
+        if epoch <= self.last_epoch || quorum_threshold == 0 || samples.is_empty() {
             return None;
         }
         let mut seen = BTreeSet::new();
         let mut deduped: Vec<(u64, u64)> = Vec::with_capacity(samples.len());
-        let mut valid_weight: u64 = 0;
+        let mut valid_weight: u128 = 0;
         for s in samples {
             if s.weight > 0 && seen.insert(s.validator) {
                 deduped.push((s.reported_unix, s.weight));
-                valid_weight = valid_weight.saturating_add(s.weight);
+                valid_weight += u128::from(s.weight);
             }
         }
-        if valid_weight < quorum_threshold {
+        if valid_weight < u128::from(quorum_threshold) {
             return None;
         }
         deduped.sort_unstable_by_key(|&(ts, _)| ts);
 
         let mid = valid_weight / 2;
-        let mut acc = 0u64;
+        let mut acc: u128 = 0;
         let mut raw_median = deduped[0].0;
         for &(ts, w) in &deduped {
-            acc = acc.saturating_add(w);
+            acc += u128::from(w);
             if acc > mid {
                 raw_median = ts;
                 break;
@@ -215,5 +217,41 @@ mod tests {
         assert_eq!(clk.advance_from_quorum(EpochId(1), &[], 1), None);
         assert_eq!(clk.current_mtp_unix, start);
         assert_eq!(clk.last_epoch, EpochId(0));
+    }
+
+    #[test]
+    fn m9_clock_rejects_stale_epochs_and_handles_u128_weight_sums() {
+        let start = 1_700_000_000u64;
+        let mut clk = ConsensusClock::new(start);
+        let half_max = u64::MAX / 2;
+        let samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: half_max,
+                reported_unix: start + 10,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: half_max,
+                reported_unix: start + 50,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: half_max,
+                reported_unix: start + 90,
+            },
+        ];
+        // Epoch 0 is <= initial last_epoch (0) -> rejected.
+        assert_eq!(clk.advance_from_quorum(EpochId(0), &samples, 1), None);
+        // Epoch 2 succeeds and selects the exact weighted median (start + 50) without u64 saturation.
+        assert_eq!(
+            clk.advance_from_quorum(EpochId(2), &samples, u64::MAX),
+            Some(start + 50)
+        );
+        // Replay of Epoch 2 or regression to Epoch 1 is rejected without moving MTP.
+        assert_eq!(clk.advance_from_quorum(EpochId(2), &samples, 1), None);
+        assert_eq!(clk.advance_from_quorum(EpochId(1), &samples, 1), None);
+        assert_eq!(clk.current_mtp_unix, start + 50);
+        assert_eq!(clk.last_epoch, EpochId(2));
     }
 }

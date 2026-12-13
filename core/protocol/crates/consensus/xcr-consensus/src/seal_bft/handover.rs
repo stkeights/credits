@@ -228,18 +228,18 @@ impl HandoverCertificate {
             &self.to_seal_id,
         );
         let mut seen = BTreeSet::new();
-        let mut weight = 0u64;
+        let mut weight: u128 = 0;
         for signed in &self.signatures {
             if !seen.insert(signed.validator) {
                 return false;
             }
             match verify_member_signature(committee, &signed.validator, &message, &signed.signature)
             {
-                Some(w) => weight = weight.saturating_add(w),
+                Some(w) => weight += u128::from(w),
                 None => return false,
             }
         }
-        weight >= committee.quorum_threshold()
+        weight >= u128::from(committee.quorum_threshold())
     }
 
     /// The members of `committee` whose handover signatures verify against their keys in it,
@@ -307,7 +307,7 @@ impl HandoverCertificate {
             return None;
         }
         let count = take_u16(bytes, pos)? as usize;
-        if count == 0 || count > crate::MAX_COMMITTEE_MEMBERS {
+        if count == 0 || count > crate::COMMITTEE_DECODE_BOUND {
             return None;
         }
         let mut signatures = Vec::with_capacity(count);

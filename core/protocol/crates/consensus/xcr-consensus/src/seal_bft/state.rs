@@ -122,7 +122,9 @@ impl SealSafetyState {
     /// [`Self::decode`] also accepts legacy V1 bytes (`locked_flag` in `{0, 1}` without `valid`),
     /// setting `valid = locked`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(86 + self.signed.len().saturating_mul(38));
+        let skip = self.signed.len().saturating_sub(MAX_SAFETY_STATE_VOTES);
+        let kept = self.signed.len() - skip;
+        let mut out = Vec::with_capacity(86 + kept.saturating_mul(38));
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         let zero = Hash32::from_bytes([0u8; 32]);
         let (flag, round, id) = match &self.locked {
@@ -139,8 +141,8 @@ impl SealSafetyState {
         out.push(v_flag);
         out.extend_from_slice(&v_round.to_le_bytes());
         out.extend_from_slice(v_id.as_bytes());
-        out.extend_from_slice(&(self.signed.len() as u32).to_le_bytes());
-        for ((round, kind), id) in &self.signed {
+        out.extend_from_slice(&(kept as u32).to_le_bytes());
+        for ((round, kind), id) in self.signed.iter().skip(skip) {
             out.extend_from_slice(&round.to_le_bytes());
             out.push(*kind as u8);
             encode_optional_id(id.as_ref(), &mut out);

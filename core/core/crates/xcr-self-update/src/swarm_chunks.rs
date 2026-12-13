@@ -201,18 +201,22 @@ impl NodeSwarmUpdater {
             .ok_or_else(|| "failed building chunk Merkle tree".to_owned())?;
         let dir = self.build_dir(build_number);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let final_path = dir.join(Self::binary_file_name(target));
-        let tmp_path = dir.join(format!("{}.tmp", Self::binary_file_name(target)));
-        fs::write(&tmp_path, &assembled).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
-        }
-        fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+        let binary_name = Self::binary_file_name(target);
+        let final_path = dir.join(&binary_name);
+        crate::binary_swap::ensure_not_symlink(&final_path).map_err(|e| e.to_string())?;
 
-        // Run pre-flight `--self-check` when auto-update staging is enabled (`mode != Off`),
-        // this binary matches our own OS + CPU architecture, and is newer than our running build.
+        // Write into a unique staging file keeping the original filename suffix (including `.exe`
+        // on Windows) so pre-flight checks run BEFORE `final_path` exists on disk. A crash during
+        // the up-to-65s pre-flight window can therefore never leave an unchecked `final_path` that
+        // `reload_persisted_releases` would mistake for a verified staged release.
+        let tmp_path =
+            crate::binary_swap::create_unique_staging_exe(&dir, &binary_name, &assembled)
+                .map_err(|e| e.to_string())?;
+
+        // Run pre-flight `--self-check` and money-rule verification on `tmp_path` BEFORE renaming
+        // to `final_path` when auto-update staging is enabled (`mode != Off`), this binary matches
+        // our own OS + CPU architecture, and is newer than our running build.
+        let mut preflight_verified = false;
         if self.mode != AutoUpdateMode::Off
             && Some(target) == PlatformTarget::current()
             && build_number > self.current_build
@@ -221,7 +225,7 @@ impl NodeSwarmUpdater {
             // decides whether a release is newer than the running node, so a binary that
             // reports another one would, once installed, see its own release as newer still
             // and install it again without end, or run as an older build than was signed.
-            let checked = run_preflight_self_check(&final_path).and_then(|reported| {
+            let checked = run_preflight_self_check(&tmp_path).and_then(|reported| {
                 if reported == build_number {
                     Ok(())
                 } else {
@@ -233,22 +237,35 @@ impl NodeSwarmUpdater {
             // Then the money rules (`docs/UPGRADES.md` §12 item 1): a release that changes
             // them is refused, whoever signed it and however compute signalled.
             let checked = checked.and_then(|()| {
-                self.check_money_rules(build_number, &final_path)
+                self.check_money_rules(build_number, &tmp_path)
                     .map_err(|why| format!("money-rule check: {why}"))
             });
             match checked {
                 Ok(()) => {
-                    self.staged_verified_exes
-                        .insert(build_number, final_path.clone());
+                    preflight_verified = true;
                 }
                 Err(why) => {
                     self.rejected_builds.insert(build_number);
+                    let _ = fs::remove_file(&tmp_path);
                     let _ = fs::remove_file(&final_path);
+                    let _ = crate::binary_swap::write_regular_file_atomically(
+                        &dir.join("rejected.txt"),
+                        format!("{why}\n").as_bytes(),
+                    );
                     return Err(format!(
                         "build {build_number} rejected by pre-flight --self-check: {why}"
                     ));
                 }
             }
+        }
+
+        if let Err(e) = crate::binary_swap::place_temp_over_dest(&final_path, &tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        if preflight_verified {
+            self.staged_verified_exes
+                .insert(build_number, final_path.clone());
         }
 
         self.seeded_binaries.insert(
@@ -368,14 +385,22 @@ impl NodeSwarmUpdater {
             if https_fallback::https_url_is_acceptable(&url) {
                 let releases = self.data_dir.join("releases");
                 let _ = fs::create_dir_all(&releases);
-                let tmp = releases.join(format!("https-{}.tmp", dl.build_number));
-                dl.https_fetch = https_fallback::HttpsFetch::start(
-                    self.curl_program.clone(),
-                    url,
-                    tmp,
-                    dl.artifact.byte_len,
-                )
-                .ok();
+                let rand_hex = xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex();
+                let tmp = releases.join(format!(
+                    ".https-{}-{}-{}.tmp",
+                    dl.build_number,
+                    std::process::id(),
+                    &rand_hex[..16]
+                ));
+                if crate::binary_swap::ensure_not_symlink(&tmp).is_ok() {
+                    dl.https_fetch = https_fallback::HttpsFetch::start(
+                        self.curl_program.clone(),
+                        url,
+                        tmp,
+                        dl.artifact.byte_len,
+                    )
+                    .ok();
+                }
             }
         }
 

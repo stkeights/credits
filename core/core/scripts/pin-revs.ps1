@@ -1,6 +1,6 @@
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
 # to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-console`.
+# `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
 
 $ErrorActionPreference = "Stop"
 $CoreRoot = Split-Path -Parent $PSScriptRoot
@@ -22,7 +22,7 @@ function Get-RepoManifests([string]$RepoDir) {
     $out = @()
     $rootToml = Join-Path $RepoDir "Cargo.toml"
     if (Test-Path $rootToml) { $out += (Get-Item -LiteralPath $rootToml) }
-    foreach ($sub in @("crates", "tools", "src-tauri", "rust")) {
+    foreach ($sub in @("crates", "tools", "src-tauri", "rust", "android", "ios", "android\crates", "ios\crates")) {
         $subDir = Join-Path $RepoDir $sub
         if (-not (Test-Path $subDir)) { continue }
         $stack = New-Object System.Collections.Generic.Stack[string]
@@ -43,8 +43,8 @@ function Get-RepoManifests([string]$RepoDir) {
 
 $ProtoSha = Get-PreferredHead "xcr-protocol" "xcr-immutable"
 $CoreSha = Get-RepoHead "xcr-core"
-$SharedSha = Get-PreferredHead "xcr-client-shared" "xcr-ui"
-$KeysSha = Get-PreferredHead "xcr-operator-keys" "xcr-keys"
+$SharedSha = Get-PreferredHead "xcr-ui" "xcr-client-shared"
+$KeysSha = Get-PreferredHead "xcr-keys" "xcr-operator-keys"
 $ConsoleSha = Get-RepoHead "xcr-console"
 
 $Revs = [ordered]@{
@@ -60,8 +60,8 @@ $Revs = [ordered]@{
 
 $Repos = @(
     "xcr-core", "xcr-gateway", "xcr-operator-keys", "xcr-keys", "xcr-console",
-    "xcr-client-shared", "xcr-ui", "xcr-desktop", "xcr-android", "xcr-ios",
-    "xcr-web-wallet", "xcr-explorer"
+    "xcr-client-shared", "xcr-ui", "xcr-desktop", "xcr-mobile",
+    "xcr-web-wallet", "xcr-explorer", "xcr-tui", "xcr-tui-windows", "xcr-tui-linux"
 )
 
 if ($ProtoSha) {

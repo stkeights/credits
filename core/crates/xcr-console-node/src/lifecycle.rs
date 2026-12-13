@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Start, stop, and inspect the local Credits node without spawning OS utility subprocesses.
 
 use std::fs;
@@ -249,7 +250,7 @@ pub(crate) fn describe_reward_routing(node_dir: &Path) -> String {
                 .map(|spec| {
                     let label = format_reward_target_label(&spec.target);
                     let bps = (u64::from(spec.weight) * 10_000 + total_weight / 2) / total_weight;
-                    if bps % 100 == 0 {
+                    if bps.is_multiple_of(100) {
                         format!("{label} ({}%)", bps / 100)
                     } else {
                         format!("{label} ({}.{:02}%)", bps / 100, bps % 100)
@@ -352,11 +353,43 @@ fn spawn_detached(exe: &Path, layout: &Layout) -> Result<Child, String> {
     }
 }
 
+fn open_owner_only_log(path: &Path) -> io::Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is not a regular file", path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match xcr_secrets::create_new_owner_only_file(path) {
+                Ok(_created) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if !fs::symlink_metadata(path)?.file_type().is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{} is not a regular file", path.display()),
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let file = fs::OpenOptions::new().append(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
 fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child> {
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(layout.log_file())?;
+    let log = open_owner_only_log(&layout.log_file())?;
     let log_err = log.try_clone()?;
     let mut cmd = Command::new(exe);
     cmd.arg("run")
@@ -395,15 +428,31 @@ pub fn stop() -> Result<String, String> {
 }
 
 pub fn stop_at(layout: &Layout) -> Result<String, String> {
-    let Some(pid) = layout.read_pid() else {
+    let data_pid_file = layout.node_dir().join("node.pid");
+    let pid_opt = live_pid(layout);
+
+    if pid_opt.is_none() {
         let _ = layout.clear_pid();
-        return Ok("The node is stopped.".to_owned());
-    };
-    if !node_process_alive(pid) {
-        layout.clear_pid().map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&data_pid_file);
+        // Even if no PID file is present (e.g. external node), attempt clean `ShutdownDaemon` RPC.
+        if let Some(addr) = live_external_rpc(layout)
+            && let Some(token) = xcr_secrets::read_admin_token(&layout.node_dir())
+        {
+            let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
+                token,
+                inner: Box::new(xcr_p2p::NodeRpcRequest::ShutdownDaemon),
+            };
+            if matches!(
+                xcr_p2p::rpc_call(addr, &req, Duration::from_millis(600)),
+                Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
+            ) {
+                return Ok("Stopped xcr-console node via ShutdownDaemon RPC.".to_owned());
+            }
+        }
         return Ok("The node is stopped.".to_owned());
     }
 
+    let pid = pid_opt.expect("checked Some above");
     let mut rpc_acked = false;
     if let Some(addr) = rpc_addr(layout)
         && let Some(token) = xcr_secrets::read_admin_token(&layout.node_dir())
@@ -419,6 +468,7 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
             rpc_acked = true;
             if wait_for_exit(pid, Duration::from_millis(900)) {
                 let _ = layout.clear_pid();
+                let _ = fs::remove_file(&data_pid_file);
                 return Ok(format!("Stopped xcr-console node (pid {pid})."));
             }
         }
@@ -428,6 +478,7 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
     if terminated || rpc_acked || !node_process_alive(pid) {
         if wait_for_exit(pid, Duration::from_millis(1500)) {
             let _ = layout.clear_pid();
+            let _ = fs::remove_file(&data_pid_file);
             Ok(format!("Stopped xcr-console node (pid {pid})."))
         } else {
             Ok(format!(
@@ -483,7 +534,12 @@ pub fn local_rpc(layout: &Layout) -> Result<SocketAddr, String> {
 }
 
 fn live_external_rpc(layout: &Layout) -> Option<SocketAddr> {
-    let addr = rpc_addr(layout)?;
+    probe_live_rpc_in_dir(&layout.node_dir())
+}
+
+/// Probes `node_dir/bound_port` with a fast `GetNetworkTelemetry` RPC to confirm a live node.
+pub(crate) fn probe_live_rpc_in_dir(node_dir: &Path) -> Option<SocketAddr> {
+    let addr = rpc_addr_in_dir(node_dir)?;
     matches!(
         xcr_p2p::rpc_call(
             addr,
@@ -495,8 +551,35 @@ fn live_external_rpc(layout: &Layout) -> Option<SocketAddr> {
     .then_some(addr)
 }
 
+/// Returns `Some(Some(pid))` if a live Credits node PID is recorded for `data_dir`,
+/// `Some(None)` if a live node answers RPC on `data_dir`'s bound port, or `None` if stopped.
+pub(crate) fn live_node_in_data_dir(data_dir: &Path) -> Option<Option<u32>> {
+    let data_pid_file = data_dir.join("node.pid");
+    if let Ok(text) = fs::read_to_string(&data_pid_file)
+        && let Ok(pid) = text.trim().parse::<u32>()
+        && node_process_alive(pid)
+    {
+        return Some(Some(pid));
+    }
+    let env_layout = Layout::from_env();
+    let matches_env_dir = env_layout.node_dir() == data_dir
+        || (fs::canonicalize(env_layout.node_dir()).ok() == fs::canonicalize(data_dir).ok()
+            && fs::canonicalize(data_dir).is_ok());
+    if matches_env_dir && let Some(pid) = live_pid(&env_layout) {
+        return Some(Some(pid));
+    }
+    if probe_live_rpc_in_dir(data_dir).is_some() {
+        return Some(None);
+    }
+    None
+}
+
 fn rpc_addr(layout: &Layout) -> Option<SocketAddr> {
-    let text = fs::read_to_string(layout::bound_port_file(&layout.node_dir())).ok()?;
+    rpc_addr_in_dir(&layout.node_dir())
+}
+
+fn rpc_addr_in_dir(node_dir: &Path) -> Option<SocketAddr> {
+    let text = fs::read_to_string(layout::bound_port_file(node_dir)).ok()?;
     let port: u16 = text.trim().parse().ok()?;
     Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }

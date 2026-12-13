@@ -59,11 +59,17 @@ impl Codec<u8> for AtMost {
 
 /// Tag of [`NodeRpcRequest::WithCookie`].
 const WITH_COOKIE_TAG: u8 = 175;
+/// Tag of [`NodeRpcRequest::WithAdminToken`].
+const WITH_ADMIN_TOKEN_TAG: u8 = 193;
+/// Tag of [`NodeRpcRequest::UnlockMainnetGenesis`].
+const UNLOCK_MAINNET_GENESIS_TAG: u8 = 7;
+/// Tag of [`NodeRpcRequest::UnlockGenesisWithHeaders`].
+const UNLOCK_GENESIS_WITH_HEADERS_TAG: u8 = 190;
 /// Largest request a cookie wraps.
 const MAX_COOKIE_INNER_BYTES: usize = 112 * 1024;
 
-/// The request a cookie wraps: its encoded bytes with a `u32` length. It may be any request
-/// except another `WithCookie`.
+/// The request a cookie wraps: its encoded bytes with a `u32` length. It may not wrap another
+/// `WithCookie`, `WithAdminToken`, or loopback-only genesis unlock requests (`7` / `190`).
 pub(crate) struct CookieInner;
 impl Codec<Box<NodeRpcRequest>> for CookieInner {
     fn put(&self, value: &Box<NodeRpcRequest>, out: &mut Vec<u8>) {
@@ -71,7 +77,15 @@ impl Codec<Box<NodeRpcRequest>> for CookieInner {
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Box<NodeRpcRequest>> {
         let inner = Bytes(MAX_COOKIE_INNER_BYTES).take(bytes, pos)?;
-        if inner.first() == Some(&WITH_COOKIE_TAG) {
+        if matches!(
+            inner.first(),
+            Some(
+                &WITH_COOKIE_TAG
+                    | &WITH_ADMIN_TOKEN_TAG
+                    | &UNLOCK_MAINNET_GENESIS_TAG
+                    | &UNLOCK_GENESIS_WITH_HEADERS_TAG
+            )
+        ) {
             return None;
         }
         NodeRpcRequest::decode(&inner).map(Box::new)

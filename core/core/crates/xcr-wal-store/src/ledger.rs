@@ -724,13 +724,21 @@ impl PersistentLedger {
         if frames.is_empty() {
             return Ok(());
         }
+        // H-1: Flush any prior `append_nosync` frames before snapshotting `len_before` so
+        // crash recovery cannot cut past unsynced records.
+        self.flush_wal()?;
         let len_before = self.wal_file.metadata()?.len();
         let pending = group_pending_path(&self.wal_path);
         let mut staged = Vec::with_capacity(8 + frames.len());
         staged.extend_from_slice(&len_before.to_le_bytes());
         staged.extend_from_slice(&frames);
         xcr_durable_fs::replace_file_durably(&pending, &staged)?;
-        self.wal_file.write_all(&frames)?;
+        if let Err(e) = self.wal_file.write_all(&frames) {
+            // H-1: Roll back any partial write so subsequent appends don't corrupt the tail.
+            let _ = self.wal_file.set_len(len_before);
+            let _ = self.wal_file.seek(SeekFrom::End(0));
+            return Err(e);
+        }
         self.wal_file.sync_data()?;
         let _ = fs::remove_file(&pending);
         let _ = xcr_durable_fs::sync_parent_dir(&self.wal_path);
@@ -783,7 +791,12 @@ impl PersistentLedger {
         }
         let (seq, grouped) = self.stage_frame(&record)?;
         if !grouped {
-            self.wal_file.write_all(&self.write_buf)?;
+            let len_before = self.wal_file.metadata()?.len();
+            if let Err(e) = self.wal_file.write_all(&self.write_buf) {
+                let _ = self.wal_file.set_len(len_before);
+                let _ = self.wal_file.seek(SeekFrom::End(0));
+                return Err(e);
+            }
             self.wal_file.sync_data()?;
             self.unflushed_count = 0;
         }
@@ -820,7 +833,12 @@ impl PersistentLedger {
         }
         let (seq, grouped) = self.stage_frame(&record)?;
         if !grouped {
-            self.wal_file.write_all(&self.write_buf)?;
+            let len_before = self.wal_file.metadata()?.len();
+            if let Err(e) = self.wal_file.write_all(&self.write_buf) {
+                let _ = self.wal_file.set_len(len_before);
+                let _ = self.wal_file.seek(SeekFrom::End(0));
+                return Err(e);
+            }
             self.unflushed_count += 1;
         }
         self.apply_in_memory(record, true);
@@ -898,7 +916,12 @@ impl PersistentLedger {
         match self.group.as_mut() {
             Some(frames) => frames.extend_from_slice(&self.write_buf),
             None => {
-                self.wal_file.write_all(&self.write_buf)?;
+                let len_before = self.wal_file.metadata()?.len();
+                if let Err(e) = self.wal_file.write_all(&self.write_buf) {
+                    let _ = self.wal_file.set_len(len_before);
+                    let _ = self.wal_file.seek(SeekFrom::End(0));
+                    return Err(e);
+                }
                 if sync_now {
                     self.wal_file.sync_data()?;
                     self.unflushed_count = 0;
@@ -919,7 +942,7 @@ impl PersistentLedger {
 pub(crate) fn group_pending_path(wal_path: &Path) -> PathBuf {
     let mut name = wal_path.as_os_str().to_owned();
     name.push(".pending");
-    wal_path.with_file_name(name)
+    PathBuf::from(name)
 }
 
 /// Finishes a group commit a crash interrupted. The pending file holds the log's length

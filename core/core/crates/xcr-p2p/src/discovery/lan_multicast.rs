@@ -233,8 +233,9 @@ impl LanRendezvousBeacon {
     /// `compute_lan_mac` is an unkeyed hash and this path has no per-node key, so a decoded
     /// beacon is not a dial target. The frame is consumed and nothing is returned.
     pub fn poll_discovered_peers(&self) -> Vec<PeerDescriptor> {
+        const MAX_LAN_BEACONS_PER_TICK: usize = 64;
         let mut buf = [0u8; 256];
-        loop {
+        for _ in 0..MAX_LAN_BEACONS_PER_TICK {
             match self.socket.recv_from(&mut buf) {
                 Ok((len, src)) => {
                     if !is_lan_or_loopback_ip(src.ip()) {

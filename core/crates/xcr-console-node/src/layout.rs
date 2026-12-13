@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Where the wallet and the node keep their files (`CREDITS_HOME`, `CREDITS_NODE_DIR`,
-//! and automatic `/root/testnet-peer` detection on cloud seed servers).
+//! and automatic `/root/testnet-peer` / `/root/mainnet-peer` detection on cloud seed servers).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -60,7 +61,7 @@ impl Layout {
         self.root.join("active_profile.txt")
     }
 
-    /// Normalizes a profile slug or `@handle.xcr` into lowercase `[a-z0-9_-]{3,24}`,
+    /// Normalizes a profile slug or `@handle.xcr` into lowercase `[a-z0-9][a-z0-9_-]{2,23}`,
     /// stripping an optional leading `@` and trailing `.xcr`.
     pub fn normalize_profile_name(raw: &str) -> Option<String> {
         let mut s = raw.trim().to_ascii_lowercase();
@@ -71,6 +72,13 @@ impl Layout {
             s = stripped.to_owned();
         }
         if !(3..=24).contains(&s.len()) {
+            return None;
+        }
+        if !s
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
             return None;
         }
         if !s
@@ -178,7 +186,9 @@ impl Layout {
         Ok(())
     }
 
-    /// `testnet`, `mainnet`, or `devnet`. A missing or unrecognised file means testnet.
+    /// `testnet`, `mainnet`, or `devnet`. A missing or unrecognised file defaults to `testnet`
+    /// during pre-launch rehearsal (flip to `mainnet` in the final Mainnet launch commit once
+    /// `MAINNET_BTC_GENESIS_CHECKPOINT` and `official_release_authority` are pinned).
     pub fn network_name(&self) -> String {
         match fs::read_to_string(self.network_file()) {
             Ok(text) => match text.trim() {
@@ -243,13 +253,24 @@ fn detect_server_node_dir(root: &Path) -> Option<PathBuf> {
         if bound_port_file(&default_node).exists() {
             return None;
         }
-        for candidate in [
-            "/root/testnet-peer",
-            "/root/mainnet-peer",
-            "/var/lib/credits/node",
-        ] {
+        let active_net = match fs::read_to_string(root.join("network.txt")) {
+            Ok(text) => match text.trim() {
+                "mainnet" => "mainnet",
+                "devnet" => "devnet",
+                _ => "testnet",
+            },
+            Err(_) => "testnet",
+        };
+        let candidates: &[&str] = match active_net {
+            "mainnet" => &["/root/mainnet-peer", "/var/lib/credits/node"],
+            "testnet" => &["/root/testnet-peer", "/var/lib/credits/node"],
+            _ => &[],
+        };
+        for candidate in candidates {
             let path = Path::new(candidate);
-            if bound_port_file(path).exists() {
+            if bound_port_file(path).exists()
+                && crate::lifecycle::probe_live_rpc_in_dir(path).is_some()
+            {
                 return Some(path.to_path_buf());
             }
         }

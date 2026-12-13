@@ -89,30 +89,34 @@ impl IncomingViewingKey {
         let mut ss = ML_KEM_768
             .decapsulate(&self.kem_dk, &out.kem_ciphertext)
             .ok()?;
-        let expected_mac = mac(&ss, &out.cm, &out.payload);
+        let expected_mac = mac(&ss, &out.cm, out.view_tag, &out.payload);
         if !ct_eq_slice(&expected_mac, &out.mac) {
             zeroize_bytes(&mut ss);
             return None;
         }
-        let plain = xor_keystream(&ss, &out.payload);
+        let mut plain = xor_keystream(&ss, &out.payload);
         zeroize_bytes(&mut ss);
-        if plain.len() < 32 {
-            return None;
-        }
-        let value = u64::from_le_bytes(plain[..8].try_into().ok()?);
-        let r = [
-            Fp::from_canonical(u64::from_le_bytes(plain[8..16].try_into().ok()?))?,
-            Fp::from_canonical(u64::from_le_bytes(plain[16..24].try_into().ok()?))?,
-            Fp::from_canonical(u64::from_le_bytes(plain[24..32].try_into().ok()?))?,
-        ];
-        let note = Note {
-            owner: self.owner,
-            value,
-            r,
-            memo: plain[32..].to_vec(),
-        };
-        let cm_ok = ct_eq_slice(&digest_bytes(&note.commitment()), &digest_bytes(&out.cm));
-        (value <= MAX_NOTE_VALUE && cm_ok).then_some(note)
+        let parsed = (|| -> Option<Note> {
+            if plain.len() < 32 {
+                return None;
+            }
+            let value = u64::from_le_bytes(plain[..8].try_into().ok()?);
+            let r = [
+                Fp::from_canonical(u64::from_le_bytes(plain[8..16].try_into().ok()?))?,
+                Fp::from_canonical(u64::from_le_bytes(plain[16..24].try_into().ok()?))?,
+                Fp::from_canonical(u64::from_le_bytes(plain[24..32].try_into().ok()?))?,
+            ];
+            let note = Note {
+                owner: self.owner,
+                value,
+                r,
+                memo: plain[32..].to_vec(),
+            };
+            let cm_ok = ct_eq_slice(&digest_bytes(&note.commitment()), &digest_bytes(&out.cm));
+            (value <= MAX_NOTE_VALUE && cm_ok).then_some(note)
+        })();
+        xcr_crypto::zeroize_vec(&mut plain);
+        parsed
     }
 }
 

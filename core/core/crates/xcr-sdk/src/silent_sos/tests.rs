@@ -87,15 +87,15 @@ fn message_survives_the_ordinary_note_encryption_at_the_same_size_as_a_long_note
     let memo = msg(&[1; 32], SosReason::VaultWithdrawal, 3, NOW, 1).to_memo(&[7; 32]);
     let note_key = [0x42u8; 32];
     let sealed = seal_stealth_memo(&note_key, &memo);
-    // Exactly what any 64-character note seals to: 64 bytes and a 16-byte tag.
+    // Exactly what any 64-character note seals to: 12-byte nonce, 64 bytes and a 16-byte tag.
     let ordinary = seal_stealth_memo(&note_key, &"x".repeat(64));
     let overlong = seal_stealth_memo(&note_key, &"rent for March, ".repeat(9));
-    assert_eq!(sealed.len(), 80);
+    assert_eq!(sealed.len(), 92);
     assert_eq!(sealed.len(), ordinary.len());
     assert_eq!(sealed.len(), overlong.len());
     assert_eq!(open_stealth_memo(&note_key, &sealed), Some(memo));
     // A short note is shorter on the wire: lengths are not hidden on this network.
-    assert_eq!(seal_stealth_memo(&note_key, "thanks").len(), 22);
+    assert_eq!(seal_stealth_memo(&note_key, "thanks").len(), 34);
 }
 
 #[test]

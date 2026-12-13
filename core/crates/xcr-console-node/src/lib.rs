@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Node layout, detached local process lifecycle, background RPC/log telemetry polling,
 //! `systemd` / headless cloud-server parity, P2P Canary self-update hooks, and WAL tools.
 //!
@@ -18,3 +19,4 @@ pub use lifecycle::{
 };
 pub use readiness::{ReadinessCheck, ReadinessReport, check_readiness};
 pub use telemetry::{Account, LiveData, LiveSnapshot, Net, Via, fetch_snapshot, tail_log_lines};
+pub use xcr_consensus::MAINNET_GENESIS_ISO8601;

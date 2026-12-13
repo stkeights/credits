@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Currency, sparkline, address safety grouping, stat tile, and text-wrapping helpers.
 
 use crate::canvas::{Canvas, Rect, Span};
@@ -94,16 +95,29 @@ pub fn sparkline(values: &[f64], max_cols: usize) -> String {
     }
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let slice = &values[values.len().saturating_sub(max_cols)..];
-    let (lo, hi) = slice
-        .iter()
-        .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in slice {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    let span = hi - lo;
+    let valid_range = lo.is_finite() && hi.is_finite() && span.is_finite() && span.abs() >= f64::EPSILON;
     slice
         .iter()
-        .map(|v| {
-            if (hi - lo).abs() < f64::EPSILON {
+        .map(|&v| {
+            if !v.is_finite() || !valid_range {
                 BARS[3]
             } else {
-                BARS[(((v - lo) / (hi - lo)) * 7.0).round() as usize]
+                let scaled = (((v - lo) / span) * 7.0).round();
+                let idx = if scaled.is_finite() {
+                    (scaled as isize).clamp(0, 7) as usize
+                } else {
+                    3
+                };
+                BARS[idx]
             }
         })
         .collect()
@@ -264,5 +278,12 @@ mod tests {
         let s: Vec<char> = sparkline(&[0.0, 5.0, 10.0], 10).chars().collect();
         assert_eq!((s[0], s[2]), ('▁', '█'));
         assert_eq!(sparkline(&[1.0, 2.0, 3.0, 4.0, 5.0], 3).chars().count(), 3);
+        // Non-finite and extreme values never panic and stay within the 8 bar glyphs:
+        assert_eq!(
+            sparkline(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1e308], 10)
+                .chars()
+                .count(),
+            5
+        );
     }
 }

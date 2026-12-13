@@ -167,7 +167,7 @@ fn family_account_set_up_spend_change_ask_and_end() {
         return;
     }
     let dir = temp_dir("family");
-    let d = spawn_daemon("family_pocket_set_up_spend_change_ask_and_end", &dir);
+    let d = spawn_daemon("family_account_set_up_spend_change_ask_and_end", &dir);
     let node = d.addr;
     let (parent_seed, child_seed) = ([0xF1; 32], [0xF2; 32]);
     let (parent_w, child_w, shop_w) = (

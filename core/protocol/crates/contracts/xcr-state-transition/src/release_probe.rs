@@ -1628,16 +1628,17 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
         &inheritance::heartbeat(&w.chain, &ping_zero, &w.state, epoch),
         false,
     )?;
-    let digest = heartbeat_ping_digest(&w.chain, &w.alice, epoch, &SALT);
+    let next_epoch = EpochId(epoch.0 + 1);
+    let digest = heartbeat_ping_digest(&w.chain, &w.alice, next_epoch, &SALT);
     let ping = ProofOfLifeWire {
         tx_id: digest,
         owner: w.alice,
         owner_pubkey: w.alice_pk,
-        epoch,
+        epoch: next_epoch,
         salt: SALT,
         sig: owner_sig(&digest),
     };
-    let out = inheritance::heartbeat(&w.chain, &ping, &w.state, epoch);
+    let out = inheritance::heartbeat(&w.chain, &ping, &w.state, next_epoch);
     check(m, "heartbeat_accept", &out, true)?;
     keep(&mut w.state, out);
     check(

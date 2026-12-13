@@ -288,16 +288,25 @@ impl NodeState {
 
 /// Writes `state` so that it is on disk before the vote it records is sent.
 fn save_seal_safety_state(data_dir: &Path, state: &SealSafetyState) -> io::Result<()> {
-    let tmp = data_dir.join(format!("{SEAL_VOTES_FILE}.tmp"));
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(&state.encode())?;
-    file.sync_all()?;
-    drop(file);
-    xcr_durable_fs::rename_durably(&tmp, &data_dir.join(SEAL_VOTES_FILE))
+    xcr_durable_fs::replace_file_durably(&data_dir.join(SEAL_VOTES_FILE), &state.encode())
 }
 
-fn load_seal_safety_state(data_dir: &Path) -> Option<SealSafetyState> {
-    SealSafetyState::decode(&fs::read(data_dir.join(SEAL_VOTES_FILE)).ok()?)
+/// Loads this validator's persisted seal-voting safety record (`seal_votes.bin`).
+///
+/// H-5: Fails CLOSED (`Err`) on any corrupt or unreadable existing file so a validator never
+/// forgets prior votes and equivocates; only `ErrorKind::NotFound` is treated as fresh state.
+fn load_seal_safety_state(data_dir: &Path) -> io::Result<Option<SealSafetyState>> {
+    let bytes = match fs::read(data_dir.join(SEAL_VOTES_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    SealSafetyState::decode(&bytes).map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt {SEAL_VOTES_FILE} validator safety file"),
+        )
+    })
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Double-buffered differential ANSI presenter (`?2026h`/`?2026l` synchronized output).
 
 use std::fmt::Write as _;
@@ -98,7 +99,7 @@ impl ScreenPainter {
                     write_bg(&mut self.scratch, cell.bg, mode);
                     cur_bg = Some(cell.bg);
                 }
-                self.scratch.push(cell.ch);
+                self.scratch.push(crate::canvas::safe_cell_char(cell.ch));
                 cur_pos = Some((x + 1, y));
                 self.prev_cells[idx] = cell;
             }

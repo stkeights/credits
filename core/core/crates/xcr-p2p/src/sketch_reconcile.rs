@@ -272,6 +272,10 @@ pub struct GossipSketchTracker {
     next_salt_nonce: u64,
     shares_dirty: bool,
     ops_dirty: bool,
+    /// Rotating window offsets across `share_ids` and `contract_op_ids` when either exceeds
+    /// [`MAX_GOSSIP_SKETCH_IDS`], ensuring tail items are reconciled instead of starved (`M-4`).
+    share_cursor: usize,
+    op_cursor: usize,
     peer_sent: BTreeMap<SocketAddr, PeerSentSnapshot>,
 }
 
@@ -290,6 +294,8 @@ impl GossipSketchTracker {
             next_salt_nonce: 1,
             shares_dirty: false,
             ops_dirty: false,
+            share_cursor: 0,
+            op_cursor: 0,
             peer_sent: BTreeMap::new(),
         }
     }
@@ -313,6 +319,8 @@ impl GossipSketchTracker {
             next_salt_nonce: initial_nonce,
             shares_dirty: false,
             ops_dirty: false,
+            share_cursor: 0,
+            op_cursor: 0,
             peer_sent: BTreeMap::new(),
         }
     }
@@ -424,8 +432,10 @@ impl GossipSketchTracker {
             return Vec::new();
         }
 
-        let share_slice = &share_ids[..share_ids.len().min(MAX_GOSSIP_SKETCH_IDS)];
-        let op_slice = &contract_op_ids[..contract_op_ids.len().min(MAX_GOSSIP_SKETCH_IDS)];
+        let share_window = Self::next_sketch_window(share_ids, &mut self.share_cursor);
+        let op_window = Self::next_sketch_window(contract_op_ids, &mut self.op_cursor);
+        let share_slice = share_window.as_slice();
+        let op_slice = op_window.as_slice();
         let shares_fp = fingerprint_ids(epoch, share_slice);
         let ops_fp = fingerprint_ids(epoch, op_slice);
 
@@ -486,6 +496,26 @@ impl GossipSketchTracker {
                 },
             );
         }
+        out
+    }
+
+    /// Returns a window of at most [`MAX_GOSSIP_SKETCH_IDS`] IDs, rotating `*cursor` across
+    /// `ids` whenever `ids.len() > MAX_GOSSIP_SKETCH_IDS` so no tail entries are permanently
+    /// excluded from sketch reconciliation (`M-4`).
+    fn next_sketch_window(ids: &[Hash32], cursor: &mut usize) -> Vec<Hash32> {
+        if ids.len() <= MAX_GOSSIP_SKETCH_IDS {
+            *cursor = 0;
+            return ids.to_vec();
+        }
+        let start = *cursor % ids.len();
+        let mut out = Vec::with_capacity(MAX_GOSSIP_SKETCH_IDS);
+        let first_len = (ids.len() - start).min(MAX_GOSSIP_SKETCH_IDS);
+        out.extend_from_slice(&ids[start..start + first_len]);
+        let rem = MAX_GOSSIP_SKETCH_IDS - first_len;
+        if rem > 0 {
+            out.extend_from_slice(&ids[..rem]);
+        }
+        *cursor = (start + MAX_GOSSIP_SKETCH_IDS) % ids.len();
         out
     }
 }

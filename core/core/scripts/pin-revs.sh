@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
 # to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-client-shared` (fallback `xcr-ui`), `xcr-operator-keys` (fallback `xcr-keys`), and `xcr-console`.
+# `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
 
 set -eu
 
@@ -26,12 +26,12 @@ preferred_head() {
 
 PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
 CORE_SHA="$(repo_head xcr-core)"
-SHARED_SHA="$(preferred_head xcr-client-shared xcr-ui)"
-KEYS_SHA="$(preferred_head xcr-operator-keys xcr-keys)"
+SHARED_SHA="$(preferred_head xcr-ui xcr-client-shared)"
+KEYS_SHA="$(preferred_head xcr-keys xcr-operator-keys)"
 CONSOLE_SHA="$(repo_head xcr-console)"
 
 if [ -n "$PROTO_SHA" ]; then
-    for rev_name in xcr-protocol xcr-immutable; do
+    for rev_name in xcr-immutable xcr-protocol; do
         rev_file="$CORE_ROOT/contrib/repro/$rev_name.rev"
         if [ -f "$rev_file" ]; then
             cat > "$rev_file" <<EOF
@@ -44,10 +44,10 @@ EOF
     done
 fi
 
-for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-android xcr-ios xcr-web-wallet xcr-explorer; do
+for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-mobile xcr-web-wallet xcr-explorer xcr-tui xcr-tui-windows xcr-tui-linux; do
     repo_dir="$PARENT_ROOT/$repo"
     [ -d "$repo_dir" ] || continue
-    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
+    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust" "$repo_dir/android" "$repo_dir/ios" "$repo_dir/android/crates" "$repo_dir/ios/crates"; do
         [ -e "$sub" ] || continue
         find "$sub" -maxdepth 3 -name Cargo.toml 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do

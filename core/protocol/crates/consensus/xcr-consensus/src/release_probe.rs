@@ -275,8 +275,9 @@ fn rules() -> Result<String, String> {
     )?;
     let _ = SUPERMAJORITY_COMPUTE_BPS;
     Ok(
-        "consensus.rules mainnet_supply_floor=5000 mainnet_shielded_deposits=false \
-         testnet_supply_floor=0_to_5000_at_1000000 testnet_shielded_deposits=true \
+        "consensus.rules mainnet_supply_line=true mainnet_legacy_supply_floor=0 \
+         mainnet_shielded_deposits=false testnet_supply_line=false_to_true_at_1000000 \
+         testnet_legacy_supply_floor=0 testnet_shielded_deposits=true \
          signal_lock=accept signal_fail=refuse"
             .to_owned(),
     )
@@ -306,8 +307,8 @@ fn holder_consent() -> Result<String, String> {
         "consensus.holder_consent silence on an empty pool refused the change",
     )?;
     yes(
-        holders_refuse(0, 1, 0),
-        "consensus.holder_consent a no-weight against an empty pool was not a refusal",
+        !holders_refuse(0, 1, 0),
+        "consensus.holder_consent a no-weight against an empty pool refused the change",
     )?;
     yes(
         holder_snapshot_epoch(EpochId(0)) == EpochId(0)
@@ -1468,6 +1469,16 @@ fn bft_dag() -> Result<String, String> {
         dag.insert_vertex(anchor.clone()),
         "consensus.bft_dag a well-formed vertex was refused",
     )?;
+    let mut r0_ids = vec![anchor.id];
+    for kp in &mut kps[1..] {
+        let v0 = DagVertex::sign(CHAIN, epoch, 0, kp, Vec::new(), Vec::new())
+            .ok_or("consensus.bft_dag failed to sign round-0 vertex")?;
+        yes(
+            dag.insert_vertex(v0.clone()),
+            "consensus.bft_dag a round-0 vertex was refused",
+        )?;
+        r0_ids.push(v0.id);
+    }
     let mut forged = anchor.clone();
     forged.id = Hash32::ZERO;
     yes(
@@ -1487,18 +1498,25 @@ fn bft_dag() -> Result<String, String> {
         !dag.insert_vertex(missing),
         "consensus.bft_dag a vertex with a missing parent was accepted",
     )?;
-    let mut round1 = Vec::new();
+    let under_quorum_parents =
+        DagVertex::sign(CHAIN, epoch, 1, &mut kps[0], vec![anchor.id], Vec::new())
+            .ok_or("consensus.bft_dag failed to sign under-quorum round-1 vertex")?;
+    yes(
+        !dag.insert_vertex(under_quorum_parents),
+        "consensus.bft_dag a round-1 vertex below 2f+1 parents was accepted",
+    )?;
+    let mut round1_ids = Vec::new();
     for kp in &mut kps {
-        let vertex = DagVertex::sign(CHAIN, epoch, 1, kp, vec![anchor.id], Vec::new())
+        let vertex = DagVertex::sign(CHAIN, epoch, 1, kp, r0_ids.clone(), Vec::new())
             .ok_or("consensus.bft_dag failed to sign round-1 vertex")?;
         yes(
             dag.insert_vertex(vertex.clone()),
             "consensus.bft_dag a round-1 vertex on the anchor was refused",
         )?;
-        round1.push(vertex);
+        round1_ids.push(vertex.id);
     }
     for kp in &mut kps[..2] {
-        let v2 = DagVertex::sign(CHAIN, epoch, 2, kp, vec![round1[0].id], Vec::new())
+        let v2 = DagVertex::sign(CHAIN, epoch, 2, kp, round1_ids.clone(), Vec::new())
             .ok_or("consensus.bft_dag failed to sign round-2 vertex")?;
         yes(
             dag.insert_vertex(v2),
@@ -1509,7 +1527,7 @@ fn bft_dag() -> Result<String, String> {
         !dag.is_committed_3round(&anchor.id),
         "consensus.bft_dag two of three round-2 votes committed the anchor",
     )?;
-    let last_v2 = DagVertex::sign(CHAIN, epoch, 2, &mut kps[2], vec![round1[0].id], Vec::new())
+    let last_v2 = DagVertex::sign(CHAIN, epoch, 2, &mut kps[2], round1_ids, Vec::new())
         .ok_or("consensus.bft_dag failed to sign final round-2 vertex")?;
     yes(
         dag.insert_vertex(last_v2),

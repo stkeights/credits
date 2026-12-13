@@ -338,3 +338,110 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         }
     }
 }
+
+#[test]
+fn router_prefers_cheaper_orderbook_on_unit_tie_and_prechecks_daily_limit_for_multi_leg() {
+    use xcr_contracts::amm_pools::pool_key_for_tier;
+    use xcr_state::StoredOrder;
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx = ctx(0);
+    let fee = ctx.min_fee;
+    let (mut state, asset_id) = pooled(&chain, &ctx);
+    let trader = account_keypair(&ISSUER).address();
+
+    // For dx = 1 XCR into 4 XCR : 400 pool, pool offers `amm_out` units for the full 1 XCR.
+    let dx = xcr(1).bits();
+    let amm_out = pool_swap_out(xcr(4).bits(), 400, dx).unwrap();
+    assert!(amm_out > 0);
+    // Resting ask sells the exact same `amm_out` units for half the XCR!
+    let ask_price = (dx / 2) / amm_out;
+    assert!(ask_price > 0 && ask_price * amm_out < dx);
+    let ask_id = Hash32::from_bytes([0xEE; 32]);
+    state.book_orders.insert(
+        ask_id,
+        StoredOrder {
+            order_id: ask_id,
+            seq_priority: 1,
+            maker: trader,
+            asset_id,
+            is_sell_asset: true,
+            remaining_units: amm_out,
+            price_bits_per_unit: ask_price,
+            escrowed_xcr: Amount::ZERO,
+            closed: false,
+        },
+    );
+    state.recompute_state_tree();
+
+    let bal_before = state.accounts[&trader].state.balance;
+    let req = swap(&chain, &asset_id, true, dx, amm_out, fee, 88);
+    let Outcome::Write(change) = run(&chain, &req, &mut state, &ctx) else {
+        panic!("expected swap via cheaper orderbook");
+    };
+    let crate::Reply::Receipt { message, .. } = change.reply else {
+        panic!("expected receipt");
+    };
+    assert!(
+        message.contains("via order book"),
+        "expected order book on equal units with lower spend, got: {message}"
+    );
+    // Maker == trader so only the fee was burned; crucially the order closed and the pool was untouched!
+    assert!(state.book_orders[&ask_id].closed);
+    assert_eq!(state.liquidity_pools[&asset_id].reserve_xcr, xcr(4));
+    assert_eq!(
+        state.accounts[&trader].state.balance,
+        bal_before.checked_sub(fee).unwrap()
+    );
+
+    // Pre-check daily_limit before emitting multi-leg AMM split records:
+    // Seed a 5bps + 30bps pool so a 15 XCR buy wants 2 legs, then cap trader's daily_limit to 5 XCR.
+    let mut state2 = with_accounts(&[ISSUER], xcr(200));
+    let m = TokenIssue::sign_new(&chain, &ISSUER, "CAP", 1_000_000, 0, fee, [42; 16]).unwrap();
+    assert!(accepted(&run(
+        &chain,
+        &NodeRpcRequest::IssueToken {
+            asset_id: m.asset_id,
+            issuer: m.issuer,
+            issuer_pubkey: m.issuer_pubkey,
+            ticker: m.ticker,
+            total_supply: m.total_supply,
+            decimals: m.decimals,
+            fee: m.fee,
+            salt: m.salt,
+            signature_bytes: m.signature_bytes,
+        },
+        &mut state2,
+        &ctx
+    )));
+    for (idx, bps) in [(1u8, 5u16), (2u8, 30u16)] {
+        let key = pool_key_for_tier(&m.asset_id, bps).unwrap();
+        let (provider, provider_pubkey, tx_id, signature_bytes) =
+            sign_pool_liquidity(&chain, &ISSUER, false, &key, xcr(20), 20_000, fee, [50 + idx; 16])
+                .unwrap();
+        assert!(accepted(&run(
+            &chain,
+            &NodeRpcRequest::PoolLiquidity {
+                is_remove: false,
+                tx_id,
+                provider,
+                provider_pubkey,
+                asset_id: key,
+                xcr_amount: xcr(20),
+                asset_units_or_lp_shares: 20_000,
+                fee,
+                salt: [50 + idx; 16],
+                signature_bytes,
+            },
+            &mut state2,
+            &ctx
+        )));
+    }
+    state2.accounts.get_mut(&trader).unwrap().state.daily_limit = xcr(5);
+    let blocked = swap(&chain, &m.asset_id, true, xcr(15).bits(), 1, fee, 89);
+    let outcome = crate::execute(&chain, &blocked, &state2, &ctx).unwrap();
+    assert!(
+        !accepted(&outcome),
+        "multi-leg buy exceeding daily_limit must be rejected upfront without emitting partial legs"
+    );
+}

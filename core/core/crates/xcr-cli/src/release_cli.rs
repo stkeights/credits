@@ -80,8 +80,9 @@ fn refused(msg: impl Into<String>) -> io::Error {
 
 /// Loads the release wallet at `wallet_path`, refusing one made by an earlier build.
 pub fn load_release_seed(wallet_path: &xcr_wallet::WalletFile) -> io::Result<[u8; 32]> {
-    let seed = load_master_seed(wallet_path)?;
+    let mut seed = load_master_seed(wallet_path)?;
     if !xcr_sdk::is_current_seed(&seed) {
+        xcr_sdk::wipe_bytes(&mut seed);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -96,9 +97,10 @@ pub fn load_release_seed(wallet_path: &xcr_wallet::WalletFile) -> io::Result<[u8
 /// The authority of the release wallet at `wallet_path` signing on its own. Its
 /// `authority_key_hex` is also this wallet's member key in a `k`-of-`n` policy.
 pub fn cli_release_authority(wallet_path: &WalletFile) -> io::Result<ReleaseAuthority> {
-    Ok(ReleaseAuthority::single_signer(&load_release_seed(
-        wallet_path,
-    )?))
+    let mut seed = load_release_seed(wallet_path)?;
+    let auth = ReleaseAuthority::single_signer(&seed);
+    xcr_sdk::wipe_bytes(&mut seed);
+    Ok(auth)
 }
 
 /// The authority a manifest is checked against: the official one, or the one named by
@@ -269,6 +271,42 @@ pub fn cli_release_policy_rotation(
         invalid_input("--replaces must be <64-hex classical key>:<66-hex authority key>")
     })?;
     let previous = release_authority_from_args(Some(classical), Some(authority))?;
+    if !previous.is_threshold() {
+        let mut seed = load_release_seed(wallet_path)?;
+        let res = cli_release_policy_rotation_with_seed(
+            replaces,
+            threshold,
+            members_csv,
+            next_classical_hex,
+            reason,
+            Some(&seed),
+        );
+        xcr_sdk::wipe_bytes(&mut seed);
+        return res;
+    }
+    cli_release_policy_rotation_with_seed(
+        replaces,
+        threshold,
+        members_csv,
+        next_classical_hex,
+        reason,
+        None,
+    )
+}
+
+/// In-memory seed variant of [`cli_release_policy_rotation`] (used by `--from-phrase`).
+pub fn cli_release_policy_rotation_with_seed(
+    replaces: &str,
+    threshold: u8,
+    members_csv: &str,
+    next_classical_hex: Option<&str>,
+    reason: &str,
+    seed: Option<&[u8; 32]>,
+) -> io::Result<String> {
+    let (classical, authority) = replaces.split_once(':').ok_or_else(|| {
+        invalid_input("--replaces must be <64-hex classical key>:<66-hex authority key>")
+    })?;
+    let previous = release_authority_from_args(Some(classical), Some(authority))?;
     let (policy_uri, next) = cli_release_policy(threshold, members_csv, next_classical_hex)?;
     let policy = policy_from_uri(&policy_uri).ok_or_else(|| invalid_input("invalid policy"))?;
     let mut rotation =
@@ -278,11 +316,23 @@ pub fn cli_release_policy_rotation(
                     "a replacement approves updated versions with more than half the new group",
                 )
             })?;
-    if !previous.is_threshold() && !rotation.sign_as_single_signer(&load_release_seed(wallet_path)?)
-    {
-        return Err(refused(
-            "the current authority is a single key, and --wallet does not hold it",
-        ));
+    if !previous.is_threshold() {
+        let Some(seed) = seed else {
+            return Err(refused(
+                "the current authority is a single key; pass --wallet or --from-phrase to sign the replacement",
+            ));
+        };
+        if !xcr_sdk::is_current_seed(seed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "release signing seed was made by an earlier build and its key can be guessed",
+            ));
+        }
+        if !rotation.sign_as_single_signer(seed) {
+            return Err(refused(
+                "the current authority is a single key, and the signing key does not match it",
+            ));
+        }
     }
     Ok(rotation.to_text())
 }
@@ -424,6 +474,25 @@ pub fn cli_release_cosign(
     manifest_path: &Path,
     classical_pubkey_hex: Option<&str>,
 ) -> io::Result<(String, String)> {
+    let mut seed = load_release_seed(wallet_path)?;
+    let res = cli_release_cosign_with_seed(&seed, policy_uri, manifest_path, classical_pubkey_hex);
+    xcr_sdk::wipe_bytes(&mut seed);
+    res
+}
+
+/// In-memory seed variant of [`cli_release_cosign`] (used by `--from-phrase`).
+pub fn cli_release_cosign_with_seed(
+    seed: &[u8; 32],
+    policy_uri: &str,
+    manifest_path: &Path,
+    classical_pubkey_hex: Option<&str>,
+) -> io::Result<(String, String)> {
+    if !xcr_sdk::is_current_seed(seed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "release signing seed was made by an earlier build and its key can be guessed",
+        ));
+    }
     let (policy, authority) = threshold_authority(policy_uri, classical_pubkey_hex)?;
     let manifest = AnyManifest::read(manifest_path)?;
     if let AnyManifest::Rotation(r) = &manifest
@@ -434,10 +503,10 @@ pub fn cli_release_cosign(
         ));
     }
     let digest = manifest.signing_digest(&authority);
-    let (mut member, _) = derive_hybrid_release_keypair(&load_release_seed(wallet_path)?);
+    let (mut member, _) = derive_hybrid_release_keypair(seed);
     let (member_index, signature) = policy
         .sign_share(&mut member, digest.as_bytes())
-        .ok_or_else(|| refused("this wallet is not a member of the release policy"))?;
+        .ok_or_else(|| refused("this key is not a member of the release policy"))?;
     let share = MultisigShare {
         tx_id: digest,
         member_index,

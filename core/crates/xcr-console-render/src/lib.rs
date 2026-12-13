@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! 60-FPS double-buffered differential terminal surface, website colour tokens
 //! (`xcr-web/web/shared/credits.css`), cached radial sky backdrop, and sub-row smooth `∀` +
 //! mathematical/cryptographic rain engine (`xcr-web/web/shared/theme.js`).

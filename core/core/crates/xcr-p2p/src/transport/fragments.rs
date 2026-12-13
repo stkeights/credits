@@ -108,6 +108,65 @@ pub(crate) fn verify_authenticated_fragment(datagram: &[u8], frag_key: &[u8; 32]
     xcr_crypto::ct_eq_slice(&mac16, &expected)
 }
 
+/// Extracts the 64-bit `message_id` from a well-formed `XQF2`/`XQF3` fragment datagram.
+pub(crate) fn fragment_message_id(datagram: &[u8]) -> Option<u64> {
+    if datagram.len() <= FRAG_HEADER_LEN {
+        return None;
+    }
+    Some(u64::from_le_bytes(datagram[20..28].try_into().ok()?))
+}
+
+/// Sliding 128-bit replay window for completed `XQF3` fragment `message_id`s (`M-1`), defeating
+/// on-path replay of authenticated fragments to re-open/evict `known_pending` slots.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FragReplayWindow {
+    initialized: bool,
+    highest: u64,
+    /// Bit `k` (`0..128`) is set iff `highest.wrapping_sub(k)` was already reassembled.
+    bitmap: u128,
+}
+
+impl FragReplayWindow {
+    pub(crate) fn is_replayed(&self, message_id: u64) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let delta = message_id.wrapping_sub(self.highest) as i64;
+        if delta > 0 {
+            return false;
+        }
+        let behind = self.highest.wrapping_sub(message_id);
+        if behind >= 128 {
+            return true;
+        }
+        (self.bitmap & (1u128 << behind)) != 0
+    }
+
+    pub(crate) fn mark_completed(&mut self, message_id: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = message_id;
+            self.bitmap = 1;
+            return;
+        }
+        let delta = message_id.wrapping_sub(self.highest) as i64;
+        if delta > 0 {
+            let shift = delta as u64;
+            if shift >= 128 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest = message_id;
+        } else {
+            let behind = self.highest.wrapping_sub(message_id);
+            if behind < 128 {
+                self.bitmap |= 1u128 << behind;
+            }
+        }
+    }
+}
+
 /// Incomplete reassemblies kept per sending address, and in segregated known-peer (`192`) vs
 /// unknown-sender (`64`) pools so `XQF2` floods from random IPs can never evict an
 /// established peer's in-flight hybrid transaction or STARK proof.

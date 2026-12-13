@@ -1,16 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Top-level CLI argument routing (`--wallet`, `--miner`, `start`, `stop`, `status`, `run`,
 //! `address`, `balance`, `history`, `verify-backup`, `mine-to`, `sweep-node-wallet`, `profiles`,
 //! `profile`, and all `xcr-headless-node`-compatible server/self-update hooks).
 
 use std::process::ExitCode;
 
-use xcr_console_node::Layout;
+use xcr_console_node::{Layout, MAINNET_GENESIS_ISO8601};
 use xcr_console_ui::AppTab;
 use xcr_console_wallet::{self as wallet_ops, ReceiveInfo};
 
 use crate::state::run_tui;
 
-const USAGE: &str = "\
+fn usage_text() -> String {
+    format!(
+        "\
 Usage: xcr-console [command | flag]
 
 Interactive TUI (always-live, [Tab] switches Wallet <-> Miner & Node):
@@ -25,7 +28,7 @@ Desktop & CLI commands:
   address             Print @handle.xcr, compact xcrsid1_... stealth ID, and payable address
   balance             Scan/auto-claim incoming stealth outputs & print wallet balance
   history [limit]     Print recent encrypted wallet activity & decrypted stealth memos
-  verify-backup       Verify 24 recovery words or RS(44,36) plate in RAM (zero disk writes)
+  verify-backup [-]   Verify 24 recovery words or RS(44,36) plate in RAM (zero disk writes)
   mine-to <@handle>   Configure zero-secret watch-only mining to @handle.xcr
   reward-split <csv>  Owner-sign node reward split (e.g. @alice.xcr=50,@bob.xcr=50)
   sweep-node-wallet   Sweep available node.wallet mining balance into your active wallet
@@ -33,7 +36,7 @@ Desktop & CLI commands:
   profile use <name>  Switch active wallet profile (e.g. default or @sam.xcr)
   profile new [@name] Create & switch to a new handle-first wallet profile
   export-watch-key    Export xcrwatch1:... watch-only descriptor for cold-treasury auditing
-  import-watch-key <profile> <uri>  Import xcrwatch1:... into a zero-seed .wallet.watch profile
+  import-watch-key <profile> [uri|-]  Import xcrwatch1:... into a zero-seed .wallet.watch profile
   watch-audit [--csv <path>]  Audit watched Account + Stealth treasury & decrypted memos
   pair-receive [@h]   Pair this computer from an existing wallet via ML-KEM-768 6-word code
   pair-approve <uri>  Approve a new computer's xcrpair1:... request after checking 6 words
@@ -45,12 +48,14 @@ Desktop & CLI commands:
 Headless server, P2P Canary self-update & maintenance commands:
   peer [flags]        Join a network as a full server node (--testnet, --mainnet, --bind, --data-dir, ...)
   daemon [flags]      Run a single-node development network
-  genesis-status      Show 1 January 2027 Fair-Launch Genesis Gate status
+  genesis-status      Show {MAINNET_GENESIS_ISO8601} Fair-Launch Genesis Gate status
   compact-wal         Rewrite a node's WAL as one verified checkpoint (--data-dir <dir>)
   repair-wal          Cut a mid-file damaged WAL at the damage (--data-dir <dir>)
   self-check          Verify this binary can execute & pass cryptographic self-checks
   release-suite       Recompute pinned wire messages, WAL records, fee splits & refusals
-  version, --version  Print build version";
+  version, --version  Print build version"
+    )
+}
 
 /// Unified entrypoint for `xcr-console`.
 pub fn console_main() -> ExitCode {
@@ -284,13 +289,14 @@ pub fn console_main() -> ExitCode {
             cli_export_watch_key()
         }
         Some("import-watch-key") => {
-            let (Some(profile_name), Some(uri)) = (args.next(), args.next()) else {
+            let Some(profile_name) = args.next() else {
                 return print_usage();
             };
+            let uri_arg = args.next();
             if args.next().is_some() {
                 return print_usage();
             }
-            cli_import_watch_key(profile_name, uri)
+            cli_import_watch_key(profile_name, uri_arg)
         }
         Some("watch-audit") => {
             let rest: Vec<&str> = args.collect();
@@ -300,7 +306,7 @@ pub fn console_main() -> ExitCode {
             cli_watch_audit(csv_path)
         }
         Some("-h" | "--help" | "help") => {
-            println!("{USAGE}");
+            println!("{}", usage_text());
             ExitCode::SUCCESS
         }
         Some(_) => print_usage(),
@@ -308,7 +314,7 @@ pub fn console_main() -> ExitCode {
 }
 
 fn print_usage() -> ExitCode {
-    eprintln!("{USAGE}");
+    eprintln!("{}", usage_text());
     ExitCode::from(2)
 }
 
@@ -420,7 +426,9 @@ fn cli_print_history(limit: usize) -> ExitCode {
 
 fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
     let layout = Layout::from_env();
-    let secret_opt = if wallet_ops::has_active_wallet(&layout) {
+    let secret_opt = if wallet_ops::has_active_wallet(&layout)
+        && !wallet_ops::is_active_profile_watch_only(&layout)
+    {
         match prompt_unlock_active(&layout) {
             Ok(s) => Some(s),
             Err(code) => return code,
@@ -429,15 +437,18 @@ fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
         None
     };
 
-    let backup_phrase = if !trailing_args.is_empty() {
-        xcr_sdk::ZeroizingPassphrase::new(trailing_args.join(" "))
-    } else {
+    let backup_phrase = if trailing_args.is_empty() || trailing_args == ["-"] {
         let Some(input) = xcr_console_sys::read_secret_line_plain(
             "24 recovery words or RS(44,36) Century Backup plate: ",
         ) else {
             return ExitCode::from(1);
         };
         input
+    } else {
+        eprintln!(
+            "Warning: passing recovery words on the command line exposes them in shell history and process listings. Omit them or pass '-' to read via hidden prompt/stdin."
+        );
+        xcr_sdk::ZeroizingPassphrase::new(trailing_args.join(" "))
     };
 
     match wallet_ops::verify_backup_dry_run(&layout, secret_opt.as_ref(), backup_phrase.as_str()) {
@@ -560,15 +571,18 @@ fn cli_pair_approve(req_uri: &str, trailing_words: &[&str]) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    let six_words = if !trailing_words.is_empty() {
-        xcr_sdk::ZeroizingPassphrase::new(trailing_words.join(" "))
-    } else {
+    let six_words = if trailing_words.is_empty() || trailing_words == ["-"] {
         let Some(input) =
             xcr_console_sys::read_secret_line_plain("Enter the 6 words shown on the new device: ")
         else {
             return ExitCode::from(1);
         };
         input
+    } else {
+        eprintln!(
+            "Warning: passing pairing verification words on the command line exposes them in shell history and process listings. Omit them or pass '-' to read via hidden prompt/stdin."
+        );
+        xcr_sdk::ZeroizingPassphrase::new(trailing_words.join(" "))
     };
     match wallet_ops::approve_device_pairing_for_active_wallet(
         &layout,
@@ -784,9 +798,25 @@ fn cli_export_watch_key() -> ExitCode {
     }
 }
 
-fn cli_import_watch_key(profile_name: &str, uri: &str) -> ExitCode {
+fn cli_import_watch_key(profile_name: &str, uri_arg: Option<&str>) -> ExitCode {
     let layout = Layout::from_env();
-    match wallet_ops::import_watch_only_profile(&layout, profile_name, uri) {
+    let uri = match uri_arg {
+        None | Some("-") => {
+            let Some(input) =
+                xcr_console_sys::read_secret_line_plain("Watch-only descriptor (xcrwatch1:...): ")
+            else {
+                return ExitCode::from(1);
+            };
+            input
+        }
+        Some(raw) => {
+            eprintln!(
+                "Warning: passing xcrwatch1:... on the command line exposes your stealth view key in shell history and process listings. Omit it or pass '-' to read via hidden prompt/stdin."
+            );
+            xcr_sdk::ZeroizingPassphrase::new(raw.to_owned())
+        }
+    };
+    match wallet_ops::import_watch_only_profile(&layout, profile_name, uri.as_str()) {
         Ok(summary) => {
             println!("{}", wallet_ops::sanitize_terminal_text(&summary));
             ExitCode::SUCCESS

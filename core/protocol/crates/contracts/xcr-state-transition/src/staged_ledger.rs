@@ -226,8 +226,12 @@ impl<'a> StagedLedger<'a> {
             })
             .map(|o| (o.price_bits_per_unit, o.seq_priority, o.order_id))
             .collect();
-        // Highest bid price first, then earliest seq_priority:
-        candidate_ids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        // Highest bid price first, then earliest seq_priority, then deterministic order_id:
+        candidate_ids.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
 
         let mut total_sold = 0u64;
         let mut total_xcr_bits = 0u64;
@@ -291,8 +295,12 @@ impl<'a> StagedLedger<'a> {
             })
             .map(|o| (o.price_bits_per_unit, o.seq_priority, o.order_id))
             .collect();
-        // Lowest ask price first, then earliest seq_priority:
-        candidate_ids.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Lowest ask price first, then earliest seq_priority, then deterministic order_id:
+        candidate_ids.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
 
         let mut total_bought = 0u64;
         let mut total_spent_bits = 0u64;

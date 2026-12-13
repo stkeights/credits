@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Install unified xcr-console.exe (Wallet + Miner/Node tabs in one app) for the current user.
 # Uses %LOCALAPPDATA%\Credits\bin (same user PATH & CREDITS_HOME). No elevation needed.
 
@@ -12,60 +13,157 @@ param(
 $ErrorActionPreference = 'Stop'
 $RepoRoot = $PSScriptRoot
 $CreditsHome = Join-Path $env:LOCALAPPDATA 'Credits'
-$TargetExe = Join-Path $Prefix 'xcr-console.exe'
+$ResolvedPrefix = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Prefix)).TrimEnd('\', '/')
+$TargetExe = Join-Path $ResolvedPrefix 'xcr-console.exe'
+
+function Broadcast-EnvironmentChange {
+    if (-not ('XcrWin32.NativeMethods' -as [type])) {
+        Add-Type -Namespace 'XcrWin32' -Name 'NativeMethods' -MemberDefinition @'
+            [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            public static extern IntPtr SendMessageTimeoutW(
+                IntPtr hWnd,
+                uint Msg,
+                UIntPtr wParam,
+                string lParam,
+                uint fuFlags,
+                uint uTimeout,
+                out UIntPtr lpdwResult
+            );
+'@
+    }
+    $hwndBroadcast = [IntPtr]0xffff
+    $wmSettingChange = [uint32]0x001A
+    $smtoAbortIfHung = [uint32]0x0002
+    $result = [UIntPtr]::Zero
+    [void][XcrWin32.NativeMethods]::SendMessageTimeoutW(
+        $hwndBroadcast,
+        $wmSettingChange,
+        [UIntPtr]::Zero,
+        'Environment',
+        $smtoAbortIfHung,
+        5000,
+        [ref]$result
+    )
+}
+
+function Stop-InstalledNode {
+    param([string]$ExePath)
+    if (Test-Path -LiteralPath $ExePath) {
+        try {
+            & $ExePath stop | Out-Null
+        } catch {
+            # Continue even if the node is already stopped.
+        }
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+function Remove-PrefixFromUserPath {
+    param([string]$NormPrefix)
+    $envKey = Get-Item -LiteralPath 'HKCU:\Environment'
+    $opts = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+    $curPath = [string]$envKey.GetValue('Path', '', $opts)
+    if ([string]::IsNullOrWhiteSpace($curPath)) {
+        return $false
+    }
+    $parts = @($curPath.Split(';') | Where-Object { $_.Trim().Length -gt 0 })
+    $kept = New-Object System.Collections.Generic.List[string]
+    $removed = $false
+    foreach ($part in $parts) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($part.Trim())
+        try {
+            $normPart = [System.IO.Path]::GetFullPath($expanded).TrimEnd('\', '/')
+        } catch {
+            $normPart = $expanded.TrimEnd('\', '/')
+        }
+        if ($normPart.Equals($NormPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $removed = $true
+        } else {
+            $kept.Add($part.Trim())
+        }
+    }
+    if ($removed) {
+        $newPath = ($kept -join ';')
+        Set-ItemProperty -LiteralPath 'HKCU:\Environment' -Name 'Path' -Value $newPath -Type ExpandString
+    }
+    return $removed
+}
 
 if ($Uninstall) {
+    Stop-InstalledNode -ExePath $TargetExe
     if (Test-Path -LiteralPath $TargetExe) {
-        & $TargetExe stop | Out-Null
         Remove-Item -LiteralPath $TargetExe -Force
         Write-Host "Removed $TargetExe."
+    }
+    if (Remove-PrefixFromUserPath -NormPrefix $ResolvedPrefix) {
+        Broadcast-EnvironmentChange
+        Write-Host "Removed $ResolvedPrefix from user PATH."
     }
     return
 }
 
+$TargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    Join-Path $RepoRoot 'target'
+} else {
+    $env:CARGO_TARGET_DIR
+}
+$BuiltExe = Join-Path $TargetDir 'release\xcr-console.exe'
+
 if (-not $SkipBuild) {
     Push-Location -LiteralPath $RepoRoot
     try {
-        & cargo build --release --bin xcr-console
+        & cargo build --release --locked --bin xcr-console
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --bin xcr-console failed with exit code $LASTEXITCODE."
+            throw "cargo build --release --locked --bin xcr-console failed with exit code $LASTEXITCODE."
         }
     } finally {
         Pop-Location
     }
 }
 
-if (-not (Test-Path -LiteralPath $Prefix)) {
-    New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
-}
-
-$BuiltExe = Join-Path $RepoRoot 'target\release\xcr-console.exe'
 if (-not (Test-Path -LiteralPath $BuiltExe)) {
     throw "Missing release binary: $BuiltExe"
 }
+
+if (-not (Test-Path -LiteralPath $ResolvedPrefix)) {
+    New-Item -ItemType Directory -Path $ResolvedPrefix -Force | Out-Null
+}
+
+Stop-InstalledNode -ExePath $TargetExe
 Copy-Item -LiteralPath $BuiltExe -Destination $TargetExe -Force
 
 $envKey = Get-Item -LiteralPath 'HKCU:\Environment'
 $opts = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 $curPath = [string]$envKey.GetValue('Path', '', $opts)
-$parts = $curPath.Split(';') | Where-Object { $_.Trim().Length -gt 0 }
-$normTarget = [Environment]::ExpandEnvironmentVariables($Prefix).TrimEnd('\', '/')
+$parts = @($curPath.Split(';') | Where-Object { $_.Trim().Length -gt 0 })
 $present = $false
 foreach ($part in $parts) {
-    if ([Environment]::ExpandEnvironmentVariables($part.Trim()).TrimEnd('\', '/') -eq $normTarget) {
+    $expanded = [Environment]::ExpandEnvironmentVariables($part.Trim())
+    try {
+        $normPart = [System.IO.Path]::GetFullPath($expanded).TrimEnd('\', '/')
+    } catch {
+        $normPart = $expanded.TrimEnd('\', '/')
+    }
+    if ($normPart.Equals($ResolvedPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         $present = $true
         break
     }
 }
+$envChanged = $false
 if (-not $present) {
-    $newPath = if ([string]::IsNullOrWhiteSpace($curPath)) { $Prefix } else { $curPath.TrimEnd(';') + ';' + $Prefix }
+    $newPath = if ([string]::IsNullOrWhiteSpace($curPath)) { $ResolvedPrefix } else { $curPath.TrimEnd(';') + ';' + $ResolvedPrefix }
     Set-ItemProperty -LiteralPath 'HKCU:\Environment' -Name 'Path' -Value $newPath -Type ExpandString
+    $envChanged = $true
 }
 if ([string]::IsNullOrWhiteSpace([string]$envKey.GetValue('CREDITS_HOME', '', $opts))) {
     Set-ItemProperty -LiteralPath 'HKCU:\Environment' -Name 'CREDITS_HOME' -Value $CreditsHome -Type String
+    $envChanged = $true
+}
+if ($envChanged) {
+    Broadcast-EnvironmentChange
 }
 
-Write-Host "Installed unified xcr-console.exe (Wallet + Miner/Node) to $Prefix."
+Write-Host "Installed unified xcr-console.exe (Wallet + Miner/Node) to $ResolvedPrefix."
 if ($StartNode) {
     & $TargetExe start
 }

@@ -89,6 +89,62 @@ fn random_tmp_suffix() -> String {
     format!("{hi:016x}{lo:016x}")
 }
 
+/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix (`M-3`), avoiding
+/// any TOCTOU window between `symlink_metadata` and `open` without adding external crates.
+#[cfg(unix)]
+const fn unix_o_nofollow() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    {
+        Some(0x10000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        Some(0x100000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        None
+    }
+}
+
 /// Writes `bytes` to `path` (created, or truncated if it exists) and `fsync`s it before
 /// returning, so a rename that follows never publishes a file whose contents are not yet on
 /// disk. Refuses to follow an existing symbolic link at `path`.
@@ -101,11 +157,14 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
             "refusing to write through symbolic link",
         ));
     }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(nofollow) = unix_o_nofollow() {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nofollow);
+    }
+    let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }

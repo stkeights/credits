@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Zero-write in-memory backup verification (`verify_backup_dry_run`) for 24-word recovery phrases,
 //! numbered recovery cards, and `RS(44, 36)` Century Backup plates / URIs.
 
@@ -101,12 +102,15 @@ fn decode_backup_seed_in_memory(raw: &str) -> Result<ZeroizingSeed, String> {
         return Ok(out);
     }
 
-    if let Some(extracted_words) = extract_numbered_recovery_card_words(trimmed)
-        && let Ok(mut seed) = xcr_sdk::decode_mnemonic_24(&extracted_words)
-    {
-        let out = ZeroizingSeed::new(seed);
-        xcr_sdk::wipe_bytes(&mut seed);
-        return Ok(out);
+    if let Some(mut extracted_words) = extract_numbered_recovery_card_words(trimmed) {
+        let decoded = xcr_sdk::decode_mnemonic_24(&extracted_words);
+        let mut word_bytes = std::mem::take(&mut extracted_words).into_bytes();
+        xcr_sdk::wipe_vec(&mut word_bytes);
+        if let Ok(mut seed) = decoded {
+            let out = ZeroizingSeed::new(seed);
+            xcr_sdk::wipe_bytes(&mut seed);
+            return Ok(out);
+        }
     }
 
     if let Ok(seed) = xcr_sdk::recover_century_backup(trimmed) {
@@ -136,9 +140,7 @@ fn extract_numbered_recovery_card_words(text: &str) -> Option<String> {
     let mut slots: [Option<&str>; 24] = [None; 24];
     let mut iter = text.split_whitespace();
     while let Some(tok) = iter.next() {
-        let Some(num_str) = tok.strip_suffix('.') else {
-            return None;
-        };
+        let num_str = tok.strip_suffix('.')?;
         let idx: usize = num_str.parse().ok()?;
         if !(1..=24).contains(&idx) || slots[idx - 1].is_some() {
             return None;

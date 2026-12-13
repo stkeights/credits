@@ -425,7 +425,10 @@ mod tests {
                     message,
                     ..
                 }) => {
-                    assert_eq!(message, "rejected: recipient balance overflow");
+                    assert_eq!(
+                        message,
+                        "rejected: the payment does not fit in the recipient balance"
+                    );
                 }
                 other => panic!("covered={covered}: expected rejection, got {other:?}"),
             }

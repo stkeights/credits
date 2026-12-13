@@ -263,10 +263,13 @@ fn open_output(
         zeroize_bytes(&mut shared);
         return None;
     }
-    let mut kem_shared = ML_KEM_768
-        .decapsulate_prepared(prepared_kem_dk, &output.kem_ciphertext)
-        .ok()?;
-    let stealth_tweak = derive_stealth_tweak(
+    let Ok(mut kem_shared) =
+        ML_KEM_768.decapsulate_prepared(prepared_kem_dk, &output.kem_ciphertext)
+    else {
+        zeroize_bytes(&mut shared);
+        return None;
+    };
+    let mut stealth_tweak = derive_stealth_tweak(
         &shared,
         &kem_shared,
         &output.ephemeral_pub,
@@ -276,6 +279,7 @@ fn open_output(
     if one_time_address(spend_pub, &stealth_tweak.0) != output.one_time_address {
         zeroize_bytes(&mut shared);
         zeroize_bytes(&mut kem_shared);
+        zeroize_bytes(&mut stealth_tweak.0);
         return None;
     }
     let memo_key = stealth_memo_key(
@@ -333,6 +337,7 @@ impl StealthViewKey {
         let prepared_kem_dk = ML_KEM_768
             .prepare_decapsulation_key(&scan_kem_dk)
             .expect("valid ML-KEM-768 decapsulation key");
+        drop(scan_kem_dk);
         Self {
             meta: StealthMetaAddress {
                 scan_pub: x25519_basepoint(&scan_secret),
@@ -398,11 +403,12 @@ impl StealthKeypair {
         let (scan_secret, mut kem_d, mut kem_z) = scan_key_material(seed);
         let scan_pub = x25519_basepoint(&scan_secret);
         let (scan_kem_ek, scan_kem_dk) = ML_KEM_768.keygen_internal(&kem_d, &kem_z);
-        crate::zeroize_slice(&mut kem_d[..]);
-        crate::zeroize_slice(&mut kem_z[..]);
+        crate::zeroize_bytes(&mut kem_d);
+        crate::zeroize_bytes(&mut kem_z);
         let prepared_kem_dk = ML_KEM_768
             .prepare_decapsulation_key(&scan_kem_dk)
             .expect("valid ML-KEM-768 decapsulation key");
+        drop(scan_kem_dk);
         let spend_seed = domain_hash("XCR.STEALTH.SPEND_SEED.V2", &[seed]).0;
         let spend_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, spend_seed);
         let spend_pub = spend_kp.public_key().merkle_root.0;
@@ -508,14 +514,14 @@ impl StealthKeypair {
 
     /// Scans an output and returns its one-time spending seed on a match.
     pub fn scan_output(&self, output: &StealthOutput) -> Option<[u8; 32]> {
-        let stealth_tweak = self.scan_and_open(output)?;
-        Some(
-            domain_hash(
-                "XCR.STEALTH.OT_SPEND_SEED.V2",
-                &[&self.spend_seed, &stealth_tweak],
-            )
-            .0,
+        let mut stealth_tweak = self.scan_and_open(output)?;
+        let ot_seed = domain_hash(
+            "XCR.STEALTH.OT_SPEND_SEED.V2",
+            &[&self.spend_seed, &stealth_tweak],
         )
+        .0;
+        zeroize_bytes(&mut stealth_tweak);
+        Some(ot_seed)
     }
 
     /// Signs the claim sweeping `one_time_address` into `claimant_account` with the hybrid spend
@@ -595,7 +601,10 @@ pub fn derive_stealth_output_with_memo_key(
     let mut kem_m = domain_hash("XCR.STEALTH.KEM_M.V1", &[ephemeral_seed]).0;
     let encapsulated = ML_KEM_768.encapsulate_internal(&recipient.scan_kem_ek, &kem_m);
     zeroize_bytes(&mut kem_m);
-    let (mut kem_shared, kem_ciphertext) = encapsulated.ok()?;
+    let Ok((mut kem_shared, kem_ciphertext)) = encapsulated else {
+        zeroize_bytes(&mut shared);
+        return None;
+    };
     let stealth_tweak = derive_stealth_tweak(
         &shared,
         &kem_shared,
@@ -740,11 +749,16 @@ fn open_stealth_memo_aead(memo_key: &[u8; 32], nonce: &[u8; 12], sealed: &[u8]) 
     let ok = crate::chacha20poly1305::open_in_place(&key, nonce, STEALTH_MEMO_AAD, &mut pt, &tag);
     crate::zeroize_bytes(&mut key);
     if !ok {
+        crate::zeroize_vec(&mut pt);
         return MemoOpen::Rejected;
     }
     match String::from_utf8(pt) {
         Ok(text) => MemoOpen::Plain(text),
-        Err(_) => MemoOpen::Authenticated,
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            crate::zeroize_vec(&mut bytes);
+            MemoOpen::Authenticated
+        }
     }
 }
 
@@ -780,14 +794,23 @@ pub fn open_legacy_stealth_memo_v1(key: &[u8; 32], sealed: &[u8]) -> Option<Stri
     if !ct_eq_slice(tag, &expected_mac[..16]) {
         return None;
     }
-    let ks0 = domain_hash("XCR.STEALTH.MEMO_ENC.V1", &[key, &[0u8]]).0;
-    let ks1 = domain_hash("XCR.STEALTH.MEMO_ENC.V1", &[key, &[1u8]]).0;
+    let mut ks0 = domain_hash("XCR.STEALTH.MEMO_ENC.V1", &[key, &[0u8]]).0;
+    let mut ks1 = domain_hash("XCR.STEALTH.MEMO_ENC.V1", &[key, &[1u8]]).0;
     let mut pt = Vec::with_capacity(ct_len);
     for (i, &b) in ct.iter().enumerate() {
         let k = if i < 32 { ks0[i] } else { ks1[i - 32] };
         pt.push(b ^ k);
     }
-    String::from_utf8(pt).ok()
+    zeroize_bytes(&mut ks0);
+    zeroize_bytes(&mut ks1);
+    match String::from_utf8(pt) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            crate::zeroize_vec(&mut bytes);
+            None
+        }
+    }
 }
 
 /// Transitional decoder: [`open_stealth_memo`], then [`open_legacy_stealth_memo_v1`] under the

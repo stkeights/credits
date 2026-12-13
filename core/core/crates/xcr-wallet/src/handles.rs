@@ -348,6 +348,14 @@ pub(crate) fn check_or_record_handle_tofu_pin(
                 ),
             ));
         }
+        if existing.owner_hex != owner_hex {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "SECURITY ALERT: @{normalized_name}.xcr changed its owner address since first seen; verify with the recipient or call approve_handle_key_change"
+                ),
+            ));
+        }
         return Ok(());
     }
 
@@ -359,6 +367,88 @@ pub(crate) fn check_or_record_handle_tofu_pin(
         owner_since_epoch,
     });
     save_handle_pins(wallet_path, &pins)
+}
+
+/// Process-lifetime TOFU handle pins for in-memory seed callers (`safe_send`, desktop, mobile)
+/// keyed by `(network, wallet_address, normalized_name)` -> `(stealth_meta_id_hex, owner_hex)`.
+static SEED_HANDLE_PINS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<(String, Address, String), (String, String)>>,
+> = std::sync::OnceLock::new();
+
+fn seed_handle_pins() -> &'static std::sync::Mutex<
+    std::collections::BTreeMap<(String, Address, String), (String, String)>,
+> {
+    SEED_HANDLE_PINS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Enforces Trust-On-First-Use (`TOFU`) handle pinning for in-memory seed callers (such as
+/// `safe_send`), checking BOTH the resolved `owner` and `StealthMetaAddress::id()`.
+pub(crate) fn check_or_record_seed_handle_tofu_pin(
+    seed: &[u8; 32],
+    normalized_name: &str,
+    owner: &Address,
+    stealth_uri: &str,
+) -> io::Result<()> {
+    let meta = StealthMetaAddress::from_uri(stealth_uri).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid stealth URI for `@{normalized_name}.xcr`"),
+        )
+    })?;
+    let meta_id_hex = meta.id().to_hex();
+    let owner_hex = owner.to_hex();
+    let net = network_file_name(cli_network()).to_owned();
+    let wallet_addr = xcr_sdk::account_keypair(seed).address();
+    let key = (net, wallet_addr, normalized_name.to_owned());
+
+    let mut pins = seed_handle_pins()
+        .lock()
+        .map_err(|_| io::Error::other("handle pin lock poisoned"))?;
+    if let Some((pinned_meta, pinned_owner)) = pins.get(&key) {
+        if *pinned_meta != meta_id_hex || *pinned_owner != owner_hex {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "SECURITY ALERT: @{normalized_name}.xcr changed its owner or stealth receiving key since first seen; verify with the recipient before paying"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    pins.insert(key, (meta_id_hex, owner_hex));
+    Ok(())
+}
+
+/// Explicitly approves and updates the in-memory TOFU pin for `raw_handle` after out-of-band
+/// verification with the recipient.
+pub fn approve_seed_handle_key_change(
+    seed: &[u8; 32],
+    raw_handle: &str,
+    owner: &Address,
+    stealth_uri: &str,
+) -> io::Result<()> {
+    let canon = normalize_xcr_handle(raw_handle).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid @handle `{}`", raw_handle.trim()),
+        )
+    })?;
+    let meta = StealthMetaAddress::from_uri(stealth_uri).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid stealth URI for `@{canon}.xcr`"),
+        )
+    })?;
+    let net = network_file_name(cli_network()).to_owned();
+    let wallet_addr = xcr_sdk::account_keypair(seed).address();
+    let mut pins = seed_handle_pins()
+        .lock()
+        .map_err(|_| io::Error::other("handle pin lock poisoned"))?;
+    pins.insert(
+        (net, wallet_addr, canon),
+        (meta.id().to_hex(), owner.to_hex()),
+    );
+    Ok(())
 }
 
 /// Explicitly approves and updates the pinned stealth receiving key for `raw_handle` in

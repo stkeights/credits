@@ -151,3 +151,27 @@ fn free_transfers_take_their_slots_in_order_and_keep_the_minimum_balance() {
     )));
     assert_eq!(state.accounts[&alice].state.balance, xcr(1));
 }
+
+#[test]
+fn free_transfers_require_exact_utc_day_when_not_in_seal() {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx = ctx(0);
+    let mut state = with_accounts(&[ALICE, BOB], xcr(3));
+    let recipient = account_keypair(&BOB).address();
+    let cur_day = NOW / 86_400;
+    for bad_day in [cur_day - 1, cur_day + 1] {
+        let (sender, sender_pubkey, tx_id, signature_bytes) =
+            sign_free_transfer(&chain, &ALICE, &recipient, bad_day, 0, xcr(1)).unwrap();
+        let req = NodeRpcRequest::FreeDailyTransfer {
+            tx_id,
+            sender,
+            sender_pubkey,
+            recipient,
+            utc_day: bad_day,
+            slot_index: 0,
+            amount: xcr(1),
+            signature_bytes,
+        };
+        assert!(!accepted(&run(&chain, &req, &mut state, &ctx)));
+    }
+}

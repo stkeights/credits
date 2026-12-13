@@ -119,16 +119,26 @@ impl EpochLifecycleEngine {
             share_dag.settle_epoch_with_endurance(collected_epoch_fees, endurance_drip);
         self.endurance_pool.deposit(settlement.endurance_deposited);
 
-        let total_share_weight: u64 = settlement.payouts.iter().map(|(_, _, w)| *w).sum();
+        let total_share_weight_u128: u128 = settlement
+            .payouts
+            .iter()
+            .map(|(_, _, w)| u128::from(*w))
+            .sum();
+        let total_share_weight = u64::try_from(total_share_weight_u128).unwrap_or(u64::MAX);
         self.governance
             .on_epoch_finalized(self.current_epoch, total_share_weight, &[]);
 
-        // Net supply change = `minted_emission - burned_fees` (since `70%` worker fees are recycled
-        // from senders to workers, while `30%` is permanently destroyed!).
+        // Net supply conservation (`M-7`):
+        // `circulating_after = circulating_before + minted_emission + endurance_drip
+        //                      - endurance_deposited - burned_fees`,
+        // preserving `total_minted == circulating_supply + endurance_pool.balance + total_burned`
+        // to the bit across both active and empty epochs.
         self.circulating_supply = self
             .circulating_supply
             .saturating_add(settlement.minted_emission)
-            .checked_sub(settlement.burned_fees)
+            .saturating_add(endurance_drip)
+            .checked_sub(settlement.endurance_deposited)
+            .and_then(|s| s.checked_sub(settlement.burned_fees))
             .unwrap_or(Amount::ZERO);
         self.total_burned = self.total_burned.saturating_add(settlement.burned_fees);
 
@@ -136,7 +146,11 @@ impl EpochLifecycleEngine {
 
         let closed_epoch = self.current_epoch;
         let next_epoch = EpochId(closed_epoch.0 + 1);
-        let tips = share_dag.tip_ids(4);
+        // M-7: Sort share IDs deterministically so `next_epoch_seed` is independent of share
+        // arrival/insertion order across nodes.
+        let mut tips: Vec<Hash32> = share_dag.shares().iter().map(|s| s.id).collect();
+        tips.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        tips.truncate(4);
         let mut tip_bytes = Vec::with_capacity(tips.len() * 32);
         for t in tips {
             tip_bytes.extend_from_slice(t.as_bytes());
@@ -260,16 +274,24 @@ mod tests {
         assert!(r0.work_rate_micros > 0);
         assert_eq!(r0.total_burned, Amount::from_bits(1_500));
         assert_eq!(lifecycle.endurance_pool.balance, Amount::from_bits(1_500));
+        // Supply conservation: 100 XCR minted - 1,500 burned - 1,500 deposited to endurance pool.
         assert_eq!(
             r0.circulating_supply,
-            Amount::from_bits(100_000_000 - 1_500)
+            Amount::from_bits(100_000_000 - 3_000)
+        );
+        assert_eq!(
+            r0.circulating_supply
+                .bits()
+                .checked_add(lifecycle.endurance_pool.balance.bits())
+                .and_then(|s| s.checked_add(r0.total_burned.bits())),
+            Some(r0.settlement.minted_emission.bits())
         );
         assert!(matches!(
             r0.active_phase,
             MonetaryPhase::Phase1Bootstrap { .. }
         ));
 
-        // Epoch 1: the work rate moves with this seal.
+        // Epoch 1: the work rate moves with this seal and exact supply conservation still holds.
         let mut dag1 = EpochShareDag::new(EpochId(1), lifecycle.current_epoch_seed, 3, vm_cfg);
         for (i, addr) in [v1.address(), v2.address(), v3.address()]
             .into_iter()
@@ -294,6 +316,15 @@ mod tests {
             &dir,
         );
         assert!(r1.work_rate_micros > 0);
+        assert_eq!(
+            r1.circulating_supply
+                .bits()
+                .checked_add(lifecycle.endurance_pool.balance.bits())
+                .and_then(|s| s.checked_add(r1.total_burned.bits())),
+            Some(
+                r0.settlement.minted_emission.bits() + r1.settlement.minted_emission.bits()
+            )
+        );
         assert!(matches!(
             r1.active_phase,
             MonetaryPhase::Phase1Bootstrap { .. }

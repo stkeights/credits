@@ -138,8 +138,9 @@ pub(crate) fn build_wots_merkle_tree(master_seed: &[u8; 32]) -> (Vec<Vec<Hash32>
     for leaf_idx in 0..(MERKLE_LEAVES as u32) {
         let mut pk_parts = [0u8; WOTS_CHAINS * 32];
         for chain_idx in 0..(WOTS_CHAINS as u8) {
-            let sk = wots_secret_seed(master_seed, leaf_idx, chain_idx);
+            let mut sk = wots_secret_seed(master_seed, leaf_idx, chain_idx);
             let pk = wots_chain_advance(&sk, 0, 15, leaf_idx, chain_idx);
+            crate::zeroize_bytes(&mut sk);
             let i = chain_idx as usize;
             pk_parts[i * 32..(i + 1) * 32].copy_from_slice(&pk);
         }
@@ -207,9 +208,10 @@ pub(crate) fn sign_wots_merkle(
     let digits = wots_message_digits(root, leaf_index, message);
     let mut chains = Vec::with_capacity(WOTS_CHAINS);
     for chain_idx in 0..(WOTS_CHAINS as u8) {
-        let sk = wots_secret_seed(master_seed, leaf_index, chain_idx);
+        let mut sk = wots_secret_seed(master_seed, leaf_index, chain_idx);
         let steps = digits[chain_idx as usize];
         chains.push(wots_chain_advance(&sk, 0, steps, leaf_index, chain_idx));
+        crate::zeroize_bytes(&mut sk);
     }
     let mut auth_path = Vec::with_capacity(MERKLE_HEIGHT);
     let mut idx = leaf_index as usize;

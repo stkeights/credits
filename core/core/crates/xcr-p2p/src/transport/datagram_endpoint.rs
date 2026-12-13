@@ -44,7 +44,8 @@ use std::{io, thread};
 use crate::transport::fragments::{
     FRAG_AUTH_MAGIC, FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, FRAG_MAGIC, FragmentCookies,
     FragmentHeader, MAX_DATAGRAM_BYTES, REASSEMBLY_TIMEOUT, Reassembler, canonical_peer_addr,
-    send_packet, send_packet_authenticated, send_to_peer, verify_authenticated_fragment,
+    fragment_message_id, send_packet, send_packet_authenticated, send_to_peer,
+    verify_authenticated_fragment,
 };
 use crate::transport::retry_cookie::{
     PreauthByteCount, PreauthSend, StatelessCookieGuard, decode_cookie_reply,
@@ -69,6 +70,13 @@ pub struct DatagramEndpoint {
     /// Bytes received and sent per address until that address finishes the handshake.
     /// Evicted with the peer slot, and dropped when the handshake completes. Not handshake state.
     preauth_bytes: HashMap<SocketAddr, PreauthBytes>,
+    /// Non-loopback RPC callers that have proven return-routability by echoing a valid cookie
+    /// within [`COOKIE_ROTATION_WINDOW`], tracked outside `self.peers` so RPC clients never
+    /// allocate P2P peer slots (`H-2`, `M-1`).
+    verified_rpc_cookies: HashMap<SocketAddr, Instant>,
+    /// Monotonic packet sequence counter for unauthenticated sends (avoids inserting into
+    /// `self.peers` before authentication, `M-1`).
+    next_unauth_seq: u64,
     /// The last fragmented packet sent to each peer that isn't authenticated yet, so that when
     /// the peer answers it with a cookie (`XQR1`) it goes out again at once, with the cookie.
     pub(super) retry_stash: VecDeque<StashedPacket>,
@@ -252,6 +260,8 @@ impl DatagramEndpoint {
             reassembler: Reassembler::default(),
             cookie_guard: StatelessCookieGuard::new(),
             preauth_bytes: HashMap::new(),
+            verified_rpc_cookies: HashMap::new(),
+            next_unauth_seq: 0,
             retry_stash: VecDeque::new(),
             receiver: None,
         })
@@ -283,6 +293,36 @@ impl DatagramEndpoint {
     #[inline]
     pub fn verify_cookie(&self, src: SocketAddr, cookie: &[u8; 8]) -> bool {
         self.cookie_guard.verify_cookie(src, cookie)
+    }
+
+    /// Records that `peer` proved return-routability by echoing a valid RPC cookie (`H-2`),
+    /// lifting the pre-auth amplification cap for `ClientRpcResponse` during the cookie window
+    /// without inserting an unauthenticated entry into `self.peers`.
+    pub fn note_rpc_cookie_verified(&mut self, peer: SocketAddr) {
+        let peer = canonical_peer_addr(peer);
+        let now = Instant::now();
+        if !self.verified_rpc_cookies.contains_key(&peer)
+            && self.verified_rpc_cookies.len() >= MAX_TRACKED_PEERS
+        {
+            self.verified_rpc_cookies
+                .retain(|_, at| now.saturating_duration_since(*at) < COOKIE_ROTATION_WINDOW * 2);
+            if self.verified_rpc_cookies.len() >= MAX_TRACKED_PEERS
+                && let Some(oldest) = self
+                    .verified_rpc_cookies
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(a, _)| *a)
+            {
+                self.verified_rpc_cookies.remove(&oldest);
+            }
+        }
+        self.verified_rpc_cookies.insert(peer, now);
+    }
+
+    fn is_rpc_cookie_verified(&self, peer: &SocketAddr) -> bool {
+        self.verified_rpc_cookies
+            .get(peer)
+            .is_some_and(|at| at.elapsed() < COOKIE_ROTATION_WINDOW * 2)
     }
 
     /// The cookie `peer` handed this endpoint, while it is certainly still valid there (it was
@@ -394,12 +434,38 @@ impl DatagramEndpoint {
         self.retry_stash.retain(|p| p.peer != peer);
     }
 
+    /// Binds a secret 256-bit `SessionCipher` secret (`session_id`) to `peer` with directional
+    /// `XQF3` fragment MAC keys (`i2r` / `r2i`) and a fresh sliding `message_id` replay window
+    /// (`NODE-04`, `M-1`), defeating both off-path spoofing and on-path fragment reflection/replay.
+    pub fn set_peer_session_keys(
+        &mut self,
+        peer: SocketAddr,
+        session_secret: [u8; 32],
+        is_initiator: bool,
+    ) {
+        let i2r = xcr_crypto::domain_hash("XCR.NET.XQF3_KEY_DERIVE.I2R.V1", &[&session_secret]).0;
+        let r2i = xcr_crypto::domain_hash("XCR.NET.XQF3_KEY_DERIVE.R2I.V1", &[&session_secret]).0;
+        let (tx_key, rx_key) = if is_initiator { (i2r, r2i) } else { (r2i, i2r) };
+        self.install_peer_frag_keys(peer, tx_key, rx_key);
+    }
+
     /// Binds a secret 256-bit `SessionCipher` secret (`session_id`) to `peer` so all multi-datagram
     /// P2P payloads use per-fragment authenticated `XQF3` MACs verified before `Reassembler`
     /// insertion (`NODE-04`), defeating blind off-path IP-spoofed fragment eviction attacks.
+    ///
+    /// Prefer [`Self::set_peer_session_keys`] when the initiator/responder direction is known.
     pub fn set_peer_session_key(&mut self, peer: SocketAddr, session_secret: [u8; 32]) {
-        let peer = canonical_peer_addr(peer);
         let frag_key = xcr_crypto::domain_hash("XCR.NET.XQF3_KEY_DERIVE.V1", &[&session_secret]).0;
+        self.install_peer_frag_keys(peer, frag_key, frag_key);
+    }
+
+    fn install_peer_frag_keys(
+        &mut self,
+        peer: SocketAddr,
+        tx_key: [u8; 32],
+        rx_key: [u8; 32],
+    ) {
+        let peer = canonical_peer_addr(peer);
         let now = Instant::now();
         if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
             let session = self
@@ -407,11 +473,15 @@ impl DatagramEndpoint {
                 .entry(peer)
                 .or_insert_with(|| PeerSession::new(now));
             session.established = true;
-            session.frag_auth_key = Some(frag_key);
+            session.frag_tx_key = Some(tx_key);
+            session.frag_rx_key = Some(rx_key);
+            session.frag_replay = Default::default();
             session.last_active = now;
         } else if let Some(session) = self.peers.get_mut(&peer) {
             session.established = true;
-            session.frag_auth_key = Some(frag_key);
+            session.frag_tx_key = Some(tx_key);
+            session.frag_rx_key = Some(rx_key);
+            session.frag_replay = Default::default();
             session.last_active = now;
         }
         if self.is_known_peer(&peer) {
@@ -420,15 +490,20 @@ impl DatagramEndpoint {
         self.retry_stash.retain(|p| p.peer != peer);
     }
 
-    /// Clears `peer`'s authenticated session state and zeroizes its fragment key when disconnected.
+    /// Clears `peer`'s authenticated session state and zeroizes its fragment keys when disconnected.
     pub fn clear_peer_session(&mut self, peer: &SocketAddr) {
         let peer = canonical_peer_addr(*peer);
         if let Some(session) = self.peers.get_mut(&peer) {
             session.established = false;
-            if let Some(ref mut key) = session.frag_auth_key {
+            if let Some(ref mut key) = session.frag_tx_key {
                 xcr_crypto::zeroize_bytes(key);
             }
-            session.frag_auth_key = None;
+            if let Some(ref mut key) = session.frag_rx_key {
+                xcr_crypto::zeroize_bytes(key);
+            }
+            session.frag_tx_key = None;
+            session.frag_rx_key = None;
+            session.frag_replay = Default::default();
         }
         self.reassembler
             .known_pending
@@ -573,13 +648,12 @@ impl DatagramEndpoint {
     /// Whether a handshake datagram of `wire_bytes` on the wire may go to an address that has
     /// not finished the handshake.
     ///
-    /// Authenticated peers are not counted. An address this node has asked for a cookie is one
-    /// it chose to dial: flight 1 is about 1,361 bytes after a 20-byte cookie, and flight 3 is
-    /// about 5,622 bytes after that cookie plus one datagram, so both are larger than three
-    /// times what the initiator has received. Those flights are not a reply pulled by a spoofed
-    /// source. An address that has not sent a datagram yet is not pulling a reply either (a hole
-    /// punch, or the first packet of a dial). Every other address stays inside three times the
-    /// bytes recorded from it.
+    /// Authenticated peers and addresses we explicitly initiated a cookie exchange with
+    /// (`cookie_requested.is_some()`) are exempt. Every other remote address must have an active
+    /// `preauth_bytes` entry and stay inside `3 * received`; missing `preauth_bytes` entries
+    /// fail CLOSED (`M-1`) for non-loopback addresses (while loopback test/dial endpoints with no
+    /// inbound record are permitted; once any inbound datagram is recorded from loopback, the
+    /// exact `3 * received` budget is enforced on loopback too).
     fn allow_preauth_handshake(&mut self, peer: SocketAddr, wire_bytes: u64) -> bool {
         let peer = canonical_peer_addr(peer);
         if wire_bytes == 0 || self.is_known_peer(&peer) {
@@ -588,15 +662,48 @@ impl DatagramEndpoint {
         if self
             .peers
             .get(&peer)
-            .is_some_and(|session| session.cookie_requested.is_some())
+            .is_some_and(|session| {
+                session.cookie_requested.is_some() || session.send_cookie.is_some()
+            })
         {
             return true;
         }
         let Some(budget) = self.preauth_bytes.get_mut(&peer) else {
-            return true;
+            return peer.ip().is_loopback();
         };
         budget.touched = Instant::now();
         budget.count.allow(wire_bytes, PreauthSend::Handshake)
+    }
+
+    /// Whether an unverified non-loopback `ClientRpcResponse` of `wire_bytes` may be sent (`H-2`).
+    ///
+    /// Loopback callers, authenticated P2P peers, and RPC callers that echoed a valid return-
+    /// routability cookie (`note_rpc_cookie_verified`) are exempt. Every other caller fails
+    /// CLOSED if `preauth_bytes` is absent and is otherwise capped by `PreauthSend::RpcResponse`.
+    fn allow_preauth_rpc_response(&mut self, peer: SocketAddr, wire_bytes: u64) -> bool {
+        let peer = canonical_peer_addr(peer);
+        if wire_bytes == 0
+            || peer.ip().is_loopback()
+            || self.is_known_peer(&peer)
+            || self.is_rpc_cookie_verified(&peer)
+        {
+            return true;
+        }
+        let Some(budget) = self.preauth_bytes.get_mut(&peer) else {
+            return false;
+        };
+        budget.touched = Instant::now();
+        budget.count.allow(wire_bytes, PreauthSend::RpcResponse)
+    }
+
+    /// Sends an intentional outbound 53-byte NAT hole-punch probe (`HolePunchPlan::execute_punch`)
+    /// without tripping the inbound pre-auth reply cap.
+    pub fn send_hole_punch_probe(
+        &mut self,
+        peer: SocketAddr,
+        probe: &[u8; 53],
+    ) -> io::Result<u64> {
+        self.send_1rtt_raw_inner(peer, ChannelTag::P2pHandshake, probe, true)
     }
 
     /// Encodes and sends a 1-RTT UDP datagram directly into the endpoint's reusable `tx_buf`
@@ -607,8 +714,18 @@ impl DatagramEndpoint {
         channel: ChannelTag,
         payload: &[u8],
     ) -> io::Result<u64> {
+        self.send_1rtt_raw_inner(peer, channel, payload, false)
+    }
+
+    fn send_1rtt_raw_inner(
+        &mut self,
+        peer: SocketAddr,
+        channel: ChannelTag,
+        payload: &[u8],
+        is_outbound_hole_punch: bool,
+    ) -> io::Result<u64> {
         let peer = canonical_peer_addr(peer);
-        if channel == ChannelTag::P2pHandshake {
+        if channel == ChannelTag::P2pHandshake && !is_outbound_hole_punch {
             let Some(packet_len) = xq02_packet_len(payload.len()) else {
                 return Err(io::Error::other("pre-auth handshake packet is too large"));
             };
@@ -617,18 +734,25 @@ impl DatagramEndpoint {
                     "pre-auth handshake would send more than 3 times the bytes received",
                 ));
             }
+        } else if channel == ChannelTag::ClientRpcResponse {
+            let Some(packet_len) = xq02_packet_len(payload.len()) else {
+                return Err(io::Error::other("pre-auth RPC response packet is too large"));
+            };
+            if !self.allow_preauth_rpc_response(peer, datagrams_on_wire(packet_len)) {
+                return Err(io::Error::other(
+                    "pre-auth RPC response exceeds anti-amplification cap",
+                ));
+            }
         }
         let now = Instant::now();
-        let pkt_num = if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
-            let session = self
-                .peers
-                .entry(peer)
-                .or_insert_with(|| PeerSession::new(now));
+        // M-1: Do NOT allocate a `self.peers` slot for an unauthenticated address on send.
+        let pkt_num = if let Some(session) = self.peers.get_mut(&peer) {
             session.last_active = now;
             session.next_1rtt_seq = session.next_1rtt_seq.wrapping_add(1);
             session.next_1rtt_seq
         } else {
-            1
+            self.next_unauth_seq = self.next_unauth_seq.wrapping_add(1);
+            self.next_unauth_seq
         };
 
         self.tx_buf.clear();
@@ -649,14 +773,14 @@ impl DatagramEndpoint {
             && self
                 .peers
                 .get(&peer)
-                .and_then(|s| s.frag_auth_key)
+                .and_then(|s| s.frag_tx_key)
                 .is_some();
 
         if use_session_frag_auth {
             let frag_key = self
                 .peers
                 .get(&peer)
-                .and_then(|s| s.frag_auth_key)
+                .and_then(|s| s.frag_tx_key)
                 .expect("checked Some");
             send_packet_authenticated(
                 &self.socket,
@@ -764,13 +888,10 @@ impl DatagramEndpoint {
             let Some(pkt) = pkt else {
                 continue;
             };
-            if !self.ensure_peer_capacity(src) {
-                continue;
+            // M-1: Do NOT insert an unauthenticated peer entry into `self.peers` on receive.
+            if let Some(session) = self.peers.get_mut(&src) {
+                session.last_active = now;
             }
-            self.peers
-                .entry(src)
-                .or_insert_with(|| PeerSession::new(now))
-                .last_active = now;
             return Ok((src, pkt));
         }
     }
@@ -799,11 +920,21 @@ impl DatagramEndpoint {
             return None;
         }
         if datagram.starts_with(&FRAG_AUTH_MAGIC) {
-            let frag_key = self.peers.get(&src).and_then(|s| s.frag_auth_key)?;
+            let msg_id = fragment_message_id(datagram)?;
+            let frag_key = {
+                let session = self.peers.get(&src)?;
+                if session.frag_replay.is_replayed(msg_id) {
+                    return None;
+                }
+                session.frag_rx_key?
+            };
             if !verify_authenticated_fragment(datagram, &frag_key) {
                 return None;
             }
             let packet = self.reassembler.absorb(src, true, datagram, now)?;
+            if let Some(session) = self.peers.get_mut(&src) {
+                session.frag_replay.mark_completed(msg_id);
+            }
             return Xq02Header::decode(&packet);
         }
         if datagram.starts_with(&FRAG_MAGIC) {
@@ -811,7 +942,7 @@ impl DatagramEndpoint {
             let has_session_key = self
                 .peers
                 .get(&src)
-                .is_some_and(|s| s.frag_auth_key.is_some());
+                .is_some_and(|s| s.frag_rx_key.is_some());
             if has_session_key {
                 // `NODE-04`: Once `src` has an active `SessionCipher` (`XQF3`), unauthenticated
                 // `XQF2` datagrams without a valid return-routability cookie are dropped before
@@ -826,6 +957,7 @@ impl DatagramEndpoint {
                     }
                     return None;
                 }
+                self.note_rpc_cookie_verified(src);
                 self.store_send_cookie(src, header.cookies.ret, now);
                 let packet = self.reassembler.absorb(src, false, datagram, now)?;
                 return Xq02Header::decode(&packet);
@@ -841,6 +973,7 @@ impl DatagramEndpoint {
                     .cookie_guard
                     .verify_cookie_at(src, &header.cookies.echo, now)
                 {
+                    self.note_rpc_cookie_verified(src);
                     if stored != Some(header.cookies.ret) {
                         self.store_send_cookie(src, header.cookies.ret, now);
                     }
@@ -867,6 +1000,7 @@ impl DatagramEndpoint {
         if !self.cookie_guard.verify_cookie_at(src, &echo, now) {
             return;
         }
+        self.note_rpc_cookie_verified(src);
         self.store_send_cookie(src, cookie, now);
         let Some(i) = self.retry_stash.iter().position(|p| p.peer == src) else {
             return;

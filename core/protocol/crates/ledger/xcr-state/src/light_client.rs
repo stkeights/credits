@@ -186,6 +186,137 @@ impl StateInclusionProof {
     }
 }
 
+/// Magic header identifying a V2 [`RadixAccountProof`] bound directly to the consensus
+/// [`crate::LedgerState::state_merkle_root`] (`XCR.STORAGE.STATE_ROOT.V3` over `RadixMerkleSet`).
+///
+/// The 4-byte count word at bytes `[4..8]` sets bit 31 (`0xFFFF_FF00 | steps.len()`), which is
+/// always strictly greater than `MAX_STATE_TREE_DEPTH` (32), guaranteeing zero wire ambiguity
+/// with V1 [`StateInclusionProof`] encodings.
+pub const RADIX_ACCOUNT_PROOF_MAGIC: [u8; 4] = *b"XRP2";
+const RADIX_ACCOUNT_PROOF_COUNT_MASK: u32 = 0xFFFF_FF00;
+const MAX_RADIX_PROOF_STEPS: usize = 256;
+
+/// Compact `O(log N)` inclusion proof binding a [`StateLeaf`] directly to a node's consensus
+/// [`crate::LedgerState::state_merkle_root`] (`XCR.STORAGE.STATE_ROOT.V3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadixAccountProof {
+    pub latest_epoch: u64,
+    pub circulating_supply_bits: u64,
+    pub total_burned_bits: u64,
+    pub steps: Vec<(u8, Hash32)>,
+}
+
+impl RadixAccountProof {
+    /// Encodes the proof into `32 + 33 * steps.len()` canonical bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + self.steps.len() * 33);
+        out.extend_from_slice(&RADIX_ACCOUNT_PROOF_MAGIC);
+        let tagged_len = RADIX_ACCOUNT_PROOF_COUNT_MASK | (self.steps.len().min(255) as u32);
+        out.extend_from_slice(&tagged_len.to_le_bytes());
+        out.extend_from_slice(&self.latest_epoch.to_le_bytes());
+        out.extend_from_slice(&self.circulating_supply_bits.to_le_bytes());
+        out.extend_from_slice(&self.total_burned_bits.to_le_bytes());
+        for (bit_idx, sibling_hash) in &self.steps {
+            out.push(*bit_idx);
+            out.extend_from_slice(sibling_hash.as_bytes());
+        }
+        out
+    }
+
+    /// Decodes a canonical [`RadixAccountProof`], returning `None` on wrong magic, invalid length,
+    /// or trailing bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 32 || bytes[0..4] != RADIX_ACCOUNT_PROOF_MAGIC {
+            return None;
+        }
+        let tagged_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if (tagged_len & RADIX_ACCOUNT_PROOF_COUNT_MASK) != RADIX_ACCOUNT_PROOF_COUNT_MASK {
+            return None;
+        }
+        let count = (tagged_len & 0xFF) as usize;
+        if count > MAX_RADIX_PROOF_STEPS || bytes.len() != 32 + count * 33 {
+            return None;
+        }
+        let latest_epoch = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let circulating_supply_bits = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        let total_burned_bits = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+        let mut steps = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 32 + i * 33;
+            let bit_idx = bytes[off];
+            let sibling_hash = Hash32::from_bytes(bytes[off + 1..off + 33].try_into().ok()?);
+            steps.push((bit_idx, sibling_hash));
+        }
+        Some(Self {
+            latest_epoch,
+            circulating_supply_bits,
+            total_burned_bits,
+            steps,
+        })
+    }
+
+    /// Verifies that `leaf` is committed inside the consensus [`crate::LedgerState::state_merkle_root`]
+    /// `expected_state_root`.
+    pub fn verify(&self, leaf: &StateLeaf, expected_state_root: &Hash32) -> bool {
+        if *expected_state_root == Hash32::ZERO || self.steps.len() > MAX_RADIX_PROOF_STEPS {
+            return false;
+        }
+        let acct_state = xcr_primitives::AccountState {
+            balance: leaf.balance,
+            nonce: leaf.nonce,
+            daily_limit: leaf.daily_limit,
+            daily_spent: leaf.daily_spent,
+            current_day: leaf.current_day,
+            aux_commitment: leaf.key_record_commitment,
+        };
+        let leaf_key = crate::state_leaves::account_leaf_hash(&leaf.address, &acct_state);
+        let mut cur = crate::radix_merkle::smt_leaf_hash(&leaf_key);
+        let mut prev_bit: Option<u8> = None;
+        for &(bit_idx, sibling_hash) in &self.steps {
+            if let Some(child_bit) = prev_bit
+                && bit_idx >= child_bit
+            {
+                return false;
+            }
+            let key_goes_right = crate::radix_merkle::bit_at(&leaf_key, bit_idx);
+            cur = if key_goes_right {
+                crate::radix_merkle::smt_branch_hash(bit_idx, &sibling_hash, &cur)
+            } else {
+                crate::radix_merkle::smt_branch_hash(bit_idx, &cur, &sibling_hash)
+            };
+            prev_bit = Some(bit_idx);
+        }
+        let computed = domain_hash(
+            "XCR.STORAGE.STATE_ROOT.V3",
+            &[
+                &self.latest_epoch.to_le_bytes(),
+                &self.circulating_supply_bits.to_le_bytes(),
+                &self.total_burned_bits.to_le_bytes(),
+                cur.as_bytes(),
+            ],
+        );
+        &computed == expected_state_root
+    }
+}
+
+/// Verifies serialized account inclusion proof bytes — either a consensus-bound
+/// [`RadixAccountProof`] (`XRP2`) against [`crate::LedgerState::state_merkle_root`] or a legacy
+/// [`StateInclusionProof`] against an [`AuthenticatedStateTree`] root.
+pub fn verify_account_inclusion_proof(
+    proof_bytes: &[u8],
+    leaf: &StateLeaf,
+    expected_root: &Hash32,
+) -> bool {
+    if *expected_root == Hash32::ZERO {
+        return false;
+    }
+    if proof_bytes.starts_with(&RADIX_ACCOUNT_PROOF_MAGIC) {
+        return RadixAccountProof::from_bytes(proof_bytes)
+            .is_some_and(|p| p.verify(leaf, expected_root));
+    }
+    StateInclusionProof::from_bytes(proof_bytes).is_some_and(|b| b.verify(leaf, expected_root))
+}
+
 /// Canonical binary Merkle tree over all active `StateLeaf` records in an epoch.
 ///
 /// Backed by a flat 1-indexed binary heap (`nodes[1]` = root) and cached `OnceLock` empty subtree
@@ -965,5 +1096,65 @@ mod tests {
         let mut overdeep = inc;
         overdeep.siblings.resize(65, Hash32::ZERO);
         assert!(!overdeep.verify(&leaf, &tree.root()));
+    }
+
+    #[test]
+    fn radix_account_proof_binds_to_consensus_state_merkle_root() {
+        use xcr_crypto::{Keypair, SignatureScheme};
+        let mut ledger = crate::LedgerState::new();
+        let kp1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+        let kp2 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x22; 32]);
+        let a1 = kp1.address();
+        let a2 = kp2.address();
+        ledger.apply_in_memory(
+            crate::WalRecord::UpsertAccount {
+                address: a1,
+                public_key: kp1.public_key(),
+                state: xcr_primitives::AccountState {
+                    balance: Amount::from_credits(25).unwrap(),
+                    nonce: 0,
+                    daily_spent: Amount::ZERO,
+                    daily_limit: Amount::from_credits(100).unwrap(),
+                    current_day: 0,
+                    aux_commitment: Hash32::ZERO,
+                },
+            },
+            true,
+        );
+        ledger.apply_in_memory(
+            crate::WalRecord::UpsertAccount {
+                address: a2,
+                public_key: kp2.public_key(),
+                state: xcr_primitives::AccountState {
+                    balance: Amount::from_credits(40).unwrap(),
+                    nonce: 0,
+                    daily_spent: Amount::ZERO,
+                    daily_limit: Amount::from_credits(200).unwrap(),
+                    current_day: 0,
+                    aux_commitment: Hash32::ZERO,
+                },
+            },
+            true,
+        );
+        let root = ledger.state_merkle_root();
+        let (leaf, proof) = ledger.prove_account(&a1).expect("account exists");
+        assert_eq!(leaf.address, a1);
+        assert_eq!(leaf.balance, Amount::from_credits(25).unwrap());
+        assert!(proof.verify(&leaf, &root));
+
+        let wire = proof.to_bytes();
+        assert!(StateInclusionProof::from_bytes(&wire).is_none());
+        assert_eq!(RadixAccountProof::from_bytes(&wire).as_ref(), Some(&proof));
+        assert!(verify_account_inclusion_proof(&wire, &leaf, &root));
+        assert!(!verify_account_inclusion_proof(&wire, &leaf, &Hash32::ZERO));
+        assert!(!verify_account_inclusion_proof(
+            &wire,
+            &leaf,
+            &Hash32::from_bytes([0xee; 32])
+        ));
+
+        let mut forged_leaf = leaf;
+        forged_leaf.balance = Amount::from_credits(999).unwrap();
+        assert!(!verify_account_inclusion_proof(&wire, &forged_leaf, &root));
     }
 }

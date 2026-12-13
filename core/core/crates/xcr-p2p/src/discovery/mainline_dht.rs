@@ -155,8 +155,10 @@ fn dht_walk(
             sent_this_wave += 1;
         }
 
-        // Non-blocking drain of arrived KRPC replies:
-        loop {
+        // Non-blocking drain of arrived KRPC replies (bounded by `deadline` on every iteration, `M-2`):
+        let mut drained = 0usize;
+        while Instant::now() < deadline && drained < 64 {
+            drained += 1;
             match socket.recv_from(&mut rx_buf) {
                 Ok((len, responder_src)) => {
                     let responder_src = crate::canonical_peer_addr(responder_src);

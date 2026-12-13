@@ -106,7 +106,9 @@ impl LedgerState {
         match self.stealth_utxos.entry(addr) {
             Entry::Occupied(mut occ) => {
                 let old_amt = *occ.get();
-                let new_amt = old_amt.saturating_add(delta);
+                let Some(new_amt) = old_amt.checked_add(delta) else {
+                    return;
+                };
                 *occ.get_mut() = new_amt;
                 self.stealth_utxos_total_bits = self.stealth_utxos_total_bits
                     - (old_amt.bits() as u128)

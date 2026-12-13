@@ -44,10 +44,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::{ct_eq_slice, domain_hash};
+use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
 use xcr_primitives::Amount;
 
 const HISTORY_MAGIC: [u8; 8] = *b"XCRHIST1";
+const HISTORY_MAGIC_V2: [u8; 8] = *b"XCRHIST2";
 
 /// Most entries kept; the oldest go first. High enough to hold several years of everyday use,
 /// because the log is also the record behind [`tax_csv`].
@@ -73,7 +75,7 @@ pub struct EncryptedActivityLog {
 
 impl EncryptedActivityLog {
     pub fn load(history_path: &Path, master_seed: &[u8; 32]) -> Self {
-        let Ok(raw) = fs::read(history_path) else {
+        let Ok(raw) = xcr_secrets::read_owner_only_file(history_path) else {
             return Self::default();
         };
         Self::decrypt_bytes(&raw, master_seed).unwrap_or_default()
@@ -132,7 +134,7 @@ impl EncryptedActivityLog {
         &self.entries
     }
 
-    fn encrypt_bytes(&self, master_seed: &[u8; 32], nonce: u64) -> Vec<u8> {
+    fn encrypt_bytes(&self, master_seed: &[u8; 32], _nonce: u64) -> Vec<u8> {
         let mut pt = Vec::new();
         pt.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
@@ -143,75 +145,93 @@ impl EncryptedActivityLog {
             push_str(&mut pt, &e.memo);
         }
 
-        let key = domain_hash("XCR.WALLET.HISTORY_KEY.V1", &[master_seed]).0;
-        let nb = nonce.to_le_bytes();
-        let mut ct = vec![0u8; pt.len()];
-        for (blk_idx, chunk) in pt.chunks(32).enumerate() {
-            let blk = (blk_idx as u64).to_le_bytes();
-            let ks = domain_hash("XCR.WALLET.HISTORY_KS.V1", &[&key, &nb, &blk]).0;
-            let base = blk_idx * 32;
-            for (i, &b) in chunk.iter().enumerate() {
-                ct[base + i] = b ^ ks[i];
-            }
-        }
-        let mac = domain_hash(
-            "XCR.WALLET.HISTORY_MAC.V1",
-            &[&key, &HISTORY_MAGIC, &nb, &ct],
-        )
-        .0;
+        let mut key = domain_hash("XCR.WALLET.HISTORY_KEY.V2", &[master_seed]).0;
+        let mut nonce = [0u8; 12];
+        os_random_fill(&mut nonce);
+        let tag = seal_in_place(&key, &nonce, &HISTORY_MAGIC_V2, &mut pt);
+        xcr_secrets::wipe_bytes(&mut key);
 
-        let mut out = Vec::with_capacity(8 + 8 + ct.len() + 16);
-        out.extend_from_slice(&HISTORY_MAGIC);
-        out.extend_from_slice(&nb);
-        out.extend_from_slice(&ct);
-        out.extend_from_slice(&mac[..16]);
+        let mut out = Vec::with_capacity(8 + 12 + pt.len() + 16);
+        out.extend_from_slice(&HISTORY_MAGIC_V2);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&pt);
+        out.extend_from_slice(&tag);
+        xcr_secrets::wipe_vec(&mut pt);
         out
     }
 
     fn decrypt_bytes(raw: &[u8], master_seed: &[u8; 32]) -> Option<Self> {
-        if raw.len() < 36 || raw[..8] != HISTORY_MAGIC {
-            return None;
-        }
-        let nb = &raw[8..16];
-        let ct_end = raw.len() - 16;
-        let ct = &raw[16..ct_end];
-        let tag = &raw[ct_end..];
-
-        let key = domain_hash("XCR.WALLET.HISTORY_KEY.V1", &[master_seed]).0;
-        let expected_mac =
-            domain_hash("XCR.WALLET.HISTORY_MAC.V1", &[&key, &HISTORY_MAGIC, nb, ct]).0;
-        if !ct_eq_slice(tag, &expected_mac[..16]) {
-            return None;
-        }
-
-        let mut pt = vec![0u8; ct.len()];
-        for (blk_idx, chunk) in ct.chunks(32).enumerate() {
-            let blk = (blk_idx as u64).to_le_bytes();
-            let ks = domain_hash("XCR.WALLET.HISTORY_KS.V1", &[&key, nb, &blk]).0;
-            let base = blk_idx * 32;
-            for (i, &b) in chunk.iter().enumerate() {
-                pt[base + i] = b ^ ks[i];
+        let mut pt = if raw.starts_with(&HISTORY_MAGIC_V2) {
+            if raw.len() < 8 + 12 + 4 + 16 {
+                return None;
             }
-        }
+            let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
+            let ct_end = raw.len() - 16;
+            let tag: [u8; 16] = raw[ct_end..].try_into().ok()?;
+            let mut key = domain_hash("XCR.WALLET.HISTORY_KEY.V2", &[master_seed]).0;
+            let mut buf = raw[20..ct_end].to_vec();
+            let ok = open_in_place(&key, &nonce, &HISTORY_MAGIC_V2, &mut buf, &tag);
+            xcr_secrets::wipe_bytes(&mut key);
+            if !ok {
+                xcr_secrets::wipe_vec(&mut buf);
+                return None;
+            }
+            buf
+        } else if raw.starts_with(&HISTORY_MAGIC) {
+            if raw.len() < 36 {
+                return None;
+            }
+            let nb = &raw[8..16];
+            let ct_end = raw.len() - 16;
+            let ct = &raw[16..ct_end];
+            let tag = &raw[ct_end..];
 
-        let mut pos = 0usize;
-        let count = take_u32(&pt, &mut pos)?.min(MAX_HISTORY_ENTRIES as u32) as usize;
-        let mut entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let timestamp_unix = take_u64(&pt, &mut pos)?;
-            let amount = Amount::from_bits(take_u64(&pt, &mut pos)?);
-            let kind = take_str(&pt, &mut pos)?;
-            let reference = take_str(&pt, &mut pos)?;
-            let memo = take_str(&pt, &mut pos)?;
-            entries.push(ActivityEntry {
-                timestamp_unix,
-                kind,
-                amount,
-                reference,
-                memo,
-            });
-        }
-        Some(Self { entries })
+            let mut key = domain_hash("XCR.WALLET.HISTORY_KEY.V1", &[master_seed]).0;
+            let expected_mac =
+                domain_hash("XCR.WALLET.HISTORY_MAC.V1", &[&key, &HISTORY_MAGIC, nb, ct]).0;
+            if !ct_eq_slice(tag, &expected_mac[..16]) {
+                xcr_secrets::wipe_bytes(&mut key);
+                return None;
+            }
+
+            let mut buf = vec![0u8; ct.len()];
+            for (blk_idx, chunk) in ct.chunks(32).enumerate() {
+                let blk = (blk_idx as u64).to_le_bytes();
+                let mut ks = domain_hash("XCR.WALLET.HISTORY_KS.V1", &[&key, nb, &blk]).0;
+                let base = blk_idx * 32;
+                for (i, &b) in chunk.iter().enumerate() {
+                    buf[base + i] = b ^ ks[i];
+                }
+                xcr_secrets::wipe_bytes(&mut ks);
+            }
+            xcr_secrets::wipe_bytes(&mut key);
+            buf
+        } else {
+            return None;
+        };
+
+        let parsed = (|| {
+            let mut pos = 0usize;
+            let count = take_u32(&pt, &mut pos)?.min(MAX_HISTORY_ENTRIES as u32) as usize;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let timestamp_unix = take_u64(&pt, &mut pos)?;
+                let amount = Amount::from_bits(take_u64(&pt, &mut pos)?);
+                let kind = take_str(&pt, &mut pos)?;
+                let reference = take_str(&pt, &mut pos)?;
+                let memo = take_str(&pt, &mut pos)?;
+                entries.push(ActivityEntry {
+                    timestamp_unix,
+                    kind,
+                    amount,
+                    reference,
+                    memo,
+                });
+            }
+            Some(Self { entries })
+        })();
+        xcr_secrets::wipe_vec(&mut pt);
+        parsed
     }
 }
 
@@ -648,6 +668,16 @@ mod tests {
         let dec = EncryptedActivityLog::decrypt_bytes(&log.encrypt_bytes(&seed, 1), &seed).unwrap();
         assert_eq!(dec.entries().len(), 1_000);
         assert_eq!(dec.entries()[0].reference, "tx_0");
+
+        // V2 ChaCha20-Poly1305 uses fresh 96-bit OS-random nonces even when callers pass the same u64.
+        let c1 = log.encrypt_bytes(&seed, 1);
+        let c2 = log.encrypt_bytes(&seed, 1);
+        assert_eq!(&c1[..8], &HISTORY_MAGIC_V2);
+        assert_ne!(c1, c2);
+        let mut tampered = c1.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        assert!(EncryptedActivityLog::decrypt_bytes(&tampered, &seed).is_none());
     }
 
     fn xcr(n: u64) -> Amount {

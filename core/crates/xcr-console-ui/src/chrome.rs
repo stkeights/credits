@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared dashboard chrome: segmented top navigation bar, bottom `LIVE` bar, action bar,
 //! and shared `Network` card / stat tiles.
 
@@ -127,7 +128,7 @@ pub(crate) fn network_tiles(net: Option<Net>) -> [Tile; 6] {
         ),
         Tile::new(
             "Earning",
-            count(net.map(|n| n.miners.max(1))),
+            count(net.map(|n| n.miners)),
             if net.is_some() { "computers" } else { offline },
             if net.is_some() {
                 Tone::Warning

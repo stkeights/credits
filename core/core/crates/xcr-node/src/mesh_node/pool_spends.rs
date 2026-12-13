@@ -221,19 +221,29 @@ pub(crate) struct PoolSpendBook {
 impl PoolSpendBook {
     /// The book of a node whose data directory is `data_dir`, with the votes it recorded before
     /// it last stopped.
-    pub(crate) fn open(data_dir: &Path) -> Self {
+    ///
+    /// H-5: Fails CLOSED (`Err`) on any corrupt or unreadable existing `pool_spend_votes.bin`;
+    /// only `ErrorKind::NotFound` is treated as fresh state.
+    pub(crate) fn open(data_dir: &Path) -> io::Result<Self> {
         let mut book = Self {
             data_dir: Some(data_dir.to_path_buf()),
             ..Self::default()
         };
-        if let Ok(bytes) = fs::read(data_dir.join(POOL_SPEND_VOTES_FILE))
-            && let Some((epoch, began, votes)) = decode_votes(&bytes)
-        {
-            book.votes_epoch = epoch;
-            book.seal_began = began;
-            book.my_votes = votes;
-        }
-        book
+        let bytes = match fs::read(data_dir.join(POOL_SPEND_VOTES_FILE)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(book),
+            Err(e) => return Err(e),
+        };
+        let Some((epoch, began, votes)) = decode_votes(&bytes) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt {POOL_SPEND_VOTES_FILE} validator safety file"),
+            ));
+        };
+        book.votes_epoch = epoch;
+        book.seal_began = began;
+        book.my_votes = votes;
+        Ok(book)
     }
 
     /// Moves this member's record to `epoch`: votes of an earlier epoch no longer bind once its
@@ -310,17 +320,9 @@ impl PoolSpendBook {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
-        let tmp = dir.join(format!("{POOL_SPEND_VOTES_FILE}.tmp"));
         let path = dir.join(POOL_SPEND_VOTES_FILE);
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&encode_votes(
-            self.votes_epoch,
-            self.seal_began,
-            &self.my_votes,
-        ))?;
-        file.sync_all()?;
-        drop(file);
-        xcr_durable_fs::rename_durably(&tmp, &path)
+        let bytes = encode_votes(self.votes_epoch, self.seal_began, &self.my_votes);
+        xcr_durable_fs::replace_file_durably(&path, &bytes)
     }
 
     /// Keeps a spend this node has checked. `false` if it was held already or there is no room.

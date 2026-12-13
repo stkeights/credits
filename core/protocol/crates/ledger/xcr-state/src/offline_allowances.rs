@@ -257,29 +257,50 @@ impl LedgerState {
         fee_burned: Amount,
         update_acc: bool,
     ) {
+        let _ = self.apply_offline_allowance_checked(
+            tx_id,
+            allowance,
+            auto_onboard_account,
+            account_updates,
+            fee_burned,
+            update_acc,
+        );
+    }
+
+    /// Like [`Self::apply_offline_allowance`], returning `true` only when the record was actually
+    /// applied with its balance updates (and `false` when skipped or refused).
+    pub(crate) fn apply_offline_allowance_checked(
+        &mut self,
+        tx_id: Hash32,
+        allowance: StoredOfflineAllowance,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+        update_acc: bool,
+    ) -> bool {
         let id = allowance.allowance_id;
         let credits_accounts =
             auto_onboard_account.is_some() || !account_updates.is_empty() || !fee_burned.is_zero();
         if self.finalized_txs.contains(&tx_id) {
             if credits_accounts {
-                return;
+                return false;
             }
             let Some(next) =
                 zero_value_allowance_to_store(self.offline_allowances.get(&id), allowance)
             else {
-                return;
+                return false;
             };
             self.store_offline_allowance(id, next, update_acc);
             self.insert_nullifier_mem(tx_id, update_acc);
             self.finalized_txs.insert(tx_id);
-            return;
+            return false;
         }
         let Some(next) = allowance_to_apply(self.offline_allowances.get(&id), allowance) else {
             // The record was seen. It must not move money, and it must not be applied
             // again after this allowance is gone.
             self.insert_nullifier_mem(tx_id, update_acc);
             self.finalized_txs.insert(tx_id);
-            return;
+            return false;
         };
         if let Some((addr, public_key, state)) = auto_onboard_account {
             self.upsert_account_mem(addr, StoredAccount { public_key, state }, update_acc);
@@ -288,6 +309,7 @@ impl LedgerState {
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
         self.finalized_txs.insert(tx_id);
+        true
     }
 
     fn store_offline_allowance(

@@ -352,6 +352,10 @@ fn hole_punch_probes_carry_no_return_routability_cookie() {
     };
     let raw = plan.encode_probe_payload(&sender, 0);
     assert!(HolePunchPlan::verify_probe_payload(&raw, &target, Some(plan.session_nonce)).is_some());
+    assert!(
+        HolePunchPlan::verify_probe_payload(&raw, &target, None).is_none(),
+        "C-5: unsolicited probe without an active expected_session_nonce must be rejected"
+    );
     assert!(HolePunchPlan::return_routability_cookie(&raw).is_none());
     let handshake = crate::P2pHandshakePacket::HolePunchProbe { sender }.encode();
     assert!(HolePunchPlan::return_routability_cookie(&handshake).is_none());

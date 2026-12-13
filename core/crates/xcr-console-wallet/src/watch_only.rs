@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Watch-only & cold-treasury audit mode (`IFR-19`): canonical `xcrwatch1:` descriptor codec,
 //! zero-seed `<wallet>.watch` (`XCRWCH01`) profile sidecars, live `Account` + `StealthUtxo`
 //! treasury auditing with decrypted `StealthViewKey` memos, and spreadsheet-safe CSV tax/audit export.
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_console_node::Layout;
-use xcr_console_sys::sanitize_terminal_text;
+use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
 use xcr_crypto::{
     PublicKey, STEALTH_VIEW_KEY_BYTES, SignatureScheme, StealthOutput, StealthViewKey, ct_eq_slice,
     domain_hash, open_legacy_stealth_memo_v1, open_stealth_memo, zeroize_bytes, zeroize_vec,
@@ -72,11 +73,18 @@ impl WatchOnlyDescriptor {
     /// Encodes this descriptor into the canonical `xcrwatch1:<hex>` URI format:
     /// `version(1) || account_address(32) || account_pubkey(33) || stealth_view_key(128) || handle_len(1) || handle_utf8(0..=40) || checksum(4)`.
     pub fn to_uri(&self) -> Result<String, String> {
+        if self.account_pubkey.to_address() != self.account_address {
+            return Err(
+                "Watch-only descriptor account public key does not match account address."
+                    .to_owned(),
+            );
+        }
         let clean_handle = match self.handle.as_deref() {
             Some(raw) => {
-                if raw.chars().any(char::is_control) {
+                if raw.chars().any(is_unsafe_terminal_char) {
                     return Err(
-                        "Watch-only descriptor handle cannot contain control characters.".to_owned(),
+                        "Watch-only descriptor handle cannot contain control or BiDi characters."
+                            .to_owned(),
                     );
                 }
                 let trimmed = raw.trim().to_ascii_lowercase();
@@ -171,6 +179,12 @@ impl WatchOnlyDescriptor {
         let account_pubkey = pubkey_from_bytes33(&raw[33..66]).ok_or_else(|| {
             "Invalid 33-byte Account public key in watch-only descriptor.".to_owned()
         })?;
+        if account_pubkey.to_address() != account_address {
+            return Err(
+                "Watch-only descriptor account public key does not match account address (forged or tampered URI)."
+                    .to_owned(),
+            );
+        }
 
         let stealth_view_key = StealthViewKey::from_bytes(&raw[66..194]).ok_or_else(|| {
             "Invalid 128-byte StealthViewKey in watch-only descriptor.".to_owned()
@@ -182,9 +196,10 @@ impl WatchOnlyDescriptor {
             let raw_handle = core::str::from_utf8(&raw[195..195 + handle_len]).map_err(|_| {
                 "Watch-only descriptor handle is not valid UTF-8.".to_owned()
             })?;
-            if raw_handle.chars().any(char::is_control) {
+            if raw_handle.chars().any(is_unsafe_terminal_char) {
                 return Err(
-                    "Watch-only descriptor handle contains control characters.".to_owned(),
+                    "Watch-only descriptor handle contains unsafe control or BiDi characters."
+                        .to_owned(),
                 );
             }
             let cleaned = raw_handle.trim().to_ascii_lowercase();
@@ -1130,5 +1145,60 @@ mod tests {
         assert!(WatchOnlyDescriptor::from_uri("xcrwatch1:zzzz").is_err());
         assert!(WatchOnlyDescriptor::from_uri(&valid_uri[..40]).is_err());
         assert!(import_watch_only_profile(layout, "bad", &flipped_csum).is_err());
+    }
+
+    #[test]
+    fn forged_watch_descriptor_with_mismatched_pubkey_is_rejected() {
+        let tmp_a = TempLayout::new("watch-c1-a");
+        let tmp_b = TempLayout::new("watch-c1-b");
+        let _wa = create_profile_wallet(
+            &tmp_a.layout,
+            Some("@victim.xcr"),
+            "victim-passphrase-1",
+            false,
+        )
+        .expect("create victim wallet");
+        let _wb = create_profile_wallet(
+            &tmp_b.layout,
+            Some("@attacker.xcr"),
+            "attacker-passphrase-2",
+            false,
+        )
+        .expect("create attacker wallet");
+
+        let uri_a =
+            export_active_watch_descriptor(&tmp_a.layout, "victim-passphrase-1").expect("export A");
+        let uri_b = export_active_watch_descriptor(&tmp_b.layout, "attacker-passphrase-2")
+            .expect("export B");
+        let desc_a = WatchOnlyDescriptor::from_uri(&uri_a).expect("parse A");
+        let desc_b = WatchOnlyDescriptor::from_uri(&uri_b).expect("parse B");
+
+        // `to_uri` rejects mismatched (account_address, account_pubkey):
+        let mismatched = WatchOnlyDescriptor {
+            account_address: desc_a.account_address,
+            account_pubkey: desc_b.account_pubkey,
+            stealth_view_key: desc_a.stealth_view_key.clone(),
+            handle: desc_a.handle.clone(),
+        };
+        assert!(
+            mismatched
+                .to_uri()
+                .unwrap_err()
+                .contains("does not match account address")
+        );
+
+        // Forge raw bytes with victim's account_address + attacker's account_pubkey and a valid checksum:
+        let mut forged =
+            hex_decode(uri_a.strip_prefix(WATCH_ONLY_URI_PREFIX).unwrap()).expect("hex A");
+        let attacker_pk = pubkey_to_bytes33(&desc_b.account_pubkey);
+        forged[33..66].copy_from_slice(&attacker_pk);
+        let payload_end = forged.len() - CHECKSUM_LEN;
+        let csum = domain_hash(WATCH_ONLY_CHECKSUM_DOMAIN, &[&forged[..payload_end]]).0;
+        forged[payload_end..].copy_from_slice(&csum[..CHECKSUM_LEN]);
+        let forged_uri = format!("{WATCH_ONLY_URI_PREFIX}{}", hex_encode(&forged));
+
+        let err = WatchOnlyDescriptor::from_uri(&forged_uri).unwrap_err();
+        assert!(err.contains("does not match account address"), "err={err}");
+        assert!(import_watch_only_profile(&tmp_a.layout, "forged", &forged_uri).is_err());
     }
 }

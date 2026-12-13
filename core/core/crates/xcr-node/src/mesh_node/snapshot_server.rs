@@ -388,6 +388,7 @@ pub(super) fn build_seal_snapshot(
 }
 
 /// Compatibility: materialize the full item list (tests / callers that still want a Vec).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_sync_items(
     active_epoch: EpochId,

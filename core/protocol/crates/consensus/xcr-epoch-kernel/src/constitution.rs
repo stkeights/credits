@@ -712,7 +712,11 @@ pub fn check_successor_report(
             continue;
         };
         let v: Vec<u128> = values.split(' ').filter_map(|x| x.parse().ok()).collect();
-        if v.len() != 4 || v[1] + v[2] + v[3] != v[0] {
+        let sum = v
+            .get(1)
+            .and_then(|a| a.checked_add(*v.get(2)?))
+            .and_then(|ab| ab.checked_add(*v.get(3)?));
+        if v.len() != 4 || sum != Some(v[0]) {
             return Err(ConstitutionViolation::FeeNotConserved(line.clone()));
         }
     }
@@ -752,13 +756,13 @@ fn check_new_entries(
         };
         match value(index, "activation.kind").as_deref() {
             Some("signalled") => {
-                if let Some(bit_str) = value(index, "activation.bit") {
-                    let bit: u8 = bit_str
-                        .parse()
-                        .map_err(|_| bad("a signalled entry with an invalid signal bit"))?;
-                    if u32::from(bit) >= xcr_consensus::SIGNAL_VERSION_SHIFT {
-                        return Err(bad("a signalled entry with signal bit >= 24"));
-                    }
+                let bit_str = value(index, "activation.bit")
+                    .ok_or_else(|| bad("a signalled entry without a signal bit"))?;
+                let bit: u8 = bit_str
+                    .parse()
+                    .map_err(|_| bad("a signalled entry with an invalid signal bit"))?;
+                if u32::from(bit) >= xcr_consensus::SIGNAL_VERSION_SHIFT {
+                    return Err(bad("a signalled entry with signal bit >= 24"));
                 }
                 if network != NetworkProfile::LocalDevnet {
                     let start: u64 = value(index, "activation.start_epoch")
@@ -1038,6 +1042,27 @@ mod tests {
         assert!(matches!(
             check_successor_report(&own, &bad_bit, NetworkProfile::Mainnet, 100),
             Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // M-8: Missing `activation.bit` on a signalled entry is rejected, and overflowing
+        // `feesplit` values return `FeeNotConserved` cleanly without panicking.
+        let missing_bit: Vec<String> = add_signalled(2, 100, MIN_NOTICE_EPOCHS, MIN_NOTICE_EPOCHS)
+            .into_iter()
+            .filter(|l| !l.starts_with("rule mainnet 1 activation.bit="))
+            .collect();
+        assert!(matches!(
+            check_successor_report(&own, &missing_bit, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+        let mut overflow_fee = own.clone();
+        overflow_fee.push(format!(
+            "feesplit compute hostile = 1 {} {} 1",
+            u128::MAX,
+            u128::MAX
+        ));
+        assert!(matches!(
+            check_successor_report(&own, &overflow_fee, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::FeeNotConserved(_))
         ));
 
         // Adequate notice (>= MIN_NOTICE_EPOCHS) and valid bit (< 24) is accepted.

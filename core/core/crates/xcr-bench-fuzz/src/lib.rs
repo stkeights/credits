@@ -308,34 +308,54 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
     //    only by the 2 Byzantine nodes (`200 < 467`) while honest quorum backs canonical `anchor_honest`:
     let dag_epoch = committee.epoch;
     let mut dag = BftDagEngine::new(committee.clone(), chain);
-    let anchor_honest =
-        DagVertex::sign(chain, dag_epoch, 0, &mut vals[0], vec![], vec![tx_a_id]).unwrap();
-    let anchor_evil =
-        DagVertex::sign(chain, dag_epoch, 0, &mut vals[5], vec![], vec![tx_b_id]).unwrap();
-    dag.insert_vertex(anchor_honest.clone());
-    dag.insert_vertex(anchor_evil.clone());
+    let mut r0_honest_ids = Vec::new();
+    let mut anchor_honest = None;
+    for (idx, v) in vals[0..5].iter_mut().enumerate() {
+        let txs = if idx == 0 { vec![tx_a_id] } else { vec![] };
+        let vtx = DagVertex::sign(chain, dag_epoch, 0, v, vec![], txs).unwrap();
+        r0_honest_ids.push(vtx.id);
+        if idx == 0 {
+            anchor_honest = Some(vtx.clone());
+        }
+        assert!(dag.insert_vertex(vtx));
+    }
+    let anchor_honest = anchor_honest.expect("honest round-0 anchor");
+
+    let mut r0_evil_ids = Vec::new();
+    let mut anchor_evil = None;
+    for (idx, v) in vals[5..7].iter_mut().enumerate() {
+        let txs = if idx == 0 { vec![tx_b_id] } else { vec![] };
+        let vtx = DagVertex::sign(chain, dag_epoch, 0, v, vec![], txs).unwrap();
+        r0_evil_ids.push(vtx.id);
+        if idx == 0 {
+            anchor_evil = Some(vtx.clone());
+        }
+        assert!(dag.insert_vertex(vtx));
+    }
+    let anchor_evil = anchor_evil.expect("evil round-0 anchor");
 
     let mut r1_honest_ids = Vec::new();
     for v in &mut vals[0..5] {
-        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, vec![anchor_honest.id], vec![]).unwrap();
+        let vtx =
+            DagVertex::sign(chain, dag_epoch, 1, v, r0_honest_ids.clone(), vec![]).unwrap();
         r1_honest_ids.push(vtx.id);
-        dag.insert_vertex(vtx);
+        assert!(dag.insert_vertex(vtx));
     }
     for v in &mut vals[0..5] {
         let vtx = DagVertex::sign(chain, dag_epoch, 2, v, r1_honest_ids.clone(), vec![]).unwrap();
-        dag.insert_vertex(vtx);
+        assert!(dag.insert_vertex(vtx));
     }
 
     // Evil fork only gets the 2 Byzantine validators (`weight = 200 < 467`):
     let mut r1_evil_ids = Vec::new();
     for v in &mut vals[5..7] {
-        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, vec![anchor_evil.id], vec![]).unwrap();
+        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, r0_evil_ids.clone(), vec![]).unwrap();
         r1_evil_ids.push(vtx.id);
-        dag.insert_vertex(vtx);
+        let _ = dag.insert_vertex(vtx);
     }
     for v in &mut vals[5..7] {
         let vtx = DagVertex::sign(chain, dag_epoch, 2, v, r1_evil_ids.clone(), vec![]).unwrap();
-        dag.insert_vertex(vtx);
+        let _ = dag.insert_vertex(vtx);
     }
     let split_brain_dag_blocked =
         dag.is_committed_3round(&anchor_honest.id) && !dag.is_committed_3round(&anchor_evil.id);

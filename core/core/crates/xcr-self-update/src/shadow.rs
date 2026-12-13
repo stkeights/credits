@@ -68,6 +68,41 @@ const ALIVE: &str = "SHADOW_ALIVE";
 const BROKEN: &str = "SHADOW_MONEY_RULE_BROKEN";
 const FAILED: &str = "SHADOW_FAILED";
 
+/// Reads at most one `\n`-terminated line from `reader`, capping memory to `max_bytes` so a
+/// buggy or adversarial child process emitting gigabytes without newlines cannot OOM the node.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) if b.is_empty() => {
+                if total == 0 {
+                    return None;
+                }
+                break;
+            }
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl.min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(nl + 1);
+            break;
+        }
+        let avail_len = avail.len();
+        let take = avail_len.min(max_bytes.saturating_sub(buf.len()));
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(avail_len);
+        total += avail_len;
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// The checkpoint of `state` just before the seal of `epoch` opens: its state root and money
 /// totals. Contracts are covered by the root; their locked total is left out because pruning
 /// closed contracts changes it outside the log.
@@ -293,14 +328,14 @@ impl ShadowRun {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(256);
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("no stdout"))?;
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            while let Some(line) = read_bounded_line(&mut reader, 8 * 1024) {
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -310,7 +345,8 @@ impl ShadowRun {
         if let Some(stderr) = child.stderr.take() {
             let tail = stderr_tail.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let mut reader = BufReader::new(stderr);
+                while let Some(line) = read_bounded_line(&mut reader, 8 * 1024) {
                     if let Ok(mut t) = tail.lock() {
                         t.push(line);
                         let excess = t.len().saturating_sub(8);

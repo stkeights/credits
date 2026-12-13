@@ -63,17 +63,16 @@ impl Iso20022Memo {
     pub fn deserialize(bytes: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let message_id = read_lp_str(bytes, &mut pos)?;
-        if pos + 4 > bytes.len() {
-            return None;
-        }
-        let purpose_code: [u8; 4] = bytes[pos..pos + 4].try_into().ok()?;
-        pos += 4;
+        let purpose_end = pos.checked_add(4)?;
+        let purpose_code: [u8; 4] = bytes.get(pos..purpose_end)?.try_into().ok()?;
+        pos = purpose_end;
         let jurisdiction = read_lp_str(bytes, &mut pos)?;
         let invoice_ref = read_lp_str(bytes, &mut pos)?;
-        if pos + 8 != bytes.len() {
+        let tax_end = pos.checked_add(8)?;
+        if tax_end != bytes.len() {
             return None;
         }
-        let tax_bits = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+        let tax_bits = u64::from_le_bytes(bytes.get(pos..tax_end)?.try_into().ok()?);
         Some(Self {
             message_id,
             purpose_code,
@@ -94,8 +93,9 @@ pub struct EncryptedIso20022Receipt {
 
 impl EncryptedIso20022Receipt {
     pub fn encrypt(memo: &Iso20022Memo, view_key: &[u8; 32], nonce: [u8; 16]) -> Self {
-        let plain = memo.serialize();
+        let mut plain = memo.serialize();
         let ciphertext = xor_keystream(&plain, view_key, &nonce);
+        xcr_crypto::zeroize_vec(&mut plain);
         let auth_tag = domain_hash("XCR.ISO20022.MAC.V1", &[view_key, &nonce, &ciphertext]);
         Self {
             nonce,
@@ -112,8 +112,10 @@ impl EncryptedIso20022Receipt {
         if !xcr_crypto::ct_eq_slice(expected_tag.as_bytes(), self.auth_tag.as_bytes()) {
             return None;
         }
-        let plain = xor_keystream(&self.ciphertext, view_key, &self.nonce);
-        Iso20022Memo::deserialize(&plain)
+        let mut plain = xor_keystream(&self.ciphertext, view_key, &self.nonce);
+        let memo = Iso20022Memo::deserialize(&plain);
+        xcr_crypto::zeroize_vec(&mut plain);
+        memo
     }
 }
 
@@ -137,17 +139,25 @@ fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 fn read_lp_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    if *pos + 4 > bytes.len() {
-        return None;
-    }
-    let len = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().ok()?) as usize;
-    *pos += 4;
-    if *pos + len > bytes.len() {
-        return None;
-    }
-    let s = core::str::from_utf8(&bytes[*pos..*pos + len])
+    let len_end = pos.checked_add(4)?;
+    let len = u32::from_le_bytes(bytes.get(*pos..len_end)?.try_into().ok()?) as usize;
+    let str_end = len_end.checked_add(len)?;
+    let s = core::str::from_utf8(bytes.get(len_end..str_end)?)
         .ok()?
         .to_owned();
-    *pos += len;
+    *pos = str_end;
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_rejects_overflowing_string_length_without_wrapping() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        assert!(Iso20022Memo::deserialize(&bytes).is_none());
+    }
 }

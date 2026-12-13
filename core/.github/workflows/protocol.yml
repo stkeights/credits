@@ -2,8 +2,8 @@ name: Protocol and node
 
 # GitHub only runs workflows from the repository root. core/.github and protocol/.github
 # do not run. This workflow is test layers 1–2 in docs/testing.md:
-# the claims ledger, the protocol and node crate tests, and the node wiring tests
-# that live in those crates. It does not start the multi-process harness
+# the claims ledger, the protocol and node crate tests, formatting, clippy, and the node
+# wiring tests that live in those crates. It does not start the multi-process harness
 # (xcr-testnet), the long-horizon simulator (xcr-sim), or the fuzzer (xcr-bench-fuzz).
 # Pushes to main keep the Mainnet pin check as a warning. A tag ref, or workflow_dispatch
 # with require_mainnet_pins, fails that job when the check fails.
@@ -11,6 +11,9 @@ name: Protocol and node
 on:
   push:
     branches: [main]
+    tags:
+      - "v*"
+  pull_request:
   workflow_dispatch:
     inputs:
       require_mainnet_pins:
@@ -36,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workspace: [core]
+        workspace: [protocol, core]
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -51,6 +54,14 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.workspace }}
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path ${{ matrix.workspace }}/Cargo.toml --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path ${{ matrix.workspace }}/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
       - name: Checkout the document library
         if: matrix.workspace == 'core'
@@ -65,13 +76,18 @@ jobs:
         if: matrix.workspace == 'core'
         run: cargo test --manifest-path core/Cargo.toml --locked -p xcr-claims
 
-      - name: Test the workspace
+      - name: Test the protocol workspace
+        if: matrix.workspace == 'protocol'
+        run: cargo test --manifest-path protocol/Cargo.toml --workspace --locked
+
+      - name: Test the core workspace
+        if: matrix.workspace == 'core'
         run: |
           cargo test --manifest-path core/Cargo.toml --workspace --locked \
             --exclude xcr-testnet --exclude xcr-sim --exclude xcr-bench-fuzz --exclude xcr-claims
 
   readiness:
-    name: Mainnet readiness warning
+    name: Mainnet readiness gate
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -102,7 +118,12 @@ jobs:
           rel=$?
           strict=0
           case "$GITHUB_REF" in
-            refs/tags/*) strict=1 ;;
+            refs/tags/*)
+              case "${GITHUB_REF_NAME:-}" in
+                *testnet*|*devnet*) strict=0 ;;
+                *) strict=1 ;;
+              esac
+              ;;
           esac
           if [ "$REQUIRE_MAINNET_PINS" = "true" ]; then
             strict=1
@@ -127,6 +148,11 @@ jobs:
       - name: Launch-required claims
         shell: bash
         run: |
-          cargo run --manifest-path core/Cargo.toml --locked -q -p xcr-claims -- report --require-launch > launch-readiness.md || \
-            echo "::warning title=Not ready for Mainnet::Some claims required for launch are not active yet (core/docs/CLAIMS.md)."
+          set -euo pipefail
+          rc=0
+          cargo run --manifest-path core/Cargo.toml --locked -q -p xcr-claims -- report --require-launch > launch-readiness.md || rc=$?
           cat launch-readiness.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Launch claims check failed::xcr-claims report --require-launch exited with status $rc (core/docs/CLAIMS.md)."
+            exit "$rc"
+          fi

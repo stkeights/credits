@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Modal view projection and non-blocking modal keystroke state machine.
 
 use std::sync::mpsc::Sender;
 
-use xcr_console_node::{Layout, LiveSnapshot};
+use xcr_console_node::{Layout, LiveSnapshot, MAINNET_GENESIS_ISO8601};
 use xcr_console_render::{BackdropCache, Mode, RainField, ScreenPainter, Tone};
-use xcr_console_sys::Key;
+use xcr_console_sys::{Key, is_unsafe_terminal_char};
 use xcr_console_ui::{DialogLine, Identity};
 use xcr_console_wallet as wallet_ops;
 use xcr_sdk::ZeroizingPassphrase;
@@ -21,12 +22,43 @@ pub(crate) struct OwnedInput {
     pub(crate) placeholder: String,
 }
 
+impl Drop for OwnedInput {
+    fn drop(&mut self) {
+        wipe_string(&mut self.value);
+    }
+}
+
 pub(crate) struct OwnedModal {
     pub(crate) title: String,
     pub(crate) tone: Tone,
     pub(crate) lines: Vec<DialogLine>,
     pub(crate) input: Option<OwnedInput>,
     pub(crate) footer_hint: String,
+}
+
+impl Drop for OwnedModal {
+    fn drop(&mut self) {
+        for line in &mut self.lines {
+            match line {
+                DialogLine::Blank => {}
+                DialogLine::Text(s)
+                | DialogLine::Muted(s)
+                | DialogLine::Chip(_, s)
+                | DialogLine::Address(s)
+                | DialogLine::Code(s) => wipe_string(s),
+                DialogLine::KeyVal(k, v) => {
+                    wipe_string(k);
+                    wipe_string(v);
+                }
+            }
+        }
+    }
+}
+
+/// Returns a non-secret placeholder string with the exact same character count as `buf` so
+/// 40-FPS modal frames render masked `•` bullets without ever cloning raw secrets onto the heap.
+fn masked_length_proxy(buf: &str) -> String {
+    "*".repeat(buf.chars().count())
 }
 
 pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
@@ -57,7 +89,7 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 lines,
                 input: Some(OwnedInput {
                     label: "Passphrase / PIN".to_owned(),
-                    value: buf.clone(),
+                    value: masked_length_proxy(buf),
                     secret: true,
                     placeholder: "type passphrase, or press Esc to stay locked".to_owned(),
                 }),
@@ -153,7 +185,7 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 lines,
                 input: Some(OwnedInput {
                     label: "New passphrase".to_owned(),
-                    value: buf.clone(),
+                    value: masked_length_proxy(buf),
                     secret: true,
                     placeholder: "at least 8 characters".to_owned(),
                 }),
@@ -168,7 +200,7 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
             )],
             input: Some(OwnedInput {
                 label: "Confirm".to_owned(),
-                value: buf.clone(),
+                value: masked_length_proxy(buf),
                 secret: true,
                 placeholder: "re-enter passphrase".to_owned(),
             }),
@@ -179,14 +211,14 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
             buf,
             reminded,
         } => {
+            let banner = if *reminded {
+                "Please write all 24 words down on paper first, then type yes below."
+            } else {
+                "Write these 24 words on paper in order. Anyone with them controls your funds."
+            };
             let mut lines = vec![
-                DialogLine::Chip(
-                    Tone::Warning,
-                    "Write these 24 words on paper in order. Anyone with them controls your funds."
-                        .to_owned(),
-                ),
+                DialogLine::Chip(Tone::Warning, banner.to_owned()),
                 DialogLine::Code(created.card.clone()),
-                DialogLine::Text(created.words.clone()),
                 DialogLine::Blank,
             ];
             if let Some(handle) = &created.handle {
@@ -202,12 +234,6 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
             }
             lines.push(DialogLine::Address(created.address.clone()));
             lines.push(DialogLine::Muted(created.note.clone()));
-            if *reminded {
-                lines.push(DialogLine::Chip(
-                    Tone::Warning,
-                    "Please write all 24 words down first, then type yes below.".to_owned(),
-                ));
-            }
             OwnedModal {
                 title: "Backup Your 24 Recovery Words".to_owned(),
                 tone: Tone::Warning,
@@ -223,7 +249,8 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
         }
         ActiveModal::RestoreWords { buf, error } => {
             let mut lines = vec![DialogLine::Muted(
-                "Enter or paste your 24 recovery words separated by spaces.".to_owned(),
+                "Enter or paste your 24 recovery words separated by spaces (input is masked)."
+                    .to_owned(),
             )];
             if let Some(err) = error {
                 lines.push(DialogLine::Blank);
@@ -235,9 +262,9 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 lines,
                 input: Some(OwnedInput {
                     label: "24 words".to_owned(),
-                    value: buf.clone(),
-                    secret: false,
-                    placeholder: "word1 word2 ... word24".to_owned(),
+                    value: masked_length_proxy(buf),
+                    secret: true,
+                    placeholder: "word1 word2 ... word24 (hidden)".to_owned(),
                 }),
                 footer_hint: "[Enter] Continue  ·  [Esc] Cancel".to_owned(),
             }
@@ -306,9 +333,10 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 lines,
                 input: Some(OwnedInput {
                     label: "Backup phrase / plate".to_owned(),
-                    value: buf.clone(),
-                    secret: false,
-                    placeholder: "24 words or xcrcentury1_... / RS(44,36) groups".to_owned(),
+                    value: masked_length_proxy(buf),
+                    secret: true,
+                    placeholder: "24 words or xcrcentury1_... / RS(44,36) groups (hidden)"
+                        .to_owned(),
                 }),
                 footer_hint: "[Enter] Verify in RAM  ·  [Esc] Cancel".to_owned(),
             }
@@ -417,7 +445,9 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 DialogLine::Text(
                     "[1] testnet  — Practice network (5 public seed droplets)".to_owned(),
                 ),
-                DialogLine::Text("[2] mainnet  — Credits Mainnet (opens 1 Jan 2027)".to_owned()),
+                DialogLine::Text(format!(
+                    "[2] mainnet  — Credits Mainnet (genesis {MAINNET_GENESIS_ISO8601})"
+                )),
                 DialogLine::Text(
                     "[3] devnet   — Single-machine local devnet (1s epochs)".to_owned(),
                 ),
@@ -434,7 +464,7 @@ pub(crate) fn edit_text_buffer(buf: &mut String, key: Key, max_chars: usize) -> 
             buf.pop();
             true
         }
-        Key::Char(ch) if !ch.is_control() && buf.chars().count() < max_chars => {
+        Key::Char(ch) if !is_unsafe_terminal_char(ch) && buf.chars().count() < max_chars => {
             buf.push(ch);
             true
         }
@@ -474,10 +504,11 @@ pub(crate) fn handle_modal_key(
             }
             if key == Key::Enter {
                 if buf.trim().eq_ignore_ascii_case("yes") {
+                    wipe_string(buf);
                     return;
                 }
                 *reminded = true;
-                buf.clear();
+                wipe_string(buf);
             }
             app.modal = Some(modal);
         }
@@ -493,11 +524,21 @@ pub(crate) fn handle_modal_key(
                 let running = *was_running;
                 app.modal = Some(match layout.set_network_name(net) {
                     Ok(()) => {
-                        if let Some(pin) = app.pin.as_ref()
+                        if app.watch_only {
+                            let empty = ZeroizingPassphrase::new(String::new());
+                            if let Ok((text, addr)) = open_identity_label(layout, &empty) {
+                                app.who = Identity::Open { text };
+                                app.watch_address = Some(addr);
+                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((addr, None))));
+                            } else {
+                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+                            }
+                        } else if let Some(pin) = app.pin.as_ref()
                             && let Ok((text, addr)) = open_identity_label(layout, pin)
                         {
                             app.who = Identity::Open { text };
-                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((addr, pin.clone()))));
+                            let _ =
+                                cmd_tx.send(WorkerCmd::ResetWallet(Some((addr, Some(pin.clone())))));
                         } else {
                             let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
                         }
@@ -539,11 +580,37 @@ pub(crate) fn handle_modal_key(
                 return;
             }
             if key == Key::Enter {
-                if buf.trim().is_empty() {
+                let next_action = *after;
+                if wallet_ops::is_active_profile_watch_only(layout) {
+                    wipe_string(buf);
+                    let empty = ZeroizingPassphrase::new(String::new());
+                    if let Ok((text, address)) = open_identity_label(layout, &empty) {
+                        app.who = Identity::Open { text };
+                        app.pin = None;
+                        app.watch_only = true;
+                        app.watch_address = Some(address);
+                        let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((address, None))));
+                        let _ = cmd_tx.send(WorkerCmd::Refresh);
+                        execute_wallet_action(
+                            next_action,
+                            app,
+                            layout,
+                            snap,
+                            cols,
+                            rows,
+                            painter,
+                            backdrop_cache,
+                            rain,
+                            mode,
+                            cmd_tx,
+                        );
+                    }
                     return;
                 }
-                let next_action = *after;
-                let secret_str = buf.trim().to_owned();
+                if buf.is_empty() {
+                    return;
+                }
+                let secret_str = buf.trim_end_matches(&['\r', '\n'][..]).to_owned();
                 wipe_string(buf);
                 if let Err(msg) = wallet_ops::parse_unlock_secret(&secret_str) {
                     let mut tmp = secret_str;
@@ -568,8 +635,11 @@ pub(crate) fn handle_modal_key(
                 match open_identity_label(layout, &candidate) {
                     Ok((text, address)) => {
                         app.who = Identity::Open { text };
+                        app.watch_only = false;
+                        app.watch_address = None;
                         app.pin = Some(candidate.clone());
-                        let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((address, candidate))));
+                        let _ =
+                            cmd_tx.send(WorkerCmd::ResetWallet(Some((address, Some(candidate)))));
                         let _ = cmd_tx.send(WorkerCmd::Refresh);
                         execute_wallet_action(
                             next_action,
@@ -680,6 +750,30 @@ pub(crate) fn handle_modal_key(
 
                 if let Ok(switched) = wallet_ops::switch_wallet_profile(layout, &target) {
                     app.pin = None;
+                    if wallet_ops::is_active_profile_watch_only(layout) {
+                        let empty = ZeroizingPassphrase::new(String::new());
+                        if let Ok((text, addr)) = open_identity_label(layout, &empty) {
+                            app.who = Identity::Open { text };
+                            app.watch_only = true;
+                            app.watch_address = Some(addr);
+                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((addr, None))));
+                            let _ = cmd_tx.send(WorkerCmd::Refresh);
+                            app.modal = Some(ActiveModal::Message {
+                                title: "Watch-Only Profile Active".to_owned(),
+                                tone: Tone::Success,
+                                lines: vec![DialogLine::Chip(
+                                    Tone::Success,
+                                    format!(
+                                        "Switched to watch-only profile '{}' (zero spending keys on disk).",
+                                        wallet_ops::sanitize_terminal_text(&switched)
+                                    ),
+                                )],
+                            });
+                            return;
+                        }
+                    }
+                    app.watch_only = false;
+                    app.watch_address = None;
                     app.who = if wallet_ops::has_active_wallet(layout) {
                         Identity::Locked
                     } else {
@@ -829,7 +923,7 @@ pub(crate) fn handle_modal_key(
                 return;
             }
             if key == Key::Enter {
-                let candidate = buf.trim().to_owned();
+                let candidate = buf.trim_end_matches(&['\r', '\n'][..]).to_owned();
                 wipe_string(buf);
                 if let Err(msg) = wallet_ops::parse_pin(&candidate) {
                     let mut tmp = candidate;
@@ -867,7 +961,8 @@ pub(crate) fn handle_modal_key(
                 return;
             }
             if key == Key::Enter {
-                let second = ZeroizingPassphrase::new(buf.trim().to_owned());
+                let second =
+                    ZeroizingPassphrase::new(buf.trim_end_matches(&['\r', '\n'][..]).to_owned());
                 wipe_string(buf);
                 if first.as_str() != second.as_str() {
                     let rep = *replace;
@@ -905,10 +1000,14 @@ pub(crate) fn handle_modal_key(
                     wipe_string(&mut words_phrase);
                     match res {
                         Ok(info) => {
+                            app.watch_only = false;
+                            app.watch_address = None;
                             if let Ok((text, addr)) = open_identity_label(layout, &chosen) {
                                 app.who = Identity::Open { text };
-                                let _ = cmd_tx
-                                    .send(WorkerCmd::ResetWallet(Some((addr, chosen.clone()))));
+                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((
+                                    addr,
+                                    Some(chosen.clone()),
+                                ))));
                             }
                             app.pin = Some(chosen);
                             let _ = cmd_tx.send(WorkerCmd::Refresh);
@@ -961,10 +1060,14 @@ pub(crate) fn handle_modal_key(
                     };
                     match created_res {
                         Ok(created) => {
+                            app.watch_only = false;
+                            app.watch_address = None;
                             if let Ok((text, addr)) = open_identity_label(layout, &chosen) {
                                 app.who = Identity::Open { text };
-                                let _ = cmd_tx
-                                    .send(WorkerCmd::ResetWallet(Some((addr, chosen.clone()))));
+                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some((
+                                    addr,
+                                    Some(chosen.clone()),
+                                ))));
                             }
                             app.pin = Some(chosen);
                             let _ = cmd_tx.send(WorkerCmd::Refresh);
@@ -1007,12 +1110,17 @@ pub(crate) fn handle_modal_key(
                     app.modal = Some(modal);
                     return;
                 }
-                if let Err(e) = xcr_sdk::decode_mnemonic_24(&words) {
-                    let mut tmp = words;
-                    wipe_string(&mut tmp);
-                    *error = Some(wallet_ops::sanitize_terminal_text(&e.to_string()));
-                    app.modal = Some(modal);
-                    return;
+                match xcr_sdk::decode_mnemonic_24(&words) {
+                    Ok(mut seed) => {
+                        xcr_sdk::wipe_bytes(&mut seed);
+                    }
+                    Err(e) => {
+                        let mut tmp = words;
+                        wipe_string(&mut tmp);
+                        *error = Some(wallet_ops::sanitize_terminal_text(&e.to_string()));
+                        app.modal = Some(modal);
+                        return;
+                    }
                 }
                 wipe_string(buf);
                 if wallet_ops::has_active_wallet(layout) {
@@ -1192,6 +1300,10 @@ mod tests {
         assert!(edit_text_buffer(&mut buf, Key::Backspace, 4));
         assert_eq!(buf, "a");
         assert!(!edit_text_buffer(&mut buf, Key::Char('\x07'), 4));
+        assert!(!edit_text_buffer(&mut buf, Key::Char('\u{202e}'), 4));
+        assert!(!edit_text_buffer(&mut buf, Key::Char('\u{2066}'), 4));
+        assert!(!edit_text_buffer(&mut buf, Key::Char('\u{061c}'), 4));
+        assert!(!edit_text_buffer(&mut buf, Key::Char('\u{e0041}'), 4));
     }
 
     #[test]
@@ -1220,11 +1332,22 @@ mod tests {
         assert!(built_prof.input.is_some());
 
         let verify_modal = ActiveModal::VerifyBackup {
-            buf: created.words,
+            buf: created.words.clone(),
             error: None,
         };
         let built_verify = build_modal_view(&verify_modal);
         assert!(built_verify.title.contains("Verify"));
-        assert!(built_verify.input.is_some());
+        let verify_inp = built_verify.input.as_ref().expect("verify input");
+        assert!(verify_inp.secret, "VerifyBackup input must be masked");
+        assert_ne!(verify_inp.value, created.words);
+
+        let restore_modal = ActiveModal::RestoreWords {
+            buf: created.words.clone(),
+            error: None,
+        };
+        let built_restore = build_modal_view(&restore_modal);
+        let restore_inp = built_restore.input.as_ref().expect("restore input");
+        assert!(restore_inp.secret, "RestoreWords input must be masked");
+        assert_ne!(restore_inp.value, created.words);
     }
 }

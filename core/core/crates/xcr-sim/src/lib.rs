@@ -343,3 +343,6 @@ pub use all_features::{AllFeaturesYearRow, run_all_features};
 
 mod release_probe;
 pub use release_probe::release_probe;
+
+#[cfg(test)]
+mod genesis_behavior;

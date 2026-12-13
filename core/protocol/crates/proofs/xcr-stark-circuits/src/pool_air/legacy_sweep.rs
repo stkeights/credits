@@ -71,7 +71,8 @@ pub struct LegacySweepStatement {
 }
 
 /// Witness for one input note in a Branch-B [`LegacySweepAir`] proof (requires no `ask`).
-#[derive(Clone, Debug)]
+/// Secret fields (`nk`, `lsk`) are redacted in `Debug` output and zeroized on `Drop`.
+#[derive(Clone)]
 pub struct LegacySweepInput {
     pub note: Note,
     pub position: u32,
@@ -79,6 +80,26 @@ pub struct LegacySweepInput {
     pub ak: Digest,
     pub nk: [Fp; 4],
     pub lsk: [Fp; 4],
+}
+
+impl core::fmt::Debug for LegacySweepInput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LegacySweepInput")
+            .field("note", &self.note)
+            .field("position", &self.position)
+            .field("path_len", &self.path.len())
+            .field("ak", &self.ak)
+            .field("nk", &"[REDACTED]")
+            .field("lsk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for LegacySweepInput {
+    fn drop(&mut self) {
+        crate::pool::zeroize_fp4(&mut self.nk);
+        crate::pool::zeroize_fp4(&mut self.lsk);
+    }
 }
 
 pub struct LegacySweepAir {

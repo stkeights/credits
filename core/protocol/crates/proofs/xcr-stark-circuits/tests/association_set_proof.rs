@@ -321,6 +321,23 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
     assert!(era1_clean.contains_in_era(&era1_out_cm, 1, 1));
     assert!(!era1_clean.contains_in_era(&era1_out_cm, 0, 1));
 
+    // Explicit-era `carry_forward_in_era` records outputs in a newer `output_era > tx.era`
+    // (cross-era rollover spend) and rejects `output_era < tx.era` or `> MAX_NOTE_ERA`:
+    assert_eq!(
+        era1_clean.carry_forward_in_era(&CHAIN, &era1_tx, &era1_poi, 0, &era1_pool),
+        Err(CarryError::PositionOutOfRange)
+    );
+    assert_eq!(
+        era1_clean.carry_forward_in_era(&CHAIN, &era1_tx, &era1_poi, MAX_NOTE_ERA + 1, &era1_pool),
+        Err(CarryError::PositionOutOfRange)
+    );
+    let era2_pool = vec![era1_out_cm];
+    assert_eq!(
+        era1_clean.carry_forward_in_era(&CHAIN, &era1_tx, &era1_poi, 2, &era2_pool),
+        Ok(1)
+    );
+    assert!(era1_clean.contains_in_era(&era1_out_cm, 2, 0));
+
     let hi_pos = global_position(2, 7);
     assert_eq!(era1_clean.add_notes_global(&[(era1_out_cm, hi_pos)]), Ok(1));
     assert!(era1_clean.contains_in_era(&era1_out_cm, 2, 7));

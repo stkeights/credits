@@ -1,10 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
 //! 2D TrueColor cell buffer, rounded frosted-glass cards, pills, and full-frame serialization.
 
 use std::fmt::Write as _;
 
+use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_preserve_spaces};
+
 use crate::backdrop::{BackdropCache, RainField};
 use crate::format::ellipsize;
 use crate::palette::{Mode, Rgb, TEXT, Tone, WHITE, lerp, write_bg, write_fg};
+
+#[inline]
+pub(crate) fn safe_cell_char(ch: char) -> char {
+    if is_unsafe_terminal_char(ch) {
+        ' '
+    } else {
+        ch
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
@@ -203,8 +215,10 @@ impl Canvas {
         }
 
         if let Some(badge) = right_badge {
-            let bw = badge.text.chars().count();
-            if bw + title.chars().count() + 8 < rect.w {
+            let clean_badge = sanitize_terminal_preserve_spaces(&badge.text);
+            let clean_title = sanitize_terminal_preserve_spaces(title);
+            let bw = clean_badge.chars().count();
+            if bw + clean_title.chars().count() + 8 < rect.w {
                 let bx = x1.saturating_sub(bw + 2);
                 self.put_spans(bx, y0, bw, std::slice::from_ref(badge));
             }
@@ -214,7 +228,7 @@ impl Canvas {
     pub fn put_char(&mut self, x: usize, y: usize, ch: char, fg: Rgb, bold: bool) {
         if x < self.cols && y < self.rows {
             let c = self.cell_mut(x, y);
-            c.ch = ch;
+            c.ch = safe_cell_char(ch);
             c.fg = fg;
             c.bold = bold;
         }
@@ -234,14 +248,15 @@ impl Canvas {
             return x;
         }
         let avail = max_w.min(self.cols - x);
-        let clipped = ellipsize(text, avail);
+        let clean = sanitize_terminal_preserve_spaces(text);
+        let clipped = ellipsize(&clean, avail);
         let mut cx = x;
         for ch in clipped.chars() {
             if cx >= self.cols {
                 break;
             }
             let c = self.cell_mut(cx, y);
-            c.ch = ch;
+            c.ch = safe_cell_char(ch);
             c.fg = fg;
             c.bold = bold;
             cx += 1;
@@ -261,13 +276,14 @@ impl Canvas {
                 break;
             }
             let rem = limit - cx;
-            let text = ellipsize(&span.text, rem);
+            let clean = sanitize_terminal_preserve_spaces(&span.text);
+            let text = ellipsize(&clean, rem);
             for ch in text.chars() {
                 if cx >= limit {
                     break;
                 }
                 let c = self.cell_mut(cx, y);
-                c.ch = ch;
+                c.ch = safe_cell_char(ch);
                 c.fg = span.fg;
                 if let Some(bg) = span.pill {
                     c.bg = bg;
@@ -281,7 +297,10 @@ impl Canvas {
 
     /// Right-aligns `spans` ending at `right_edge` (exclusive).
     pub fn put_spans_right(&mut self, right_edge: usize, y: usize, spans: &[Span]) {
-        let total: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+        let total: usize = spans
+            .iter()
+            .map(|s| sanitize_terminal_preserve_spaces(&s.text).chars().count())
+            .sum();
         let right_edge = right_edge.min(self.cols);
         let start = right_edge.saturating_sub(total);
         self.put_spans(start, y, right_edge - start, spans);
@@ -293,7 +312,7 @@ impl Canvas {
             let mut lines = Vec::with_capacity(self.rows);
             for y in 0..self.rows {
                 let row: String = (0..self.cols)
-                    .map(|x| self.cells[y * self.cols + x].ch)
+                    .map(|x| safe_cell_char(self.cells[y * self.cols + x].ch))
                     .collect();
                 lines.push(row.trim_end().to_owned());
             }
@@ -338,7 +357,7 @@ impl Canvas {
                     write_bg(&mut out, cell.bg, mode);
                     cur_bg = Some(cell.bg);
                 }
-                out.push(cell.ch);
+                out.push(safe_cell_char(cell.ch));
             }
 
             if y + 1 == self.rows && self.cols > 1 {
@@ -406,5 +425,44 @@ mod tests {
             assert!(!plain_frame.contains('\x1b'));
             assert!(plain_frame.contains("Node"));
         }
+    }
+
+    #[test]
+    fn canvas_boundary_filters_controls_escapes_bidi_and_unicode_tags() {
+        let mut canvas = Canvas::new(40, 6, 40, None);
+        canvas.put_char(0, 0, '\x1b', WHITE, false);
+        canvas.put_char(1, 0, '\u{202e}', WHITE, false);
+        canvas.put_char(2, 0, '\u{e0041}', WHITE, false);
+        canvas.put_str(
+            0,
+            1,
+            40,
+            "\x1b]52;c;cHdu\u{009c}\x1bP1;2|dcs\x1b\\\u{061c}\u{2066}\u{200b}\u{feff}safe",
+            WHITE,
+            false,
+        );
+        canvas.put_spans(
+            0,
+            2,
+            40,
+            &[Span::plain("\x1b[31m\u{202e}\u{e0001}span-ok", WHITE)],
+        );
+        // Even direct mutation of a cell cannot emit raw controls/BiDi/Tags:
+        canvas.cells[3 * 40].ch = '\x1b';
+        canvas.cells[3 * 40 + 1].ch = '\u{202e}';
+        canvas.cells[3 * 40 + 2].ch = '\u{e007f}';
+
+        let plain = canvas.render_full(Mode::Plain, None);
+        assert!(plain.contains("safe"), "plain={plain:?}");
+        assert!(plain.contains("span-ok"), "plain={plain:?}");
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\u{202e}'));
+        assert!(!plain.contains('\u{2066}'));
+        assert!(!plain.contains('\u{061c}'));
+        assert!(!plain.contains('\u{200b}'));
+        assert!(!plain.contains('\u{feff}'));
+        assert!(!plain.contains('\u{e0001}'));
+        assert!(!plain.contains('\u{e0041}'));
+        assert!(!plain.contains('\u{e007f}'));
     }
 }

@@ -213,16 +213,19 @@ impl EpochStateWriter {
     }
 }
 
-/// Saves the epoch state atomically (write and fsync temporary file, then rename over the old one).
+impl Drop for EpochStateWriter {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Saves the epoch state atomically (write and fsync unique temporary file, then rename over the old one).
 pub(super) fn save_epoch_state(data_dir: &Path, state: &EpochStateSnapshot) -> io::Result<()> {
     let path = data_dir.join(EPOCH_STATE_FILE);
-    let tmp = data_dir.join(format!("{EPOCH_STATE_FILE}.tmp"));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&state.encode())?;
-        f.sync_all()?;
-    }
-    xcr_durable_fs::rename_durably(&tmp, &path)
+    xcr_durable_fs::replace_file_durably(&path, &state.encode())
 }
 
 pub(super) fn load_epoch_state(data_dir: &Path) -> Option<EpochStateSnapshot> {

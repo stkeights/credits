@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Wallet tab dashboard layout: balance hero gradient, stat tiles, Wallet & Network cards,
 //! and live balance/pulse sparkline.
 
@@ -98,7 +99,7 @@ pub(crate) fn draw_wallet_body(
                 Some(n) => format!(
                     "{} peers · {} computers earning ",
                     group(n.peers),
-                    group(n.miners.max(1))
+                    group(n.miners)
                 ),
                 None => "Switch to [Tab] Node to start ".to_owned(),
             };
@@ -260,7 +261,7 @@ fn draw_wallet_sparkline(canvas: &mut Canvas, rect: Rect, who: &Identity, snap: 
                 Some(n) => format!(
                     "Network pulse: {} peers · {} earning · epoch {} (unlock wallet for balance curve)",
                     group(n.peers),
-                    group(n.miners.max(1)),
+                    group(n.miners),
                     group(n.epoch),
                 ),
                 None => "Waiting for live mesh telemetry — press [Tab] to start your local node."

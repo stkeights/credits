@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "Confidential value commitments, Privacy Pool Proofs of Innocence, and ISO-20022 encrypted memos."
+description = "Pedersen commitments, Borromean and logarithmic Inner-Product Bulletproof range proofs, confidential transfer balance proofs, and ISO-20022 encrypted receipts."
 
 [dependencies]
 xcr-primitives = { path = "../../primitives/xcr-primitives" }

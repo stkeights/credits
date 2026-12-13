@@ -186,11 +186,9 @@ pub fn cash_or_cancel(
             // A payee with no Account is given one, holding the amount, by the same record
             // that takes the drawer's money.
             None => {
-                auto_onboard_account = Some((
-                    chk.payee,
-                    *actor_pubkey,
-                    AccountState::new(*actual_amount, DEFAULT_ACCOUNT_DAILY_LIMIT),
-                ));
+                let mut st = AccountState::new(*actual_amount, DEFAULT_ACCOUNT_DAILY_LIMIT);
+                st.current_day = ctx.now_unix / 86_400;
+                auto_onboard_account = Some((chk.payee, *actor_pubkey, st));
             }
         }
     }

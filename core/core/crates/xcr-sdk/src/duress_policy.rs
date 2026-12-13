@@ -165,7 +165,10 @@ pub fn set_decoy(
     if pin == password {
         return Err(DuressError::PinIsPassword);
     }
-    let opened = open_paired_wallet(raw, password).map_err(|_| DuressError::WrongPassword)?;
+    let opened = open_paired_wallet(raw, password).map_err(|e| match e {
+        KeystoreError::NewerFormat { .. } => DuressError::Keystore(e),
+        _ => DuressError::WrongPassword,
+    })?;
     if opened.role.is_decoy() {
         return Err(DuressError::NotTheWallet);
     }
@@ -194,7 +197,10 @@ pub fn set_decoy(
 /// Removes the decoy: random bytes in its slot, and the wallet re-sealed as [`SlotRole::Alone`]
 /// in a current `XCRENC06` file.
 pub fn clear_decoy(raw: &[u8], password: &str) -> Result<[u8; PAIRED_WALLET_LEN], DuressError> {
-    let opened = open_paired_wallet(raw, password).map_err(|_| DuressError::WrongPassword)?;
+    let opened = open_paired_wallet(raw, password).map_err(|e| match e {
+        KeystoreError::NewerFormat { .. } => DuressError::Keystore(e),
+        _ => DuressError::WrongPassword,
+    })?;
     if opened.role.is_decoy() {
         return Err(DuressError::NotTheWallet);
     }
@@ -406,5 +412,19 @@ mod tests {
             &DECOY
         );
         assert!(open_paired_wallet(&moved, "pw-one").is_err());
+    }
+
+    #[test]
+    fn newer_format_is_propagated_not_misreported_as_wrong_password() {
+        let mut future = seal_paired_wallet(&MAIN, "pw-one").unwrap();
+        future[..8].copy_from_slice(b"XCRENC09");
+        assert!(matches!(
+            set_decoy(&future, "pw-one", &DECOY, "2580"),
+            Err(DuressError::Keystore(KeystoreError::NewerFormat { .. }))
+        ));
+        assert!(matches!(
+            clear_decoy(&future, "pw-one"),
+            Err(DuressError::Keystore(KeystoreError::NewerFormat { .. }))
+        ));
     }
 }

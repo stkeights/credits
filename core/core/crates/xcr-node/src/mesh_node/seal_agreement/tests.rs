@@ -663,7 +663,7 @@ fn judge_genesis_seal_before_open_keeps_known_work_and_freshness() {
             &verified,
             &authors,
             now,
-            opened_unix,
+            Duration::from_secs(now.saturating_sub(opened_unix)),
             epoch,
             &known,
             &b.dag,
@@ -817,7 +817,7 @@ fn a_validators_votes_survive_a_restart() {
     let dir = std::env::temp_dir().join(format!("xcr_seal_votes_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), None);
+    assert_eq!(load_seal_safety_state(&dir).unwrap(), None);
     let id = Hash32::from_bytes([9; 32]);
     let mut state = SealSafetyState {
         epoch: EpochId(41),
@@ -828,13 +828,14 @@ fn a_validators_votes_survive_a_restart() {
     state.signed.insert((0, SealVoteKind::Prevote), None);
     state.signed.insert((1, SealVoteKind::Prevote), Some(id));
     save_seal_safety_state(&dir, &state).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), Some(state.clone()));
+    assert_eq!(load_seal_safety_state(&dir).unwrap(), Some(state.clone()));
     state.signed.insert((1, SealVoteKind::Precommit), Some(id));
     save_seal_safety_state(&dir, &state).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), Some(state));
-    // A damaged file is not mistaken for a record of votes.
+    assert_eq!(load_seal_safety_state(&dir).unwrap(), Some(state));
+    // H-5: A damaged safety file fails CLOSED (`InvalidData`) instead of wiping prior votes.
     fs::write(dir.join(SEAL_VOTES_FILE), [1, 2, 3]).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), None);
+    let err = load_seal_safety_state(&dir).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     let _ = fs::remove_dir_all(&dir);
 }
 

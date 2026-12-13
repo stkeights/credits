@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Cached radial sky backdrop + sub-row smooth 60-FPS `∀` & mathematical glyph rain (`theme.js`).
 
 use crate::canvas::{Canvas, Cell};
@@ -159,16 +160,26 @@ impl RainField {
         for i in 0..self.streams.len() {
             let speed = self.streams[i].speed_rows;
             let prev = self.streams[i].last_floor;
-            let next_w = self.streams[i].world_rows + speed * dt;
-            let cur = next_w.floor() as i32;
-            self.streams[i].world_rows = next_w;
+            let mut next_w = self.streams[i].world_rows + speed * dt;
+            let mut cur = next_w.floor() as i32;
             if cur > prev {
-                for m in (prev + 1)..=cur {
+                let steps = (cur - prev).min(RING_LEN as i32);
+                for offset in (cur - steps + 1)..=cur {
                     let sym = self.rand_sym();
-                    self.streams[i].ring[(m as usize) & (RING_LEN - 1)] = sym;
+                    self.streams[i].ring[(offset as usize) & (RING_LEN - 1)] = sym;
                 }
-                self.streams[i].last_floor = cur;
             }
+            let cycle = (self.rows as i32).max(1) + self.streams[i].len + self.streams[i].gap + 2;
+            let period = cycle.saturating_mul(RING_LEN as i32).max(RING_LEN as i32);
+            let period_f = period as f32;
+            if next_w >= period_f || next_w < 0.0 {
+                let wraps = (next_w / period_f).floor() as i32;
+                let shift = wraps.saturating_mul(period);
+                next_w -= shift as f32;
+                cur = next_w.floor() as i32;
+            }
+            self.streams[i].world_rows = next_w;
+            self.streams[i].last_floor = cur;
             let len = self.streams[i].len as usize;
             for idx in 1..=len {
                 let p = if idx <= 3 { p_hot } else { p_mid };
@@ -254,6 +265,28 @@ impl RainField {
                 cell.fg = lerp(cell.bg, WHITE, head_alpha);
                 cell.bold = s.z > 0.45 && frac >= 0.25;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rain_world_rows_wraps_modulo_period_for_long_running_sessions() {
+        let mut rain = RainField::new(80, 24);
+        for _ in 0..200 {
+            rain.step(500.0);
+        }
+        for s in &rain.streams {
+            let cycle = 24 + s.len + s.gap + 2;
+            let period = (cycle * (RING_LEN as i32)) as f32;
+            assert!(
+                s.world_rows.is_finite() && s.world_rows >= 0.0 && s.world_rows < period,
+                "world_rows={} period={period}",
+                s.world_rows
+            );
         }
     }
 }

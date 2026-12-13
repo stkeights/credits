@@ -1,7 +1,10 @@
-//! Native Win32 `kernel32` Console & Process FFI (zero `powershell.exe` / `tasklist.exe` / `taskkill.exe`).
+// SPDX-License-Identifier: Apache-2.0
+//! Native Win32 `kernel32` Console & Process FFI (zero `powershell.exe` / `tasklist.exe` / `taskkill.exe`),
+//! with pre-init code-page/mode snapshots, `SetConsoleCtrlHandler` restoration, and unbuffered secret reads.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Event, Key, push_coalesced_resize, size};
@@ -84,6 +87,8 @@ const _: () = assert!(
         && std::mem::align_of::<InputRecord>() == 4
 );
 
+type ConsoleCtrlHandler = unsafe extern "system" fn(u32) -> i32;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetStdHandle(nStdHandle: u32) -> isize;
@@ -93,8 +98,11 @@ unsafe extern "system" {
         hConsoleOutput: isize,
         lpConsoleScreenBufferInfo: *mut ConsoleScreenBufferInfo,
     ) -> i32;
+    fn GetConsoleOutputCP() -> u32;
+    fn GetConsoleCP() -> u32;
     fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
     fn SetConsoleCP(wCodePageID: u32) -> i32;
+    fn SetConsoleCtrlHandler(handler_routine: Option<ConsoleCtrlHandler>, add: i32) -> i32;
     fn WaitForSingleObject(hHandle: isize, dwMilliseconds: u32) -> u32;
     fn GetNumberOfConsoleInputEvents(hConsoleInput: isize, lpcNumberOfEvents: *mut u32) -> i32;
     fn ReadConsoleInputW(
@@ -102,6 +110,27 @@ unsafe extern "system" {
         lpBuffer: *mut InputRecord,
         nLength: u32,
         lpNumberOfEventsRead: *mut u32,
+    ) -> i32;
+    fn ReadConsoleW(
+        hConsoleInput: isize,
+        lpBuffer: *mut u16,
+        nNumberOfCharsToRead: u32,
+        lpNumberOfCharsRead: *mut u32,
+        pInputControl: *mut core::ffi::c_void,
+    ) -> i32;
+    fn ReadFile(
+        hFile: isize,
+        lpBuffer: *mut u8,
+        nNumberOfBytesToRead: u32,
+        lpNumberOfBytesRead: *mut u32,
+        lpOverlapped: *mut core::ffi::c_void,
+    ) -> i32;
+    fn WriteFile(
+        hFile: isize,
+        lpBuffer: *const u8,
+        nNumberOfBytesToWrite: u32,
+        lpNumberOfBytesWritten: *mut u32,
+        lpOverlapped: *mut core::ffi::c_void,
     ) -> i32;
     fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
     fn GetExitCodeProcess(hProcess: isize, lpExitCode: *mut u32) -> i32;
@@ -115,11 +144,152 @@ unsafe extern "system" {
     fn CloseHandle(hObject: isize) -> i32;
 }
 
+#[derive(Clone, Copy)]
+struct InitialConsole {
+    orig_out_cp: u32,
+    orig_in_cp: u32,
+    orig_out_mode: Option<u32>,
+}
+
+static INITIAL_CONSOLE: OnceLock<InitialConsole> = OnceLock::new();
+
+/// Captures the untouched Windows console code pages and stdout mode BEFORE `init_console()`
+/// mutates them to UTF-8 + virtual terminal processing.
+pub(crate) fn snapshot_initial_console() {
+    let _ = INITIAL_CONSOLE.get_or_init(|| {
+        // SAFETY: Read-only queries of process console code pages and stdout mode.
+        unsafe {
+            let orig_out_cp = GetConsoleOutputCP();
+            let orig_in_cp = GetConsoleCP();
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut mode: u32 = 0;
+            let orig_out_mode = (handle != 0
+                && handle != -1
+                && GetConsoleMode(handle, &raw mut mode) != 0)
+                .then_some(mode);
+            InitialConsole {
+                orig_out_cp,
+                orig_in_cp,
+                orig_out_mode,
+            }
+        }
+    });
+}
+
+/// Atomic saved console state for `SetConsoleCtrlHandler` (`0 = idle`, `1 = updating`, `2 = active`).
+static CTRL_STATE: AtomicU8 = AtomicU8::new(0);
+static CTRL_STDIN_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static CTRL_STDOUT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static CTRL_HAS_IN_MODE: AtomicBool = AtomicBool::new(false);
+static CTRL_ORIG_IN_MODE: AtomicU32 = AtomicU32::new(0);
+static CTRL_HAS_OUT_MODE: AtomicBool = AtomicBool::new(false);
+static CTRL_ORIG_OUT_MODE: AtomicU32 = AtomicU32::new(0);
+static CTRL_ORIG_OUT_CP: AtomicU32 = AtomicU32::new(0);
+static CTRL_ORIG_IN_CP: AtomicU32 = AtomicU32::new(0);
+static CTRL_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+    if CTRL_STATE.load(Ordering::Acquire) == 2 {
+        let stdin_h = CTRL_STDIN_HANDLE.load(Ordering::Relaxed);
+        let stdout_h = CTRL_STDOUT_HANDLE.load(Ordering::Relaxed);
+        // SAFETY: Restores saved console echo/mode/code-pages on Ctrl-C / Ctrl-Break / Close.
+        unsafe {
+            if CTRL_ALT_SCREEN.load(Ordering::Relaxed) && stdout_h != 0 && stdout_h != -1 {
+                let reset = b"\x1b[0m\x1b[?25h\x1b[?1049l";
+                let mut written: u32 = 0;
+                let _ = WriteFile(
+                    stdout_h,
+                    reset.as_ptr(),
+                    reset.len() as u32,
+                    &raw mut written,
+                    core::ptr::null_mut(),
+                );
+            }
+            if CTRL_HAS_IN_MODE.load(Ordering::Relaxed) && stdin_h != 0 && stdin_h != -1 {
+                let _ = SetConsoleMode(stdin_h, CTRL_ORIG_IN_MODE.load(Ordering::Relaxed));
+            }
+            if CTRL_HAS_OUT_MODE.load(Ordering::Relaxed) && stdout_h != 0 && stdout_h != -1 {
+                let _ = SetConsoleMode(stdout_h, CTRL_ORIG_OUT_MODE.load(Ordering::Relaxed));
+            }
+            let out_cp = CTRL_ORIG_OUT_CP.load(Ordering::Relaxed);
+            if out_cp != 0 {
+                let _ = SetConsoleOutputCP(out_cp);
+            }
+            let in_cp = CTRL_ORIG_IN_CP.load(Ordering::Relaxed);
+            if in_cp != 0 {
+                let _ = SetConsoleCP(in_cp);
+            }
+        }
+    }
+    // Return FALSE (0) so the OS runs default termination after restoring the console.
+    0
+}
+
+struct CtrlHandlerGuard {
+    installed: bool,
+}
+
+impl CtrlHandlerGuard {
+    fn install(
+        stdin_handle: isize,
+        orig_in_mode: Option<u32>,
+        stdout_handle: isize,
+        orig_out_mode: Option<u32>,
+        orig_out_cp: u32,
+        orig_in_cp: u32,
+        alt_screen: bool,
+    ) -> Self {
+        if CTRL_STATE
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Self { installed: false };
+        }
+        CTRL_STDIN_HANDLE.store(stdin_handle, Ordering::Relaxed);
+        CTRL_STDOUT_HANDLE.store(stdout_handle, Ordering::Relaxed);
+        CTRL_HAS_IN_MODE.store(orig_in_mode.is_some(), Ordering::Relaxed);
+        CTRL_ORIG_IN_MODE.store(orig_in_mode.unwrap_or(0), Ordering::Relaxed);
+        CTRL_HAS_OUT_MODE.store(orig_out_mode.is_some(), Ordering::Relaxed);
+        CTRL_ORIG_OUT_MODE.store(orig_out_mode.unwrap_or(0), Ordering::Relaxed);
+        CTRL_ORIG_OUT_CP.store(orig_out_cp, Ordering::Relaxed);
+        CTRL_ORIG_IN_CP.store(orig_in_cp, Ordering::Relaxed);
+        CTRL_ALT_SCREEN.store(alt_screen, Ordering::Relaxed);
+        CTRL_STATE.store(2, Ordering::Release);
+        // SAFETY: Registers `console_ctrl_handler` with Win32 console control dispatcher.
+        let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) != 0 };
+        if !ok {
+            CTRL_STATE.store(0, Ordering::Release);
+        }
+        Self { installed: ok }
+    }
+
+    fn uninstall(&mut self) {
+        if !self.installed {
+            return;
+        }
+        self.installed = false;
+        // SAFETY: Removes previously registered `console_ctrl_handler`.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+        }
+        CTRL_STATE.store(0, Ordering::Release);
+    }
+}
+
+impl Drop for CtrlHandlerGuard {
+    fn drop(&mut self) {
+        self.uninstall();
+    }
+}
+
 pub(crate) struct SavedConsole {
     pub(crate) stdin_handle: isize,
     orig_in_mode: Option<u32>,
     stdout_handle: isize,
     orig_out_mode: Option<u32>,
+    orig_out_cp: u32,
+    orig_in_cp: u32,
+    ctrl_guard: CtrlHandlerGuard,
 }
 
 struct HandleGuard(isize);
@@ -136,6 +306,7 @@ impl Drop for HandleGuard {
 }
 
 pub(crate) fn enable_vt_and_utf8() {
+    snapshot_initial_console();
     // SAFETY: Standard Win32 console calls on process stdout handle; invalid handles are skipped.
     unsafe {
         let _ = SetConsoleOutputCP(CP_UTF8);
@@ -172,8 +343,10 @@ pub(crate) fn query_size() -> Option<(usize, usize)> {
 }
 
 pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
+    snapshot_initial_console();
+    let initial = *INITIAL_CONSOLE.get().expect("initialized above");
     // SAFETY: Queries and updates console modes on valid standard handles, preserving the
-    // original modes so `restore_raw_mode` restores them on drop.
+    // original pre-init modes and code pages so `restore_raw_mode` and `CtrlHandlerGuard` restore them.
     unsafe {
         let stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
         if stdin_handle == 0 || stdin_handle == -1 {
@@ -183,10 +356,21 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
         let mut in_mode: u32 = 0;
         let orig_in_mode = (GetConsoleMode(stdin_handle, &raw mut in_mode) != 0).then_some(in_mode);
         let mut out_mode: u32 = 0;
-        let orig_out_mode = (stdout_handle != 0
+        let current_out_mode = (stdout_handle != 0
             && stdout_handle != -1
             && GetConsoleMode(stdout_handle, &raw mut out_mode) != 0)
             .then_some(out_mode);
+        let orig_out_mode = initial.orig_out_mode.or(current_out_mode);
+
+        let ctrl_guard = CtrlHandlerGuard::install(
+            stdin_handle,
+            orig_in_mode,
+            stdout_handle,
+            orig_out_mode,
+            initial.orig_out_cp,
+            initial.orig_in_cp,
+            true,
+        );
 
         if let Some(orig_in) = orig_in_mode {
             let raw_in = (orig_in
@@ -198,10 +382,10 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
                 | ENABLE_EXTENDED_FLAGS;
             let _ = SetConsoleMode(stdin_handle, raw_in);
         }
-        if let Some(orig_out) = orig_out_mode {
+        if let Some(cur_out) = current_out_mode {
             let _ = SetConsoleMode(
                 stdout_handle,
-                orig_out | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                cur_out | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
             );
         }
         Some(SavedConsole {
@@ -209,20 +393,33 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
             orig_in_mode,
             stdout_handle,
             orig_out_mode,
+            orig_out_cp: initial.orig_out_cp,
+            orig_in_cp: initial.orig_in_cp,
+            ctrl_guard,
         })
     }
 }
 
-pub(crate) fn restore_raw_mode(saved: SavedConsole) {
-    // SAFETY: Restores the exact modes previously read from `GetConsoleMode`.
+pub(crate) fn restore_raw_mode(mut saved: SavedConsole) {
+    // SAFETY: Restores the exact pre-init modes and console code pages.
     unsafe {
         if let Some(mode) = saved.orig_in_mode {
             let _ = SetConsoleMode(saved.stdin_handle, mode);
         }
-        if let Some(mode) = saved.orig_out_mode {
+        if let Some(mode) = saved.orig_out_mode
+            && saved.stdout_handle != 0
+            && saved.stdout_handle != -1
+        {
             let _ = SetConsoleMode(saved.stdout_handle, mode);
         }
+        if saved.orig_out_cp != 0 {
+            let _ = SetConsoleOutputCP(saved.orig_out_cp);
+        }
+        if saved.orig_in_cp != 0 {
+            let _ = SetConsoleCP(saved.orig_in_cp);
+        }
     }
+    saved.ctrl_guard.uninstall();
 }
 
 pub(crate) fn poll_console_events(
@@ -397,45 +594,163 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
     }
 }
 
+/// Reads a single line directly from the Windows stdin handle via `ReadFile` byte-by-byte without
+/// Rust's `StdinLock` `BufReader` buffering.
+pub(crate) fn read_stdin_line() -> Option<Vec<u8>> {
+    // SAFETY: Queries standard input handle and reads byte-by-byte until newline or EOF.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle == 0 || handle == -1 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(64);
+    let mut byte = 0u8;
+    loop {
+        let mut read_bytes: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                &raw mut byte,
+                1,
+                &raw mut read_bytes,
+                core::ptr::null_mut(),
+            ) != 0
+        };
+        if !ok {
+            xcr_secrets::wipe_vec(&mut raw);
+            return None;
+        }
+        if read_bytes == 0 {
+            if raw.is_empty() {
+                return None;
+            }
+            return Some(raw);
+        }
+        let b = byte;
+        byte = 0;
+        raw.push(b);
+        if b == b'\n' || raw.len() >= 16 * 1024 {
+            return Some(raw);
+        }
+    }
+}
+
+fn wipe_u16_slice(buf: &mut [u16]) {
+    for slot in buf.iter_mut() {
+        // SAFETY: Valid mutable reference to stack `u16` buffer; volatile write prevents elision.
+        unsafe {
+            core::ptr::write_volatile(slot, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
+    snapshot_initial_console();
+    let initial = *INITIAL_CONSOLE.get().expect("initialized above");
+
     struct EchoGuard {
         handle: isize,
         orig_mode: u32,
+        ctrl_guard: CtrlHandlerGuard,
     }
     impl Drop for EchoGuard {
         fn drop(&mut self) {
-            // SAFETY: Restores original console input mode on scope exit.
+            // SAFETY: Restores original console input mode on scope exit and uninstalls ctrl handler.
             unsafe {
                 let _ = SetConsoleMode(self.handle, self.orig_mode);
             }
+            self.ctrl_guard.uninstall();
         }
     }
 
-    // SAFETY: Reads and updates stdin console mode to suppress `ENABLE_ECHO_INPUT`.
-    let _guard = unsafe {
+    // SAFETY: Reads and updates stdin console mode to suppress `ENABLE_ECHO_INPUT`, registering
+    // `SetConsoleCtrlHandler` so Ctrl-C restores echo and original code pages before exit.
+    let guard = unsafe {
         let handle = GetStdHandle(STD_INPUT_HANDLE);
         if handle == 0 || handle == -1 {
             return None;
         }
+        let stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
         let mut orig_mode: u32 = 0;
         if GetConsoleMode(handle, &raw mut orig_mode) == 0 {
             return None;
         }
+        let ctrl_guard = CtrlHandlerGuard::install(
+            handle,
+            Some(orig_mode),
+            stdout_handle,
+            initial.orig_out_mode,
+            initial.orig_out_cp,
+            initial.orig_in_cp,
+            false,
+        );
         let hidden_mode =
             (orig_mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_ECHO_INPUT;
         if SetConsoleMode(handle, hidden_mode) == 0 {
             return None;
         }
-        EchoGuard { handle, orig_mode }
+        EchoGuard {
+            handle,
+            orig_mode,
+            ctrl_guard,
+        }
     };
 
-    let mut raw = Vec::new();
-    match io::stdin().lock().read_until(b'\n', &mut raw) {
-        Ok(0) | Err(_) => {
-            xcr_secrets::wipe_vec(&mut raw);
-            None
+    // Read directly via `ReadConsoleW` into a wiped stack buffer (avoiding `StdinLock`'s BufReader).
+    let mut raw = Vec::with_capacity(64);
+    let mut wbuf = [0u16; 256];
+    let mut pending_hi: Option<u16> = None;
+    let mut utf8_tmp = [0u8; 4];
+
+    loop {
+        let mut chars_read: u32 = 0;
+        // SAFETY: `guard.handle` is a valid console input handle and `wbuf` has capacity `wbuf.len()`.
+        let ok = unsafe {
+            ReadConsoleW(
+                guard.handle,
+                wbuf.as_mut_ptr(),
+                wbuf.len() as u32,
+                &raw mut chars_read,
+                core::ptr::null_mut(),
+            ) != 0
+        };
+        if !ok || chars_read == 0 {
+            wipe_u16_slice(&mut wbuf);
+            if raw.is_empty() {
+                return None;
+            }
+            return Some(raw);
         }
-        Ok(_) => Some(raw),
+        let n = (chars_read as usize).min(wbuf.len());
+        let mut saw_newline = false;
+        for &unit in &wbuf[..n] {
+            if unit == u16::from(b'\n') {
+                raw.push(b'\n');
+                saw_newline = true;
+                break;
+            }
+            if (0xD800..=0xDBFF).contains(&unit) {
+                pending_hi = Some(unit);
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                if let Some(hi) = pending_hi.take()
+                    && let Some(Ok(ch)) = char::decode_utf16([hi, unit]).next()
+                {
+                    let encoded = ch.encode_utf8(&mut utf8_tmp);
+                    raw.extend_from_slice(encoded.as_bytes());
+                }
+            } else {
+                pending_hi = None;
+                if let Some(ch) = char::from_u32(u32::from(unit)) {
+                    let encoded = ch.encode_utf8(&mut utf8_tmp);
+                    raw.extend_from_slice(encoded.as_bytes());
+                }
+            }
+        }
+        xcr_secrets::wipe_bytes(&mut utf8_tmp);
+        wipe_u16_slice(&mut wbuf[..n]);
+        if saw_newline || raw.len() >= 16 * 1024 {
+            return Some(raw);
+        }
     }
 }
 

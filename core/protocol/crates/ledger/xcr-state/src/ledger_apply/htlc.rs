@@ -88,21 +88,23 @@ impl LedgerState {
         mut account_updates: Vec<(Address, Amount)>,
         mut fee_burned: Amount,
         update_acc: bool,
-    ) {
+    ) -> bool {
         let eid = htlc.escrow_id;
         let is_open = htlc.status == 0;
         let marker = htlc_opened_marker(eid.as_bytes());
         if is_open && !self.htlcs.contains_key(&eid) && self.spent_nullifiers.contains(&marker) {
-            return;
+            return false;
         }
+        let mut applied_balance_updates = true;
         if !is_open {
             // Pay a settlement only while the stored escrow is open. A later claim or refund
             // must not pay again, and a credit that does not fit is refused whole.
             match self.htlc_settlement_effect(&htlc, &account_updates) {
-                SettlementEffect::Refuse => return,
+                SettlementEffect::Refuse => return false,
                 SettlementEffect::RecordOnly => {
                     account_updates.clear();
                     fee_burned = Amount::ZERO;
+                    applied_balance_updates = false;
                 }
                 SettlementEffect::Apply => {}
             }
@@ -129,6 +131,7 @@ impl LedgerState {
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.finalized_txs.insert(eid);
+        applied_balance_updates
     }
 }
 

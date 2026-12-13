@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Encrypted `wallet.xcr` & multi-profile wallet creation, 24-word / `RS(44,36)` recovery &
 //! dry-run backup proof, compact `xcrsid1_...` stealth short codes, `@handle.xcr` auto-claim,
 //! encrypted activity feed, `node.wallet` sweep, and miner reward-key binding.
@@ -16,9 +17,10 @@ pub mod watch_only;
 pub use activity::recent_activity_lines;
 pub use backup_verify::{BackupVerification, verify_backup_dry_run};
 pub use ops::{
-    ACCOUNT_LATER, NewWallet, ReceiveInfo, account_identity, balance_line, create_profile_wallet,
-    create_wallet, pay_this_wallet, pay_this_wallet_with_override, receive_address, restore_wallet,
-    send_payment, sweep_node_wallet, watch_and_mine_handle,
+    ACCOUNT_LATER, MAINNET_ACCOUNT_NOTE, NewWallet, ReceiveInfo, account_identity, balance_line,
+    balance_line_passive, create_profile_wallet, create_wallet, pay_this_wallet,
+    pay_this_wallet_with_override, receive_address, restore_wallet, send_payment,
+    sweep_node_wallet, watch_and_mine_handle,
 };
 pub use passphrase::{MIN_PASSPHRASE_CHARS, PIN_REFUSED, parse_pin, parse_unlock_secret};
 pub use policy_and_pairing::{

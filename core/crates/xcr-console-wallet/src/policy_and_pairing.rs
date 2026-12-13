@@ -1,20 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Owner-signed node reward-split policies (`pay_to.policy`) and post-quantum `ML-KEM-768`
 //! 6-word peer-to-peer device pairing helpers for Credits Console (`IFR-21`).
 
 use std::fs;
 
 use xcr_console_node::Layout;
-use xcr_console_sys::sanitize_terminal_text;
+use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
 use xcr_node::{RewardTargetSpec, SignedRewardPolicy};
 use xcr_sdk::{DevicePairingReceiver, ZeroizingPassphrase, ZeroizingSeed};
 
+use crate::ops::{save_wallet_seed_atomic, with_network_lock};
 use crate::passphrase::{PIN_REFUSED, parse_pin, parse_unlock_secret};
-use crate::profiles::{active_handle_badge, active_wallet_path, has_active_wallet};
+use crate::profiles::{
+    active_handle_badge, active_wallet_path, has_active_wallet, normalize_profile_slug,
+};
 
 fn open_active_wallet(
     layout: &Layout,
     pin: &ZeroizingPassphrase,
 ) -> Result<xcr_wallet::WalletFile, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
     if !has_active_wallet(layout) {
         return Err("No wallet yet.".to_owned());
     }
@@ -149,32 +159,31 @@ pub fn complete_device_pairing_into_profile(
     let seed = ZeroizingSeed::new(seed);
     let chosen_handle = desired_profile.or(handle_hint.as_deref());
 
-    let target_path = if let Some(raw_h) = chosen_handle {
-        let slug = Layout::normalize_profile_name(raw_h).ok_or_else(|| {
-            "Invalid paired profile name. Use 3-24 lowercase letters, digits, hyphens, or underscores."
-                .to_owned()
-        })?;
-        layout.set_active_profile(Some(&slug))?;
-        layout.profile_wallet_file(&slug)?
+    let (target_path, paired_slug) = if let Some(raw_h) = chosen_handle {
+        let slug = normalize_profile_slug(raw_h)?;
+        (layout.profile_wallet_file(&slug)?, Some(slug))
     } else {
-        active_wallet_path(layout)
+        (active_wallet_path(layout), None)
     };
 
     if let Some(parent) = target_path.parent() {
         xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
-    if fs::symlink_metadata(&target_path).is_ok() {
-        if !replace {
-            return Err("A wallet already exists for that profile. It was left as it is.".to_owned());
-        }
-        fs::remove_file(&target_path).map_err(|e| e.to_string())?;
+    let watch_path = crate::watch_only::watch_sidecar_path(&target_path);
+    if (fs::symlink_metadata(&target_path).is_ok() || fs::symlink_metadata(&watch_path).is_ok())
+        && !replace
+    {
+        return Err("A wallet already exists for that profile. It was left as it is.".to_owned());
     }
 
-    let wallet = xcr_wallet::WalletFile::with_passphrase(
-        &target_path,
-        ZeroizingPassphrase::new(pin.to_owned()),
-    );
-    xcr_wallet::save_wallet_seed(&wallet, seed.as_bytes()).map_err(|e| e.to_string())?;
+    let passphrase = ZeroizingPassphrase::new(pin.to_owned());
+    save_wallet_seed_atomic(&target_path, &passphrase, seed.as_bytes(), replace)?;
+    if fs::symlink_metadata(&watch_path).is_ok() {
+        let _ = fs::remove_file(&watch_path);
+    }
+    if let Some(ref slug) = paired_slug {
+        layout.set_active_profile(Some(slug))?;
+    }
     if let Some(raw_h) = chosen_handle
         && let Ok(norm) = xcr_wallet::save_pending_handle(&target_path, raw_h)
     {
@@ -206,13 +215,24 @@ pub fn send_direct_stealth_payment(
     amount_str: &str,
     memo: &str,
 ) -> Result<String, String> {
+    if to.chars().any(is_unsafe_terminal_char)
+        || amount_str.chars().any(is_unsafe_terminal_char)
+        || memo.chars().any(is_unsafe_terminal_char)
+    {
+        return Err(
+            "Payment fields cannot contain control, BiDi, or hidden formatting characters."
+                .to_owned(),
+        );
+    }
+    let wallet = open_active_wallet(layout, pin)?;
     let addr = xcr_console_node::local_rpc(layout)?;
     let amount = xcr_sdk::parse_decimal_xcr(amount_str)
         .ok_or_else(|| "Could not read that amount. Use a number such as 1.50.".to_owned())?;
-    let wallet = open_active_wallet(layout, pin)?;
-    xcr_wallet::set_cli_network(layout.network_profile());
-    let resp = xcr_wallet::cli_send_direct_stealth_transfer(&wallet, to.trim(), amount, memo, None, addr)
-        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::cli_send_direct_stealth_transfer(&wallet, to.trim(), amount, memo, None, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
     match resp {
         xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
             Ok("Sent privately via 1-RTT direct stealth spend (no public Account link).".to_owned())
@@ -235,7 +255,12 @@ pub fn send_batch_payment_csv(
     batch_csv: &str,
     memo: &str,
 ) -> Result<String, String> {
-    let addr = xcr_console_node::local_rpc(layout)?;
+    if batch_csv.chars().any(is_unsafe_terminal_char) || memo.chars().any(is_unsafe_terminal_char) {
+        return Err(
+            "Batch payment fields cannot contain control, BiDi, or hidden formatting characters."
+                .to_owned(),
+        );
+    }
     let wallet = open_active_wallet(layout, pin)?;
     let mut items = Vec::new();
     for entry in batch_csv.split(',') {
@@ -261,9 +286,18 @@ pub fn send_batch_payment_csv(
             memo: memo.to_owned(),
         });
     }
-    xcr_wallet::set_cli_network(layout.network_profile());
-    let resp = xcr_wallet::cli_send_batch_fast_transfer(&wallet, &items, None, None, addr)
-        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    if items.is_empty() {
+        return Err(
+            "Provide at least one recipient=amount entry (for example: @alice.xcr=2.5,@bob.xcr=1.0)."
+                .to_owned(),
+        );
+    }
+    let addr = xcr_console_node::local_rpc(layout)?;
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::cli_send_batch_fast_transfer(&wallet, &items, None, None, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
     match resp {
         xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => Ok(format!(
             "Sent batch payment to {} recipient(s) under 1 hybrid signature.",
@@ -282,11 +316,13 @@ pub fn send_batch_payment_csv(
 /// Advances/clears a stuck fast-path `(from, nonce)` lock via a 1-RTT `0`-output priority
 /// self-cancel (`IFR-14`).
 pub fn cancel_stuck_nonce(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String, String> {
-    let addr = xcr_console_node::local_rpc(layout)?;
     let wallet = open_active_wallet(layout, pin)?;
-    xcr_wallet::set_cli_network(layout.network_profile());
-    let resp = xcr_wallet::cli_cancel_pending_nonce(&wallet, None, addr)
-        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    let addr = xcr_console_node::local_rpc(layout)?;
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::cli_cancel_pending_nonce(&wallet, None, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
     match resp {
         xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
             Ok("Cleared pending nonce lock.".to_owned())
@@ -373,7 +409,7 @@ mod tests {
             &src_layout,
             &src_pin,
             &req_uri,
-            &six_words,
+            six_words,
         )
         .expect("approve PQ pairing");
 
@@ -391,5 +427,54 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src_dir);
         let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn batch_stealth_and_policy_enforce_watch_only_empty_and_bidi_guards() {
+        let tmp = xcr_console_node::TempLayout::new("pol-guards");
+        let layout = &tmp.layout;
+        let _w = create_profile_wallet(layout, Some("@alice.xcr"), "alice-pass-99", false).unwrap();
+        let pin = ZeroizingPassphrase::new("alice-pass-99".to_owned());
+
+        assert!(
+            send_batch_payment_csv(layout, &pin, " , , ", "")
+                .unwrap_err()
+                .contains("at least one")
+        );
+        assert!(
+            send_batch_payment_csv(layout, &pin, "@bob.xcr=1.0", "bad\u{202e}memo")
+                .unwrap_err()
+                .contains("BiDi")
+        );
+        assert!(
+            send_direct_stealth_payment(layout, &pin, "@bob.xcr", "1.0", "\x1b[31mmemo")
+                .unwrap_err()
+                .contains("BiDi")
+        );
+
+        let uri = crate::watch_only::export_active_watch_descriptor(layout, "alice-pass-99")
+            .expect("export watch");
+        crate::watch_only::import_watch_only_profile(layout, "cold", &uri).expect("import watch");
+        let empty_pin = ZeroizingPassphrase::new(String::new());
+        assert!(
+            set_reward_split_policy(layout, &empty_pin, "@alice.xcr=100")
+                .unwrap_err()
+                .contains("watch-only")
+        );
+        assert!(
+            send_batch_payment_csv(layout, &empty_pin, "@bob.xcr=1.0", "")
+                .unwrap_err()
+                .contains("watch-only")
+        );
+        assert!(
+            send_direct_stealth_payment(layout, &empty_pin, "@bob.xcr", "1.0", "")
+                .unwrap_err()
+                .contains("watch-only")
+        );
+        assert!(
+            cancel_stuck_nonce(layout, &empty_pin)
+                .unwrap_err()
+                .contains("watch-only")
+        );
     }
 }

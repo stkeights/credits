@@ -1,11 +1,75 @@
-//! Pure-safe VT/CSI escape sequence and UTF-8 byte stream decoder for Unix raw TTY input.
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-safe VT/CSI escape sequence and UTF-8 byte stream decoder for Unix raw TTY input,
+//! with a small carry buffer so split escape or multi-byte UTF-8 reads decode losslessly.
 
 use std::collections::VecDeque;
 
 use crate::{Event, Key};
 
+const CARRY_CAP: usize = 32;
+
+/// Stateful byte-stream decoder holding incomplete trailing UTF-8 or escape bytes across reads.
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) struct UnixInputDecoder {
+    carry: [u8; CARRY_CAP],
+    len: usize,
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+impl UnixInputDecoder {
+    pub(crate) const fn new() -> Self {
+        Self {
+            carry: [0u8; CARRY_CAP],
+            len: 0,
+        }
+    }
+
+    pub(crate) const fn has_pending(&self) -> bool {
+        self.len > 0
+    }
+
+    /// Feeds newly read TTY bytes into the decoder, emitting complete events and retaining any
+    /// incomplete trailing UTF-8 or escape sequence in the carry buffer.
+    pub(crate) fn push_bytes(&mut self, incoming: &[u8], out: &mut VecDeque<Event>) {
+        let mut combined = Vec::with_capacity(self.len + incoming.len());
+        combined.extend_from_slice(&self.carry[..self.len]);
+        combined.extend_from_slice(incoming);
+        self.len = 0;
+
+        let consumed = parse_stream(&combined, false, out);
+        let rem = &combined[consumed..];
+        if !rem.is_empty() {
+            if rem.len() <= CARRY_CAP {
+                self.carry[..rem.len()].copy_from_slice(rem);
+                self.len = rem.len();
+            } else {
+                // Pathologically long incomplete sequence: flush immediately so input cannot stall.
+                let _ = parse_stream(rem, true, out);
+            }
+        }
+    }
+
+    /// Flushes any buffered incomplete escape sequence (e.g., a standalone `Esc` keypress) after
+    /// a poll timeout with no further bytes.
+    pub(crate) fn flush_pending(&mut self, out: &mut VecDeque<Event>) {
+        if self.len == 0 {
+            return;
+        }
+        let mut pending = [0u8; CARRY_CAP];
+        let n = self.len;
+        pending[..n].copy_from_slice(&self.carry[..n]);
+        self.len = 0;
+        let _ = parse_stream(&pending[..n], true, out);
+    }
+}
+
+/// Parses a complete byte slice (flushing any trailing partial sequence immediately).
+#[cfg(test)]
 pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
+    let _ = parse_stream(bytes, true, out);
+}
+
+fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -35,6 +99,9 @@ pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
             }
             0x1b => match bytes.get(i + 1).copied() {
                 None => {
+                    if !flush {
+                        return i;
+                    }
                     out.push_back(Event::Key(Key::Esc));
                     i += 1;
                 }
@@ -60,16 +127,25 @@ pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
                         i += 3;
                     }
                     Some(_) => {
-                        i += 2;
-                        while i < bytes.len() {
-                            let b = bytes[i];
-                            i += 1;
+                        let mut j = i + 2;
+                        let mut found_final = false;
+                        while j < bytes.len() {
+                            let b = bytes[j];
+                            j += 1;
                             if (0x40..=0x7e).contains(&b) {
+                                found_final = true;
                                 break;
                             }
                         }
+                        if !found_final && !flush && bytes.len() - i < 16 {
+                            return i;
+                        }
+                        i = j;
                     }
                     None => {
+                        if !flush {
+                            return i;
+                        }
                         out.push_back(Event::Key(Key::Esc));
                         i += 2;
                     }
@@ -95,6 +171,9 @@ pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
                         i += 3;
                     }
                     None => {
+                        if !flush {
+                            return i;
+                        }
                         out.push_back(Event::Key(Key::Esc));
                         i += 2;
                     }
@@ -130,6 +209,9 @@ pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
                             }
                         }
                         i += valid_len;
+                    } else if err.error_len().is_none() && !flush {
+                        // Incomplete trailing multi-byte UTF-8 sequence: wait for next read.
+                        return i;
                     } else {
                         i += err.error_len().unwrap_or(1);
                     }
@@ -140,6 +222,7 @@ pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
             }
         }
     }
+    i
 }
 
 #[cfg(test)]
@@ -171,5 +254,37 @@ mod tests {
                 Event::Key(Key::Char('A')),
             ]
         );
+    }
+
+    #[test]
+    fn unix_input_decoder_handles_split_utf8_and_escape_reads() {
+        let mut dec = UnixInputDecoder::new();
+        let mut q = VecDeque::new();
+
+        // Split `∀` (`0xe2 0x88 0x80`) across two reads:
+        dec.push_bytes(b"a\xe2\x88", &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('a'))));
+        assert!(q.is_empty());
+        assert!(dec.has_pending());
+
+        dec.push_bytes(b"\x80\x1b", &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('∀'))));
+        assert!(q.is_empty());
+        assert!(dec.has_pending());
+
+        // Split arrow key `\x1b[A`:
+        dec.push_bytes(b"[", &mut q);
+        assert!(q.is_empty());
+        dec.push_bytes(b"A", &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Up)));
+        assert!(!dec.has_pending());
+
+        // Bare Esc flushed after timeout:
+        dec.push_bytes(b"\x1b", &mut q);
+        assert!(q.is_empty());
+        assert!(dec.has_pending());
+        dec.flush_pending(&mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Esc)));
+        assert!(!dec.has_pending());
     }
 }

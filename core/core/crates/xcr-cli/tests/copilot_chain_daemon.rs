@@ -457,7 +457,9 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     assert_eq!(copilot_status(&erin, node).unwrap().pending, None);
 
     // ------------------------------------------------------------------------------------
-    // 4. The channel ends: a later voucher pays the difference, the rest returns to Erin.
+    // 4. After expiry (inside the 3-day grace window): a higher voucher settles the delta
+    //    to Frank while keeping Erin's remaining escrow locked so the payer cannot short-
+    //    close the channel during grace; exhausting the full deposit closes the channel.
     // ------------------------------------------------------------------------------------
     while now() < opened_at + channel_secs + 2 {
         std::thread::sleep(Duration::from_millis(200));
@@ -474,12 +476,33 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
             "2000000500000",
         ],
     );
+    let mid = field(&out, voucher_line);
+    let out = cli(&frank_w, node, &["channel-close", "--voucher", &mid]);
+    assert!(out.contains("PayChan Closed : true"), "{out}");
+    assert_eq!(balance(frank, node), f4 + (2_000_000 - 1_234_567));
+    // Remaining 3,000,000 bits stay escrowed throughout the 3-day grace period.
+    assert_eq!(balance(erin, node), e4);
+    let out = cli(&erin_w, node, &["channel-reclaim", "--channel-id", &channel]);
+    assert!(out.contains("grace period"), "{out}");
+    assert_eq!(balance(erin, node), e4);
+
+    // Exhausting the full 5 XCR deposit finalizes and closes the channel immediately.
+    let out = cli(
+        &erin_w,
+        node,
+        &[
+            "channel-tick",
+            "--channel-id",
+            &channel,
+            "--pico",
+            "5000000000000",
+        ],
+    );
     let last = field(&out, voucher_line);
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &last]);
     assert!(out.contains("PayChan Closed : true"), "{out}");
-    assert_eq!(balance(frank, node), f4 + (2_000_000 - 1_234_567));
-    assert_eq!(balance(erin, node), e4 + (xcr(5) - 2_000_000));
-    // Over the channel's whole life: Frank got 2,000,000 bits, Erin the other 3,000,000 back.
+    assert_eq!(balance(frank, node), f4 + (xcr(5) - 1_234_567));
+    assert_eq!(balance(erin, node), e4);
     let (ef, ff) = (balance(erin, node), balance(frank, node));
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &last]);
     assert!(out.contains("already closed"), "{out}");

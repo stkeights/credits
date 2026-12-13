@@ -90,7 +90,8 @@ use xcr_ponc::DIFFICULTY_Q8_ONE_BIT;
 use xcr_ponc::MAX_CPU_SHARES_PER_WORKER;
 use xcr_ponc::{
     ComputeShare, EpochShareDag, MIN_ZK_ZERO_BITS, PoncVmConfig, WorkProof,
-    canonical_cpu_share_weight_at_q8, execute_ponc_vm, share_worker, zk_fold_context_hash,
+    canonical_cpu_share_weight_at_q8_with_baseline, execute_ponc_vm, share_worker,
+    zk_fold_context_hash,
 };
 #[cfg(test)]
 use xcr_primitives::AccountState;
@@ -282,6 +283,10 @@ struct NodeState {
     non_equivocation_locks: BTreeMap<(Address, u64), Hash32>,
     peers_seen: BTreeMap<Address, Instant>,
     pending_handshakes: BTreeMap<SocketAddr, (InitiatorHandshake, Instant)>,
+    /// Short-lived local hole-punch plans awaiting matching probes (`C-5`).
+    pending_hole_punch_plans: BTreeMap<SocketAddr, (HolePunchPlan, Instant)>,
+    /// Per-peer rate limit for inbound `HolePunchRendezvous` messages (`H-7`).
+    hole_punch_rendezvous_limits: BTreeMap<SocketAddr, (Instant, u32)>,
     pending_votes: BTreeMap<u64, PendingQuorumRequest>,
     /// Pool spends this node collects committee votes for (`pool_spend_handlers.rs`).
     pending_pool_votes: BTreeMap<u64, PendingPoolSpend>,
@@ -336,6 +341,8 @@ struct NodeState {
     validator_bundles: BTreeMap<Address, HybridKeyBundle>,
     verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)>,
     vote_cache: VerifiedVoteCache,
+    /// Per-(peer, tx) cooldown on re-signing quorum votes for already-finalized active txs (`M-4`).
+    vote_reissue_guard: BTreeMap<(SocketAddr, Hash32), Instant>,
     vote_queue: Vec<QueuedVote>,
     vote_queue_since: Option<Instant>,
     wan_sync: InFlightWanSync,
@@ -435,6 +442,10 @@ enum Flow {
 
 include!("mesh_node/mesh_component_lines.rs");
 
+#[cfg(test)]
+mod edge_case_seal_order_tests;
+#[cfg(test)]
+mod edge_case_snapshot_tests;
 #[cfg(test)]
 mod epoch_state_tests;
 #[cfg(test)]

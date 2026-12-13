@@ -995,11 +995,14 @@ mod remediation_tests {
         let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let seed = hash("epoch 0 cons-02");
         let own_links = chain_mined_by(&rules, &seed, &[0, 1, 2], 0);
-        let heavier_links = chain_mined_by(&rules, &seed, &[3, 4, 5, 6, 7], 2);
+        // Disjoint rival with more authors and certified follow-ups (lacks `own_backs`!).
+        let disjoint_links = chain_mined_by(&rules, &seed, &[3, 4, 5, 6, 7], 2);
+        // Backed rival: > 1/3 of `own` (`[0, 1]` out of `[0, 1, 2]`) signed its certified links!
+        let backed_links = chain_mined_by(&rules, &seed, &[0, 1, 3, 4, 5], 2);
         let weaker_links = chain_mined_by(&rules, &seed, &[8, 9], 2);
 
         // 1. Pinned genesis seal rejects any valid-work Epoch 0 with a different seal_id.
-        let expected_id = heavier_links[0].seal_id(&CHAIN);
+        let expected_id = backed_links[0].seal_id(&CHAIN);
         let mut pinned = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
             .with_expected_genesis_seal(Some(expected_id));
         let err = pinned
@@ -1010,13 +1013,14 @@ mod remediation_tests {
             ChainRejected("Epoch 0's seal does not match the pinned genesis seal")
         );
         pinned
-            .accept_handover_batch(&heavier_links, &BTreeMap::new())
+            .accept_handover_batch(&backed_links, &BTreeMap::new())
             .expect("matching pinned genesis chain must be accepted");
         assert_eq!(pinned.expected_genesis_seal_id(), Some(expected_id));
         assert!(!pinned.is_unfinalized_epoch0_only());
 
         // 2. Unpinned bootstrap node with an unfinalized Epoch-0-only seal rejects weaker chains
-        //    with no committee backing, then adopts a strictly higher-work certified chain.
+        //    AND disjoint chains with no own-committee backing (`C-6`), then yields ONLY when > 1/3
+        //    of its own Epoch 0 committee backs the rival chain (`backs_rival_genesis`).
         let mut unpinned = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed);
         unpinned
             .accept_handover_batch(&own_links, &BTreeMap::new())
@@ -1029,18 +1033,24 @@ mod remediation_tests {
             unpinned
                 .accept_handover_batch(&weaker_links, &BTreeMap::new())
                 .is_err(),
-            "2-author chain below min_authors / lower work must be rejected"
+            "2-author chain below min_authors must be rejected"
         );
+        assert!(
+            unpinned
+                .accept_handover_batch(&disjoint_links, &BTreeMap::new())
+                .is_err(),
+            "disjoint rival genesis without >1/3 own-committee backing must be rejected (C-6)"
+        );
+        assert!(unpinned.is_unfinalized_epoch0_only());
 
         unpinned
-            .accept_handover_batch(&heavier_links, &BTreeMap::new())
-            .expect("unfinalized Epoch-0-only chain must yield to heavier certified chain");
+            .accept_handover_batch(&backed_links, &BTreeMap::new())
+            .expect("unfinalized Epoch-0-only chain must yield when >1/3 of own committee backs rival");
         assert!(!unpinned.is_unfinalized_epoch0_only());
-        assert!(unpinned.cumulative_work() > initial_work);
         assert_eq!(unpinned.latest_tip().next_epoch, EpochId(3));
 
-        // 3. Once finalized past Epoch 0, even a still-heavier rival Epoch 0 is rejected.
-        let heaviest_rival = chain_mined_by(&rules, &seed, &[10, 11, 12, 13, 14, 15, 16], 3);
+        // 3. Once finalized past Epoch 0, even a rival backed by own committee is rejected.
+        let heaviest_rival = chain_mined_by(&rules, &seed, &[0, 1, 10, 11, 12, 13, 14], 3);
         let err = unpinned
             .accept_handover_batch(&heaviest_rival, &BTreeMap::new())
             .expect_err("finalized chain must never reorg Epoch 0");
@@ -1048,6 +1058,120 @@ mod remediation_tests {
             err,
             ChainRejected("the chain forks from the seals this node has applied")
         );
+    }
+
+    #[test]
+    fn c6_sybil_epoch0_with_fabricated_u64_max_committee_weights_cannot_hijack_provisional_chain() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let seed = hash("epoch 0 c-6 sybil");
+
+        // Honest node holds a provisional Epoch 0 seal mined by honest participants `[0, 1, 2, 3]`.
+        let honest_links = chain_mined_by(&rules, &seed, &[0, 1, 2, 3], 0);
+        let mut honest_chain = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed);
+        honest_chain
+            .accept_handover_batch(&honest_links, &BTreeMap::new())
+            .expect("honest provisional Epoch 0 accepted");
+        assert!(honest_chain.is_unfinalized_epoch0_only());
+        let honest_genesis_id = honest_chain.latest_tip().seal_id;
+
+        // Attacker builds a rival Epoch 0 with 3 Sybil keys `[20, 21, 22]`, then signs Epoch 1
+        // electing themselves with fabricated weights `u64::MAX / 4` each, and signs Epoch 2!
+        let sybil_miners: Vec<Keypair> = [20u8, 21, 22].into_iter().map(keypair).collect();
+        let sybil_shares = mine_shares(&rules, &seed, &sybil_miners);
+        let sybil_epoch0_work: u128 = sybil_shares
+            .iter()
+            .map(|(sh, _, _)| u128::from(sh.verified_weight))
+            .sum();
+        let mut sybil_keys: BTreeMap<Address, Keypair> = sybil_miners
+            .into_iter()
+            .map(|kp| (kp.address(), kp))
+            .collect();
+        let sybil_e0 = genesis_link(&rules, &seed, sybil_shares);
+        let tip0 = ChainTip::after(&CHAIN, &sybil_e0);
+
+        // Epoch 1: Sybils self-certify a fabricated next_committee with weight `u64::MAX / 4` each.
+        let inflated_weight = u64::MAX / 4;
+        let fabricated_comm = QuorumCommittee::new(
+            EpochId(2),
+            sybil_keys
+                .values()
+                .map(|kp| QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: inflated_weight,
+                    wan_rtt_ms: 50,
+                })
+                .collect(),
+        );
+        let mut sybil_e1 = SealLink {
+            header: SealHeader {
+                epoch: EpochId(1),
+                epoch_seed: tip0.next_epoch_seed,
+                prev_seal_id: tip0.seal_id,
+                time_unix: tip0.time_unix + 60,
+                body_digest: hash("sybil-e1-body"),
+                next_epoch_seed: hash("sybil-e2-seed"),
+                next_committee_root: committee_root(&fabricated_comm),
+                endurance_after: tip0.endurance,
+            },
+            proof: SealProof::Genesis(Vec::new()),
+            next_committee: SealLink::seats_of(&fabricated_comm),
+        };
+        let e0_signers: Vec<Address> = tip0
+            .committee
+            .as_ref()
+            .unwrap()
+            .members()
+            .iter()
+            .map(|m| m.address)
+            .collect();
+        sybil_e1.proof = SealProof::Certified(certify(
+            &mut sybil_keys,
+            &e0_signers,
+            &sybil_e1,
+            &[hash("sybil-r1")],
+        ));
+        let tip1 = check_seal_chain(
+            &CHAIN,
+            &rules,
+            MIN_AUTHORS,
+            &[ChainTip::genesis(seed)],
+            &[sybil_e0.clone(), sybil_e1.clone()],
+            &BTreeMap::new(),
+        )
+        .expect("sybil e0+e1 valid internally")
+        .pop()
+        .unwrap();
+
+        // Epoch 2: Certified by the fabricated `3 * (u64::MAX / 4)` committee!
+        let sybil_e2 = certified_link(&mut sybil_keys, &tip1, hash("sybil-r2"));
+        let sybil_links = vec![sybil_e0, sybil_e1, sybil_e2];
+
+        // 1. Verify cumulative_work is NOT inflated by fabricated `u64::MAX / 4` committee weights.
+        let verified_sybil_tips = check_seal_chain(
+            &CHAIN,
+            &rules,
+            MIN_AUTHORS,
+            &[ChainTip::genesis(seed)],
+            &sybil_links,
+            &BTreeMap::new(),
+        )
+        .expect("sybil chain checks from genesis");
+        assert_eq!(
+            verified_sybil_tips.last().unwrap().cumulative_work,
+            sybil_epoch0_work,
+            "certified links must never inflate cumulative_work with unchecked committee weights"
+        );
+
+        // 2. Verify the Sybil chain CANNOT hijack the honest node's provisional Epoch 0 chain!
+        assert!(
+            honest_chain
+                .accept_handover_batch(&sybil_links, &BTreeMap::new())
+                .is_err(),
+            "3 Sybil Epoch 0 shares with fabricated u64::MAX/4 weights must not hijack honest Epoch 0"
+        );
+        assert_eq!(honest_chain.latest_tip().seal_id, honest_genesis_id);
+        assert!(honest_chain.is_unfinalized_epoch0_only());
     }
 
     #[test]

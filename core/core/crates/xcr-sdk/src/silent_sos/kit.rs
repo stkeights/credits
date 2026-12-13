@@ -37,7 +37,7 @@
 use super::*;
 
 /// One enrolled guardian, as the owner's kit remembers them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SosGuardian {
     pub label: String,
     /// Where their SOS is sent.
@@ -48,6 +48,25 @@ pub struct SosGuardian {
     pub first_ticket: u64,
     pub tickets: u16,
     pub enrolled_unix: u64,
+}
+
+impl core::fmt::Debug for SosGuardian {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SosGuardian")
+            .field("label", &self.label)
+            .field("meta", &self.meta)
+            .field("key", &"[redacted]")
+            .field("first_ticket", &self.first_ticket)
+            .field("tickets", &self.tickets)
+            .field("enrolled_unix", &self.enrolled_unix)
+            .finish()
+    }
+}
+
+impl Drop for SosGuardian {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.key);
+    }
 }
 
 impl SosGuardian {
@@ -157,13 +176,14 @@ impl SosKit {
     /// Seals the kit with `seed` (the decoy wallet's) as exactly [`SOS_KIT_FILE_LEN`] bytes,
     /// whatever it holds. `entropy` must be fresh random bytes.
     pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Vec<u8> {
-        let plain = self.encode();
+        let mut plain = self.encode();
         debug_assert!(plain.len() + 4 <= KIT_BODY_LEN);
         // The unused tail is filled from the entropy rather than zeros; it is encrypted either
         // way, this just leaves nothing predictable under the cipher.
         let mut body = Vec::with_capacity(KIT_BODY_LEN);
         body.extend_from_slice(&(plain.len() as u32).to_le_bytes());
         body.extend_from_slice(&plain);
+        xcr_secrets::wipe_vec(&mut plain);
         let mut block = 0u32;
         while body.len() < KIT_BODY_LEN {
             let fill = domain_hash("XCR.SOS.KIT_FILL.V1", &[&entropy, &block.to_le_bytes()]).0;
@@ -173,7 +193,9 @@ impl SosKit {
         }
         let nonce_src = domain_hash("XCR.SOS.KIT_NONCE.V1", &[&entropy]).0;
         let nonce: [u8; 12] = nonce_src[..12].try_into().expect("12 bytes");
-        let tag = seal_in_place(&kit_key(seed), &nonce, KIT_AAD, &mut body);
+        let mut k = kit_key(seed);
+        let tag = seal_in_place(&k, &nonce, KIT_AAD, &mut body);
+        xcr_secrets::wipe_bytes(&mut k);
         let mut out = Vec::with_capacity(SOS_KIT_FILE_LEN);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&body);
@@ -202,19 +224,27 @@ impl SosKit {
             .try_into()
             .map_err(|_| KitOpenError::WrongLength)?;
         let mut body = raw[12..SOS_KIT_FILE_LEN - 16].to_vec();
-        if !open_in_place(&kit_key(seed), &nonce, KIT_AAD, &mut body, &tag) {
+        let mut k = kit_key(seed);
+        let ok = open_in_place(&k, &nonce, KIT_AAD, &mut body, &tag);
+        xcr_secrets::wipe_bytes(&mut k);
+        if !ok {
+            xcr_secrets::wipe_vec(&mut body);
             return Err(KitOpenError::WrongKey);
         }
-        let len = u32::from_le_bytes(
-            body[..4]
-                .try_into()
-                .map_err(|_| KitOpenError::Malformed)?,
-        ) as usize;
-        let Some(plain) = body.get(4..4usize.checked_add(len).ok_or(KitOpenError::Malformed)?)
-        else {
-            return Err(KitOpenError::Malformed);
-        };
-        Self::decode(plain).ok_or(KitOpenError::Malformed)
+        let res = (|| {
+            let len = u32::from_le_bytes(
+                body[..4]
+                    .try_into()
+                    .map_err(|_| KitOpenError::Malformed)?,
+            ) as usize;
+            let Some(plain) = body.get(4..4usize.checked_add(len).ok_or(KitOpenError::Malformed)?)
+            else {
+                return Err(KitOpenError::Malformed);
+            };
+            Self::decode(plain).ok_or(KitOpenError::Malformed)
+        })();
+        xcr_secrets::wipe_vec(&mut body);
+        res
     }
 }
 

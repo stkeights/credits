@@ -1,8 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Headless server (`peer` / `daemon` / `genesis-status`), P2P Canary self-update hooks,
 //! and out-of-process Linux OpenCL `gpu-worker` bridge.
 
 use std::env;
-use std::fs;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -111,8 +111,9 @@ pub fn configure_runtime_and_watchdog(
             let hours = (seconds_remaining % 86_400) / 3_600;
             let mins = (seconds_remaining % 3_600) / 60;
             println!(
-                "[STANDBY] Mainnet ({}) armed in Live Standby Mesh — {days}d {hours}h {mins}m until {} (auto-unlocks once the first Bitcoin block of 2027 has {} confirmations, about an hour later).",
+                "[STANDBY] Mainnet ({}) armed in Live Standby Mesh — {days}d {hours}h {mins}m until {} (auto-unlocks once the first Bitcoin block at or after {} has {} confirmations, about an hour later).",
                 network.chain_id(),
+                MAINNET_GENESIS_ISO8601,
                 MAINNET_GENESIS_ISO8601,
                 xcr_consensus::GENESIS_CROSSING_CONFIRMATIONS
             );
@@ -139,7 +140,13 @@ pub fn configure_runtime_and_watchdog(
     };
     set_node_auto_update_mode(chosen_mode);
 
-    let _ = fs::create_dir_all(data_dir);
+    if let Err(err) = xcr_secrets::ensure_owner_only_dir(data_dir) {
+        eprintln!(
+            "failed to prepare owner-only data directory {}: {err}",
+            data_dir.display()
+        );
+        return Err(ExitCode::from(1));
+    }
     match check_startup_boot_watchdog(data_dir) {
         Err(err) => {
             eprintln!("boot watchdog failed: {err}");
@@ -172,14 +179,17 @@ pub fn configure_runtime_and_watchdog(
     Ok(())
 }
 
-fn run_on_large_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
+fn run_on_large_stack<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let handle = std::thread::Builder::new()
         .name("xcr-self-check".to_owned())
         .stack_size(16 * 1024 * 1024)
         .spawn(f)
-        .expect("spawn 16 MiB worker thread")
+        .map_err(|err| format!("failed to spawn 16 MiB worker thread: {err}"))?;
+    handle
         .join()
-        .expect("join 16 MiB worker thread")
+        .map_err(|_| "16 MiB worker thread panicked".to_owned())
 }
 
 /// Dispatches `xcr-headless-node`-compatible server, self-update, GPU worker, and WAL subcommands.
@@ -196,9 +206,13 @@ pub fn try_dispatch(first: &str, rest: &[String]) -> Option<ExitCode> {
             Some(ExitCode::SUCCESS)
         }
         "--self-check" | "self-check" => Some(match run_on_large_stack(execute_local_self_check) {
-            Ok(banner) => {
+            Ok(Ok(banner)) => {
                 println!("{banner}");
                 ExitCode::SUCCESS
+            }
+            Ok(Err(err)) => {
+                eprintln!("SELF_CHECK_FAILED: {err}");
+                ExitCode::from(1)
             }
             Err(err) => {
                 eprintln!("SELF_CHECK_FAILED: {err}");
@@ -207,9 +221,13 @@ pub fn try_dispatch(first: &str, rest: &[String]) -> Option<ExitCode> {
         }),
         "--release-suite" | "release-suite" => Some(
             match run_on_large_stack(xcr_node::self_update::run_release_suite) {
-                Ok(report) => {
+                Ok(Ok(report)) => {
                     print!("{report}");
                     ExitCode::SUCCESS
+                }
+                Ok(Err(err)) => {
+                    eprintln!("RELEASE_SUITE_FAILED: {err}");
+                    ExitCode::from(1)
                 }
                 Err(err) => {
                     eprintln!("RELEASE_SUITE_FAILED: {err}");
@@ -260,7 +278,7 @@ fn print_genesis_status() {
         .unwrap_or(0);
     let status = VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None);
     println!("==========================================================================");
-    println!("  Credits (∀ / XCR) — 1 January 2027 Fair-Launch Genesis Gate");
+    println!("  Credits (∀ / XCR) — {MAINNET_GENESIS_ISO8601} Fair-Launch Genesis Gate");
     println!("==========================================================================");
     println!("  Node Build         : {}", xcr_types::FULL_VERSION);
     println!(
@@ -500,6 +518,14 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if let Err(err) = xcr_secrets::ensure_owner_only_dir(&data_dir) {
+        eprintln!(
+            "failed to prepare owner-only data directory {}: {err}",
+            data_dir.display()
+        );
+        return ExitCode::from(1);
     }
 
     if let Err(err) = run_node_daemon(bind_addr, &data_dir) {

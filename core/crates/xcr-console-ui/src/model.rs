@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared UI view-model types, tab definitions, action items, and responsive container geometry.
 
 use xcr_console_render::Tone;

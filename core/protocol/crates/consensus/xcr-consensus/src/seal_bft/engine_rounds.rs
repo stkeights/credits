@@ -47,8 +47,19 @@ impl SealEngine {
     }
 
     pub(super) fn start_round(&mut self, round: u32, actions: &mut Vec<SealAction>) {
+        if round < self.round {
+            return;
+        }
         self.round = round;
         self.step = SealStep::Propose;
+        // H-3: Keep only the highest signed round (<= 2 entries) so `signed` stays bounded while
+        // never dropping `resume()` back to round 0 if we restart before signing in `round`.
+        if let Some(keep_floor) = self.signed.keys().map(|(r, _)| *r).max() {
+            self.signed.retain(|&(r, _), _| r >= keep_floor);
+        }
+        self.prevote_timeout_armed.retain(|r| *r >= round);
+        self.precommit_timeout_armed.retain(|r| *r >= round);
+        self.quorum_prevote_handled.retain(|r| *r >= round);
         for rounds in self.future_rounds.values_mut() {
             rounds.retain(|r| *r > round);
         }
@@ -82,6 +93,8 @@ impl SealEngine {
             Some(previous) if *previous != seal_id => return,
             _ => {}
         }
+        let cur_round = self.round;
+        self.signed.retain(|&(r, _), _| r >= cur_round);
         self.signed.insert(key, seal_id);
         actions.push(SealAction::Vote {
             round: self.round,
@@ -122,19 +135,19 @@ impl SealEngine {
         round: u32,
         kind: SealVoteKind,
         seal_id: &Option<Hash32>,
-    ) -> u64 {
+    ) -> u128 {
         self.votes
             .get(&(round, kind))
             .map_or(0, |set| set.weight_for(seal_id))
     }
 
-    pub(super) fn total_weight_in(&self, round: u32, kind: SealVoteKind) -> u64 {
+    pub(super) fn total_weight_in(&self, round: u32, kind: SealVoteKind) -> u128 {
         self.votes.get(&(round, kind)).map_or(0, |set| set.total)
     }
 
     /// A seal that has a quorum of precommits in some round, with the smallest certificate.
     pub(super) fn find_decision(&self) -> Option<SealCertificate> {
-        let threshold = self.committee.quorum_threshold();
+        let threshold = u128::from(self.committee.quorum_threshold());
         for ((round, kind), set) in &self.votes {
             if *kind != SealVoteKind::Precommit {
                 continue;
@@ -157,12 +170,12 @@ impl SealEngine {
                 .collect();
             signers.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let mut precommits = Vec::new();
-            let mut weight = 0u64;
+            let mut weight: u128 = 0;
             for (w, validator, state_root, sig) in signers {
                 if weight >= threshold {
                     break;
                 }
-                weight = weight.saturating_add(w);
+                weight += u128::from(w);
                 precommits.push(SealPrecommit {
                     validator,
                     state_root,
@@ -226,7 +239,7 @@ impl SealEngine {
             }
 
             let round = self.round;
-            let threshold = self.committee.quorum_threshold();
+            let threshold = u128::from(self.committee.quorum_threshold());
             let proposal = self.proposals.get(&round).map(|entry| {
                 (
                     entry.proposal.seal_id,

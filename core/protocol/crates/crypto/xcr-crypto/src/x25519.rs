@@ -455,7 +455,13 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     sel25519(&mut c, &mut d, prev_bit);
 
     let inv_c = fe_inv(&c);
-    pack25519(&fe_mul(&a, &inv_c))
+    let out = pack25519(&fe_mul(&a, &inv_c));
+    crate::zeroize_bytes(&mut z);
+    crate::zeroize_slice(&mut a);
+    crate::zeroize_slice(&mut b);
+    crate::zeroize_slice(&mut c);
+    crate::zeroize_slice(&mut d);
+    out
 }
 
 /// Computes `x25519(scalar, 9)` public key on Curve25519 basepoint `u = 9`.
