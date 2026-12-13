@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
+
 //! An OpenSSH Ed25519 public key from a 32-byte seed (RFC 8032).
 //!
 //! The private seed is never written. The public key is the value that can be copied onto a

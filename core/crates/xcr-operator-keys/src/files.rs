@@ -1,12 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
+
 //! Seed files in the formats `xcr-node` and `xcr-cli` already open.
 
-use std::io;
+use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 const WALLET_MAGIC: [u8; 8] = *b"XCRSEED1";
 const NODE_MAGIC: [u8; 8] = *b"XCRNKEY1";
 
 /// Writes a plain wallet (`XCRSEED1`) or refuses because `path` is already there.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn write_wallet(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
     write_new(path, &WALLET_MAGIC, seed)
 }
@@ -18,17 +23,80 @@ pub fn write_node_identity(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
     write_new(path, &NODE_MAGIC, seed)
 }
 
+/// Atomically creates `path` with owner-only permissions and never overwrites an existing file
+/// or follows a symlink (eliminating the check-then-write TOCTOU window).
 fn write_new(path: &Path, magic: &[u8; 8], seed: &[u8; 32]) -> io::Result<()> {
-    if path.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists and was left as it is", path.display()),
-        ));
-    }
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    xcr_secrets::create_owner_only_dir(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+
     let mut buf = Vec::with_capacity(40);
     buf.extend_from_slice(magic);
     buf.extend_from_slice(seed);
-    let res = xcr_secrets::write_owner_only_file(path, &buf);
+
+    let mut nonce = [0u8; 8];
+    xcr_crypto::os_random_fill(&mut nonce);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{:016x}.tmp", u64::from_le_bytes(nonce)));
+    let tmp = dir.join(tmp_name);
+
+    let res = (|| -> io::Result<()> {
+        let mut f = xcr_secrets::create_new_owner_only_file(&tmp)?;
+        let stage = (|| -> io::Result<()> {
+            f.write_all(&buf)?;
+            f.sync_all()
+        })();
+        drop(f);
+        if let Err(e) = stage {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        // `hard_link` atomically refuses to overwrite an existing file or symlink (EEXIST /
+        // ERROR_ALREADY_EXISTS) while publishing a fully synced file in one step.
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} already exists and was left as it is", path.display()),
+                ))
+            }
+            Err(_) => {
+                // Filesystems without hard links (e.g., FAT32 USB media) still fall back to
+                // `create_new` (`O_CREAT | O_EXCL` / `CREATE_NEW`), which atomically rejects
+                // existing files and symlinks without following them.
+                let _ = fs::remove_file(&tmp);
+                let mut direct = xcr_secrets::create_new_owner_only_file(path).map_err(|err| {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{} already exists and was left as it is", path.display()),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+                if let Err(err) = direct.write_all(&buf).and_then(|()| direct.sync_all()) {
+                    drop(direct);
+                    let _ = fs::remove_file(path);
+                    return Err(err);
+                }
+                Ok(())
+            }
+        }
+    })();
+
     xcr_secrets::wipe_vec(&mut buf);
     res
 }
@@ -49,7 +117,13 @@ mod tests {
         let raw = fs::read(&wallet).unwrap();
         assert_eq!(&raw[..8], b"XCRSEED1");
         assert_eq!(&raw[8..], &seed);
-        assert!(write_wallet(&wallet, &seed).is_err());
+        let err = write_wallet(&wallet, &[9u8; 32]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            &fs::read(&wallet).unwrap()[8..],
+            &seed,
+            "existing wallet must remain untouched"
+        );
         let node = dir.join("node_identity.bin");
         write_node_identity(&node, &seed).unwrap();
         assert_eq!(&fs::read(&node).unwrap()[..8], b"XCRNKEY1");

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
+
 //! One remembered phrase becomes the operator's keys.
 //!
 //! The phrase is hashed with SHA-512. Those 64 bytes, not the phrase and not the hex of the

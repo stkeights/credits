@@ -1,6 +1,6 @@
-# xcr-operator-keys
+# xcr-keys (`xcr-operator-keys`)
 
-Turns one phrase you remember into a Credits operator key (`crates/xcr-operator-keys`, providing `xcr-operator-keys` plus a `xcr-keys` compatibility alias).
+Official repository [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) — turns one phrase you remember into a Credits operator key (`crates/xcr-operator-keys`, providing `xcr-operator-keys` plus a `xcr-keys` compatibility alias, with zero third-party Rust crates and `unsafe_code = "forbid"`).
 
 The phrase is the only secret. The tool hashes it with SHA-512 and stretches those 64 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds a different key. The hash does not make a short word harder to guess.
 
@@ -59,3 +59,7 @@ Authentication key : <66 hex characters starting with 04>
 ```
 
 They send that line back. It is the authentication key that goes into the release key. Typing their phrase again rebuilds it. Nothing is written to a file.
+
+## Licence
+
+Source code is licensed under [`Apache-2.0`](LICENSE) (see [`LICENSING.md`](LICENSING.md)). Use of the **Credits** and **XCR** names and the `∀` mark is governed by [`TRADEMARK.md`](TRADEMARK.md).

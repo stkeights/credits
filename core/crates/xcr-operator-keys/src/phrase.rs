@@ -1,6 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
+
 //! The phrase an operator remembers. It is the only secret.
 
-use xcr_secrets::ZeroizingPassphrase;
+use xcr_secrets::{ZeroizingPassphrase, wipe_vec};
+
+/// A byte buffer wiped with volatile writes on drop, used to track distinct characters without
+/// leaving phrase fragments in freed heap memory.
+struct ZeroizingByteVec(Vec<u8>);
+
+impl Drop for ZeroizingByteVec {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.0);
+    }
+}
 
 fn is_combining_or_hidden(c: char) -> bool {
     matches!(
@@ -47,18 +60,27 @@ pub fn accepted_phrase(raw: &str) -> Result<ZeroizingPassphrase, &'static str> {
         );
     }
 
-    let mut distinct_chars: Vec<char> = Vec::new();
+    let mut distinct_chars = ZeroizingByteVec(Vec::new());
     for ch in normalized
         .as_str()
         .chars()
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
     {
-        if !distinct_chars.contains(&ch) {
-            distinct_chars.push(ch);
+        let encoded = (ch as u32).to_le_bytes();
+        if !distinct_chars
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|c| c == &encoded)
+        {
+            distinct_chars.0.extend_from_slice(&encoded);
         }
     }
-    if distinct_chars.len() < 6 {
+    let distinct_char_count = distinct_chars.0.len() / 4;
+    drop(distinct_chars);
+    if distinct_char_count < 6 {
         return Err("that phrase repeats the same few characters and is too easy to guess");
     }
 
@@ -68,14 +90,16 @@ pub fn accepted_phrase(raw: &str) -> Result<ZeroizingPassphrase, &'static str> {
                 "one short word can be guessed. Remember a phrase of at least four words, or one made-up word of 20 characters or more",
             );
         }
-        let mut distinct_words: Vec<String> = Vec::new();
+        let mut distinct_words: Vec<ZeroizingPassphrase> = Vec::new();
         for w in &words {
-            let lower = w.to_lowercase();
-            if !distinct_words.contains(&lower) {
+            let lower = ZeroizingPassphrase::new(w.to_lowercase());
+            if !distinct_words.iter().any(|seen| seen == &lower) {
                 distinct_words.push(lower);
             }
         }
-        if distinct_words.len() < 4 {
+        let distinct_word_count = distinct_words.len();
+        drop(distinct_words);
+        if distinct_word_count < 4 {
             return Err("choose at least four distinct words rather than repeating words");
         }
     }

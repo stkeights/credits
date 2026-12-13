@@ -8,7 +8,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-operator-keys"
+repository = "https://github.com/xcr-org/xcr-keys"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

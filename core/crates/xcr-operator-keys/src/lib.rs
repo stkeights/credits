@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
+
 //! `xcr-operator-keys`: Credits operator keys from one remembered phrase.
 //!
 //! `launch-key` prints the launch key. `enroll-key` prints the public key Sam gives
@@ -14,12 +17,21 @@ use std::env;
 use std::io::{self, Write};
 use std::process;
 
-use xcr_release::ReleaseAuthority;
+use xcr_release::{
+    OFFICIAL_RELEASE_AUTHORITY_KEY_HEX, OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseAuthority,
+};
 
 use crate::derive::{derive_authentication, derive_classical, derive_enroll};
 
-/// The launch key already pinned. A keyholder's command refuses this value.
-const LAUNCH_KEY: &str = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
+/// The classical (64-hex) launch key already pinned. A keyholder's command refuses this value.
+const LAUNCH_CLASSICAL_KEY: &str = OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX;
+
+/// The quantum-safe (66-hex) launch key, when pinned. A keyholder's command refuses this value too.
+const LAUNCH_AUTHORITY_KEY: &str = OFFICIAL_RELEASE_AUTHORITY_KEY_HEX;
+
+/// The all-zero placeholder commitment (never a valid enroll-key output).
+const ZERO_AUTHORITY_PLACEHOLDER: &str =
+    "040000000000000000000000000000000000000000000000000000000000000000";
 
 #[allow(clippy::enum_variant_names)]
 enum Command {
@@ -155,9 +167,26 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
 
 /// The public key from `enroll-key`: 66 hex characters, starting with `04`.
 fn canonical_public_key(raw: &str) -> Result<String, String> {
+    canonical_public_key_against(raw, LAUNCH_CLASSICAL_KEY, LAUNCH_AUTHORITY_KEY)
+}
+
+fn canonical_public_key_against(
+    raw: &str,
+    launch_classical_hex: &str,
+    launch_authority_hex: &str,
+) -> Result<String, String> {
     let hex = raw.trim().to_ascii_lowercase();
-    if hex == LAUNCH_KEY {
+    let blocked_classical = launch_classical_hex.trim().to_ascii_lowercase();
+    let blocked_quantum = launch_authority_hex.trim().to_ascii_lowercase();
+    if (!blocked_classical.is_empty() && hex == blocked_classical)
+        || (!blocked_quantum.is_empty() && hex == blocked_quantum)
+    {
         return Err("that is the launch key. Use the public key from enroll-key.".to_owned());
+    }
+    if hex == ZERO_AUTHORITY_PLACEHOLDER {
+        return Err(
+            "that is the all-zero placeholder key. Use the public key from enroll-key.".to_owned(),
+        );
     }
     if hex.len() != 66 || !hex.starts_with("04") || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(
@@ -298,11 +327,31 @@ mod tests {
         match parse([
             "authentication-key".to_owned(),
             "--public-key".to_owned(),
-            LAUNCH_KEY.to_owned(),
+            LAUNCH_CLASSICAL_KEY.to_owned(),
         ]) {
             Err(e) => assert!(e.contains("launch key")),
-            Ok(_) => panic!("accepted the launch key"),
+            Ok(_) => panic!("accepted the classical launch key"),
         }
+        // Rejects the 66-hex quantum-safe launch key whenever one is pinned, as well as the
+        // all-zero placeholder.
+        let sample_quantum_launch = format!("04{}", "de".repeat(32));
+        match canonical_public_key_against(
+            &sample_quantum_launch,
+            LAUNCH_CLASSICAL_KEY,
+            &sample_quantum_launch,
+        ) {
+            Err(e) => assert!(e.contains("launch key"), "{e}"),
+            Ok(_) => panic!("accepted the quantum-safe launch key"),
+        }
+        match canonical_public_key_against(
+            &sample_quantum_launch.to_ascii_uppercase(),
+            LAUNCH_CLASSICAL_KEY,
+            &sample_quantum_launch,
+        ) {
+            Err(e) => assert!(e.contains("launch key"), "{e}"),
+            Ok(_) => panic!("accepted uppercase quantum-safe launch key"),
+        }
+        assert!(canonical_public_key(ZERO_AUTHORITY_PLACEHOLDER).is_err());
         assert!(
             parse([
                 "authentication-key".to_owned(),

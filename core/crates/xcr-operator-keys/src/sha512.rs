@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
+
 //! SHA-512 (FIPS 180-4). Hashes the remembered phrase before Argon2id, and turns a 32-byte
 //! seed into an SSH Ed25519 public key.
 
