@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32};
+use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32, zeroize_bytes};
 use xcr_http_kit::json_escape;
 use xcr_primitives::Amount;
 
@@ -149,6 +149,12 @@ pub struct Http402Gate {
     redeemed_order: VecDeque<(String, String, u64)>,
 }
 
+impl Drop for Http402Gate {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret);
+    }
+}
+
 impl Http402Gate {
     pub fn new(recipient: String, network: impl Into<String>) -> Self {
         Self::with_secret(os_random_32(), recipient, network)
@@ -169,11 +175,58 @@ impl Http402Gate {
     }
 
     pub fn set_resource_price(&mut self, resource: impl Into<String>, min_price: Amount) {
-        self.resource_prices.insert(resource.into(), min_price);
+        let key = resource.into();
+        let canonical = if key.starts_with('/') {
+            crate::reverse_proxy::split_and_validate_target(&key)
+                .map(|(clean, _)| {
+                    if clean == "/" {
+                        clean
+                    } else {
+                        clean.trim_end_matches('/').to_owned()
+                    }
+                })
+                .unwrap_or(key)
+        } else {
+            key
+        };
+        self.resource_prices.insert(canonical, min_price);
     }
 
+    /// Returns the configured minimum price for `resource` (checking exact match first, then
+    /// canonical path / longest segment-prefix match for `/` paths).
     pub fn resource_price(&self, resource: &str) -> Option<Amount> {
-        self.resource_prices.get(resource).copied()
+        if let Some(exact) = self.resource_prices.get(resource).copied() {
+            return Some(exact);
+        }
+        if !resource.starts_with('/') {
+            return None;
+        }
+        let (clean, _) = crate::reverse_proxy::split_and_validate_target(resource).ok()?;
+        let norm = if clean == "/" {
+            clean.as_str()
+        } else {
+            clean.trim_end_matches('/')
+        };
+        if let Some(exact) = self.resource_prices.get(norm).copied() {
+            return Some(exact);
+        }
+        let mut best: Option<(usize, Amount)> = None;
+        for (prefix, price) in &self.resource_prices {
+            if !prefix.starts_with('/') {
+                continue;
+            }
+            let matches = if prefix == "/" {
+                norm.starts_with('/')
+            } else {
+                norm == prefix
+                    || (norm.starts_with(prefix.as_str())
+                        && norm.as_bytes().get(prefix.len()) == Some(&b'/'))
+            };
+            if matches && best.is_none_or(|(len, _)| prefix.len() >= len) {
+                best = Some((prefix.len(), *price));
+            }
+        }
+        best.map(|(_, amt)| amt)
     }
 
     pub fn issued_count(&self) -> usize {
@@ -278,8 +331,7 @@ impl Http402Gate {
             return Err("402 payment credential already redeemed (replay rejected)");
         }
         let configured_bits = self
-            .resource_prices
-            .get(expected_resource)
+            .resource_price(expected_resource)
             .map_or(0, |a| a.bits());
         let min_floor_bits = expected_min_amount.bits().max(configured_bits).max(1);
 

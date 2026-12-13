@@ -10,6 +10,7 @@ use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_sdk::{PICO_PER_BIT, hex_decode, hex_encode, paychan_open_signing_digest};
 
 use crate::http402_auth::{escape_attr, parse_kv_attributes};
+use crate::reverse_proxy::UpstreamTarget;
 use crate::unit_framer::StreamUnit;
 
 /// The `WWW-Authenticate` scheme of a streaming challenge.
@@ -175,6 +176,16 @@ impl StreamResource {
             return Err("a stream's name is 1 to 128 letters, digits or / . _ -".into());
         }
         parse_http_url(&self.upstream_url).map_err(|e| e.to_string())?;
+        let (base_url, query) = self
+            .upstream_url
+            .split_once('?')
+            .map_or((self.upstream_url.as_str(), None), |(u, q)| (u, Some(q)));
+        if let Some(q) = query
+            && q.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
+        {
+            return Err("stream upstream query contains control characters, whitespace, or fragment".into());
+        }
+        UpstreamTarget::parse(base_url).map_err(|e| e.to_string())?;
         if self.max_session_secs == 0 || self.max_session_secs > 86_400 {
             return Err("max_secs must be between 1 and 86400".into());
         }
@@ -570,5 +581,23 @@ mod tests {
             )
             .is_err()
         );
+        // SSRF metadata / unspecified / link-local / NAT64 upstream IPs must be rejected.
+        for bad_ip in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0:8080/stream",
+            "http://[::]:8080/stream",
+            "http://[fe80::1]:8080/stream",
+            "http://[fd00:ec2::254]/latest",
+            "http://[64:ff9b::169.254.169.254]/latest",
+            "http://100.100.100.200/latest",
+        ] {
+            let spec = format!(
+                "x,unit=byte,price_pico=1,interval=1,credit=1,max_units=9,upstream={bad_ip}"
+            );
+            assert!(
+                StreamResource::parse_spec(&spec).is_err(),
+                "expected SSRF upstream `{bad_ip}` to be rejected"
+            );
+        }
     }
 }

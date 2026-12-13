@@ -400,6 +400,16 @@ impl ScopedAgentAccount {
         )
     }
 
+    /// Network fee added to every single-call `HTTP 402` payment made by this agent.
+    pub fn pay_402_fee() -> Amount {
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS.max(100))
+    }
+
+    /// Scrubs the scoped agent signing seed from RAM (e.g. on wallet lock).
+    pub fn clear_seed(&mut self) {
+        self.agent_seed = None;
+    }
+
     pub fn check_challenge(
         &mut self,
         challenge: &Http402Challenge,
@@ -411,21 +421,31 @@ impl ScopedAgentAccount {
         if challenge.expires_unix <= now {
             return Err("402 challenge has already expired".to_owned());
         }
+        if challenge.network != self.network.chain_id() {
+            return Err(format!(
+                "402 challenge is for network {}, this agent is on {}",
+                challenge.network,
+                self.network.chain_id()
+            ));
+        }
         if challenge.amount.bits() == 0 {
             return Err("402 challenge amount must be non-zero".to_owned());
         }
-        if challenge.amount > self.policy.max_per_call {
+        let total = challenge.amount.saturating_add(Self::pay_402_fee());
+        if total > self.policy.max_per_call {
             return Err(format!(
-                "402 amount {} exceeds per-call cap {}",
+                "402 amount {} (plus network fee {}) exceeds per-call cap {}",
                 challenge.amount.format_symbolic(),
+                Self::pay_402_fee().format_symbolic(),
                 self.policy.max_per_call.format_symbolic()
             ));
         }
         let rem = self.remaining_today(now);
-        if challenge.amount > rem {
+        if total > rem {
             return Err(format!(
-                "402 amount {} exceeds remaining daily agent budget {}",
+                "402 amount {} (plus network fee {}) exceeds remaining daily agent budget {}",
                 challenge.amount.format_symbolic(),
+                Self::pay_402_fee().format_symbolic(),
                 rem.format_symbolic()
             ));
         }
@@ -452,6 +472,8 @@ impl ScopedAgentAccount {
             return Err("no scoped agent key loaded".to_owned());
         }
         self.check_rate(now)?;
+        let fee = Self::pay_402_fee();
+        let total = challenge.amount.saturating_add(fee);
         let key = Hash32(
             domain_hash(
                 "XCR.GW.AGENT.APPROVAL.V1",
@@ -459,7 +481,7 @@ impl ScopedAgentAccount {
                     b"402",
                     challenge.challenge_id.as_bytes(),
                     challenge.recipient.as_bytes(),
-                    &challenge.amount.bits().to_le_bytes(),
+                    &total.bits().to_le_bytes(),
                     challenge.mac_hex.as_bytes(),
                 ],
             )
@@ -470,14 +492,13 @@ impl ScopedAgentAccount {
             "402 payment",
             &challenge.recipient,
             &challenge.resource,
-            challenge.amount,
+            total,
             now,
         )?;
         let Some(ref seed) = self.agent_seed else {
             return Err("no scoped agent key loaded".to_owned());
         };
         xcr_wallet::set_cli_network(self.network);
-        let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS.max(100));
         let parsed_recipient = xcr_sdk::parse_recipient(&challenge.recipient)
             .map_err(|e| e.to_string())?
             .recipient;
@@ -496,7 +517,7 @@ impl ScopedAgentAccount {
             xcr_wallet::SafeSendOutcome::FreeTransfer { message } => message,
         };
 
-        self.spent_today = self.spent_today.saturating_add(challenge.amount);
+        self.spent_today = self.spent_today.saturating_add(total);
         self.calls_paid_today = self.calls_paid_today.saturating_add(1);
         self.recent_payments.push_back(now);
         let _ = self.save_state();
@@ -622,12 +643,15 @@ impl ScopedAgentAccount {
         if xcr_sdk::account_keypair(seed.as_bytes()).address() == payee {
             return Err("refusing to open a channel to the agent's own pocket".to_owned());
         }
-        let today = now / 86_400;
-        self.stream_channels
-            .retain(|c| c.expiry_unix > now || c.opened_unix / 86_400 == today);
+        // Retain every channel during its expiry + 3-day seller grace period AND any channel that
+        // still has unspent deposit awaiting confirmed on-chain reclamation, so opening a new
+        // stream never silently drops a channel and strands its deposit.
+        self.stream_channels.retain(|c| {
+            now < paychan_reclaim_opens_at(c.expiry_unix) || c.signed_bits < c.deposit.bits()
+        });
         if self.stream_channels.len() >= MAX_AGENT_STREAM_CHANNELS {
             return Err(
-                "too many streaming channels are open; wait for one to expire, or reclaim the expired ones"
+                "too many streaming channels are open or awaiting reclaim; call xcr_stream_reclaim once their grace window passes"
                     .to_owned(),
             );
         }
@@ -978,7 +1002,11 @@ mod tests {
 
     #[test]
     fn large_agent_payments_wait_for_the_owner() {
-        let mut gate = Http402Gate::with_secret([0x55; 32], "address/private:shop".to_owned(), "x");
+        let mut gate = Http402Gate::with_secret(
+            [0x55; 32],
+            "address/private:shop".to_owned(),
+            NetworkProfile::LocalDevnet.chain_id(),
+        );
         let mut agent = ScopedAgentAccount::new(
             Some(ZeroizingSeed::new([0x42; 32])),
             ScopedAgentPolicy::default(),
@@ -986,6 +1014,26 @@ mod tests {
             "127.0.0.1:9".parse().unwrap(),
         );
         let now = now_unix();
+        // Wrong network challenge must be rejected by check_challenge (H-7).
+        let mut foreign_gate =
+            Http402Gate::with_secret([0x55; 32], "address/private:shop".to_owned(), "xcr-mainnet-2027");
+        let foreign = foreign_gate.issue_challenge("/v1/small", Amount::from_chips(1).unwrap(), now);
+        assert!(agent.check_challenge(&foreign, now).is_err());
+
+        // Network fee must be counted toward max_per_call / max_per_day / confirm_above (H-7).
+        let fee = ScopedAgentAccount::pay_402_fee();
+        let exact_cap = gate.issue_challenge("/v1/cap", agent.policy.max_per_call, now);
+        assert!(
+            agent.check_challenge(&exact_cap, now).is_err(),
+            "amount == max_per_call must fail once network fee is included"
+        );
+        let fits_with_fee = gate.issue_challenge(
+            "/v1/cap-ok",
+            Amount::from_bits(agent.policy.max_per_call.bits() - fee.bits()),
+            now,
+        );
+        assert!(agent.check_challenge(&fits_with_fee, now).is_ok());
+
         let big = gate.issue_challenge("/v1/big", Amount::from_chips(20).unwrap(), now);
         let err = agent.pay_challenge(&big, now).unwrap_err();
         assert!(err.starts_with("awaiting_owner_approval"), "{err}");
@@ -1171,6 +1219,23 @@ mod tests {
         assert!(b.sign_stream_voucher(&cid, 12, now + 6).is_err());
         let v2 = b.sign_stream_voucher(&cid, 20, now + 6).unwrap();
         assert_eq!(v2.cumulative_amount.bits(), 50);
+
+        // Regression (H-3): Opening a second channel on the next UTC day (after the first channel
+        // expired, while still inside its 3-day seller grace window) MUST retain the first channel
+        // so its unspent deposit is never stranded!
+        let next_day = now + 86_400 + 60;
+        let ch2 = StreamChallenge {
+            challenge_id: "STRM-2".to_owned(),
+            expires_unix: next_day + 300,
+            ..challenge
+        };
+        let _ = b
+            .open_stream_channel(&ch2, Amount::from_bits(1_000), next_day)
+            .unwrap();
+        assert!(
+            b.stream_channel(&cid).is_some(),
+            "expired unreclaimed channel must be retained across UTC days during grace window"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

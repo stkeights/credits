@@ -80,12 +80,12 @@ fn shop_wallet(dir: &Path, password: Option<&str>) -> PathBuf {
     match password {
         Some(pw) => {
             let sealed = xcr_sdk::encrypt_wallet_seed(&SEED, pw, [3u8; 16], 1).unwrap();
-            fs::write(&wallet, sealed).unwrap();
+            xcr_sdk::owner_only::write_owner_only_file(&wallet, &sealed).unwrap();
         }
         None => {
             let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
             plain.extend_from_slice(&SEED);
-            fs::write(&wallet, plain).unwrap();
+            xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
         }
     }
     let history = xcr_wallet::sidecar_path_for_network(&wallet, DEVNET, "history");
@@ -250,17 +250,31 @@ fn a_locked_wallet_answers_the_checkout_as_an_unlocked_one_does() {
 
     let (code, body) = shop.owner("POST", "/api/wallet/lock", "");
     assert_eq!(code, 200, "{body}");
-    let locked = ask(&shop);
-    assert_eq!(locked, unlocked);
 
-    // Unlocked again, still the same; and an invoice opened while locked works too.
-    shop.open("ORDER-3", 1);
+    // While locked (C-2), public receive/checkout endpoints fail closed with 503 while
+    // POST /api/receipt still queues well-formed receipts without disclosing lock state.
+    let (status_locked, body_locked) =
+        http_request(shop.public, "GET", "/api/checkout-status?inv=ORDER-1").unwrap();
+    assert_eq!(status_locked, 503, "{body_locked}");
+    assert!(body_locked.contains("wallet is locked"), "{body_locked}");
+    let posted_locked = xcr_gateway::http_exchange(
+        shop.public,
+        "POST",
+        "/api/receipt",
+        "",
+        b"xcrreceipt1_0011223344",
+    )
+    .unwrap();
+    assert_eq!((posted_locked.0, posted_locked.2), unlocked.4);
+
+    // Unlocked again: checkout index returns identical state, and new invoices can be opened.
     let (code, body) = shop.owner(
         "POST",
         "/api/wallet/unlock",
         r#"{"password":"shop-pass-123"}"#,
     );
     assert_eq!(code, 200, "{body}");
+    shop.open("ORDER-3", 1);
     assert_eq!(ask(&shop), unlocked);
     assert_eq!(shop.poll("ORDER-3"), r#"{"paid":false}"#);
     shop.stop(dir);

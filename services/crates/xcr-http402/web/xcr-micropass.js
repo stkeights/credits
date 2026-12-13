@@ -27,7 +27,8 @@
       this._busy = true;
       let wallet;
       try {
-        wallet = new URL(this.getAttribute('wallet') || DEFAULT_WALLET).origin;
+        const u = new URL(this.getAttribute('wallet') || DEFAULT_WALLET);
+        wallet = /^https?:$/.test(u.protocol) && u.origin !== 'null' ? u.origin : DEFAULT_WALLET;
       } catch (e) {
         wallet = DEFAULT_WALLET;
       }

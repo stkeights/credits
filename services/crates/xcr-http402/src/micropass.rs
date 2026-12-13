@@ -8,7 +8,7 @@ use std::path::Path;
 use std::{fs, io};
 
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::{domain_hash, os_random_fill};
+use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
 use xcr_primitives::Amount;
 use xcr_sdk::http_client::json_string_field;
 use xcr_sdk::{WalletNotebook, hex_decode_array, hex_encode};
@@ -208,11 +208,12 @@ impl MicropassBook {
 
     /// Seals the book with a key from the wallet's `seed` (ChaCha20-Poly1305, a fresh nonce).
     pub fn seal(&self, seed: &[u8; 32]) -> Vec<u8> {
-        let key = domain_hash("XCR.GW.MICROPASS.KEY.V1", &[seed]).0;
+        let mut key = domain_hash("XCR.GW.MICROPASS.KEY.V1", &[seed]).0;
         let mut nonce = [0u8; 12];
         os_random_fill(&mut nonce);
         let mut data = self.encode().into_bytes();
         let tag = seal_in_place(&key, &nonce, &BOOK_MAGIC, &mut data);
+        zeroize_bytes(&mut key);
         let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
         out.extend_from_slice(&BOOK_MAGIC);
         out.extend_from_slice(&nonce);
@@ -226,11 +227,13 @@ impl MicropassBook {
         if raw.len() < 8 + 12 + 16 || raw[..8] != BOOK_MAGIC {
             return None;
         }
-        let key = domain_hash("XCR.GW.MICROPASS.KEY.V1", &[seed]).0;
+        let mut key = domain_hash("XCR.GW.MICROPASS.KEY.V1", &[seed]).0;
         let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
         let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
         let mut data = raw[20..raw.len() - 16].to_vec();
-        if !open_in_place(&key, &nonce, &BOOK_MAGIC, &mut data, &tag) {
+        let ok = open_in_place(&key, &nonce, &BOOK_MAGIC, &mut data, &tag);
+        zeroize_bytes(&mut key);
+        if !ok {
             return None;
         }
         Some(Self::decode(&String::from_utf8(data).ok()?))
@@ -251,11 +254,9 @@ impl MicropassBook {
         }
     }
 
-    /// Seals and saves the book through a temp file.
+    /// Seals and saves the book durably with owner-only permissions.
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, self.seal(seed))?;
-        fs::rename(&tmp, path)
+        xcr_sdk::owner_only::write_owner_only_file(path, &self.seal(seed))
     }
 
     /// What `origin` may charge unasked, from this book's ceiling and the notebook's envelope.

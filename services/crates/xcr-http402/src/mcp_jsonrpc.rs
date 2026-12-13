@@ -100,7 +100,8 @@ pub fn handle_mcp_jsonrpc_opt_gate(
                             &id_raw,
                             &format!(
                                 r#"{{"allowed":true,"needs_owner_approval":{},"challenge_id":"{}","amount":"{}","recipient":"{}","resource":"{}"}}"#,
-                                ch.amount > agent.policy.confirm_above,
+                                ch.amount.saturating_add(ScopedAgentAccount::pay_402_fee())
+                                    > agent.policy.confirm_above,
                                 json_escape(&ch.challenge_id),
                                 ch.amount.format_symbolic(),
                                 json_escape(&ch.recipient),
@@ -143,8 +144,12 @@ pub fn handle_mcp_jsonrpc_opt_gate(
                     let Some(gate) = gate else {
                         return mcp_tool_err(&id_raw, "wallet is locked");
                     };
-                    let resource = extract_json_str(raw_json, "resource")
+                    let raw_resource = extract_json_str(raw_json, "resource")
                         .unwrap_or_else(|| "/api/paid".into());
+                    let resource = match validate_mcp_402_resource(&raw_resource) {
+                        Ok(r) => r,
+                        Err(why) => return mcp_tool_err(&id_raw, why),
+                    };
                     let amt_str =
                         extract_json_str(raw_json, "amount_xcr").unwrap_or_else(|| "0.01".into());
                     let Some(amt) = xcr_sdk::parse_decimal_xcr(&amt_str) else {
@@ -152,6 +157,19 @@ pub fn handle_mcp_jsonrpc_opt_gate(
                     };
                     if amt.is_zero() {
                         return mcp_tool_err(&id_raw, "amount_xcr must be > 0");
+                    }
+                    if let Some(min_price) = gate.resource_price(&resource)
+                        && amt < min_price
+                    {
+                        return mcp_tool_err(
+                            &id_raw,
+                            &format!(
+                                "amount_xcr {} is below configured minimum price {} for resource {}",
+                                amt.format_symbolic(),
+                                min_price.format_symbolic(),
+                                resource
+                            ),
+                        );
                     }
                     let ch = gate.issue_challenge(&resource, amt, now);
                     let hdr = ch.to_www_authenticate_header();
@@ -290,6 +308,24 @@ pub fn handle_mcp_jsonrpc_opt_gate(
     }
 }
 
+fn validate_mcp_402_resource(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || !raw.starts_with('/')
+        || raw
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'"' | b'\\' | b'#'))
+    {
+        return Err("resource must be a clean `/` path of 1 to 256 printable non-whitespace ASCII characters");
+    }
+    let (clean, query) = crate::reverse_proxy::split_and_validate_target(raw)
+        .map_err(|_| "resource contains path traversal or invalid percent-encoding")?;
+    Ok(match query {
+        Some(q) => format!("{clean}?{q}"),
+        None => clean,
+    })
+}
+
 fn mcp_tool_ok(id_raw: &str, text: &str) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
@@ -360,5 +396,27 @@ mod tests {
 
         let small = gate.issue_challenge("/v1/embed", Amount::from_chips(5).unwrap(), now);
         assert!(agent.check_challenge(&small, now).is_ok());
+
+        // Regression (H-6): MCP `xcr_issue_402_challenge` enforces configured resource prices
+        // (including percent-encoded paths) and validates `resource`.
+        gate.set_resource_price("/proxy/v1/chat", Amount::from_credits(1).unwrap());
+        let underpriced = handle_mcp_jsonrpc(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xcr_issue_402_challenge","arguments":{"resource":"/proxy/v1/%63hat","amount_xcr":"0.01"}}}"#,
+            &mut agent,
+            &mut gate,
+        );
+        assert!(underpriced.contains(r#""isError":true"#), "{underpriced}");
+        let bad_res = handle_mcp_jsonrpc(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"xcr_issue_402_challenge","arguments":{"resource":"../evil","amount_xcr":"1"}}}"#,
+            &mut agent,
+            &mut gate,
+        );
+        assert!(bad_res.contains(r#""isError":true"#), "{bad_res}");
+        let ok_res = handle_mcp_jsonrpc(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"xcr_issue_402_challenge","arguments":{"resource":"/proxy/v1/chat","amount_xcr":"1"}}}"#,
+            &mut agent,
+            &mut gate,
+        );
+        assert!(ok_res.contains(r#""isError":false"#), "{ok_res}");
     }
 }

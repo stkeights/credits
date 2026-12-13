@@ -152,6 +152,9 @@ pub fn verify_webhook_signature(
 /// How long [`ProcessedWebhooks`] remembers an event id by default: 5 days.
 pub const DEFAULT_PROCESSED_KEEP_SECS: u64 = 5 * 86_400;
 
+/// Maximum number of event IDs retained in [`ProcessedWebhooks`] to bound memory and disk usage.
+pub const MAX_PROCESSED_WEBHOOKS: usize = 65_536;
+
 const _: () = assert!(
     DEFAULT_PROCESSED_KEEP_SECS > outbox::DELIVERY_WINDOW_SECS + DEFAULT_WEBHOOK_TOLERANCE_SECS
 );
@@ -176,6 +179,20 @@ impl ProcessedWebhooks {
         self.seen.contains_key(id)
     }
 
+    fn evict_if_full(&mut self) {
+        while self.seen.len() >= MAX_PROCESSED_WEBHOOKS {
+            let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+    }
+
     pub fn mark_processed(&mut self, id: &str, now_unix: u64) -> bool {
         let keep = self.keep_secs;
         self.seen
@@ -183,6 +200,7 @@ impl ProcessedWebhooks {
         if self.seen.contains_key(id) {
             return false;
         }
+        self.evict_if_full();
         self.seen.insert(id.to_owned(), now_unix);
         true
     }
@@ -213,6 +231,9 @@ impl ProcessedWebhooks {
             let at = at
                 .parse()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad time"))?;
+            if !set.seen.contains_key(id) && set.seen.len() >= MAX_PROCESSED_WEBHOOKS {
+                set.evict_if_full();
+            }
             set.seen.insert(id.to_owned(), at);
         }
         Ok(set)
@@ -618,18 +639,23 @@ fn curl_https_config(
     sig: &str,
     body: &str,
 ) -> String {
-    let resolve = pinned.map_or_else(String::new, |ip| {
-        let addr = match ip {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => format!("[{v6}]"),
-        };
-        format!(
-            "resolve = {}\n",
-            curl_config_string(&format!("{}:{}:{addr}", target.host, target.port))
-        )
-    });
+    // Literal IP hosts (especially IPv6) do not undergo DNS lookup and cannot use curl's
+    // `HOST:PORT:ADDR` `--resolve` syntax; omit `resolve =` when `target.host` is already an IP.
+    let resolve = match pinned {
+        Some(ip) if target.host.parse::<IpAddr>().is_err() => {
+            let addr = match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            format!(
+                "resolve = {}\n",
+                curl_config_string(&format!("{}:{}:{addr}", target.host, target.port))
+            )
+        }
+        _ => String::new(),
+    };
     format!(
-        "url = {}\n{resolve}request = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = {}\ndata-binary = {}\n",
+        "url = {}\n{resolve}request = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = {}\ndata-raw = {}\n",
         curl_config_string(url),
         curl_config_string(&format!("{WEBHOOK_SIGNATURE_HEADER}: {sig}")),
         curl_config_string(body),
@@ -1099,6 +1125,19 @@ mod tests {
             config.contains("resolve = \"shop.example:8443:[2606:4700::1]\"\n"),
             "{config}"
         );
+        assert!(config.contains("data-raw = \"{}\"\n"), "{config}");
+        assert!(!config.contains("data-binary"), "{config}");
+        // Literal IPv6 and IPv4 hosts must omit `resolve =`.
+        let t_v6 = parse_webhook_url("https://[2606:4700::1]:8443/hook").unwrap();
+        let cfg_v6 = curl_https_config(
+            "https://[2606:4700::1]:8443/hook",
+            &t_v6,
+            Some("2606:4700::1".parse().unwrap()),
+            "t=1,v1=00",
+            "@/etc/passwd",
+        );
+        assert!(!cfg_v6.contains("resolve ="), "{cfg_v6}");
+        assert!(cfg_v6.contains("data-raw = \"@/etc/passwd\""), "{cfg_v6}");
         let config = curl_https_config("https://shop.example/", &t, None, "s", "{}");
         assert!(!config.contains("resolve"));
     }

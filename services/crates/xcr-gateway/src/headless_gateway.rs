@@ -47,7 +47,7 @@ use crate::headless_session::{
 const WALLET_LOCKED_JSON: &str = r#"{"accepted":false,"ok":false,"error":"wallet is locked"}"#;
 
 /// Options for [`serve_headless_gateway`] / [`serve_live_wallet_gateway_with_options`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LiveGatewayOptions {
     pub initial_password: Option<String>,
     pub webhook_url: Option<String>,
@@ -56,6 +56,30 @@ pub struct LiveGatewayOptions {
     pub http402_prices: Vec<(String, Amount)>,
     pub operator_token: Option<OperatorToken>,
     pub paid_proxy: Option<PaidProxyConfig>,
+}
+
+impl std::fmt::Debug for LiveGatewayOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveGatewayOptions")
+            .field(
+                "initial_password",
+                &self.initial_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &if self.webhook_secret.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("stream_resources", &self.stream_resources)
+            .field("http402_prices", &self.http402_prices)
+            .field("operator_token", &self.operator_token)
+            .field("paid_proxy", &self.paid_proxy)
+            .finish()
+    }
 }
 
 /// Alias for [`LiveGatewayOptions`] naming the headless gateway configuration explicitly.
@@ -155,7 +179,7 @@ pub fn serve_live_wallet_gateway_with_options(
     options: LiveGatewayOptions,
 ) -> io::Result<()> {
     let LiveGatewayOptions {
-        initial_password,
+        mut initial_password,
         webhook_url,
         webhook_secret,
         stream_resources,
@@ -193,6 +217,10 @@ pub fn serve_live_wallet_gateway_with_options(
         network_label,
         network,
     )?;
+    if let Some(pw) = initial_password.take() {
+        let mut bytes = pw.into_bytes();
+        xcr_crypto::zeroize_bytes(&mut bytes);
+    }
     gw.webhook = match webhook_url {
         Some(url) => Some(WebhookOutbox::start(
             &url,
@@ -209,11 +237,7 @@ pub fn serve_live_wallet_gateway_with_options(
     gw.stream_resources = stream_resources;
     gw.http402_prices = http402_prices;
     gw.paid_proxy = paid_proxy;
-    if let Some(gate) = gw.http402_gate.as_mut() {
-        for (res, amt) in &gw.http402_prices {
-            gate.set_resource_price(res.clone(), *amt);
-        }
-    }
+    gw.sync_http402_gate_prices();
 
     let csrf_token = generate_csrf_token();
     let relay_desk = Arc::new(Mutex::new(RelayDesk::new(
@@ -223,6 +247,7 @@ pub fn serve_live_wallet_gateway_with_options(
             network,
             "relay-queue",
         )),
+        network,
     )));
     spawn_retry_thread(Arc::clone(&relay_desk));
 
@@ -252,6 +277,7 @@ pub fn serve_live_wallet_gateway_with_options(
     loop {
         let Incoming {
             request: req_text,
+            body: raw_body_bytes,
             peer: peer_addr,
             surface,
             mut conn,
@@ -329,6 +355,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 full_target,
                 path,
                 &req_text,
+                &raw_body_bytes,
                 &mut conn,
             );
             continue;
@@ -661,7 +688,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 }
             },
             ("POST", "/api/wallet/lock") => {
-                gw.unlocked_seed = None;
+                gw.lock(&mut receipt_desk);
                 (
                     "200 OK",
                     "application/json",
@@ -669,17 +696,30 @@ pub fn serve_live_wallet_gateway_with_options(
                 )
             }
             ("POST", "/api/wallet/unlock") => {
-                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let pw = query_param(query, "password")
-                    .map(percent_decode)
-                    .or_else(|| body_string_param(raw_body, "password"))
-                    .unwrap_or_default();
-                let cur_pw = query_param(query, "current_password")
-                    .map(percent_decode)
-                    .or_else(|| body_string_param(raw_body, "current_password"));
-                let (st, json) =
-                    gw.handle_unlock_or_encrypt(peer_addr.ip(), &pw, cur_pw.as_deref());
-                (st, "application/json", Cow::Owned(json))
+                if query_param(query, "password").is_some()
+                    || query_param(query, "current_password").is_some()
+                {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"send wallet passphrases in the POST request body, never in the URL query string"}"#,
+                        ),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let mut pw = body_string_param(raw_body, "password").unwrap_or_default();
+                    let mut cur_pw = body_string_param(raw_body, "current_password");
+                    let (st, json) =
+                        gw.handle_unlock_or_encrypt(peer_addr.ip(), &pw, cur_pw.as_deref());
+                    let mut pw_bytes = std::mem::take(&mut pw).into_bytes();
+                    xcr_crypto::zeroize_bytes(&mut pw_bytes);
+                    if let Some(c) = cur_pw.take() {
+                        let mut cb = c.into_bytes();
+                        xcr_crypto::zeroize_bytes(&mut cb);
+                    }
+                    (st, "application/json", Cow::Owned(json))
+                }
             }
             ("POST", "/api/scan-stealth") => (
                 "200 OK",
@@ -719,28 +759,54 @@ pub fn serve_live_wallet_gateway_with_options(
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let id = query_param(query, "id").unwrap_or("");
-                let approve = query_param(query, "decision") == Some("approve");
-                let done = gw.agent_account.answer_approval(id, approve, now);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
-                )
+                match query_param(query, "decision") {
+                    Some("approve") => {
+                        let done = gw.agent_account.answer_approval(id, true, now);
+                        (
+                            "200 OK",
+                            "application/json",
+                            Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
+                        )
+                    }
+                    Some("decline") => {
+                        let done = gw.agent_account.answer_approval(id, false, now);
+                        (
+                            "200 OK",
+                            "application/json",
+                            Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
+                        )
+                    }
+                    _ => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"answered":false,"error":"decision must be 'approve' or 'decline'"}"#,
+                        ),
+                    ),
+                }
             }
             ("POST", "/mcp") => {
-                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let streams = gw.stream_hub();
-                let resp = handle_mcp_jsonrpc_opt_gate(
-                    raw_body,
-                    &mut gw.agent_account,
-                    gw.http402_gate.as_mut(),
-                    streams.as_deref(),
-                );
-                (
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    Cow::Owned(resp),
-                )
+                if gw.unlocked_seed.is_none() {
+                    (
+                        "503 Service Unavailable",
+                        "application/json",
+                        Cow::Borrowed(WALLET_LOCKED_JSON),
+                    )
+                } else {
+                    let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let streams = gw.stream_hub();
+                    let resp = handle_mcp_jsonrpc_opt_gate(
+                        raw_body,
+                        &mut gw.agent_account,
+                        gw.http402_gate.as_mut(),
+                        streams.as_deref(),
+                    );
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        Cow::Owned(resp),
+                    )
+                }
             }
             ("GET", "/api/402/challenge") => {
                 let Some(gate) = gw.http402_gate.as_mut() else {
@@ -770,7 +836,18 @@ pub fn serve_live_wallet_gateway_with_options(
                         || query_param(query, "chips").is_some();
                     let default_chips = 10u64;
                     let price = if has_caller_price {
-                        parse_amount_or_chips(query, 0)
+                        match parse_amount_or_chips(query, 0) {
+                            Some(a) => a,
+                            None => {
+                                conn.respond(
+                                    "400 Bad Request",
+                                    "application/json",
+                                    &extra_hdrs,
+                                    br#"{"ok":false,"error":"invalid or out-of-range amount / chips parameter"}"#,
+                                );
+                                continue;
+                            }
+                        }
                     } else {
                         configured.unwrap_or_else(|| {
                             Amount::from_chips(default_chips).unwrap_or(Amount::ZERO)
@@ -825,7 +902,15 @@ pub fn serve_live_wallet_gateway_with_options(
                     let resource = query_param(query, "resource")
                         .map(percent_decode)
                         .unwrap_or_else(|| "/api/v1/resource".to_owned());
-                    let min_price = parse_amount_or_chips(query, 1);
+                    let Some(min_price) = parse_amount_or_chips(query, 1) else {
+                        conn.respond(
+                            "400 Bad Request",
+                            "application/json",
+                            &extra_hdrs,
+                            br#"{"authorized":false,"error":"invalid or out-of-range amount / chips parameter"}"#,
+                        );
+                        continue;
+                    };
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -914,11 +999,7 @@ pub fn serve_live_wallet_gateway_with_options(
                             let method = method.to_owned();
                             let content_type =
                                 http_guard::header(&req_text, "content-type").map(str::to_owned);
-                            let body = req_text
-                                .split_once("\r\n\r\n")
-                                .map_or("", |(_, b)| b)
-                                .as_bytes()
-                                .to_vec();
+                            let body = raw_body_bytes.clone();
                             let headers = extra_hdrs.into_owned();
                             conn.take_over(move |stream| {
                                 serve_stream(
@@ -1067,8 +1148,9 @@ fn handle_paid_proxy_request(
     kind: Endpoint,
     method: &str,
     full_target: &str,
-    path: &str,
+    _raw_path: &str,
     req_text: &str,
+    req_body: &[u8],
     conn: &mut xcr_http_kit::server::Conn,
 ) {
     let base_hdrs = http_guard::response_headers(surface, kind);
@@ -1099,6 +1181,23 @@ fn handle_paid_proxy_request(
         );
         return;
     }
+    let (canon_path, _) = match xcr_http402::split_and_validate_target(full_target) {
+        Ok(v) => v,
+        Err(err) => {
+            let json = format!(
+                r#"{{"ok":false,"error":"{}"}}"#,
+                json_escape(&err.to_string())
+            );
+            conn.respond(
+                err.http_status(),
+                "application/json",
+                base_hdrs,
+                json.as_bytes(),
+            );
+            return;
+        }
+    };
+    let path = canon_path.as_str();
     let raw_headers = match extract_raw_headers(req_text) {
         Ok(h) => h,
         Err(err) => {
@@ -1210,7 +1309,8 @@ fn handle_paid_proxy_request(
             }
         };
         if gw.index.paid_towards(&cred.challenge_id) < min_bits {
-            let _ = gw.sweep_gateway_stealth_outputs(!gw.last_sweep_failed);
+            // Respect STEALTH_SWEEP_DEBOUNCE (force = false) to prevent sweep-amplification DoS.
+            let _ = gw.sweep_gateway_stealth_outputs(false);
             gw.sync_receipts(receipt_desk);
         }
         let gross_settled = gw.index.paid_towards(&cred.challenge_id);
@@ -1220,7 +1320,8 @@ fn handle_paid_proxy_request(
             .expect("unlocked 402 gate")
             .verify_and_redeem(&cred, path, required_price, gross_settled, now)
         {
-            Ok(()) => (gross_settled, cred.tx_id, PaymentMode::FastTransfer),
+            // Forward gateway-verified `cred.challenge_id` (not unverified client `cred.tx_id`).
+            Ok(()) => (gross_settled, cred.challenge_id, PaymentMode::FastTransfer),
             Err(why) => {
                 send_402(gw, conn, Some(why));
                 return;
@@ -1231,9 +1332,6 @@ fn handle_paid_proxy_request(
         return;
     };
 
-    let req_body = req_text
-        .split_once("\r\n\r\n")
-        .map_or(&b""[..], |(_, b)| b.as_bytes());
     match forward_paid_request(
         proxy_cfg,
         method,
@@ -1381,7 +1479,7 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let sealed = xcr_sdk::encrypt_wallet_seed(&[0x5B; 32], "merchant-pw-123", [4u8; 16], 1)
             .expect("seal wallet");
-        std::fs::write(&wallet, sealed).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &sealed).unwrap();
 
         let (public, owner, token) = start_test_gw(
             &wallet,
@@ -1423,7 +1521,7 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain.extend_from_slice(&[0x5C; 32]);
-        std::fs::write(&wallet, plain).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
 
         let (public, owner, token) = start_test_gw(
             &wallet,
@@ -1461,12 +1559,12 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain.extend_from_slice(&[0x5D; 32]);
-        std::fs::write(&wallet, plain).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
 
         let unit_wallet = dir.join("unit.wallet");
         let mut plain_unit = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain_unit.extend_from_slice(&[0x5D; 32]);
-        std::fs::write(&unit_wallet, plain_unit).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&unit_wallet, &plain_unit).unwrap();
 
         let mut gw = HeadlessGateway::open(
             &unit_wallet,
@@ -1529,7 +1627,7 @@ mod tests {
         let wallet = dir.join("merchant.wallet");
         let mut plain = xcr_sdk::PLAIN_WALLET_MAGIC.to_vec();
         plain.extend_from_slice(&[0x5E; 32]);
-        std::fs::write(&wallet, plain).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &plain).unwrap();
 
         let (public, owner, token) = start_test_gw(
             &wallet,
@@ -1954,6 +2052,8 @@ mod tests {
         assert_eq!(unsettled_code, 402, "{unsettled_body}");
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 
+        // Wait for STEALTH_SWEEP_DEBOUNCE after the unpaid probe so the legitimate paid sweep runs.
+        thread::sleep(crate::headless_session::STEALTH_SWEEP_DEBOUNCE + Duration::from_millis(50));
         // 3. Pay challenge over 1-RTT transfer and verify spoofed X-Credits-* headers are stripped:
         let now = now_secs();
         let valid_cred = buyer_agent
@@ -1985,7 +2085,7 @@ mod tests {
         );
         assert_eq!(
             json_string_field(&paid_body, "payment_id").as_deref(),
-            Some(valid_cred.tx_id.as_str())
+            Some(valid_cred.challenge_id.as_str())
         );
         assert_eq!(
             json_string_field(&paid_body, "payment_mode").as_deref(),
@@ -2133,5 +2233,105 @@ mod tests {
             }
             other => panic!("unexpected GetPayChannels response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn wallet_lock_scrubs_keys_and_fails_closed_on_mcp_and_402_and_unlock_rejects_query_pw() {
+        let dir = temp_dir("c2_lock_fail_closed");
+        let wallet = dir.join("merchant.wallet");
+        let sealed = xcr_sdk::encrypt_wallet_seed(&[0x6A; 32], "secret-pass-42", [9u8; 16], 1)
+            .expect("seal wallet");
+        xcr_sdk::owner_only::write_owner_only_file(&wallet, &sealed).unwrap();
+
+        let opts = LiveGatewayOptions {
+            initial_password: Some("secret-pass-42".into()),
+            webhook_secret: TEST_SECRET.into(),
+            ..LiveGatewayOptions::default()
+        };
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("secret-pass-42"), "{dbg}");
+        assert!(!dbg.contains(TEST_SECRET), "{dbg}");
+
+        let (public, owner, token) = start_test_gw(&wallet, opts);
+
+        // Unlocked: /api/402/challenge returns 402 and /mcp initialize returns 200.
+        let (c_pre, _) =
+            crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
+        assert_eq!(c_pre, 402);
+        let (mcp_pre, mcp_pre_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/mcp",
+            "Content-Type: application/json\r\n",
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        )
+        .unwrap();
+        assert_eq!(mcp_pre, 200, "{mcp_pre_body}");
+
+        // Lock the wallet via POST /api/wallet/lock.
+        let (lock_code, lock_body) =
+            crate::operator::operator_request(owner, &token, "POST", "/api/wallet/lock", "", b"")
+                .unwrap();
+        assert_eq!(lock_code, 200, "{lock_body}");
+
+        // Both /mcp and /api/402/challenge MUST fail closed with 503 after lock!
+        let (c_post, c_post_body) =
+            crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
+        assert_eq!(c_post, 503, "{c_post_body}");
+        assert!(c_post_body.contains("wallet is locked"), "{c_post_body}");
+
+        let (mcp_post, mcp_post_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/mcp",
+            "Content-Type: application/json\r\n",
+            br#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#,
+        )
+        .unwrap();
+        assert_eq!(mcp_post, 503, "{mcp_post_body}");
+        assert!(mcp_post_body.contains("wallet is locked"), "{mcp_post_body}");
+
+        // Unlock password in URL query string MUST be rejected (400 Bad Request).
+        let (q_code, q_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/api/wallet/unlock?password=secret-pass-42",
+            "",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(q_code, 400, "{q_body}");
+
+        // Invalid decision on /api/agent/approve MUST return 400 Bad Request.
+        let (apv_code, apv_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/api/agent/approve?id=apv_1&decision=maybe",
+            "",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(apv_code, 400, "{apv_body}");
+
+        // Unlock via POST JSON body restores /mcp and /api/402/challenge.
+        let (u_code, u_body) = crate::operator::operator_request(
+            owner,
+            &token,
+            "POST",
+            "/api/wallet/unlock",
+            "Content-Type: application/json\r\n",
+            br#"{"password":"secret-pass-42"}"#,
+        )
+        .unwrap();
+        assert_eq!(u_code, 200, "{u_body}");
+        let (c_re, _) =
+            crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
+        assert_eq!(c_re, 402);
+
+        stop_test_gw(owner, &token, dir);
     }
 }

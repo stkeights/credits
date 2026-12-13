@@ -63,7 +63,7 @@
     if (!raw) return null;
     try {
       const u = new URL(raw);
-      return /^https?:$/.test(u.protocol) ? u.origin : null;
+      return /^https?:$/.test(u.protocol) && u.origin !== 'null' ? u.origin : '__invalid__';
     } catch (_) {
       return '__invalid__';
     }

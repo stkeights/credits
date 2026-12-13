@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::os_random_fill;
+use xcr_crypto::{os_random_fill, zeroize_bytes};
 
 use crate::hmac::hmac_sha256;
 use crate::hmac_webhook::{
@@ -57,7 +57,6 @@ struct State {
     kicked: bool,
 }
 
-#[derive(Debug)]
 struct Inner {
     url: String,
     secret: String,
@@ -66,10 +65,37 @@ struct Inner {
     wake: Condvar,
 }
 
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inner")
+            .field("url", &self.url)
+            .field("secret", &"<redacted>")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.secret).into_bytes();
+        zeroize_bytes(&mut bytes);
+    }
+}
+
 /// The gateway's queue of webhook deliveries. Cloning it shares the same queue.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WebhookOutbox {
     inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for WebhookOutbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookOutbox")
+            .field("url", &self.inner.url)
+            .field("secret", &"<redacted>")
+            .field("path", &self.inner.path)
+            .finish()
+    }
 }
 
 impl WebhookOutbox {
@@ -259,10 +285,11 @@ fn queue_key(secret: &str) -> [u8; 32] {
 }
 
 fn seal(secret: &str, mut data: Vec<u8>) -> Vec<u8> {
-    let key = queue_key(secret);
+    let mut key = queue_key(secret);
     let mut nonce = [0u8; 12];
     os_random_fill(&mut nonce);
     let tag = seal_in_place(&key, &nonce, &FILE_MAGIC, &mut data);
+    zeroize_bytes(&mut key);
     let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
     out.extend_from_slice(&FILE_MAGIC);
     out.extend_from_slice(&nonce);
@@ -278,7 +305,10 @@ fn open_sealed(secret: &str, raw: &[u8]) -> Option<VecDeque<Pending>> {
     let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
     let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
     let mut data = raw[20..raw.len() - 16].to_vec();
-    if !open_in_place(&queue_key(secret), &nonce, &FILE_MAGIC, &mut data, &tag) {
+    let mut key = queue_key(secret);
+    let ok = open_in_place(&key, &nonce, &FILE_MAGIC, &mut data, &tag);
+    zeroize_bytes(&mut key);
+    if !ok {
         return None;
     }
     let text = String::from_utf8(data).ok()?;
@@ -532,5 +562,14 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         panic!("the delivered event stayed in the queue");
+    }
+
+    #[test]
+    fn debug_redacts_webhook_secret() {
+        let secret = "whsec_super_secret_do_not_log_12345";
+        let outbox = WebhookOutbox::open("https://shop.example/hook", secret, None);
+        let dbg = format!("{outbox:?}");
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 }

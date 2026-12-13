@@ -37,52 +37,11 @@ pub fn reserves_path(wallet: &Path) -> PathBuf {
 
 fn validated_ivms101_json_value(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "null";
+    if !trimmed.is_empty() && xcr_http_kit::is_valid_json_object(trimmed) {
+        trimmed
+    } else {
+        "null"
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
-        return "null";
-    }
-    if trimmed
-        .chars()
-        .any(|c| (c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return "null";
-    }
-    let mut stack: Vec<u8> = Vec::new();
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => stack.push(b'}'),
-            b'[' => stack.push(b']'),
-            b'}' | b']' => {
-                if stack.pop() != Some(b) {
-                    return "null";
-                }
-                if stack.is_empty() && i + 1 != bytes.len() {
-                    return "null";
-                }
-            }
-            _ => {}
-        }
-    }
-    if in_str || escaped || !stack.is_empty() {
-        return "null";
-    }
-    trimmed
 }
 
 /// `GET /api/receipts`.
@@ -291,6 +250,10 @@ mod tests {
             r#"{"unterminated":"str}"#,
             r#"[1,2,3]"#,
             "{\"ctrl\":\"\u{0007}\"}",
+            r#"{invalid json}"#,
+            r#"{"a":1,}"#,
+            r#"{"a":01}"#,
+            r#"{"a":"\q"}"#,
         ] {
             assert_eq!(validated_ivms101_json_value(bad), "null", "{bad}");
         }

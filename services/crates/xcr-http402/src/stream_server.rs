@@ -197,7 +197,14 @@ impl StreamHub {
                 .collect();
             for cid in due_proxy {
                 if let Some((v, _)) = st.proxy_vouchers.remove(&cid) {
-                    st.pending.insert(cid, v);
+                    st.pending
+                        .entry(cid)
+                        .and_modify(|cur| {
+                            if v.cumulative_amount.bits() > cur.cumulative_amount.bits() {
+                                *cur = v.clone();
+                            }
+                        })
+                        .or_insert(v);
                 }
             }
             (
@@ -225,7 +232,14 @@ impl StreamHub {
             let drained = std::mem::take(&mut st.proxy_vouchers);
             let mut ids = Vec::with_capacity(drained.len());
             for (cid, (v, _)) in drained {
-                st.pending.insert(cid, v);
+                st.pending
+                    .entry(cid)
+                    .and_modify(|cur| {
+                        if v.cumulative_amount.bits() > cur.cumulative_amount.bits() {
+                            *cur = v.clone();
+                        }
+                    })
+                    .or_insert(v);
                 ids.push(cid);
             }
             ids
@@ -258,7 +272,7 @@ impl StreamHub {
                     "payment channel is currently bound to an active stream session".into(),
                 );
             }
-            if st.pending.len() >= MAX_PENDING_SETTLEMENTS {
+            if st.pending.len().saturating_add(st.proxy_vouchers.len()) >= MAX_PENDING_SETTLEMENTS {
                 return Err("settlement backlog is full; try again later".into());
             }
             !st.channels.contains_key(&v.channel_id)
@@ -359,6 +373,9 @@ impl StreamHub {
         }
 
         let mut st = self.lock();
+        if st.pending.len().saturating_add(st.proxy_vouchers.len()) >= MAX_PENDING_SETTLEMENTS {
+            return Err("settlement backlog is full; try again later".into());
+        }
         if st
             .sessions
             .values()
@@ -988,38 +1005,43 @@ impl StreamHub {
             Err(e) => (false, None, format!("node unreachable: {e}")),
         };
         let mut st = self.lock();
-        let mut record_line = None;
-        let mut paid = None;
+        let mut pending_update: Option<(u64, String, StreamIncome)> = None;
         if let Some(on_chain) = on_chain
-            && let Some(ch) = st.open_channels.get_mut(channel_id)
+            && let Some(ch) = st.open_channels.get(channel_id)
         {
             let now_settled = on_chain.min(v.cumulative_amount.bits());
             let gained = now_settled.saturating_sub(ch.settled_bits);
             if gained > 0 {
-                ch.settled_bits = now_settled;
-                record_line = Some(ch.to_line());
-                paid = Some(StreamIncome {
-                    channel_id: *channel_id,
-                    resource: ch.resource.clone(),
-                    amount: Amount::from_bits(gained),
-                    cumulative_bits: now_settled,
-                });
+                let mut updated = ch.clone();
+                updated.settled_bits = now_settled;
+                pending_update = Some((
+                    now_settled,
+                    updated.to_line(),
+                    StreamIncome {
+                        channel_id: *channel_id,
+                        resource: ch.resource.clone(),
+                        amount: Amount::from_bits(gained),
+                        cumulative_bits: now_settled,
+                    },
+                ));
             }
         }
-        if let Some(paid) = &paid {
-            // Persist before mutating in-memory queues so a disk failure does not look settled.
-            if self.store.write_income(paid).is_err() {
+        if let Some((now_settled, record_line, paid)) = pending_update {
+            // Persist income and updated channel state BEFORE mutating `ch.settled_bits` or
+            // in-memory queues so a disk write failure never drops an income record.
+            if self.store.write_income(&paid).is_err() {
                 return;
             }
-            if let Some(line) = &record_line
-                && self.store.write_channel(channel_id, line).is_err()
-            {
+            if self.store.write_channel(channel_id, &record_line).is_err() {
                 return;
+            }
+            if let Some(ch) = st.open_channels.get_mut(channel_id) {
+                ch.settled_bits = now_settled;
             }
             if st.income.len() >= MAX_QUEUED_INCOME {
                 st.income.pop_front();
             }
-            st.income.push_back(paid.clone());
+            st.income.push_back(paid);
         }
         if done {
             if st.pending.get(channel_id) == Some(&v) {
@@ -1028,6 +1050,7 @@ impl StreamHub {
                     .sessions
                     .values()
                     .any(|s| s.channel.channel_id == *channel_id)
+                    && !st.proxy_vouchers.contains_key(channel_id)
                 {
                     let _ = self.store.remove_voucher(channel_id);
                 }
@@ -1154,13 +1177,47 @@ pub fn serve_stream(
         .filter(|ct| ct.bytes().all(|b| (0x20..0x7f).contains(&b)))
         .map(|ct| format!("Content-Type: {ct}\r\n"))
         .unwrap_or_default();
-    let resp = HttpResponseStream::start_url(
-        &res.upstream_url,
-        method,
-        &upstream_headers,
-        request_body,
-        UPSTREAM_TIMEOUT,
-    );
+    let (base_url, query_part) = res
+        .upstream_url
+        .split_once('?')
+        .map_or((res.upstream_url.as_str(), None), |(u, q)| (u, Some(q)));
+    let resp = match crate::reverse_proxy::UpstreamTarget::parse(base_url)
+        .and_then(|target| target.resolve_socket_addrs().map(|addrs| (target, addrs)))
+    {
+        Ok((target, addrs)) => {
+            let mut full_path = if target.base_path.is_empty() {
+                String::from("/")
+            } else {
+                target.base_path.clone()
+            };
+            if let Some(q) = query_part {
+                full_path.push('?');
+                full_path.push_str(q);
+            }
+            let host_hdr = target.host_header();
+            let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no upstream address");
+            let mut started = None;
+            for addr in addrs {
+                match HttpResponseStream::start(
+                    addr,
+                    &host_hdr,
+                    method,
+                    &full_path,
+                    &upstream_headers,
+                    request_body,
+                    UPSTREAM_TIMEOUT,
+                ) {
+                    Ok(r) => {
+                        started = Some(r);
+                        break;
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            started.ok_or(last_err)
+        }
+        Err(e) => Err(io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())),
+    };
     let resp = match resp {
         Ok(r) if r.status == 200 => r,
         other => {
@@ -1731,6 +1788,43 @@ mod tests {
             again.lock().pending[&channel_id].cumulative_amount.bits(),
             30
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_voucher_backlog_cap_and_no_deletion_race_on_settle() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_gw_stream_proxy_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dead_node = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let hub = StreamHub::new(
+            vec![resource()],
+            Address::from_bytes([0x22; 32]),
+            devnet_chain(),
+            dead_node,
+            Some(dir.clone()),
+        );
+        let cid = Hash32::from_bytes([0x61; 32]);
+        let v_hi = PayChanVoucher::sign_tick(&devnet_chain(), &PAYER_SEED, cid, Amount::from_bits(80));
+        hub.store.write_voucher(&v_hi).unwrap();
+        {
+            let mut st = hub.lock();
+            for i in 0..MAX_PENDING_SETTLEMENTS {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let id = Hash32::from_bytes(bytes);
+                st.proxy_vouchers.insert(id, (v_hi.clone(), NOW + 3_600));
+            }
+        }
+        // Backlog cap counts proxy_vouchers + pending combined.
+        let v_new = PayChanVoucher::sign_tick(&devnet_chain(), &PAYER_SEED, cid, Amount::from_bits(90));
+        let err = hub
+            .redeem_proxy_voucher(&v_new.to_uri(), 10, "/proxy/v1", NOW)
+            .unwrap_err();
+        assert!(err.contains("backlog"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

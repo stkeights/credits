@@ -361,14 +361,18 @@ impl PaidProxyConfig {
         normalize_route_prefix(&self.mount_prefix)
     }
 
-    /// True if `raw_path` falls under `mount_prefix` (even if subsequent segments contain `..`,
-    /// so the gateway routes traversal attempts to the proxy handler for `400 Bad Request`).
+    /// True if `raw_path` falls under `mount_prefix` (even if subsequent segments contain `..` or
+    /// percent-encoded unreserved characters, so the gateway routes traversal or encoded paths to
+    /// the proxy handler for canonical pricing or `400 Bad Request`).
     pub fn matches_mount_prefix(&self, raw_path: &str) -> bool {
         let path = raw_path.split('?').next().unwrap_or(raw_path);
         let Ok(mount) = self.normalized_mount_prefix() else {
             return false;
         };
-        path_has_prefix(path, &mount)
+        if path_has_prefix(path, &mount) {
+            return true;
+        }
+        sanitize_path_segments(path).is_ok_and(|clean| path_has_prefix(&clean, &mount))
     }
 
     /// Computes the required [`Amount`] for `path`: matches the longest prefix in `route_prices`
@@ -681,12 +685,27 @@ pub fn validate_upstream_ip(ip: IpAddr, allow_private_loopback: bool) -> Result<
                     "unspecified IPv6 address `{v6}` is not a valid upstream target"
                 )));
             }
-            // IPv6 link-local fe80::/10 and cloud IPv6 metadata fd00:ec2::254.
+            // IPv6 link-local fe80::/10, deprecated site-local fec0::/10, discard-only 100::/64,
+            // NAT64 translation prefixes 64:ff9b::/96 and 64:ff9b:1::/48, and cloud metadata fd00:ec2::254.
             let is_v6_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_v6_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            let is_v6_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_v6_nat64 = (segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
             let is_cloud_metadata_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if is_v6_link_local || is_cloud_metadata_v6 {
+            if is_v6_link_local
+                || is_v6_site_local
+                || is_v6_discard
+                || is_v6_nat64
+                || is_cloud_metadata_v6
+            {
                 return Err(ProxyError::SsrfBlocked(format!(
-                    "link-local / cloud metadata IPv6 address `{v6}` is blocked (SSRF protection)"
+                    "link-local, site-local, discard, NAT64, or cloud metadata IPv6 address `{v6}` is blocked (SSRF protection)"
                 )));
             }
             if v6.is_multicast() {
@@ -786,14 +805,14 @@ fn sanitize_path_segments(raw_path: &str) -> Result<String, ProxyError> {
             // so `/proxy//expensive` can never bypass per-route pricing.
             continue;
         }
-        let decoded = decode_percent_checked(seg)?;
-        if seg == "." || seg == ".." || decoded == b"." || decoded == b".." {
+        let canon_seg = canonicalize_percent_segment(seg)?;
+        if canon_seg == "." || canon_seg == ".." {
             return Err(ProxyError::PathTraversal(
                 "dot path traversal segments (`.` or `..`) are not permitted".into(),
             ));
         }
         normalized.push('/');
-        normalized.push_str(seg);
+        normalized.push_str(&canon_seg);
     }
     if raw_path[1..]
         .trim_end_matches('/')
@@ -814,9 +833,16 @@ fn sanitize_path_segments(raw_path: &str) -> Result<String, ProxyError> {
     Ok(normalized)
 }
 
-fn decode_percent_checked(seg: &str) -> Result<Vec<u8>, ProxyError> {
+/// Validates and canonicalizes percent-encoding in a single path segment:
+/// - Rejects incomplete/malformed `%` sequences and encoded NUL, CR, LF, `/`, `\`.
+/// - Decodes RFC 3986 unreserved ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) to
+///   their literal ASCII bytes so `/proxy/v1/%63hat` always matches `/proxy/v1/chat` and is
+///   forwarded in exact canonical form to the upstream.
+/// - Re-emits all other percent-encoded bytes as uppercase `%XX`.
+fn canonicalize_percent_segment(seg: &str) -> Result<String, ProxyError> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = seg.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -837,10 +863,16 @@ fn decode_percent_checked(seg: &str) -> Result<Vec<u8>, ProxyError> {
                     "encoded slash, backslash, NUL, or newline in request path is blocked".into(),
                 ));
             }
-            out.push(byte);
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
             i += 3;
         } else {
-            out.push(bytes[i]);
+            out.push(bytes[i] as char);
             i += 1;
         }
     }
@@ -1475,6 +1507,10 @@ mod tests {
             "http://169.254.170.2:80/v2/credentials",
             "http://[::ffff:169.254.169.254]:80/latest/meta-data",
             "http://[fe80::1]:8080",
+            "http://[fec0::1]:8080",
+            "http://[100::1]:8080",
+            "http://[64:ff9b::169.254.169.254]:80",
+            "http://[64:ff9b:1::1]:8080",
             "http://[fd00:ec2::254]:80/latest/meta-data",
             "http://100.100.100.200/latest/meta-data",
             "http://2852039166:80",
@@ -1563,6 +1599,27 @@ mod tests {
             cfg.upstream_target_for("/proxy/v1/chat?stream=false")
                 .unwrap(),
             "/backend/v1/chat?stream=false"
+        );
+
+        // Regression test (C-1): percent-encoded unreserved ASCII must canonicalize identically
+        // for both route pricing and upstream forwarding (no 50,000x per-route pricing bypass).
+        assert!(cfg.matches_mount_prefix("/%70roxy/v1/%63hat"));
+        assert_eq!(
+            cfg.price_for_path("/proxy/v1/%63hat"),
+            cfg.price_for_path("/proxy/v1/chat")
+        );
+        assert_eq!(
+            cfg.price_for_path("/proxy/v1/%63hat"),
+            Some(Amount::from_bits(800))
+        );
+        assert_eq!(
+            cfg.price_for_path("/%70roxy/%76%31/%63%68%61%74/premium"),
+            Some(Amount::from_bits(2_500))
+        );
+        assert_eq!(
+            cfg.upstream_target_for("/proxy/v1/%63hat?temperature=0")
+                .unwrap(),
+            "/backend/v1/chat?temperature=0"
         );
     }
 

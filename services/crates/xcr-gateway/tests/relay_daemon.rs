@@ -193,7 +193,14 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let relay = listener.local_addr().unwrap();
     let relay_dir = dir.join("relay");
-    thread::spawn(move || serve_relay(listener, node, &relay_dir));
+    thread::spawn(move || {
+        serve_relay(
+            listener,
+            node,
+            &relay_dir,
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        )
+    });
 
     // Texts arrive one by one, out of order, from the SMS provider.
     let mut parts = code.sms_parts.clone();
@@ -240,7 +247,11 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
     .unwrap();
     let second = v.relay_code.clone().unwrap();
     let queue = dir.join("queue.txt");
-    let mut cut_off = RelayDesk::new("127.0.0.1:9".parse().unwrap(), Some(queue.clone()));
+    let mut cut_off = RelayDesk::new(
+        "127.0.0.1:9".parse().unwrap(),
+        Some(queue.clone()),
+        xcr_consensus::NetworkProfile::LocalDevnet,
+    );
     assert_eq!(
         cut_off.post(&second.text),
         vec![DeskResult::Queued { tx_id: second.id }]
@@ -251,7 +262,7 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
         balance(&shop_w, node),
         shop_start.checked_add(xcr(3)).unwrap()
     );
-    let mut back = RelayDesk::new(node, Some(queue));
+    let mut back = RelayDesk::new(node, Some(queue), xcr_consensus::NetworkProfile::LocalDevnet);
     assert_eq!(back.queued(), 1);
     assert_eq!(back.retry_queue(), 1);
     assert_eq!(back.queued(), 0);

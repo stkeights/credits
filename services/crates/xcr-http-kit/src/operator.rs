@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::{ct_eq_slice, os_random_32};
+use xcr_crypto::{ct_eq_slice, os_random_32, zeroize_bytes};
 use xcr_primitives::Hash32;
 use xcr_sdk::owner_only::{read_owner_only_file, write_owner_only_file};
 
@@ -58,11 +58,18 @@ pub struct OperatorToken(String, Option<Arc<OneTimeLogin>>);
 
 impl PartialEq for OperatorToken {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        ct_eq_slice(self.0.as_bytes(), other.0.as_bytes())
     }
 }
 
 impl Eq for OperatorToken {}
+
+impl Drop for OperatorToken {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        zeroize_bytes(&mut bytes);
+    }
+}
 
 /// How long the login code in a launcher page ([`OperatorToken::write_login_launcher`]) works.
 pub const LOGIN_LAUNCHER_TTL: Duration = Duration::from_secs(60);
@@ -90,6 +97,13 @@ impl OneTimeLogin {
 
     fn forget_page(&self) {
         let _ = fs::remove_file(&self.page);
+    }
+}
+
+impl Drop for OneTimeLogin {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.code).into_bytes();
+        zeroize_bytes(&mut bytes);
     }
 }
 
@@ -190,6 +204,15 @@ pub struct OperatorGate {
     agent: Option<OperatorToken>,
     cookie_name: String,
     sessions: VecDeque<String>,
+}
+
+impl Drop for OperatorGate {
+    fn drop(&mut self) {
+        for s in self.sessions.drain(..) {
+            let mut bytes = s.into_bytes();
+            zeroize_bytes(&mut bytes);
+        }
+    }
 }
 
 /// What [`OperatorGate::check`] decided about a request on the wallet listener.
@@ -307,8 +330,11 @@ impl OperatorGate {
                     );
                 }
                 let session = Hash32(os_random_32()).to_hex();
-                if self.sessions.len() >= MAX_SESSIONS {
-                    self.sessions.pop_front();
+                if self.sessions.len() >= MAX_SESSIONS
+                    && let Some(evicted) = self.sessions.pop_front()
+                {
+                    let mut bytes = evicted.into_bytes();
+                    zeroize_bytes(&mut bytes);
                 }
                 self.sessions.push_back(session.clone());
                 return Admission::Answer(

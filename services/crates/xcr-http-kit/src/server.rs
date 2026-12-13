@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::http1_framing::{
-    HEADER_DEADLINE, HttpReadOutcome, REQUEST_DEADLINE, WRITE_DEADLINE, http_response_bytes,
-    read_http_request_since, write_all_within,
+    HEADER_DEADLINE, HttpReadPartsOutcome, REQUEST_DEADLINE, WRITE_DEADLINE, http_response_bytes,
+    read_http_request_parts_since, write_all_within,
 };
 
 /// Which listener a request came in by.
@@ -279,8 +279,10 @@ impl Conn {
 
 /// A complete, well-formed request, and the way to answer it.
 pub struct Incoming {
-    /// The raw request: head, blank line, body.
+    /// The raw request: head, blank line, body (lossy UTF-8 for text routes).
     pub request: String,
+    /// Exact raw binary bytes of the HTTP request body (after `\r\n\r\n`).
+    pub body: Vec<u8>,
     pub peer: SocketAddr,
     /// The listener it came in by.
     pub surface: Surface,
@@ -524,7 +526,7 @@ fn serve_connection(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let outcome = read_http_request_since(
+    let outcome = read_http_request_parts_since(
         &mut stream,
         limits.max_request_bytes,
         limits.header_within,
@@ -534,9 +536,9 @@ fn serve_connection(
     if !permit.request_read() {
         return;
     }
-    let request = match outcome {
-        HttpReadOutcome::Empty => return,
-        HttpReadOutcome::Reject(status, why) => {
+    let (request, body) = match outcome {
+        HttpReadPartsOutcome::Empty => return,
+        HttpReadPartsOutcome::Reject(status, why) => {
             let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
             let bytes = http_response_bytes(status, "application/json", "", body.as_bytes());
             if write_all_within(&mut stream, &bytes, limits.write_within).is_ok() {
@@ -544,11 +546,15 @@ fn serve_connection(
             }
             return;
         }
-        HttpReadOutcome::Request(request) => request,
+        HttpReadPartsOutcome::Request { mut head, body } => {
+            head.push_str(&String::from_utf8_lossy(&body));
+            (head, body)
+        }
     };
     let (reply, answer) = mpsc::channel();
     queue.push(Incoming {
         request,
+        body,
         peer,
         surface,
         conn: Conn { reply: Some(reply) },

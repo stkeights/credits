@@ -139,7 +139,7 @@ fn usage_text() -> &'static str {
 [--password-file FILE | --password-stdin] [--webhook https://HOST/PATH] \
 [--webhook-secret-file FILE] \
 [--proxy-upstream http://127.0.0.1:8000[/BASE]] [--price-bits BITS] \
-[--proxy-prefix /PREFIX] [--proxy-route /PATH=BITS]... \
+[--proxy-prefix /PREFIX] [--proxy-route /PATH=BITS]... [--402-price /RESOURCE=BITS]... \
 [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... \
 [--relay] [--data-dir PATH]\n\
 \n\
@@ -147,7 +147,8 @@ Paid HTTP-402 Reverse Proxy Options:\n\
   --proxy-upstream URL   Turnkey HTTP/1.1 upstream API to monetize (e.g. http://127.0.0.1:8000)\n\
   --price-bits BITS      Default per-request price in bits (default: 100)\n\
   --proxy-prefix PREFIX  Public mount prefix (default: /proxy, or /v1 for AI inference servers)\n\
-  --proxy-route P=BITS   Repeatable per-endpoint pricing override (e.g. /v1/chat=500)"
+  --proxy-route P=BITS   Repeatable per-endpoint pricing override (e.g. /v1/chat=500)\n\
+  --402-price R=BITS     Repeatable minimum HTTP-402 resource price (e.g. /api/v1/pro=5000)"
 }
 
 fn build_paid_proxy_config(
@@ -200,6 +201,7 @@ fn main() {
     let mut proxy_price_bits: Option<u64> = None;
     let mut proxy_prefix: Option<String> = None;
     let mut proxy_routes: Vec<(String, xcr_primitives::Amount)> = Vec::new();
+    let mut http402_prices: Vec<(String, xcr_primitives::Amount)> = Vec::new();
 
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
@@ -328,6 +330,19 @@ fn main() {
                 }
                 i += 2;
             }
+            "--402-price" if i + 1 < args.len() => {
+                match PaidProxyConfig::parse_route_price(&args[i + 1]) {
+                    Ok(entry) => http402_prices.push(entry),
+                    Err(e) => {
+                        eprintln!(
+                            "invalid --402-price '{}': {e}\nExample: --402-price /api/v1/pro=5000",
+                            args[i + 1]
+                        );
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--relay" => {
                 relay_mode = true;
                 i += 1;
@@ -425,7 +440,9 @@ fn main() {
         println!("  Passes signed payments on to : {target_node}");
         println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
         println!("==========================================================================");
-        if let Err(err) = xcr_gateway::relay::serve_relay(listener, target_node, &data_dir) {
+        if let Err(err) =
+            xcr_gateway::relay::serve_relay(listener, target_node, &data_dir, public_network)
+        {
             eprintln!("relay error: {err}");
             process::exit(1);
         }
@@ -490,7 +507,7 @@ fn main() {
             webhook_url,
             webhook_secret,
             stream_resources,
-            http402_prices: Vec::new(),
+            http402_prices,
             operator_token,
             paid_proxy,
         },

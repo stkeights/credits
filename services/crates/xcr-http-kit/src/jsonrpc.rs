@@ -10,12 +10,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Hash32};
 use xcr_sdk::{CredEvalContext, CredScript, decode_witness_stack, hex_decode, hex_encode};
-use xcr_state::{StateInclusionProof, StateLeaf};
+use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
-use crate::json::json_escape;
+use crate::json::{extract_json_id, extract_json_str, extract_json_u64, json_escape};
 
 /// Handles a raw `POST /rpc` body and returns a valid `JSON-RPC 2.0` response string.
 pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
+    handle_jsonrpc_post_inner(body, primary_node, true)
+}
+
+/// Handles a raw `POST /rpc` body in strict read-only mode (for public explorers):
+/// `xcr_sendRawTransaction` is blocked so unauthenticated callers cannot relay transactions.
+pub fn handle_jsonrpc_post_readonly(body: &str, primary_node: SocketAddr) -> String {
+    handle_jsonrpc_post_inner(body, primary_node, false)
+}
+
+fn handle_jsonrpc_post_inner(
+    body: &str,
+    primary_node: SocketAddr,
+    allow_broadcast: bool,
+) -> String {
     let id_val = extract_rpc_id(body);
     let Some(method) = extract_rpc_str(body, "method") else {
         return rpc_err(&id_val, -32600, "Invalid Request: missing `method`");
@@ -78,21 +92,19 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     authenticated_root,
                     inclusion_proof_bytes,
                 }) => {
-                    let verified = StateInclusionProof::from_bytes(&inclusion_proof_bytes)
-                        .is_some_and(|br| {
-                            br.verify(
-                                &StateLeaf {
-                                    address,
-                                    balance,
-                                    nonce,
-                                    daily_limit,
-                                    daily_spent,
-                                    current_day,
-                                    key_record_commitment,
-                                },
-                                &authenticated_root,
-                            )
-                        });
+                    let verified = verify_account_inclusion_proof(
+                        &inclusion_proof_bytes,
+                        &StateLeaf {
+                            address,
+                            balance,
+                            nonce,
+                            daily_limit,
+                            daily_spent,
+                            current_day,
+                            key_record_commitment,
+                        },
+                        &authenticated_root,
+                    );
                     let proof_hex = hex_encode(&inclusion_proof_bytes);
                     rpc_ok(
                         &id_val,
@@ -417,6 +429,13 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
         }
 
         "xcr_sendRawTransaction" => {
+            if !allow_broadcast {
+                return rpc_err(
+                    &id_val,
+                    -32601,
+                    "blocked: xcr_sendRawTransaction is disabled on read-only endpoints",
+                );
+            }
             let raw_hex = extract_rpc_str(body, "raw_tx_hex")
                 .or_else(|| extract_rpc_str(body, "raw_tx"))
                 .unwrap_or_default();
@@ -553,49 +572,40 @@ fn rpc_err(id_raw: &str, code: i32, msg: &str) -> String {
 }
 
 fn extract_rpc_id(s: &str) -> String {
-    let Some(idx) = s.find("\"id\"") else {
-        return "1".to_owned();
-    };
-    let rest = s[idx + 4..].trim_start();
-    let Some(after_colon) = rest.strip_prefix(':') else {
-        return "1".to_owned();
-    };
-    let val = after_colon.trim_start();
-    if let Some(stripped) = val.strip_prefix('"')
-        && let Some(end) = stripped.find('"')
-    {
-        return format!("\"{}\"", json_escape(&stripped[..end]));
-    }
-    let digits: String = val
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    if digits.is_empty() {
-        "1".to_owned()
-    } else {
-        digits
-    }
+    extract_json_id(s).unwrap_or_else(|| "null".to_owned())
 }
 
 fn extract_rpc_str(s: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = s.find(&needle)?;
-    let rest = s[idx + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let inner = rest.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    Some(inner[..end].to_owned())
+    extract_json_str(s, key)
 }
 
 fn extract_rpc_u64(s: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let idx = s.find(&needle)?;
-    let rest = s[idx + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    extract_json_u64(s, key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::is_valid_json_object;
+
+    #[test]
+    fn readonly_rpc_blocks_send_raw_transaction_and_sanitizes_malformed_ids() {
+        let dummy: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let resp = handle_jsonrpc_post_readonly(
+            r#"{"jsonrpc":"2.0","id":7,"method":"xcr_sendRawTransaction","params":{"raw_tx_hex":"00"}}"#,
+            dummy,
+        );
+        assert!(is_valid_json_object(&resp), "{resp}");
+        assert!(resp.contains("\"id\":7"), "{resp}");
+        assert!(resp.contains("disabled on read-only"), "{resp}");
+
+        for bad_id in ["---", "1-2", "01", "+5", "true", "[1]"] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{bad_id},"method":"unknown_method"}}"#
+            );
+            let out = handle_jsonrpc_post_readonly(&body, dummy);
+            assert!(is_valid_json_object(&out), "invalid JSON for id={bad_id}: {out}");
+            assert!(out.contains(r#""id":null"#), "expected null id for {bad_id}: {out}");
+        }
+    }
 }

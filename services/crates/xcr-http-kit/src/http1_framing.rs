@@ -127,6 +127,8 @@ pub fn is_http_1_1(raw_http: &str) -> bool {
 
 /// Largest response head [`HttpResponseStream`] reads.
 const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
+/// Largest total trailer section [`HttpResponseStream`] reads after the terminating `0` chunk.
+const MAX_CHUNK_TRAILERS_BYTES: usize = 8 * 1024;
 
 enum BodyFraming {
     /// `Transfer-Encoding: chunked`; `left` bytes remain in the current chunk.
@@ -319,7 +321,7 @@ impl HttpResponseStream {
         }
     }
 
-    fn chunk_line(&mut self) -> io::Result<String> {
+    fn chunk_line_counted(&mut self) -> io::Result<(String, usize)> {
         let mut line = Vec::new();
         let n = self
             .reader
@@ -332,7 +334,11 @@ impl HttpResponseStream {
                 "chunked response ended without its terminating chunk",
             ));
         }
-        Ok(String::from_utf8_lossy(&line).trim_end().to_owned())
+        Ok((String::from_utf8_lossy(&line).trim_end().to_owned(), n))
+    }
+
+    fn chunk_line(&mut self) -> io::Result<String> {
+        self.chunk_line_counted().map(|(s, _)| s)
     }
 }
 
@@ -384,7 +390,20 @@ impl Read for HttpResponseStream {
                         io::Error::new(io::ErrorKind::InvalidData, "malformed chunk size")
                     })?;
                     if left == 0 {
-                        while !self.chunk_line()?.is_empty() {}
+                        let mut trailer_bytes = 0usize;
+                        loop {
+                            let (line, n) = self.chunk_line_counted()?;
+                            trailer_bytes = trailer_bytes.saturating_add(n);
+                            if trailer_bytes > MAX_CHUNK_TRAILERS_BYTES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "chunked response trailers exceed 8 KiB limit",
+                                ));
+                            }
+                            if line.is_empty() {
+                                break;
+                            }
+                        }
                         self.finished = true;
                         return Ok(0);
                     }
@@ -499,6 +518,8 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HEADER_LINES: usize = 64;
 /// Longest single line in the request head (the request line or one header), not counting CRLF.
 pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Longest `X-Credits-Stream-Voucher` header line (hybrid ML-DSA-65 + Schnorr vouchers are ~10.8 KiB hex).
+const MAX_VOUCHER_HEADER_LINE_BYTES: usize = 12 * 1024;
 /// How long a client has to finish the request head. Counted from the same instant as
 /// [`REQUEST_DEADLINE`], and never allowed to run longer than that total.
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(5);
@@ -506,7 +527,7 @@ pub const HEADER_DEADLINE: Duration = Duration::from_secs(5);
 /// request. The head and the body share this one deadline.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
-const SINGLE_HEADERS: [&str; 10] = [
+const SINGLE_HEADERS: [&str; 11] = [
     "host",
     "content-length",
     "origin",
@@ -517,6 +538,7 @@ const SINGLE_HEADERS: [&str; 10] = [
     "x-xcr-token",
     "authorization",
     "x-xcr-payment",
+    "x-credits-stream-voucher",
 ];
 
 fn trim_ows(mut s: &[u8]) -> &[u8] {
@@ -547,8 +569,18 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+fn header_line_cap(line: &[u8]) -> usize {
+    const PREFIX: &[u8] = b"x-credits-stream-voucher:";
+    if line.len() >= PREFIX.len() && line[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        MAX_VOUCHER_HEADER_LINE_BYTES
+    } else {
+        MAX_HEADER_LINE_BYTES
+    }
+}
+
 /// True when a line of the request head, or the unfinished line if the head has not ended, is
-/// longer than [`MAX_HEADER_LINE_BYTES`]. Bytes after the header terminator are the body.
+/// longer than its cap ([`MAX_HEADER_LINE_BYTES`], or [`MAX_VOUCHER_HEADER_LINE_BYTES`] for a
+/// hybrid PQ `X-Credits-Stream-Voucher` header). Bytes after the header terminator are the body.
 fn header_line_exceeds_cap(raw: &[u8]) -> bool {
     let head = raw
         .windows(4)
@@ -559,7 +591,8 @@ fn header_line_exceeds_cap(raw: &[u8]) -> bool {
     let mut i = 0;
     while i + 1 < head.len() {
         if head[i] == b'\r' && head[i + 1] == b'\n' {
-            if i - start > MAX_HEADER_LINE_BYTES {
+            let line = &head[start..i];
+            if line.len() > header_line_cap(line) {
                 return true;
             }
             i += 2;
@@ -568,7 +601,8 @@ fn header_line_exceeds_cap(raw: &[u8]) -> bool {
         }
         i += 1;
     }
-    head.len() - start > MAX_HEADER_LINE_BYTES
+    let tail = &head[start..];
+    tail.len() > header_line_cap(tail)
 }
 
 fn head_lines(head: &[u8]) -> Option<Vec<&[u8]>> {
@@ -617,7 +651,7 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead, Rejection> {
     let mut content_length = None;
     let mut wants_continue = false;
     for (i, line) in lines.into_iter().enumerate() {
-        if line.len() > MAX_HEADER_LINE_BYTES {
+        if line.len() > header_line_cap(line) {
             return Err((
                 "431 Request Header Fields Too Large",
                 "a header line exceeds 8 KiB",
@@ -714,6 +748,12 @@ pub fn read_http_request_within(
     )
 }
 
+pub(crate) enum HttpReadPartsOutcome {
+    Empty,
+    Request { head: String, body: Vec<u8> },
+    Reject(&'static str, &'static str),
+}
+
 /// [`read_http_request_within`], with the deadline already running at `start`.
 pub(crate) fn read_http_request_since(
     stream: &mut TcpStream,
@@ -722,12 +762,32 @@ pub(crate) fn read_http_request_since(
     request_within: Duration,
     start: Instant,
 ) -> HttpReadOutcome {
+    match read_http_request_parts_since(stream, max_bytes, header_within, request_within, start) {
+        HttpReadPartsOutcome::Empty => HttpReadOutcome::Empty,
+        HttpReadPartsOutcome::Reject(s, w) => HttpReadOutcome::Reject(s, w),
+        HttpReadPartsOutcome::Request { mut head, body } => {
+            head.push_str(&String::from_utf8_lossy(&body));
+            HttpReadOutcome::Request(head)
+        }
+    }
+}
+
+/// Reads an HTTP/1.1 request, returning the validated UTF-8 head (including `\r\n\r\n`) and the
+/// exact untouched raw binary body bytes without eagerly pre-allocating `Content-Length`.
+pub(crate) fn read_http_request_parts_since(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    header_within: Duration,
+    request_within: Duration,
+    start: Instant,
+) -> HttpReadPartsOutcome {
     let head_cap = MAX_HEAD_BYTES.min(max_bytes);
     // One budget for the whole request. A longer header allowance cannot extend it.
     let head_budget = header_within.min(request_within);
     let mut raw = Vec::with_capacity(2_048);
     let mut chunk = [0u8; 4_096];
     let mut expected_total: Option<usize> = None;
+    let mut body_start: Option<usize> = None;
     let mut timed_out = false;
 
     loop {
@@ -769,7 +829,7 @@ pub(crate) fn read_http_request_since(
             continue;
         }
         if header_line_exceeds_cap(&raw) {
-            return HttpReadOutcome::Reject(
+            return HttpReadPartsOutcome::Reject(
                 "431 Request Header Fields Too Large",
                 "a header line exceeds 8 KiB",
             );
@@ -778,7 +838,7 @@ pub(crate) fn read_http_request_since(
         let scan_from = prev_len.saturating_sub(3);
         let Some(rel_end) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") else {
             if raw.len() > head_cap {
-                return HttpReadOutcome::Reject(
+                return HttpReadPartsOutcome::Reject(
                     "431 Request Header Fields Too Large",
                     "HTTP headers exceed 16 KiB limit",
                 );
@@ -787,57 +847,64 @@ pub(crate) fn read_http_request_since(
         };
         let hdr_end = scan_from + rel_end;
         if hdr_end > head_cap {
-            return HttpReadOutcome::Reject(
+            return HttpReadPartsOutcome::Reject(
                 "431 Request Header Fields Too Large",
                 "HTTP headers exceed 16 KiB limit",
             );
         }
         let head = match parse_request_head(&raw[..hdr_end]) {
             Ok(head) => head,
-            Err((status, why)) => return HttpReadOutcome::Reject(status, why),
+            Err((status, why)) => return HttpReadPartsOutcome::Reject(status, why),
         };
         let target_total = (hdr_end + 4).checked_add(head.content_length);
         let Some(target_total) = target_total.filter(|&t| t <= max_bytes) else {
-            return HttpReadOutcome::Reject(
+            return HttpReadPartsOutcome::Reject(
                 "413 Payload Too Large",
                 "request exceeds gateway size limit",
             );
         };
-        if target_total > raw.len() {
-            raw.reserve(target_total - raw.len());
-            if head.wants_continue {
-                let left = request_within.saturating_sub(start.elapsed());
-                if left.is_zero() {
-                    timed_out = true;
-                    break;
-                }
-                let _ = stream.set_write_timeout(Some(left));
-                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                let _ = stream.flush();
+        // Grow `raw` incrementally as body bytes arrive rather than eagerly reserving
+        // `target_total`, so a stalled client declaring a large Content-Length cannot trigger
+        // upfront memory allocation.
+        if target_total > raw.len() && head.wants_continue {
+            let left = request_within.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                timed_out = true;
+                break;
             }
+            let _ = stream.set_write_timeout(Some(left));
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
         }
+        body_start = Some(hdr_end + 4);
         expected_total = Some(target_total);
     }
 
     if raw.is_empty() {
-        return HttpReadOutcome::Empty;
+        return HttpReadPartsOutcome::Empty;
     }
     let complete = expected_total.is_some_and(|total| raw.len() >= total);
     if !complete {
         return match (timed_out, expected_total) {
-            (true, _) => {
-                HttpReadOutcome::Reject("408 Request Timeout", "the request did not arrive in time")
+            (true, _) => HttpReadPartsOutcome::Reject(
+                "408 Request Timeout",
+                "the request did not arrive in time",
+            ),
+            (false, None) => {
+                HttpReadPartsOutcome::Reject("400 Bad Request", "incomplete HTTP headers")
             }
-            (false, None) => HttpReadOutcome::Reject("400 Bad Request", "incomplete HTTP headers"),
             (false, Some(_)) => {
-                HttpReadOutcome::Reject("400 Bad Request", "incomplete HTTP request body")
+                HttpReadPartsOutcome::Reject("400 Bad Request", "incomplete HTTP request body")
             }
         };
     }
-    HttpReadOutcome::Request(match String::from_utf8(raw) {
+    let split_at = body_start.unwrap_or(raw.len()).min(raw.len());
+    let body = raw.split_off(split_at);
+    let head = match String::from_utf8(raw) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
-    })
+    };
+    HttpReadPartsOutcome::Request { head, body }
 }
 
 #[cfg(test)]
@@ -1285,5 +1352,71 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_stream_voucher_and_oversized_chunked_trailers_and_keeps_binary_body() {
+        assert!(matches!(
+            head("POST /proxy HTTP/1.1\r\nX-Credits-Stream-Voucher: a\r\nX-Credits-Stream-Voucher: b"),
+            Err(("400 Bad Request", _))
+        ));
+
+        // Raw binary body bytes survive read_http_request_parts_since unmodified.
+        let bin = vec![0x00, 0xff, 0xfe, 0x80, 0x01, 0xaa];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_http_request_parts_since(
+                &mut s,
+                16_384,
+                HEADER_DEADLINE,
+                REQUEST_DEADLINE,
+                Instant::now(),
+            )
+        });
+        let mut cli = TcpStream::connect(addr).unwrap();
+        cli.write_all(
+            format!(
+                "POST /proxy/bin HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n",
+                bin.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        cli.write_all(&bin).unwrap();
+        drop(cli);
+        match srv.join().unwrap() {
+            HttpReadPartsOutcome::Request { body, .. } => assert_eq!(body, bin),
+            _ => panic!("expected binary request"),
+        }
+
+        // Chunked trailers exceeding 8 KiB must be rejected.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
+            for _ in 0..200 {
+                resp.extend_from_slice(b"X-Trailer: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+            }
+            resp.extend_from_slice(b"\r\n");
+            let _ = s.write_all(&resp);
+        });
+        let mut stream = HttpResponseStream::start(
+            addr,
+            &addr.to_string(),
+            "GET",
+            "/",
+            "",
+            b"",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let err = stream.read_to_end_limited(1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = srv.join();
     }
 }

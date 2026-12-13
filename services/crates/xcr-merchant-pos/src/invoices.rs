@@ -8,6 +8,8 @@
 //! An invoice is never changed once it is here.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 
 /// Invoices kept at once.
 const MAX_INVOICES: usize = 8_192;
@@ -37,6 +39,7 @@ impl Invoice {
 #[derive(Debug, Default)]
 pub struct Invoices {
     map: BTreeMap<String, Invoice>,
+    path: Option<PathBuf>,
 }
 
 /// True if `invoice` is a valid unambiguous invoice token (1..=128 printable chars without `:`
@@ -65,6 +68,74 @@ pub fn memo_invoice_token(memo: &str) -> Option<&str> {
 }
 
 impl Invoices {
+    /// Loads open invoices durably persisted at `path` (if present), pruning stale entries.
+    pub fn open(path: PathBuf, now_unix: u64) -> Self {
+        let mut map = BTreeMap::new();
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines() {
+                let mut f = line.splitn(4, '\t');
+                let (Some(bits_s), Some(exp_s), Some(created_s), Some(token)) =
+                    (f.next(), f.next(), f.next(), f.next())
+                else {
+                    continue;
+                };
+                let Ok(expected_bits) = bits_s.parse::<u64>() else {
+                    continue;
+                };
+                if expected_bits == 0 || !is_valid_invoice_token(token) {
+                    continue;
+                }
+                let expires_unix = if exp_s == "-" {
+                    None
+                } else {
+                    let Ok(e) = exp_s.parse::<u64>() else {
+                        continue;
+                    };
+                    Some(e)
+                };
+                let Ok(created_unix) = created_s.parse::<u64>() else {
+                    continue;
+                };
+                let inv = Invoice {
+                    expected_bits,
+                    expires_unix,
+                    created_unix,
+                };
+                if !inv.stale(now_unix) && map.len() < MAX_INVOICES {
+                    map.entry(token.to_owned()).or_insert(inv);
+                }
+            }
+        }
+        Self {
+            map,
+            path: Some(path),
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        let mut text = String::new();
+        for (token, inv) in &self.map {
+            let exp = inv
+                .expires_unix
+                .map_or_else(|| String::from("-"), |e| e.to_string());
+            text.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                inv.expected_bits, exp, inv.created_unix, token
+            ));
+        }
+        if let Err(e) = xcr_sdk::owner_only::write_owner_only_file(path, text.as_bytes())
+            && let Err(e2) = crate::outbox::write_durably(path, text.as_bytes())
+        {
+            eprintln!(
+                "open invoices {}: could not be saved: {e} ({e2})",
+                path.display()
+            );
+        }
+    }
+
     /// Opens `invoice` at `expected_bits`. Opening it again at the same price changes nothing
     /// (a checkout page may ask twice); at another price it is refused.
     pub fn register(
@@ -102,6 +173,7 @@ impl Invoices {
                 created_unix: now_unix,
             },
         );
+        self.save();
         Ok(())
     }
 
@@ -181,5 +253,30 @@ mod tests {
             Some("ORDER-9")
         );
         assert_eq!(reference_of(""), None);
+    }
+
+    #[test]
+    fn open_invoices_persist_durably_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("xcr-invoices-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shop.invoices");
+
+        let mut book = Invoices::open(path.clone(), 1_000);
+        book.register("ORDER-A", 4_950_000, Some(2_000), 1_000)
+            .unwrap();
+        book.register("ORDER-B", 1_000_000, None, 1_000).unwrap();
+        drop(book);
+
+        let reloaded = Invoices::open(path.clone(), 1_500);
+        assert_eq!(reloaded.expected("ORDER-A"), Some(4_950_000));
+        assert_eq!(reloaded.expected("ORDER-B"), Some(1_000_000));
+
+        // Stale dated invoice is pruned on reload; undated invoice stays within 30 days.
+        let later = 2_000 + KEEP_AFTER_EXPIRY_SECS + 10;
+        let reloaded_late = Invoices::open(path, later);
+        assert_eq!(reloaded_late.expected("ORDER-A"), None);
+        assert_eq!(reloaded_late.expected("ORDER-B"), Some(1_000_000));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

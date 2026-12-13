@@ -250,7 +250,7 @@ fn is_port(s: &str) -> bool {
     !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-const PROXY_HEADERS: [&str; 7] = [
+const PROXY_HEADERS: [&str; 10] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",
@@ -258,6 +258,9 @@ const PROXY_HEADERS: [&str; 7] = [
     "x-forwarded-port",
     "x-real-ip",
     "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "fastly-client-ip",
 ];
 
 /// True if the request says it was passed on by a proxy.
@@ -575,6 +578,9 @@ mod tests {
             "X-Real-IP: 203.0.113.9",
             "Forwarded: for=203.0.113.9;proto=https",
             "Via: 1.1 proxy",
+            "CF-Connecting-IP: 203.0.113.9",
+            "True-Client-IP: 203.0.113.9",
+            "Fastly-Client-IP: 203.0.113.9",
         ] {
             for path in ["/", "/api/state", "/api/qr.svg", "/micropass"] {
                 let err = admit_get(path, &format!("{h}{proxy_header}\r\n"), local).unwrap_err();

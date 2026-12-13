@@ -22,7 +22,10 @@ pub use http1_framing::{
     http_request_with_token, http_response_bytes, is_http_1_1, parse_http_url,
     read_http_request_within, write_all_within, write_http_response,
 };
-pub use json::{extract_json_id, extract_json_str, extract_json_u64, json_escape};
+pub use json::{
+    extract_json_id, extract_json_str, extract_json_u64, is_valid_json, is_valid_json_object,
+    json_escape,
+};
 pub use server::{Conn, GatewayListeners, Incoming, Intake, IntakeLimits, Surface};
 pub use unlock_limiter::UnlockRateLimiter;
 pub use url_query::{percent_decode, query_param};

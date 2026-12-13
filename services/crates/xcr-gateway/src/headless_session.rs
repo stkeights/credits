@@ -97,17 +97,20 @@ pub fn request_host(raw_http: &str) -> Option<String> {
     })
 }
 
-pub fn parse_amount_or_chips(query: &str, default_chips: u64) -> Amount {
+/// Parses `?amount=<decimal XCR>` or `?chips=<u64>` from a query string, falling back to
+/// `default_chips` only when neither parameter is present. Returns `None` on malformed input or
+/// arithmetic overflow so callers fail closed with `400 Bad Request` instead of silently charging
+/// `Amount::ZERO`.
+pub fn parse_amount_or_chips(query: &str, default_chips: u64) -> Option<Amount> {
     if let Some(amt_str) = query_param(query, "amount") {
         let dec = percent_decode(amt_str);
-        if let Some(parsed) = parse_decimal_xcr(&dec) {
-            return parsed;
-        }
+        return parse_decimal_xcr(&dec);
     }
-    let chips = query_param(query, "chips")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default_chips);
-    Amount::from_chips(chips).unwrap_or(Amount::ZERO)
+    if let Some(chips_str) = query_param(query, "chips") {
+        let chips = chips_str.parse::<u64>().ok()?;
+        return Amount::from_chips(chips);
+    }
+    Amount::from_chips(default_chips)
 }
 
 fn open_wallet_on_disk(
@@ -136,7 +139,67 @@ fn seal_wallet(seed: &[u8; 32], passphrase: &str) -> io::Result<Vec<u8>> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
 }
 
+impl Drop for HeadlessGateway {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.webhook_secret).into_bytes();
+        zeroize_bytes(&mut bytes);
+    }
+}
+
 impl HeadlessGateway {
+    /// Scrubs all unlocked signing material, active payment gates, stream hubs, public receive
+    /// addresses, and background receipt worker seed from RAM so every signing / 402 / MCP
+    /// endpoint fails closed (`503 Service Unavailable`) until explicitly unlocked again.
+    pub fn lock(&mut self, receipt_desk: &mut ReceiptDesk) {
+        self.unlocked_seed = None;
+        self.agent_account.clear_seed();
+        self.account_addr = None;
+        self.stealth_meta = None;
+        self.published_short_code = None;
+        self.http402_gate = None;
+        self.stream_hub = None;
+        receipt_desk.set_seed(None);
+    }
+
+    /// Registers all configured `--402-price` and `--proxy-upstream` / `--proxy-route` minimum
+    /// prices into the active `http402_gate` so neither `/api/402/challenge` nor MCP
+    /// `xcr_issue_402_challenge` can mint underpriced challenges for protected routes.
+    pub fn sync_http402_gate_prices(&mut self) {
+        let Some(gate) = self.http402_gate.as_mut() else {
+            return;
+        };
+        if let Some(ref proxy) = self.paid_proxy
+            && let Ok(mount) = proxy.normalized_mount_prefix()
+        {
+            gate.set_resource_price(mount.clone(), proxy.default_price);
+            for (route, price) in &proxy.route_prices {
+                let Ok((clean_route, _)) = xcr_http402::split_and_validate_target(route) else {
+                    continue;
+                };
+                let norm_route = if clean_route == "/" {
+                    clean_route
+                } else {
+                    clean_route.trim_end_matches('/').to_owned()
+                };
+                let has_mount = mount == "/"
+                    || norm_route == mount
+                    || (norm_route.starts_with(&mount)
+                        && norm_route.as_bytes().get(mount.len()) == Some(&b'/'));
+                let full_route = if has_mount {
+                    norm_route
+                } else if norm_route == "/" {
+                    mount.clone()
+                } else {
+                    format!("{mount}{norm_route}")
+                };
+                gate.set_resource_price(full_route, *price);
+            }
+        }
+        for (res, amt) in &self.http402_prices {
+            gate.set_resource_price(res.clone(), *amt);
+        }
+    }
+
     pub fn open(
         wallet_path: &Path,
         initial_password: Option<&str>,
@@ -174,7 +237,10 @@ impl HeadlessGateway {
                     webhook: None,
                     webhook_secret: String::new(),
                     unlock_limiter: UnlockRateLimiter::default(),
-                    invoices: Invoices::default(),
+                    invoices: Invoices::open(
+                        xcr_wallet::sidecar_path_for_network(wallet_path, network, "invoices"),
+                        now_unix(),
+                    ),
                     index: CheckoutIndex::default(),
                     sweep_wanted: false,
                     http402_prices: Vec::new(),
@@ -244,13 +310,16 @@ impl HeadlessGateway {
         let account_kp = xcr_sdk::account_keypair(sb);
         let account_addr = account_kp.address();
 
-        if let Ok(NodeRpcResponse::AccountInfo { found: false, .. }) = rpc_call(
-            node_addr,
-            &NodeRpcRequest::GetAccount {
-                address: account_addr,
-            },
-            LIVE_RPC_TIMEOUT,
-        ) {
+        // Only request the 20 XCR test faucet grant on Testnet/Devnet, never on Mainnet (L-4).
+        if network != NetworkProfile::Mainnet
+            && let Ok(NodeRpcResponse::AccountInfo { found: false, .. }) = rpc_call(
+                node_addr,
+                &NodeRpcRequest::GetAccount {
+                    address: account_addr,
+                },
+                LIVE_RPC_TIMEOUT,
+            )
+        {
             let grant_from_miner = Amount::from_credits(20).unwrap();
             let daily_limit = DEFAULT_ACCOUNT_DAILY_LIMIT;
             let (address, public_key, signature) = xcr_sdk::sign_account_registration(
@@ -292,6 +361,11 @@ impl HeadlessGateway {
             "agent-policy",
         ));
 
+        let invoices = Invoices::open(
+            xcr_wallet::sidecar_path_for_network(&wallet_path, network, "invoices"),
+            now_unix(),
+        );
+
         Ok(Self {
             wallet_path,
             unlocked_seed: Some(seed),
@@ -309,7 +383,7 @@ impl HeadlessGateway {
             webhook: None,
             webhook_secret: String::new(),
             unlock_limiter: UnlockRateLimiter::default(),
-            invoices: Invoices::default(),
+            invoices,
             index,
             sweep_wanted: false,
             http402_prices: Vec::new(),
@@ -430,7 +504,12 @@ impl HeadlessGateway {
                 .map_err(|e| ("409 Conflict", error_json(e)))?;
             return Ok((intent.invoice, Amount::from_bits(intent.amount_bits)));
         }
-        let amount = parse_amount_or_chips(query, 100);
+        let Some(amount) = parse_amount_or_chips(query, 100) else {
+            return Err((
+                "400 Bad Request",
+                error_json("invalid or out-of-range amount / chips parameter"),
+            ));
+        };
         if named.is_empty() {
             return Ok((named, amount));
         }
@@ -1046,11 +1125,8 @@ impl HeadlessGateway {
                             reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
                             reloaded.stream_resources = std::mem::take(&mut self.stream_resources);
                             reloaded.http402_prices = std::mem::take(&mut self.http402_prices);
-                            if let Some(gate) = reloaded.http402_gate.as_mut() {
-                                for (res, amt) in &reloaded.http402_prices {
-                                    gate.set_resource_price(res.clone(), *amt);
-                                }
-                            }
+                            reloaded.paid_proxy = self.paid_proxy.take();
+                            reloaded.sync_http402_gate_prices();
                             reloaded.stream_hub = self.stream_hub.take();
                             *self = reloaded;
                             (
@@ -1196,5 +1272,18 @@ mod tests {
         assert_eq!(decoy_opened.seed.as_bytes(), &decoy_seed);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_amount_or_chips_rejects_overflow_instead_of_returning_zero() {
+        assert_eq!(parse_amount_or_chips("", 10), Some(Amount::from_chips(10).unwrap()));
+        assert_eq!(
+            parse_amount_or_chips("chips=25", 10),
+            Some(Amount::from_chips(25).unwrap())
+        );
+        assert_eq!(parse_amount_or_chips("chips=18446744073709551615", 10), None);
+        assert_eq!(parse_amount_or_chips("chips=99999999999999999", 10), None);
+        assert_eq!(parse_amount_or_chips("chips=notanumber", 10), None);
+        assert_eq!(parse_amount_or_chips("amount=notanumber", 10), None);
     }
 }
