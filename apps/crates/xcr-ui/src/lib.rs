@@ -63,7 +63,7 @@ mod typography;
 pub use brand::{
     GRADIENT_DIM, MARK_INNER, MARK_OUTER, MARK_STRETCH, address_chunks, address_groups, gradient,
     gradient_circle, gradient_rounded, gradient_stops, lerp, logo, mark, paint_logo, paint_mark,
-    qr, token_color,
+    qr, sanitize_display, token_color,
 };
 pub use components::{
     ActivityKind, ActivityRow, AmountInput, AmountInputResponse, Avatar, BalanceCard,

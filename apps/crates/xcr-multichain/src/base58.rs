@@ -34,6 +34,8 @@
 
 //! Base58 and Base58Check for Bitcoin and Litecoin.
 
+use zeroize::Zeroize;
+
 use crate::hash::sha256d;
 
 pub const BITCOIN: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -62,6 +64,7 @@ pub fn encode(alphabet: &[u8; 58], data: &[u8]) -> String {
     for &d in digits.iter().rev() {
         out.push(alphabet[d as usize] as char);
     }
+    digits.zeroize();
     out
 }
 
@@ -101,17 +104,27 @@ pub fn decode(alphabet: &[u8; 58], text: &str) -> Option<Vec<u8>> {
 pub fn encode_check(alphabet: &[u8; 58], payload: &[u8]) -> String {
     let mut data = payload.to_vec();
     data.extend_from_slice(&sha256d(payload)[..4]);
-    encode(alphabet, &data)
+    let out = encode(alphabet, &data);
+    data.zeroize();
+    out
 }
 
 /// Decodes and returns the payload only when its checksum is right.
 pub fn decode_check(alphabet: &[u8; 58], text: &str) -> Option<Vec<u8>> {
     let mut data = decode(alphabet, text)?;
     if data.len() < 4 {
+        data.zeroize();
         return None;
     }
-    let sum = data.split_off(data.len() - 4);
-    (sha256d(&data)[..4] == sum[..]).then_some(data)
+    let mut sum = data.split_off(data.len() - 4);
+    let ok = sha256d(&data)[..4] == sum[..];
+    sum.zeroize();
+    if ok {
+        Some(data)
+    } else {
+        data.zeroize();
+        None
+    }
 }
 
 #[cfg(test)]

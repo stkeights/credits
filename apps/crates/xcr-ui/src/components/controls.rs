@@ -215,6 +215,7 @@ pub struct TextField<'a> {
     error: Option<&'a str>,
     password: bool,
     mono: bool,
+    id_salt: Option<egui::Id>,
 }
 
 impl<'a> TextField<'a> {
@@ -227,6 +228,7 @@ impl<'a> TextField<'a> {
             error: None,
             password: false,
             mono: false,
+            id_salt: None,
         }
     }
 
@@ -259,10 +261,19 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Disambiguates two fields with the same label in the same container.
+    pub fn id_salt(mut self, salt: impl std::hash::Hash) -> Self {
+        self.id_salt = Some(egui::Id::new(salt));
+        self
+    }
+
     /// The text edit's response.
     pub fn show(self, ui: &mut Ui, theme: &Theme) -> Response {
         let pal = &theme.pal;
-        let id = ui.make_persistent_id(("xcr-text-field", self.label));
+        let id = match self.id_salt {
+            Some(salt) => ui.make_persistent_id(("xcr-text-field", self.label, salt)),
+            None => ui.make_persistent_id(("xcr-text-field", self.label)),
+        };
         let focused = ui.memory(|m| m.has_focus(id));
         let font = if self.mono {
             crate::mono(15.0)
@@ -316,6 +327,7 @@ pub struct AmountInput<'a> {
     max: bool,
     available: Option<&'a str>,
     error: Option<&'a str>,
+    id_salt: Option<egui::Id>,
 }
 
 impl<'a> AmountInput<'a> {
@@ -330,6 +342,7 @@ impl<'a> AmountInput<'a> {
             max: false,
             available: None,
             error: None,
+            id_salt: None,
         }
     }
 
@@ -363,9 +376,18 @@ impl<'a> AmountInput<'a> {
         self
     }
 
+    /// Disambiguates two amount inputs with the same label in the same container.
+    pub fn id_salt(mut self, salt: impl std::hash::Hash) -> Self {
+        self.id_salt = Some(egui::Id::new(salt));
+        self
+    }
+
     pub fn show(self, ui: &mut Ui, theme: &Theme) -> AmountInputResponse {
         let pal = &theme.pal;
-        let id = ui.make_persistent_id(("xcr-amount", self.label));
+        let id = match self.id_salt {
+            Some(salt) => ui.make_persistent_id(("xcr-amount", self.label, salt)),
+            None => ui.make_persistent_id(("xcr-amount", self.label)),
+        };
         let focused = ui.memory(|m| m.has_focus(id));
         let size = if theme.phone() { 34.0 } else { 28.0 };
         let font = FontId::new(size, Weight::Semibold.family());
@@ -436,17 +458,16 @@ impl<'a> AmountInput<'a> {
     }
 }
 
-/// Keeps digits and one decimal point; drops anything else typed or pasted.
-fn keep_number(value: &mut String) {
-    let mut seen_dot = false;
-    value.retain(|c| match c {
-        '0'..='9' => true,
-        '.' if !seen_dot => {
-            seen_dot = true;
-            true
-        }
-        _ => false,
-    });
+/// Normalizes control characters in an amount field without silently deleting punctuation,
+/// signs, exponents, or letters. Leaving `"12,50"`, `"-10"`, `"1e5"`, and `"1.2.3"` intact
+/// lets amount validation reject them instead of silently turning `"12,50"` into `"1250"`.
+pub(crate) fn keep_number(value: &mut String) {
+    if value.chars().any(char::is_control) {
+        *value = value
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+    }
 }
 
 /// A small tinted pill button inside a control ("Max", "⇄ USD").

@@ -36,7 +36,7 @@
 //! something changes.
 
 use crate::asset::{ChainId, ExternalAsset, Network, display_units};
-use crate::fee_check::money;
+use crate::fee_check::currency_symbol;
 use crate::net::Endpoints;
 use crate::rates::RateSource;
 use crate::tax::TaxClock;
@@ -176,19 +176,23 @@ impl View {
         Some(total)
     }
 
-    /// Cents as `$12.34 AUD`.
+    /// Cents as `$12.34 AUD`, `€12.34 EUR`, or `£12.34 GBP`.
     pub fn fiat(&self, cents: u64) -> String {
-        // Whole units in groups of three: `$3,155.20 AUD`.
-        let plain = money(cents);
-        let (whole, rest) = plain[1..].split_once('.').unwrap_or((&plain[1..], "00"));
-        let mut grouped = String::new();
+        // Whole units in groups of three: `$3,155.20 AUD`, `€3,155.20 EUR`, `£3,155.20 GBP`.
+        let whole = (cents / 100).to_string();
+        let rest = format!("{:02}", cents % 100);
+        let mut grouped = String::with_capacity(whole.len() + whole.len() / 3);
         for (i, digit) in whole.chars().enumerate() {
             if i > 0 && (whole.len() - i) % 3 == 0 {
                 grouped.push(',');
             }
             grouped.push(digit);
         }
-        format!("${grouped}.{rest} {}", self.currency)
+        format!(
+            "{}{grouped}.{rest} {}",
+            currency_symbol(&self.currency),
+            self.currency
+        )
     }
 }
 
@@ -238,6 +242,16 @@ mod tests {
         assert_eq!(view.fiat(99_950), "$999.50 AUD");
         assert_eq!(view.fiat(315_520), "$3,155.20 AUD");
         assert_eq!(view.fiat(12_345_678_900), "$123,456,789.00 AUD");
+        let eur = View {
+            currency: "EUR".into(),
+            ..View::default()
+        };
+        assert_eq!(eur.fiat(315_520), "€3,155.20 EUR");
+        let gbp = View {
+            currency: "GBP".into(),
+            ..View::default()
+        };
+        assert_eq!(gbp.fiat(315_520), "£3,155.20 GBP");
     }
 
     /// Other assets' amounts read like every other amount in the apps: at least two decimals

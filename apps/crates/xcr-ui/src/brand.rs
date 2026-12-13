@@ -405,6 +405,31 @@ pub fn token_color(name: &str) -> Color32 {
     SET[h as usize % SET.len()]
 }
 
+/// Whether `c` is a BiDi override/isolate/mark, zero-width formatting character, or
+/// control character that must be stripped before displaying addresses or signing reviews.
+fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strips BiDi overrides (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+061C`, `U+200E..=U+200F`),
+/// zero-width/invisible formatting characters, and control characters from UI text.
+pub fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_unsafe_display_char(c))
+        .collect()
+}
+
 /// Splits an address into its scheme prefix and groups of four characters.
 pub fn address_chunks(text: &str) -> (&str, Vec<&str>) {
     let (prefix, body) = [
@@ -435,7 +460,8 @@ pub fn address_chunks(text: &str) -> (&str, Vec<&str>) {
 /// The scheme prefix stays whole and the first and last groups are emphasised: that's what
 /// people check, and what address-poisoning scams imitate, so the whole address is shown.
 pub fn address_groups(ui: &mut Ui, pal: &Palette, text: &str, size: f32, radius: u8) {
-    let (prefix, chunks) = address_chunks(text);
+    let clean = sanitize_display(text);
+    let (prefix, chunks) = address_chunks(&clean);
     let n = chunks.len();
     pal.well_frame(space::SM as i8, radius).show(ui, |ui| {
         ui.set_width(ui.available_width());

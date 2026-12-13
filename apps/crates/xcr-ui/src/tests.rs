@@ -377,3 +377,53 @@ fn a_long_toast_wraps_beside_its_action() {
     });
     assert!(heights.1 > heights.0 * 1.5, "{heights:?}");
 }
+
+#[test]
+fn amount_input_does_not_silently_concatenate_invalid_characters() {
+    for raw in ["12,50", "-10", "1e5", "1.2.3", "12abc", "12.50", "0.001"] {
+        let mut s = raw.to_owned();
+        crate::components::keep_number(&mut s);
+        assert_eq!(s, raw, "must not silently corrupt {raw:?} into {s:?}");
+    }
+    let mut with_ctrl = "12\n50".to_owned();
+    crate::components::keep_number(&mut with_ctrl);
+    assert_eq!(with_ctrl, "12 50");
+}
+
+#[test]
+fn sanitize_display_strips_bidi_zero_width_and_controls() {
+    let hostile = "address:\u{202E}evil\u{202C}\u{2066}iso\u{2069}\u{061C}\u{200B}\u{FEFF}\x00\x1b\n\rabcd";
+    assert_eq!(sanitize_display(hostile), "address:evilisoabcd");
+    let cleaned = sanitize_display("address:\u{202E}abcd\u{200B}efgh");
+    let (_, chunks) = address_chunks(&cleaned);
+    assert_eq!(chunks, ["abcd", "efgh"]);
+}
+
+#[test]
+fn id_salt_distinguishes_fields_and_sparkline_ignores_non_finite() {
+    let ctx = ctx_with_fonts();
+    let theme = Theme::new(Palette::light(), Density::Desktop);
+    let mut a = String::new();
+    let mut b = String::new();
+    let mut x = String::new();
+    let mut y = String::new();
+    let mut ids = Vec::new();
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r1 = TextField::new("Label", &mut a).id_salt("first").show(ui, &theme);
+            let r2 = TextField::new("Label", &mut b).id_salt("second").show(ui, &theme);
+            let a1 = AmountInput::new("Amount", &mut x, "XCR")
+                .id_salt("a1")
+                .show(ui, &theme);
+            let a2 = AmountInput::new("Amount", &mut y, "XCR")
+                .id_salt("a2")
+                .show(ui, &theme);
+            ids.extend([r1.id, r2.id, a1.response.id, a2.response.id]);
+            let _ = StatTile::new("Metric", "1.0")
+                .sparkline(&[f32::NAN, 1.0, f32::INFINITY, 2.0, f32::NEG_INFINITY])
+                .show(ui, &theme);
+        });
+    });
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[2], ids[3]);
+}

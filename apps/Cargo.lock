@@ -4530,7 +4530,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "xcr-bulletproofs"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4539,12 +4539,12 @@ dependencies = [
 [[package]]
 name = "xcr-codec"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -4554,7 +4554,7 @@ dependencies = [
 [[package]]
 name = "xcr-contracts"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4564,7 +4564,7 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-csprng",
  "xcr-primitives",
@@ -4573,12 +4573,12 @@ dependencies = [
 [[package]]
 name = "xcr-csprng"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 
 [[package]]
 name = "xcr-durable-fs"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c04302e0df2ce122"
+source = "git+https://github.com/xcr-org/xcr-core.git#fff6b0c394853f6975e7d0905b177ff1e9fee6f7"
 
 [[package]]
 name = "xcr-multichain"
@@ -4600,7 +4600,7 @@ dependencies = [
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4609,12 +4609,12 @@ dependencies = [
 [[package]]
 name = "xcr-primitives"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 
 [[package]]
 name = "xcr-release"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c04302e0df2ce122"
+source = "git+https://github.com/xcr-org/xcr-core.git#fff6b0c394853f6975e7d0905b177ff1e9fee6f7"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4624,7 +4624,7 @@ dependencies = [
 [[package]]
 name = "xcr-sdk"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c04302e0df2ce122"
+source = "git+https://github.com/xcr-org/xcr-core.git#fff6b0c394853f6975e7d0905b177ff1e9fee6f7"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -4635,13 +4635,15 @@ dependencies = [
  "xcr-primitives",
  "xcr-release",
  "xcr-secrets",
+ "xcr-stark",
+ "xcr-stark-circuits",
  "xcr-state",
 ]
 
 [[package]]
 name = "xcr-secrets"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#fbd452be87c4f98e7886e746c04302e0df2ce122"
+source = "git+https://github.com/xcr-org/xcr-core.git#fff6b0c394853f6975e7d0905b177ff1e9fee6f7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4650,9 +4652,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcr-stark"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
+dependencies = [
+ "xcr-crypto",
+ "xcr-primitives",
+]
+
+[[package]]
+name = "xcr-stark-circuits"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
+dependencies = [
+ "xcr-crypto",
+ "xcr-primitives",
+ "xcr-stark",
+]
+
+[[package]]
 name = "xcr-state"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",

@@ -105,7 +105,9 @@ impl Rate {
         // cents = units × micros ÷ 10^decimals ÷ 10^4
         let scale = 10u128.checked_pow(decimals as u32)?.checked_mul(10_000)?;
         let cents = match units.checked_mul(self.unit_rate_micros as u128) {
-            Some(product) => (product + scale / 2) / scale,
+            Some(product) => {
+                (product / scale).checked_add(u128::from(product % scale >= scale / 2))?
+            }
             // Too large to multiply first: divide first and lose only sub-cent precision on a
             // sum that is already astronomically large.
             None => (units / scale).checked_mul(self.unit_rate_micros as u128)?,
@@ -307,8 +309,13 @@ mod tests {
         // Half a cent rounds up.
         assert_eq!(rate(1_000_000).value_cents(5000, 6), Some(1));
         assert_eq!(rate(1_000_000).value_cents(4999, 6), Some(0));
-        // Absurd sums do not wrap around.
+        // Absurd sums do not wrap around or panic during rounding.
         assert_eq!(rate(u64::MAX).value_cents(u128::MAX, 0), None);
+        assert_eq!(
+            rate(1).value_cents(u128::MAX, 18),
+            Some(34_028_236_692_093_846)
+        );
+        assert_eq!(rate(1).value_cents(u128::MAX, 10), None);
         assert!(rate(1).is_stale(1200, 120));
         assert!(!rate(1).is_stale(1100, 120));
     }

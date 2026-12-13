@@ -267,21 +267,23 @@ impl<'a> StatTile<'a> {
 fn sparkline(ui: &mut Ui, theme: &Theme, values: &[f32], height: f32) {
     let pal = &theme.pal;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    if values.len() < 2 {
+    let finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.len() < 2 {
         return;
     }
-    let (lo, hi) = values
+    let (lo, hi) = finite
         .iter()
         .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
-    let span = (hi - lo).max(f32::EPSILON);
+    let span = (f64::from(hi) - f64::from(lo)).max(f64::from(f32::EPSILON));
     let inner = rect.shrink2(Vec2::new(0.0, 2.0));
-    let points: Vec<Pos2> = values
+    let points: Vec<Pos2> = finite
         .iter()
         .enumerate()
         .map(|(i, v)| {
+            let norm = ((f64::from(*v) - f64::from(lo)) / span) as f32;
             Pos2::new(
-                inner.left() + inner.width() * i as f32 / (values.len() - 1) as f32,
-                inner.bottom() - inner.height() * (v - lo) / span,
+                inner.left() + inner.width() * i as f32 / (finite.len() - 1) as f32,
+                inner.bottom() - inner.height() * norm,
             )
         })
         .collect();

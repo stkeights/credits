@@ -76,7 +76,7 @@ pub(crate) fn quote(
     let account = match account {
         Some(account) => account,
         None => {
-            scanned = scan_utxo_account(&client, keys, chain, ScanDepth::Deep, None)?;
+            scanned = scan_utxo_account(&client, keys, chain, ScanDepth::Deep, None, None)?;
             &scanned
         }
     };

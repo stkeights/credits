@@ -165,11 +165,16 @@ impl Rig {
     }
 
     fn unlock(&mut self, now: u64) {
+        let lock_epoch = self
+            .shared
+            .lock_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         self.core.handle(
             Msg::Unlock {
                 master_seed: Zeroizing::new(SEED),
                 network: Network::Mainnet,
                 dir: self.dir.clone(),
+                lock_epoch,
             },
             now,
         );
@@ -568,6 +573,7 @@ fn test_coins_are_never_priced() {
             master_seed: Zeroizing::new(SEED),
             network: Network::Practice,
             dir: dir.clone(),
+            lock_epoch: shared.lock_epoch.load(std::sync::atomic::Ordering::SeqCst),
         },
         0,
     );
@@ -582,10 +588,66 @@ fn test_coins_are_never_priced() {
     assert_eq!(btc.units, Some(100_000_000));
     assert_eq!(btc.cents, None);
     assert_eq!(view.total_cents(), None);
-    let chain = chain.lock().unwrap();
-    assert!(chain.requests > 0);
-    assert_eq!(chain.prices, 0);
+    {
+        let guard = chain.lock().unwrap();
+        assert!(guard.requests > 0);
+        assert_eq!(guard.prices, 0);
+    }
+
+    // Quoting a payment on Practice must not fetch fiat prices either.
+    core.handle(
+        Msg::Act(Action::Quote {
+            request: SendRequest::new(
+                ExternalAsset::Btc,
+                "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+                Amount::Exact(100_000),
+            ),
+            memo: String::new(),
+        }),
+        601,
+    );
+    core.handle(
+        Msg::Act(Action::SetRateSource(crate::rates::RateSource::Custom(
+            "https://rates.example/v1?foo=1".into(),
+        ))),
+        602,
+    );
+    assert_ne!(
+        shared.view.lock().unwrap().rate_source,
+        crate::rates::RateSource::Custom("https://rates.example/v1?foo=1".into())
+    );
+    assert_eq!(chain.lock().unwrap().prices, 0);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_immediately_cancels_publish_and_clears_view_and_ledger() {
+    let mut rig = Rig::new("lock-cancel");
+    rig.act(Action::SetEnabled(true), 10);
+    rig.poll(10);
+    rig.chain.lock().unwrap().sats += 500_000;
+    rig.poll(40);
+    assert!(rig.view().unlocked);
+    assert!(!rig.kinds().is_empty());
+
+    // Simulate synchronous Engine::lock() while Core still holds its session.
+    rig.shared
+        .lock_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    rig.shared
+        .cancel
+        .lock()
+        .unwrap()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *rig.shared.keys.lock().unwrap() = None;
+    *rig.shared.ledger.lock().unwrap() = crate::ledger::Ledger::default();
+    *rig.shared.view.lock().unwrap() = Arc::new(super::View::default());
+
+    // Any in-flight publish from the worker must NOT overwrite the locked view.
+    rig.core.publish();
+    assert!(!rig.view().unlocked);
+    assert!(rig.view().holdings.is_empty());
+    assert!(rig.kinds().is_empty());
 }
 
 #[cfg(feature = "evm")]
@@ -677,6 +739,7 @@ mod evm_engine_tests {
                 master_seed: Zeroizing::new(SEED),
                 network: Network::Mainnet,
                 dir: dir.clone(),
+                lock_epoch: shared.lock_epoch.load(std::sync::atomic::Ordering::SeqCst),
             },
             0,
         );

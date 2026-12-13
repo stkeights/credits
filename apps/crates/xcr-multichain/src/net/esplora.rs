@@ -134,28 +134,7 @@ impl EsploraClient<'_> {
 
     pub fn unspent(&self, address: &str) -> Result<Vec<UnspentOutput>, NetError> {
         let v = self.get_json(&format!("/address/{address}/utxo"))?;
-        let list = v
-            .as_array()
-            .ok_or_else(|| NetError::BadReply("expected a list".into()))?;
-        list.iter()
-            .map(|u| {
-                Ok(UnspentOutput {
-                    txid: u
-                        .get("txid")
-                        .and_then(Value::as_str)
-                        .and_then(hex::decode_array::<32>)
-                        .ok_or_else(|| NetError::BadReply("bad txid".into()))?,
-                    vout: u32::try_from(whole(u.get("vout"))?)
-                        .map_err(|_| NetError::BadReply("bad output index".into()))?,
-                    value: whole(u.get("value"))?,
-                    confirmed: u
-                        .get("status")
-                        .and_then(|s| s.get("confirmed"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
-            })
-            .collect()
+        parse_unspent_value(&v)
     }
 
     /// Fee rates for confirmation in about 2, 6 and 144 blocks. Never below one unit per
@@ -202,6 +181,38 @@ const MIN_RATE_PER_KVB: u64 = 1000;
 /// A sanity ceiling: no honest estimate comes near 10,000 units per virtual byte, and a server
 /// must not be able to make the wallet burn a balance in fees.
 const MAX_RATE_PER_KVB: u64 = 10_000_000;
+
+/// Parses an Esplora `/address/{address}/utxo` JSON array body into [`UnspentOutput`] items.
+pub fn parse_unspent_json(body: &[u8]) -> Result<Vec<UnspentOutput>, NetError> {
+    let v: Value =
+        serde_json::from_slice(body).map_err(|_| NetError::BadReply("not JSON".into()))?;
+    parse_unspent_value(&v)
+}
+
+fn parse_unspent_value(v: &Value) -> Result<Vec<UnspentOutput>, NetError> {
+    let list = v
+        .as_array()
+        .ok_or_else(|| NetError::BadReply("expected a list".into()))?;
+    list.iter()
+        .map(|u| {
+            Ok(UnspentOutput {
+                txid: u
+                    .get("txid")
+                    .and_then(Value::as_str)
+                    .and_then(hex::decode_array::<32>)
+                    .ok_or_else(|| NetError::BadReply("bad txid".into()))?,
+                vout: u32::try_from(whole(u.get("vout"))?)
+                    .map_err(|_| NetError::BadReply("bad output index".into()))?,
+                value: whole(u.get("value"))?,
+                confirmed: u
+                    .get("status")
+                    .and_then(|s| s.get("confirmed"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
 
 fn whole(value: Option<&Value>) -> Result<u64, NetError> {
     value

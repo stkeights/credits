@@ -38,6 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
@@ -51,7 +52,8 @@ use crate::asset::{ChainId, ExternalAsset, Network};
 use crate::fee_check::check_fee;
 use crate::keys::{Branch, ExternalKeys};
 use crate::ledger::Ledger;
-use crate::net::Transport;
+use crate::net::transport::Body;
+use crate::net::{NetError, Transport};
 use crate::rates::{self, FIAT_CURRENCIES, Rate};
 use crate::tax::TaxClock;
 use crate::wallet::{
@@ -62,11 +64,55 @@ use crate::wallet::{
 pub(crate) type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// What the engine's handle and its thread share.
-#[derive(Default)]
 pub(crate) struct Shared {
     pub view: Mutex<Arc<View>>,
     pub keys: Mutex<Option<Arc<ExternalKeys>>>,
     pub ledger: Mutex<Ledger>,
+    /// Set to `true` on `Engine::lock()` to abort in-flight HTTP scans and prevent
+    /// stale unlocked data from being published over the locked view.
+    pub cancel: Mutex<Arc<AtomicBool>>,
+    /// Monotonically incremented on `Engine::lock()` so queued unlocks from before
+    /// a lock are ignored and stale worker sessions never republish.
+    pub lock_epoch: AtomicU64,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            view: Mutex::new(Arc::new(View::default())),
+            keys: Mutex::new(None),
+            ledger: Mutex::new(Ledger::default()),
+            cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            lock_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+struct CancellableTransport<'a> {
+    inner: &'a dyn Transport,
+    cancel: &'a AtomicBool,
+}
+
+impl Transport for CancellableTransport<'_> {
+    fn get(&self, url: &str) -> Result<Body, NetError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(NetError::Unreachable("cancelled".into()));
+        }
+        self.inner.get(url)
+    }
+
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Body, NetError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(NetError::Unreachable("cancelled".into()));
+        }
+        self.inner.post(url, content_type, body)
+    }
+
+    fn pause(&self, seconds: u64) {
+        if !self.cancel.load(Ordering::Acquire) {
+            self.inner.pause(seconds);
+        }
+    }
 }
 
 pub(crate) enum Msg {
@@ -74,6 +120,7 @@ pub(crate) enum Msg {
         master_seed: Zeroizing<[u8; 32]>,
         network: Network,
         dir: PathBuf,
+        lock_epoch: u64,
     },
     Lock,
     Foreground(bool),
@@ -102,6 +149,8 @@ struct Session {
     master_seed: Zeroizing<[u8; 32]>,
     network: Network,
     dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+    lock_epoch: u64,
     settings: Settings,
     saved: Saved,
     /// The history file could not be read or set aside, so it must not be overwritten.
@@ -208,7 +257,8 @@ impl Core {
                 master_seed,
                 network,
                 dir,
-            } => self.unlock(master_seed, network, dir, now),
+                lock_epoch,
+            } => self.unlock(master_seed, network, dir, lock_epoch, now),
             Msg::Lock => self.lock(),
             Msg::Foreground(fg) => {
                 self.foreground = fg;
@@ -217,6 +267,13 @@ impl Core {
             Msg::Act(action) => self.act(action, now),
         }
         self.publish();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.cancel.load(Ordering::Acquire)
+                || s.lock_epoch != self.shared.lock_epoch.load(Ordering::Acquire)
+        })
     }
 
     fn notify(&mut self, text: impl Into<String>, ok: bool) {
@@ -229,9 +286,12 @@ impl Core {
     }
 
     fn lock(&mut self) {
-        self.session = None;
+        if let Some(s) = self.session.take() {
+            s.cancel.store(true, Ordering::SeqCst);
+        }
         *self.shared.keys.lock().unwrap() = None;
         *self.shared.ledger.lock().unwrap() = Ledger::default();
+        *self.shared.view.lock().unwrap() = Arc::new(View::default());
     }
 
     fn unlock(
@@ -239,9 +299,19 @@ impl Core {
         master_seed: Zeroizing<[u8; 32]>,
         network: Network,
         dir: PathBuf,
+        lock_epoch: u64,
         now: u64,
     ) {
         self.lock();
+        if lock_epoch != self.shared.lock_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.shared.cancel.lock().unwrap() = Arc::clone(&cancel);
+        if lock_epoch != self.shared.lock_epoch.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
+            return;
+        }
         let Ok(keys) = ExternalKeys::derive(&master_seed, network) else {
             self.notify(
                 "The keys for other chains could not be made from this wallet.",
@@ -280,6 +350,12 @@ impl Core {
                 (self.all_chains || c.offered_at_launch()) && c.native_asset().available_on(network)
             })
             .collect();
+        if cancel.load(Ordering::Acquire)
+            || lock_epoch != self.shared.lock_epoch.load(Ordering::SeqCst)
+        {
+            self.lock();
+            return;
+        }
         *self.shared.keys.lock().unwrap() = Some(Arc::clone(&keys));
         *self.shared.ledger.lock().unwrap() = ledger;
         self.session = Some(Session {
@@ -287,6 +363,8 @@ impl Core {
             master_seed,
             network,
             dir,
+            cancel,
+            lock_epoch,
             settings,
             saved,
             history_blocked,
@@ -302,6 +380,10 @@ impl Core {
             quote: None,
             quote_state: QuoteState::None,
         });
+        if self.is_cancelled() {
+            self.lock();
+            return;
+        }
         self.apply_pause(now);
     }
 
@@ -374,9 +456,12 @@ impl Core {
             }
             Action::SetRateSource(source) => {
                 if let rates::RateSource::Custom(url) = &source
-                    && !crate::net::transport::url_is_allowed(url)
+                    && (!crate::net::transport::url_is_allowed(url) || url.contains(['?', '#', '@']))
                 {
-                    self.notify("The price server's address must start with https://", false);
+                    self.notify(
+                        "The price server's address must start with https:// and contain no query or fragment.",
+                        false,
+                    );
                     return;
                 }
                 s.settings.rate_source = source;
@@ -481,14 +566,27 @@ impl Core {
     }
 
     fn fetch_rate(&mut self, asset: ExternalAsset, now: u64) {
+        if self.is_cancelled() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
+        if s.network != Network::Mainnet {
+            return;
+        }
+        let transport = CancellableTransport {
+            inner: self.transport.as_ref(),
+            cancel: &s.cancel,
+        };
         let fetched = rates::fetch(
-            self.transport.as_ref(),
+            &transport,
             &s.settings.rate_source,
             asset,
             &s.settings.currency,
             now,
         );
+        if s.cancel.load(Ordering::Acquire) {
+            return;
+        }
         match fetched {
             Ok(Some(rate)) => {
                 s.rates.insert(asset.ticker(), rate);
@@ -509,10 +607,20 @@ impl Core {
     /// Checks the chain's payments in flight, reads its balances and accounts for what
     /// changed.
     pub(crate) fn poll_chain(&mut self, chain: ChainId, now: u64) {
+        if self.is_cancelled() {
+            return;
+        }
         self.settle_pending(chain, now);
+        if self.is_cancelled() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
+        let transport = CancellableTransport {
+            inner: self.transport.as_ref(),
+            cancel: &s.cancel,
+        };
         let ctx = Ctx {
-            transport: self.transport.as_ref(),
+            transport: &transport,
             endpoints: &s.settings.endpoints,
             network: s.network,
         };
@@ -523,14 +631,28 @@ impl Core {
             ScanDepth::Light
         };
         let previous = s.snapshots.get(&chain).and_then(|x| x.account.as_ref());
-        let fresh = match wallet::refresh(ctx, &s.keys, chain, depth, previous, now) {
+        let fresh = match wallet::refresh_with_cancel(
+            ctx,
+            &s.keys,
+            chain,
+            depth,
+            previous,
+            now,
+            Some(&s.cancel),
+        ) {
             Ok(fresh) => fresh,
             Err(e) => {
+                if s.cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 s.schedule.failed(chain, &e, now);
                 s.errors.insert(chain, e.to_string());
                 return;
             }
         };
+        if s.cancel.load(Ordering::Acquire) {
+            return;
+        }
         s.schedule.succeeded(chain, now);
         s.errors.remove(&chain);
         s.scanned.insert(chain);
@@ -540,9 +662,16 @@ impl Core {
 
     /// Looks up each waiting payment on `chain`.
     fn settle_pending(&mut self, chain: ChainId, now: u64) {
+        if self.is_cancelled() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
+        let transport = CancellableTransport {
+            inner: self.transport.as_ref(),
+            cancel: &s.cancel,
+        };
         let ctx = Ctx {
-            transport: self.transport.as_ref(),
+            transport: &transport,
             endpoints: &s.settings.endpoints,
             network: s.network,
         };
@@ -792,10 +921,20 @@ impl Core {
         self.publish();
 
         // Fresh prices for the payment and its fee, so the review shows today's value.
-        for asset in [request.asset, chain.native_asset()] {
-            if self.fresh_rate(asset, now).is_none() {
-                self.fetch_rate(asset, now);
+        // Test coins are worth nothing, so they are never priced.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.network == Network::Mainnet)
+        {
+            for asset in [request.asset, chain.native_asset()] {
+                if self.fresh_rate(asset, now).is_none() {
+                    self.fetch_rate(asset, now);
+                }
             }
+        }
+        if self.is_cancelled() {
+            return;
         }
         // Bitcoin and Litecoin need the account's coins before a payment can be planned.
         let needs_coins = matches!(chain, ChainId::Bitcoin | ChainId::Litecoin);
@@ -807,14 +946,21 @@ impl Core {
         {
             self.poll_chain(chain, now);
         }
+        if self.is_cancelled() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
         if needs_coins && !s.snapshots.contains_key(&chain) {
             let why = s.errors.get(&chain).cloned().unwrap_or_default();
             s.quote_state = QuoteState::Failed(format!("Your balance could not be read: {why}."));
             return;
         }
+        let transport = CancellableTransport {
+            inner: self.transport.as_ref(),
+            cancel: &s.cancel,
+        };
         let ctx = Ctx {
-            transport: self.transport.as_ref(),
+            transport: &transport,
             endpoints: &s.settings.endpoints,
             network: s.network,
         };
@@ -864,9 +1010,16 @@ impl Core {
         }
         s.quote_state = QuoteState::Sending;
         self.publish();
+        if self.is_cancelled() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
+        let transport = CancellableTransport {
+            inner: self.transport.as_ref(),
+            cancel: &s.cancel,
+        };
         let ctx = Ctx {
-            transport: self.transport.as_ref(),
+            transport: &transport,
             endpoints: &s.settings.endpoints,
             network: s.network,
         };
@@ -968,6 +1121,9 @@ impl Core {
     }
 
     pub(crate) fn publish(&self) {
+        if self.is_cancelled() {
+            return;
+        }
         let view = match &self.session {
             None => View {
                 notice: self.notice.clone(),
@@ -1050,7 +1206,13 @@ impl Core {
                 }
             }
         };
-        *self.shared.view.lock().unwrap() = Arc::new(view);
+        {
+            let mut slot = self.shared.view.lock().unwrap();
+            if self.is_cancelled() {
+                return;
+            }
+            *slot = Arc::new(view);
+        }
         (self.repaint)();
     }
 }

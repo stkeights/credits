@@ -98,16 +98,23 @@ impl TaxClock {
             return standard;
         }
         // Work in standard local time, where both changeovers fall at 2:00.
-        let local = unix as i64 + standard * 60;
+        let unix_i64 = i64::try_from(unix).unwrap_or(i64::MAX);
+        let local = unix_i64.saturating_add(standard.saturating_mul(60));
         let (year, _, _) = civil_from_days(local.div_euclid(86_400));
-        let change = |month| first_sunday(year, month) * 86_400 + 2 * 3600;
+        let change = |month| {
+            first_sunday(year, month)
+                .saturating_mul(86_400)
+                .saturating_add(2 * 3600)
+        };
         let summer = local < change(4) || local >= change(10);
         standard + if summer { 60 } else { 0 }
     }
 
     /// The local date and time at `unix`: year, month, day, hour, minute, second.
     pub fn local(self, unix: u64) -> (i64, u32, u32, u32, u32, u32) {
-        civil(unix as i64 + self.offset_minutes(unix) * 60)
+        let unix_i64 = i64::try_from(unix).unwrap_or(i64::MAX);
+        let secs = unix_i64.saturating_add(self.offset_minutes(unix).saturating_mul(60));
+        civil(secs)
     }
 }
 
@@ -187,7 +194,7 @@ pub fn tax_csv(entries: &[LedgerEntry], period: TaxPeriod, clock: TaxClock) -> S
             .map(|id| crate::hex::encode(&id))
             .unwrap_or_default();
         let fields = [
-            stamp(civil(e.timestamp_unix as i64)),
+            stamp(civil(i64::try_from(e.timestamp_unix).unwrap_or(i64::MAX))),
             stamp(clock.local(e.timestamp_unix)),
             e.kind.slug().to_owned(),
             e.chain.clone(),
@@ -256,7 +263,7 @@ fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
 
 /// Days since the Unix epoch as a date (Howard Hinnant's algorithm).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
+    let z = days.saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -264,26 +271,33 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    (
+        yoe.saturating_add(era.saturating_mul(400))
+            .saturating_add(i64::from(m <= 2)),
+        m,
+        d,
+    )
 }
 
 /// A date as days since the Unix epoch.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+    let y = if m <= 2 { y.saturating_sub(1) } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.saturating_mul(146_097)
+        .saturating_add(doe)
+        .saturating_sub(719_468)
 }
 
 /// The first Sunday of a month, as days since the Unix epoch.
 fn first_sunday(year: i64, month: u32) -> i64 {
     let first = days_from_civil(year, month, 1);
     // 1 January 1970 was a Thursday; (days + 4) mod 7 is the weekday with Sunday as 0.
-    let weekday = (first + 4).rem_euclid(7);
-    first + (7 - weekday) % 7
+    let weekday = first.saturating_add(4).rem_euclid(7);
+    first.saturating_add((7 - weekday) % 7)
 }
 
 #[cfg(test)]
@@ -437,5 +451,19 @@ mod tests {
         for plain in ["lunch", "café ☕", "1+1", "", "a=b"] {
             assert_eq!(csv_field(plain), plain);
         }
+    }
+
+    #[test]
+    fn extreme_rpc_timestamps_do_not_overflow_or_panic() {
+        for ts in [u64::MAX, u64::MAX - 1, i64::MAX as u64, (i64::MAX as u64) + 1] {
+            for clock in TaxClock::ALL {
+                let _ = clock.offset_minutes(ts);
+                let _ = clock.local(ts);
+            }
+        }
+        let mut entry = sample(EntryKind::Received, false);
+        entry.timestamp_unix = u64::MAX;
+        let csv = tax_csv(&[entry], TaxPeriod::All, TaxClock::AustraliaEastern);
+        assert_eq!(csv.lines().count(), 2);
     }
 }

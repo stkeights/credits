@@ -98,15 +98,34 @@ impl FeeCheck {
         Some(format!(
             "Network fee is {} {currency} ({percent} of your {} payment). If the recipient \
              accepts XCR, switching would save almost all of it.",
-            money(self.fee_cents),
-            money(self.amount_cents),
+            money_in(self.fee_cents, currency),
+            money_in(self.amount_cents, currency),
         ))
     }
 }
 
+/// The currency symbol for a fiat code (`€` for EUR, `£` for GBP, `$` otherwise).
+pub fn currency_symbol(currency: &str) -> &'static str {
+    match currency {
+        "EUR" => "€",
+        "GBP" => "£",
+        _ => "$",
+    }
+}
+
+/// Cents formatted with the symbol for `currency`, e.g. `€12.34`, `£12.34`, `$12.34`.
+pub fn money_in(cents: u64, currency: &str) -> String {
+    format!(
+        "{}{}.{:02}",
+        currency_symbol(currency),
+        cents / 100,
+        cents % 100
+    )
+}
+
 /// Cents as `$12.34`.
 pub fn money(cents: u64) -> String {
-    format!("${}.{:02}", cents / 100, cents % 100)
+    money_in(cents, "USD")
 }
 
 #[cfg(test)]
@@ -136,6 +155,16 @@ mod tests {
         assert_eq!(
             c.warning("AUD").unwrap(),
             "Network fee is $2.40 AUD (16% of your $15.00 payment). If the recipient accepts \
+             XCR, switching would save almost all of it."
+        );
+        assert_eq!(
+            c.warning("EUR").unwrap(),
+            "Network fee is €2.40 EUR (16% of your €15.00 payment). If the recipient accepts \
+             XCR, switching would save almost all of it."
+        );
+        assert_eq!(
+            c.warning("GBP").unwrap(),
+            "Network fee is £2.40 GBP (16% of your £15.00 payment). If the recipient accepts \
              XCR, switching would save almost all of it."
         );
         assert_eq!(check_fee(10_000, 50).warning("AUD"), None);

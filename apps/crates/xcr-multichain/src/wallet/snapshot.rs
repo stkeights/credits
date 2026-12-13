@@ -34,6 +34,8 @@
 
 //! Reading what the wallet holds on a chain.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::Ctx;
 use crate::asset::{ChainId, ExternalAsset};
 #[cfg(feature = "evm")]
@@ -105,6 +107,10 @@ impl ChainSnapshot {
     }
 }
 
+/// Upper bound on BIP-44/BIP-84 derivation index scanned per branch so a malicious
+/// or malfunctioning Esplora server cannot trigger an unbounded scan loop.
+pub const MAX_SCAN_INDEX: u32 = 10_000;
+
 /// Reads `chain`. Pass the previous snapshot's account for a light Bitcoin or Litecoin scan.
 pub fn refresh(
     ctx: Ctx<'_>,
@@ -113,6 +119,18 @@ pub fn refresh(
     depth: ScanDepth,
     previous: Option<&UtxoAccount>,
     now_unix: u64,
+) -> Result<ChainSnapshot, NetError> {
+    refresh_with_cancel(ctx, keys, chain, depth, previous, now_unix, None)
+}
+
+pub(crate) fn refresh_with_cancel(
+    ctx: Ctx<'_>,
+    keys: &ExternalKeys,
+    chain: ChainId,
+    depth: ScanDepth,
+    previous: Option<&UtxoAccount>,
+    now_unix: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ChainSnapshot, NetError> {
     let native = chain.native_asset();
     #[cfg(any(feature = "evm", feature = "solana"))]
@@ -134,7 +152,7 @@ pub fn refresh(
                 transport: ctx.transport,
                 urls: ctx.urls(chain),
             };
-            let account = scan_utxo_account(&client, keys, chain, depth, previous)?;
+            let account = scan_utxo_account(&client, keys, chain, depth, previous, cancel)?;
             let total: u128 = account.utxos.iter().map(|u| u.value as u128).sum();
             snapshot.unconfirmed = account
                 .utxos
@@ -227,6 +245,7 @@ pub(crate) fn scan_utxo_account(
     chain: ChainId,
     depth: ScanDepth,
     previous: Option<&UtxoAccount>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<UtxoAccount, NetError> {
     let params = UtxoParams::for_chain(chain, keys.network())
         .ok_or_else(|| NetError::BadReply("not a UTXO chain".into()))?;
@@ -246,7 +265,10 @@ pub(crate) fn scan_utxo_account(
         let mut next = 0u32;
         let mut unused_run = 0u32;
         let mut index = 0u32;
-        while unused_run < gap || index < known_next {
+        while (unused_run < gap || index < known_next) && index < MAX_SCAN_INDEX {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(NetError::Unreachable("cancelled".into()));
+            }
             let address = keys
                 .utxo_address(chain, branch, index)
                 .ok_or_else(|| NetError::BadReply("address derivation failed".into()))?;
@@ -257,6 +279,9 @@ pub(crate) fn scan_utxo_account(
                 unused_run = 0;
                 next = index + 1;
                 if stats.confirmed_balance > 0 || stats.pending_delta != 0 {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(NetError::Unreachable("cancelled".into()));
+                    }
                     for unspent in client.unspent(&address)? {
                         account.utxos.push(Utxo {
                             txid: txid_from_hex(&hex::encode(&unspent.txid))
@@ -273,8 +298,8 @@ pub(crate) fn scan_utxo_account(
             index += 1;
         }
         match branch {
-            Branch::Receive => account.next_receive = next.max(known_next),
-            Branch::Change => account.next_change = next.max(known_next),
+            Branch::Receive => account.next_receive = next.max(known_next).min(MAX_SCAN_INDEX),
+            Branch::Change => account.next_change = next.max(known_next).min(MAX_SCAN_INDEX),
         }
     }
     Ok(account)

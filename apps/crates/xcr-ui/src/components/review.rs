@@ -37,7 +37,7 @@
 use egui::{CornerRadius, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use super::{Banner, Theme, wrapped};
-use crate::{TextRole, Weight, address_groups, radius, space};
+use crate::{TextRole, Weight, address_groups, radius, sanitize_display, space};
 
 /// What a review sheet shows. Build it from the transaction; the screen adds the title, the
 /// confirm control (hold-to-confirm or biometric on phones) and Cancel.
@@ -68,18 +68,20 @@ pub fn review_content(ui: &mut Ui, theme: &Theme, review: &Review) -> Response {
         ui.spacing_mut().item_spacing.y = space::XS;
         let w = ui.available_width();
 
+        let summary = sanitize_display(review.summary);
         ui.label(wrapped(
             ui,
-            review.summary,
+            &summary,
             TextRole::Title2.font(),
             pal.text,
             w,
             false,
         ));
         if let Some(d) = review.detail {
+            let d = sanitize_display(d);
             ui.label(wrapped(
                 ui,
-                d,
+                &d,
                 TextRole::Body.font(),
                 pal.text_muted,
                 w,
@@ -96,6 +98,7 @@ pub fn review_content(ui: &mut Ui, theme: &Theme, review: &Review) -> Response {
                     .color(pal.text_muted),
             );
             if let Some(r) = review.recipient {
+                let r = sanitize_display(r);
                 ui.label(TextRole::Headline.text(r).color(pal.text));
             }
         });
@@ -122,6 +125,8 @@ pub fn review_content(ui: &mut Ui, theme: &Theme, review: &Review) -> Response {
 }
 
 fn amount_line(ui: &mut Ui, theme: &Theme, label: &str, value: &str, total: bool) {
+    let label = sanitize_display(label);
+    let value = sanitize_display(value);
     let pal = &theme.pal;
     let (role, weight, label_color) = if total {
         (TextRole::Headline, Weight::Semibold, pal.text)

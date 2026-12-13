@@ -340,10 +340,13 @@ fn branch_and_bound(request: &Request, pool: &[Utxo], amount: u64) -> Option<Sel
 
     let (indexes, _) = best?;
     let inputs: Vec<Utxo> = indexes.iter().map(|&i| pool[i]).collect();
-    let total: u64 = inputs.iter().map(|u| u.value).sum();
+    let total: u64 = inputs
+        .iter()
+        .try_fold(0u64, |acc, u| acc.checked_add(u.value))?;
+    let fee = total.checked_sub(amount)?;
     Some(Selection {
         max_vsize: request.vsize(inputs.len(), false),
-        fee: total - amount,
+        fee,
         inputs,
         amount,
         change: 0,

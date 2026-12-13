@@ -62,6 +62,8 @@ pub use controls::{
     AmountInput, AmountInputResponse, SegmentedControl, TextField, icon_button, link_button,
 };
 #[cfg(test)]
+pub(crate) use controls::keep_number;
+#[cfg(test)]
 pub(crate) use feedback::toast_colours;
 pub use feedback::{EmptyState, Step, Stepper, Toast, skeleton_block, skeleton_row, skeleton_text};
 pub use list::{ActivityKind, ActivityRow, Avatar, ListRow, day_header, section_header};

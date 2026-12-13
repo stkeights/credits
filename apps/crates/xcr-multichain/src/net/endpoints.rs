@@ -129,7 +129,11 @@ impl Endpoints {
             self.overrides.remove(&(chain, network));
             return Ok(());
         }
-        if url.len() > 300 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if url.len() > 300
+            || url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#'))
+        {
             return Err(EndpointError::Malformed);
         }
         if !url_is_allowed(url) {
@@ -227,6 +231,22 @@ mod tests {
         );
         assert_eq!(
             e.set(ChainId::Litecoin, Network::Mainnet, "https://a b"),
+            Err(EndpointError::Malformed)
+        );
+        assert_eq!(
+            e.set(
+                ChainId::Bitcoin,
+                Network::Mainnet,
+                "https://my.node.example/api?key=1"
+            ),
+            Err(EndpointError::Malformed)
+        );
+        assert_eq!(
+            e.set(
+                ChainId::Bitcoin,
+                Network::Mainnet,
+                "https://my.node.example/api#frag"
+            ),
             Err(EndpointError::Malformed)
         );
         let again = Endpoints::from_text(&e.to_text());
