@@ -77,15 +77,19 @@ impl NodeState {
             || (at, root, chain_key),
             || {
                 let mut all = Vec::with_capacity(links.len() + items.len() + 32);
-                let mut named = BTreeSet::new();
+                let mut emitted = BTreeSet::new();
                 for link in &links {
-                    named.extend(link.next_committee.iter().map(|(address, _, _)| *address));
-                    all.push(seal_chain_store::link_item(link));
-                }
-                for address in named {
-                    if let Some(bundle) = self.seal_chain.bundles.get(&address) {
-                        all.push(SyncItem::ValidatorKeyBundle(bundle.clone()));
+                    // C-1: Emit each validator's key bundle just ahead of the SealLink that
+                    // elects it so joiners can cryptographically verify links incrementally as
+                    // pages stream in (deducting verified links from MAX_PRE_CERT_SYNC_BYTES).
+                    for (address, _, _) in &link.next_committee {
+                        if emitted.insert(*address)
+                            && let Some(bundle) = self.seal_chain.bundles.get(address)
+                        {
+                            all.push(SyncItem::ValidatorKeyBundle(bundle.clone()));
+                        }
                     }
+                    all.push(seal_chain_store::link_item(link));
                 }
                 all.extend(items.iter().cloned());
                 SyncPages::new(all)
@@ -212,6 +216,13 @@ impl NodeState {
             } else {
                 MAX_PRE_CERT_SYNC_BYTES
             };
+            // Link-only, bundle-only, and unrecognized pages are not catch-up progress.
+            // No duration cap for how long `wan_sync` may suppress sealing lives next to
+            // this handler, so the stall timer stays put until a state page has a verified
+            // seal-link chain. `drive_sync` then drops a peer that never sends one.
+            let state_page = sync_page_carries_state(&items);
+            let stall_before = self.wan_sync.last_progress_at;
+            let verified_links_before = self.wan_sync.verified_links;
             let progress = self.wan_sync.accept_bounded(
                 snapshot_id,
                 page,
@@ -232,6 +243,31 @@ impl NodeState {
                     return Ok(Flow::Continue);
                 }
                 SyncProgress::Progress | SyncProgress::Complete => {}
+            }
+            // C-1: Verify absorbed `SealLink`s incrementally against the running `ChainTip` as
+            // pages arrive, deducting verified link/bundle bytes from the `MAX_PRE_CERT_SYNC_BYTES`
+            // unverified budget so long Mainnet chains (>78 hybrid links) stream cleanly.
+            if !self.wan_sync.chain_verified
+                && self.wan_sync.verified_links < self.wan_sync.links.len()
+            {
+                let trusted = self.seal_chain.trusted_tips(&self.chain, self.epoch0_seed);
+                let provisional_own = self.provisional_committee(&self.wan_sync.validator_bundles);
+                let seal_chain = &self.seal_chain;
+                if let Err(reason) = self.wan_sync.verify_pending_links(
+                    &self.chain,
+                    &self.rules,
+                    self.cfg.min_quorum_peers,
+                    &trusted,
+                    provisional_own.as_ref(),
+                    |epoch| seal_chain.get(epoch),
+                ) {
+                    eprintln!(
+                        "[sync] refusing uncertified sync stream from {src} during link verification: {reason}"
+                    );
+                    self.failed_sync_peers.insert(src, Instant::now());
+                    self.wan_sync = InFlightWanSync::default();
+                    return Ok(Flow::Continue);
+                }
             }
             // `NODE-06`: Verify the target `SealHeader` / `SealLink` quorum certificate chain as
             // soon as state items begin arriving, BEFORE buffering or staging multi-megabyte chunks!
@@ -256,6 +292,19 @@ impl NodeState {
                         return Ok(Flow::Continue);
                     }
                 }
+            }
+            let local_next_epoch = self.seal_chain.tip(&self.chain, self.epoch0_seed).next_epoch;
+            let verified_new_link = self.wan_sync.verified_links > verified_links_before
+                && self.wan_sync.verified_matches_trusted
+                && self
+                    .wan_sync
+                    .verified_tip
+                    .as_ref()
+                    .is_some_and(|tip| tip.next_epoch > local_next_epoch);
+            if !verified_new_link
+                && !sync_page_advances_stall(state_page, self.wan_sync.chain_verified)
+            {
+                self.wan_sync.last_progress_at = stall_before;
             }
             if matches!(progress, SyncProgress::Progress) {
                 for request in self.wan_sync.requests_due(now_page) {
@@ -317,17 +366,25 @@ impl NodeState {
         if sync.links.is_empty() {
             return Err(SyncRefused::Invalid("missing certified seal chain"));
         }
-        let tips = xcr_epoch_kernel::seal_chain::check_seal_chain(
-            &self.chain,
-            &self.rules,
-            self.cfg.min_quorum_peers,
-            &trusted,
-            &sync.links,
-            &sync.validator_bundles,
-        )
-        .map_err(|rejected| SyncRefused::Invalid(rejected.0))?;
-        let Some(chain_end) = tips.last() else {
-            return Err(SyncRefused::NotNewer);
+        let chain_end = if sync.verified_links == sync.links.len()
+            && sync.verified_matches_trusted
+            && let Some(tip) = sync.verified_tip.clone()
+        {
+            tip
+        } else {
+            let tips = xcr_epoch_kernel::seal_chain::check_seal_chain(
+                &self.chain,
+                &self.rules,
+                self.cfg.min_quorum_peers,
+                &trusted,
+                &sync.links,
+                &sync.validator_bundles,
+            )
+            .map_err(|rejected| SyncRefused::Invalid(rejected.0))?;
+            let Some(end) = tips.into_iter().last() else {
+                return Err(SyncRefused::NotNewer);
+            };
+            end
         };
         if chain_end.next_epoch <= from.next_epoch {
             return Err(SyncRefused::NotNewer);
@@ -458,13 +515,16 @@ impl NodeState {
             }
             import_synced_contracts(&mut staged, contract_records)?;
             let deltas = tally_deltas(&staged.miner_balances, &finished.miner_balances);
-            if !deltas.is_empty() {
+            // H-4: Chunk miner balance payouts into slices of <= 65_536 so sync adoption never
+            // overflows `MAX_WAL_PAYLOAD_LEN` past ~419k lifetime miners.
+            const MAX_PAYOUTS_PER_SETTLEMENT_FRAME: usize = 65_536;
+            for chunk in deltas.chunks(MAX_PAYOUTS_PER_SETTLEMENT_FRAME) {
                 staged.append_nosync(WalRecord::RecordEpochSettlement {
                     epoch: staged.latest_epoch,
                     minted_emission: Amount::ZERO,
                     worker_fees: Amount::ZERO,
                     burned_fees: Amount::ZERO,
-                    payouts: deltas,
+                    payouts: chunk.to_vec(),
                 })?;
             }
             staged.flush_wal()?;
@@ -633,10 +693,73 @@ impl NodeState {
     }
 }
 
+/// A page that carries ledger state, as opposed to seal links, key bundles, or
+/// an item this release does not recognise.
+fn sync_page_carries_state(items: &[SyncItem]) -> bool {
+    items.iter().any(sync_item_is_state_progress)
+}
+
+fn sync_item_is_state_progress(item: &SyncItem) -> bool {
+    match item {
+        SyncItem::Header { .. }
+        | SyncItem::CommitteeMember { .. }
+        | SyncItem::ActiveShare { .. }
+        | SyncItem::Account { .. }
+        | SyncItem::StealthUtxo { .. }
+        | SyncItem::SpentNullifier(_)
+        | SyncItem::FinalizedTx(_)
+        | SyncItem::ContractRecord(_)
+        | SyncItem::MinerBalance { .. }
+        | SyncItem::SealBody { .. } => true,
+        SyncItem::KeyBundle { .. }
+        | SyncItem::ValidatorKeyBundle(_)
+        | SyncItem::GenesisSealLink { .. }
+        | SyncItem::SealLink { .. }
+        | SyncItem::HandoverSealLink { .. }
+        | SyncItem::Unrecognized { .. } => false,
+    }
+}
+
+/// The stall timer moves only for a state page whose seal-link chain is already verified.
+fn sync_page_advances_stall(state_page: bool, chain_verified: bool) -> bool {
+    state_page && chain_verified
+}
+
 /// Why a complete snapshot was not adopted.
 pub(super) enum SyncRefused {
     /// It is not newer than the state this node holds.
     NotNewer,
     /// It is not proven by certified seals, or does not import.
     Invalid(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_bundle_and_unrecognized_pages_do_not_advance_the_stall_timer() {
+        let state = SyncItem::FinalizedTx(Hash32::from_bytes([1; 32]));
+        let unknown = SyncItem::Unrecognized {
+            critical: true,
+            body: vec![9],
+        };
+        assert!(!sync_page_carries_state(&[]));
+        assert!(!sync_page_carries_state(&[unknown.clone()]));
+        assert!(sync_page_carries_state(&[state.clone()]));
+        assert!(sync_page_carries_state(&[unknown.clone(), state.clone()]));
+        assert!(!sync_page_advances_stall(true, false));
+        assert!(!sync_page_advances_stall(false, true));
+        assert!(sync_page_advances_stall(true, true));
+
+        let id = PeerIdentity::from_seed([9; 32]);
+        let bundle = id.validator_key_bundle().clone();
+        assert!(!sync_page_carries_state(&[SyncItem::ValidatorKeyBundle(
+            bundle.clone()
+        )]));
+        assert!(!sync_page_carries_state(&[SyncItem::KeyBundle {
+            address: id.address(),
+            bundle,
+        }]));
+    }
 }

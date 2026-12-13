@@ -46,6 +46,8 @@ pub(super) fn compute_lan_chain_tag(chain_id: &str, run: u32) -> [u8; 16] {
     tag
 }
 
+/// Unkeyed domain hash of a beacon. It is not a per-node authenticator. A decoded
+/// beacon is not a dial target: this path has no key that could authenticate `p2p_port`.
 pub(super) fn compute_lan_mac(chain_id: &str, run: u32, header_and_body: &[u8]) -> [u8; 8] {
     let h = domain_hash(
         "XCR.SERVERLESS.LAN_BEACON_MAC.V1",
@@ -226,37 +228,22 @@ impl LanRendezvousBeacon {
         }
     }
 
-    /// Drains all queued LAN rendezvous frames without blocking, filtering out self-echoes and
-    /// beacons from foreign `(chain_id, run)` networks.
+    /// Drains queued LAN beacons without blocking.
+    ///
+    /// `compute_lan_mac` is an unkeyed hash and this path has no per-node key, so a decoded
+    /// beacon is not a dial target. The frame is consumed and nothing is returned.
     pub fn poll_discovered_peers(&self) -> Vec<PeerDescriptor> {
-        let mut out = Vec::new();
+        const MAX_LAN_BEACONS_PER_TICK: usize = 64;
         let mut buf = [0u8; 256];
-        loop {
+        for _ in 0..MAX_LAN_BEACONS_PER_TICK {
             match self.socket.recv_from(&mut buf) {
                 Ok((len, src)) => {
                     if !is_lan_or_loopback_ip(src.ip()) {
                         continue;
                     }
-                    let Some(frame) =
-                        LanRendezvousFrame::decode(&buf[..len], &self.chain_id, self.run)
-                    else {
-                        continue;
-                    };
-                    if frame.node_address == self.local_address {
-                        continue; // Ignore own multicast loopback echo
-                    }
-                    let peer_sock = SocketAddr::new(src.ip(), frame.p2p_port);
-                    let desc = PeerDescriptor {
-                        address: frame.node_address,
-                        static_x25519: frame.static_x25519,
-                        socket_addr: peer_sock,
-                    };
-                    if !out
-                        .iter()
-                        .any(|d: &PeerDescriptor| d.address == desc.address)
-                    {
-                        out.push(desc);
-                    }
+                    // Foreign chains and a bad header still fail `decode`. A frame that
+                    // decodes is not authenticated, so its port is not a dial target.
+                    let _ = LanRendezvousFrame::decode(&buf[..len], &self.chain_id, self.run);
                 }
                 Err(e)
                     if matches!(
@@ -271,6 +258,6 @@ impl LanRendezvousBeacon {
                 Err(_) => break,
             }
         }
-        out
+        Vec::new()
     }
 }

@@ -48,7 +48,9 @@
 #                                                          RELEASE_CLASSICAL_KEY, RELEASE_AUTHORITY_KEY
 #             scripts/install.ps1                          $ReleaseClassicalKey, $ReleaseAuthorityKey
 #           and, with --desktop, the same two in scripts/install-desktop.sh and .ps1 there.
-#           The release key must be a k-of-n group: 05 followed by its commitment.
+#           The release key is one launch key (04 and a non-zero commitment) or, once
+#           keyholders are added, a k-of-n policy (05 and its commitment). The all-zero
+#           placeholder is refused. A later build that pins 05 no longer accepts the 04 key.
 # verifier  downloads xcr-release-verify for Linux x86-64, Linux ARM64 and Windows from the
 #           GitHub release <tag> of xcr-org/xcr-core, checks each file's build-provenance
 #           attestation (built by that repository's release workflow from that tag), and writes
@@ -110,9 +112,9 @@ case "$MODE" in
         CLASSICAL="${ARGS[0]}"
         AUTHORITY="${ARGS[1]}"
         printf '%s' "$CLASSICAL" | grep -Eq '^[0-9a-f]{64}$' || fail "the classical key must be 64 lowercase hex characters"
-        printf '%s' "$AUTHORITY" | grep -Eq '^05[0-9a-f]{64}$' ||
-            fail "the release key must be 05 and 64 lowercase hex characters: the release key that release-policy printed"
-        printf '%s' "$AUTHORITY" | grep -Eq '^050{64}$' && fail "that is the all-zero placeholder, not a release key"
+        printf '%s' "$AUTHORITY" | grep -Eq '^0[45][0-9a-f]{64}$' ||
+            fail "the release key must be 04 or 05 and 64 lowercase hex characters"
+        printf '%s' "$AUTHORITY" | grep -Eq '^0[45]0{64}$' && fail "that is the all-zero placeholder, not a release key"
         echo "Pinning the release authority:"
         set_constant "$ROOT/crates/xcr-release/src/release_authority.rs" OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX "$CLASSICAL"
         set_constant "$ROOT/crates/xcr-release/src/release_authority.rs" OFFICIAL_RELEASE_AUTHORITY_KEY_HEX "$AUTHORITY"

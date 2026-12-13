@@ -72,7 +72,7 @@ function Build-PatchSection([string]$GitUrl, [string[]]$Lines) {
     return "[patch.`"$GitUrl`"]`n" + ($Lines -join "`n")
 }
 
-$ProtoRepo = Resolve-SiblingRepo "xcr-immutable" "xcr-protocol"
+$ProtoRepo = Resolve-SiblingRepo "xcr-protocol" "xcr-immutable"
 $ProtoEntries = Get-PackageEntries $ProtoRepo
 if ($ProtoEntries.Count -eq 0) {
     $ProtoEntries = @(
@@ -165,7 +165,7 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
     foreach ($kind in $entry.Value) {
         switch ($kind) {
             "proto" {
-                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-protocol.git")) {
+                foreach ($url in @("https://github.com/xcr-org/xcr-protocol.git", "https://github.com/xcr-org/xcr-immutable.git")) {
                     if ($combinedText.Contains($url)) {
                         $sections += (Build-PatchSection $url $ProtoEntries)
                     }

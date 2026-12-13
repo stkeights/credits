@@ -42,10 +42,11 @@
 //! mid-swap never strands funds, and the poller claims any incoming HTLC whose hash matches a
 //! secret we hold.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::collections::BTreeMap;
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::node_rpc::rpc_call;
@@ -79,6 +80,28 @@ pub const MIN_TIMELOCK_SECS: u64 = 900;
 pub const OFFER_LIFETIME_SECS: u64 = 86_400;
 
 const SECRETS_FILE: &str = "atomic_swap_secrets.txt";
+const EXPECTATIONS_FILE: &str = "atomic_swap_expectations.txt";
+
+/// Expected minimum XCR payout and chain ID bound to a swap `hashlock` so an automated poller
+/// can NEVER be tricked into revealing its preimage for a 1-bit dust or cross-network HTLC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapExpectation {
+    pub hashlock: Hash32,
+    pub expected_min_xcr_bits: u64,
+    pub network: String,
+}
+
+static SWAP_EXPECTATIONS: OnceLock<Mutex<BTreeMap<Hash32, SwapExpectation>>> = OnceLock::new();
+
+fn swap_expectations_cache() -> &'static Mutex<BTreeMap<Hash32, SwapExpectation>> {
+    SWAP_EXPECTATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn cache_expectation(exp: &SwapExpectation) {
+    if let Ok(mut map) = swap_expectations_cache().lock() {
+        map.insert(exp.hashlock, exp.clone());
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -149,56 +172,139 @@ pub struct AtomicSwapSnapshot {
     pub btc_address_probe_status: String,
 }
 
-/// Appends `secret` to the secrets journal and flushes it to disk.
+/// Appends `secret` to the owner-only secrets journal and flushes it atomically to disk.
 pub fn persist_swap_secret(app_dir: &Path, secret: &StoredSwapSecret) {
+    let _ = xcr_sdk::owner_only::ensure_owner_only_dir(app_dir);
+    let path = app_dir.join(SECRETS_FILE);
     let safe_label = secret.label.replace(['\n', '\r', '|'], " ");
-    let line = format!(
+    let mut existing = xcr_sdk::owner_only::read_owner_only_file(&path).unwrap_or_default();
+    let mut line = format!(
         "{}|{}|{}|{}\n",
         secret.hashlock.to_hex(),
         hex_encode(&secret.preimage),
         secret.created_unix,
         safe_label
-    );
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut f) = opts.open(app_dir.join(SECRETS_FILE)) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        let _ = f.write_all(line.as_bytes());
-        let _ = f.sync_all();
-    }
+    )
+    .into_bytes();
+    existing.extend_from_slice(&line);
+    xcr_sdk::wipe_vec(&mut line);
+    let _ = xcr_sdk::owner_only::write_owner_only_file(&path, &existing);
+    xcr_sdk::wipe_vec(&mut existing);
 }
 
-/// Every saved secret whose preimage still matches its hash.
-pub fn load_swap_secrets(app_dir: &Path) -> Vec<StoredSwapSecret> {
-    let Ok(raw) = fs::read_to_string(app_dir.join(SECRETS_FILE)) else {
+/// Persists a [`SwapExpectation`] in the owner-only expectations file and caches it in memory so
+/// neither [`claimable_htlcs`] nor [`claimable_htlcs_checked`] will reveal a preimage for a
+/// 1-bit dust or wrong-network HTLC.
+pub fn record_swap_expectation(app_dir: &Path, expectation: &SwapExpectation) -> io::Result<()> {
+    if expectation.expected_min_xcr_bits == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected_min_xcr_bits must be strictly greater than zero",
+        ));
+    }
+    let net = expectation.network.trim();
+    if net.is_empty() || net.contains(['\n', '\r', '|']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid swap expectation network",
+        ));
+    }
+    xcr_sdk::owner_only::ensure_owner_only_dir(app_dir)?;
+    let path = app_dir.join(EXPECTATIONS_FILE);
+    let mut all = load_swap_expectations(app_dir);
+    all.retain(|e| e.hashlock != expectation.hashlock);
+    let clean = SwapExpectation {
+        hashlock: expectation.hashlock,
+        expected_min_xcr_bits: expectation.expected_min_xcr_bits,
+        network: net.to_owned(),
+    };
+    all.push(clean.clone());
+    let mut out = String::with_capacity(all.len() * 96);
+    for e in &all {
+        out.push_str(&format!(
+            "{}|{}|{}\n",
+            e.hashlock.to_hex(),
+            e.expected_min_xcr_bits,
+            e.network
+        ));
+    }
+    xcr_sdk::owner_only::write_owner_only_file(&path, out.as_bytes())?;
+    cache_expectation(&clean);
+    Ok(())
+}
+
+/// Loads all recorded [`SwapExpectation`] records from `app_dir` (and refreshes the in-memory
+/// safety cache).
+pub fn load_swap_expectations(app_dir: &Path) -> Vec<SwapExpectation> {
+    let Ok(bytes) = xcr_sdk::owner_only::read_owner_only_file(&app_dir.join(EXPECTATIONS_FILE))
+    else {
         return Vec::new();
     };
-    raw.lines()
-        .filter_map(|ln| {
-            let parts: Vec<&str> = ln.splitn(4, '|').collect();
-            if parts.len() != 4 {
-                return None;
-            }
-            let hl = Hash32(decode_hex_32(parts[0])?);
-            let pre = decode_hex_32(parts[1])?;
-            let ts = parts[2].parse::<u64>().ok()?;
-            verify_htlc_preimage(&pre, &hl).then(|| StoredSwapSecret {
-                hashlock: hl,
-                preimage: pre,
-                created_unix: ts,
-                label: parts[3].to_owned(),
-            })
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ln in raw.lines() {
+        let parts: Vec<&str> = ln.splitn(3, '|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let Some(hl) = decode_hex_32(parts[0]).map(Hash32) else {
+            continue;
+        };
+        let Ok(min_bits) = parts[1].parse::<u64>() else {
+            continue;
+        };
+        if min_bits == 0 || parts[2].trim().is_empty() {
+            continue;
+        }
+        let exp = SwapExpectation {
+            hashlock: hl,
+            expected_min_xcr_bits: min_bits,
+            network: parts[2].trim().to_owned(),
+        };
+        cache_expectation(&exp);
+        out.push(exp);
+    }
+    out
+}
+
+/// Every saved secret whose preimage still matches its hash. Also loads any saved swap
+/// expectations into the in-memory guard cache.
+pub fn load_swap_secrets(app_dir: &Path) -> Vec<StoredSwapSecret> {
+    let _ = load_swap_expectations(app_dir);
+    let Ok(mut bytes) = xcr_sdk::owner_only::read_owner_only_file(&app_dir.join(SECRETS_FILE))
+    else {
+        return Vec::new();
+    };
+    let out = std::str::from_utf8(&bytes)
+        .map(|raw| {
+            raw.lines()
+                .filter_map(|ln| {
+                    let parts: Vec<&str> = ln.splitn(4, '|').collect();
+                    if parts.len() != 4 {
+                        return None;
+                    }
+                    let hl = Hash32(decode_hex_32(parts[0])?);
+                    let mut pre = decode_hex_32(parts[1])?;
+                    let ts = parts[2].parse::<u64>().ok()?;
+                    if verify_htlc_preimage(&pre, &hl) {
+                        Some(StoredSwapSecret {
+                            hashlock: hl,
+                            preimage: pre,
+                            created_unix: ts,
+                            label: parts[3].to_owned(),
+                        })
+                    } else {
+                        xcr_sdk::wipe_bytes(&mut pre);
+                        None
+                    }
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default();
+    xcr_sdk::wipe_vec(&mut bytes);
+    out
 }
 
 /// Makes a new swap secret and saves it before returning.
@@ -207,17 +313,20 @@ pub fn create_and_persist_swap_secret(
     master_seed: &[u8; 32],
     label: &str,
 ) -> StoredSwapSecret {
-    let ent = domain_hash(
+    let mut os_ent = xcr_crypto::os_random_32();
+    let mut ent = domain_hash(
         "XCR.SWAPS.SECRET.V1",
         &[
             master_seed,
-            &xcr_crypto::os_random_32(),
+            &os_ent,
             &std::process::id().to_le_bytes(),
             label.as_bytes(),
         ],
     )
     .0;
+    xcr_sdk::wipe_bytes(&mut os_ent);
     let (preimage, hashlock) = generate_htlc_secret(&ent);
+    xcr_sdk::wipe_bytes(&mut ent);
     let rec = StoredSwapSecret {
         hashlock,
         preimage,
@@ -226,6 +335,32 @@ pub fn create_and_persist_swap_secret(
     };
     persist_swap_secret(app_dir, &rec);
     rec
+}
+
+/// Makes a new swap secret, saves it atomically owner-only, and binds it to an expected minimum
+/// XCR payout (`expected_min_xcr_bits > 0`) on the active chain.
+pub fn create_and_persist_swap_secret_with_expectation(
+    app_dir: &Path,
+    master_seed: &[u8; 32],
+    label: &str,
+    expected_min_xcr_bits: u64,
+) -> io::Result<StoredSwapSecret> {
+    if expected_min_xcr_bits == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected_min_xcr_bits must be strictly greater than zero",
+        ));
+    }
+    let rec = create_and_persist_swap_secret(app_dir, master_seed, label);
+    record_swap_expectation(
+        app_dir,
+        &SwapExpectation {
+            hashlock: rec.hashlock,
+            expected_min_xcr_bits,
+            network: crate::cli_chain().chain_id.to_owned(),
+        },
+    )?;
+    Ok(rec)
 }
 
 /// Verifies raw offers and splits them into `(cross_chain, fiat)`.
@@ -279,6 +414,16 @@ pub fn post_cross_chain_offer(
 ) -> (StoredSwapSecret, io::Result<NodeRpcResponse>) {
     let secret =
         create_and_persist_swap_secret(app_dir, seed, &format!("{counter_asset}:{counter_amount}"));
+    if xcr.bits() > 0 {
+        let _ = record_swap_expectation(
+            app_dir,
+            &SwapExpectation {
+                hashlock: secret.hashlock,
+                expected_min_xcr_bits: xcr.bits(),
+                network: crate::cli_chain().chain_id.to_owned(),
+            },
+        );
+    }
     let res = cli_post_swap_offer_with_seed(
         seed,
         xcr,
@@ -340,20 +485,152 @@ pub fn refund_htlc(escrow_id: Hash32, node: SocketAddr) -> io::Result<NodeRpcRes
     )
 }
 
+/// Strict HTLC claim selector: only returns `(htlc, preimage)` when:
+/// 1. `htlc` is open, addressed to `me`, and carries non-zero XCR (`> 0` bits),
+/// 2. a saved secret verifies against `htlc.hashlock`, AND
+/// 3. a [`SwapExpectation`] for `htlc.hashlock` matches `active_network` with
+///    `expected_min_xcr_bits > 0` and `htlc.amount.bits() >= expected_min_xcr_bits`.
+///
+/// Prevents a counterparty from locking a 1-bit dust HTLC under our hashlock to steal the
+/// preimage and sweep the external chain (BTC/LTC/Lightning) without paying the agreed XCR.
+pub fn claimable_htlcs_checked<'a>(
+    htlcs: &'a [HtlcView],
+    me: &Address,
+    secrets: &[StoredSwapSecret],
+    expectations: &[SwapExpectation],
+    active_network: &str,
+) -> Vec<(&'a HtlcView, [u8; 32])> {
+    htlcs
+        .iter()
+        .filter(|h| h.is_open() && h.recipient == *me && h.amount.bits() > 0)
+        .filter_map(|h| {
+            let exp = expectations.iter().find(|e| e.hashlock == h.hashlock)?;
+            if exp.expected_min_xcr_bits == 0
+                || exp.network != active_network
+                || h.amount.bits() < exp.expected_min_xcr_bits
+            {
+                return None;
+            }
+            secrets
+                .iter()
+                .find(|s| s.hashlock == h.hashlock && verify_htlc_preimage(&s.preimage, &h.hashlock))
+                .map(|s| (h, s.preimage))
+        })
+        .collect()
+}
+
 /// Open HTLCs paying `me` that one of our saved secrets unlocks, with that secret.
+/// Whenever a [`SwapExpectation`] has been recorded for a hashlock (e.g. via
+/// [`post_cross_chain_offer`], [`create_and_persist_swap_secret_with_expectation`], or
+/// [`record_swap_expectation`]), strictly refuses HTLCs below `expected_min_xcr_bits` or on a
+/// different network so dust HTLCs cannot harvest preimages.
 pub fn claimable_htlcs<'a>(
     htlcs: &'a [HtlcView],
     me: &Address,
     secrets: &[StoredSwapSecret],
 ) -> Vec<(&'a HtlcView, [u8; 32])> {
+    let active_net = crate::cli_chain().chain_id;
+    let guard = swap_expectations_cache().lock().ok();
     htlcs
         .iter()
-        .filter(|h| h.is_open() && h.recipient == *me)
+        .filter(|h| h.is_open() && h.recipient == *me && h.amount.bits() > 0)
         .filter_map(|h| {
+            if let Some(exp) = guard.as_ref().and_then(|m| m.get(&h.hashlock))
+                && (exp.expected_min_xcr_bits == 0
+                    || exp.network != active_net
+                    || h.amount.bits() < exp.expected_min_xcr_bits)
+            {
+                return None;
+            }
             secrets
                 .iter()
-                .find(|s| s.hashlock == h.hashlock)
+                .find(|s| s.hashlock == h.hashlock && verify_htlc_preimage(&s.preimage, &h.hashlock))
                 .map(|s| (h, s.preimage))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_swap_refuses_1_bit_dust_and_wrong_network_preimage_theft() {
+        let dir = std::env::temp_dir().join(format!("xcr_swap_dust_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seed = [0x66; 32];
+        let me = xcr_sdk::account_keypair(&seed).address();
+        let expected_bits = Amount::from_credits(100).unwrap().bits();
+        let active_net = crate::cli_chain().chain_id;
+
+        let secret =
+            create_and_persist_swap_secret_with_expectation(&dir, &seed, "BTC:0.01", expected_bits)
+                .unwrap();
+        let loaded_secrets = load_swap_secrets(&dir);
+        let loaded_expectations = load_swap_expectations(&dir);
+        assert_eq!(loaded_secrets.len(), 1);
+        assert_eq!(loaded_expectations.len(), 1);
+
+        let dust_htlc = HtlcView {
+            escrow_id: Hash32([0x11; 32]),
+            sender: Address::from_bytes([0xaa; 32]),
+            recipient: me,
+            amount: Amount::from_bits(1),
+            hashlock: secret.hashlock,
+            expiry_unix: u64::MAX,
+            status: HtlcView::OPEN,
+            revealed_preimage: None,
+        };
+        let full_htlc = HtlcView {
+            escrow_id: Hash32([0x22; 32]),
+            amount: Amount::from_bits(expected_bits),
+            ..dust_htlc.clone()
+        };
+
+        // 1-bit dust HTLC must NEVER reveal the preimage in either checked or compat helper!
+        assert!(
+            claimable_htlcs_checked(
+                std::slice::from_ref(&dust_htlc),
+                &me,
+                &loaded_secrets,
+                &loaded_expectations,
+                active_net
+            )
+            .is_empty()
+        );
+        assert!(
+            claimable_htlcs(std::slice::from_ref(&dust_htlc), &me, &loaded_secrets).is_empty()
+        );
+
+        // Wrong network must also be refused even with full amount!
+        assert!(
+            claimable_htlcs_checked(
+                std::slice::from_ref(&full_htlc),
+                &me,
+                &loaded_secrets,
+                &loaded_expectations,
+                "xcr-wrong-network"
+            )
+            .is_empty()
+        );
+
+        // Matching network + >= expected_min_xcr_bits succeeds!
+        let both = [dust_htlc, full_htlc.clone()];
+        let ok = claimable_htlcs_checked(
+            &both,
+            &me,
+            &loaded_secrets,
+            &loaded_expectations,
+            active_net,
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].0.escrow_id, full_htlc.escrow_id);
+        assert_eq!(ok[0].1, secret.preimage);
+
+        let compat_ok = claimable_htlcs(&both, &me, &loaded_secrets);
+        assert_eq!(compat_ok.len(), 1);
+        assert_eq!(compat_ok[0].0.escrow_id, full_htlc.escrow_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

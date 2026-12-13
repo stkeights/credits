@@ -44,7 +44,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_sdk::{WatchOnlyDescriptor, WatchedStealthReceipt};
-use xcr_state::{StateInclusionProof, StateLeaf};
+use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
 use crate::node_rpc::{
     DEFAULT_RPC_TIMEOUT, cli_get_status, enforce_monotonic_root_pin, node_ip_class, rpc_call,
@@ -126,11 +126,11 @@ fn query_remote_status_root(node_addr: SocketAddr) -> io::Result<(EpochId, Hash3
     }
 }
 
-fn verify_remote_watch_balance(
+fn verify_remote_root_pin_only(
     watch_file: &Path,
     desc: &WatchOnlyDescriptor,
     node_addr: SocketAddr,
-) -> io::Result<(Amount, u64)> {
+) -> io::Result<(EpochId, Hash32, Amount)> {
     let mut vk_bytes = desc.stealth_view_key.to_bytes();
     let pin_key = domain_hash("XCR.WATCH_ONLY.ROOTPIN.V1", &[&vk_bytes]).0;
     xcr_sdk::wipe_bytes(&mut vk_bytes);
@@ -144,6 +144,16 @@ fn verify_remote_watch_balance(
         epoch,
         state_root,
     )?;
+    Ok((epoch, state_root, max_supply))
+}
+
+fn verify_remote_watch_balance(
+    watch_file: &Path,
+    desc: &WatchOnlyDescriptor,
+    node_addr: SocketAddr,
+) -> io::Result<(Amount, u64)> {
+    let (_epoch, state_root, max_supply) =
+        verify_remote_root_pin_only(watch_file, desc, node_addr)?;
 
     let resp = rpc_call(
         node_addr,
@@ -183,12 +193,6 @@ fn verify_remote_watch_balance(
             "SECURITY ALERT: remote LightAccountProof balance exceeds circulating_supply",
         ));
     }
-    let branch = StateInclusionProof::from_bytes(&inclusion_proof_bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed StateInclusionProof bytes from remote node",
-        )
-    })?;
     let leaf = StateLeaf {
         address: desc.account_address,
         balance,
@@ -198,7 +202,7 @@ fn verify_remote_watch_balance(
         current_day,
         key_record_commitment,
     };
-    if !branch.verify(&leaf, &authenticated_root) {
+    if !verify_account_inclusion_proof(&inclusion_proof_bytes, &leaf, &authenticated_root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SECURITY ALERT: remote node returned forged Account balance failing Merkle proof!",
@@ -262,7 +266,17 @@ pub fn cli_watch_audit_report(
         }
     };
 
-    if account_found && node_ip_class(node_addr).is_some() {
+    if node_ip_class(node_addr).is_some() {
+        if !account_found {
+            // A remote non-loopback node cannot prove account non-existence without a
+            // non-inclusion Merkle proof; refuse to silently present unverified `found: false`
+            // as a verified zero balance!
+            let _ = verify_remote_root_pin_only(watch_file, &desc, node_addr)?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SECURITY ALERT: remote node reported account not found without a non-existence proof; refusing to report an unverified zero balance (query a trusted local node to confirm an unfunded account)",
+            ));
+        }
         let (verified_bal, verified_nonce) =
             verify_remote_watch_balance(watch_file, &desc, node_addr)?;
         account_balance = verified_bal;

@@ -589,6 +589,10 @@ fn a_mainnet_node_without_a_pinned_launch_key_refuses_every_release() {
 #[test]
 fn https_fallback_rejects_loopback_private_link_local_and_passes_globoff() {
     assert!(super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"--globoff"));
+    assert!(super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"--max-redirs"));
+    assert!(super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"0"));
+    assert!(!super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"-fsSL"));
+    assert!(!super::https_fallback::CURL_SAFE_HTTPS_FLAGS.contains(&"-L"));
 
     for good in [
         "https://github.com/xcr-org/xcr-core/releases/download/v0.5.7/xcr-headless-node-linux-x86_64",
@@ -690,6 +694,8 @@ fn staged_executable_rolls_back_to_the_previous_bytes_after_two_failed_boots() {
     assert!(super::rollback_unhealthy_boot(&dir, &exe).unwrap());
     assert_eq!(fs::read(&exe).unwrap(), previous);
     assert!(!dir.join(super::BOOT_GUARD_FILE).exists());
+    let stored = fs::read_to_string(dir.join(super::PREV_IMAGE_HASH_FILE)).unwrap();
+    assert_eq!(stored.trim(), sha256_hex(&previous));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -738,5 +744,219 @@ fn mainnet_self_update_stages_without_exec_replace() {
         &dir,
         9
     ));
+    let _ = fs::remove_dir_all(&dir);
+}
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = xcr_crypto::sha256(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
+        out.push(char::from(b"0123456789abcdef"[(byte & 0x0f) as usize]));
+    }
+    out
+}
+
+#[test]
+fn rollback_restores_previous_bytes_only_when_the_stored_hash_matches() {
+    let dir = env::temp_dir().join(format!("xcr_rollback_hash_match_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    let previous = b"PREVIOUS-NODE-BYTES".to_vec();
+    let candidate = b"CANDIDATE-NODE-BYTES";
+    fs::write(&exe, &previous).unwrap();
+    super::install_staged_executable(&exe, candidate, &dir, 42).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join(super::PREV_IMAGE_HASH_FILE))
+            .unwrap()
+            .trim(),
+        sha256_hex(&previous)
+    );
+    fs::write(
+        dir.join(super::BOOT_GUARD_FILE),
+        "target_build=42\nattempts=2\n",
+    )
+    .unwrap();
+    assert!(super::rollback_unhealthy_boot(&dir, &exe).unwrap());
+    assert_eq!(fs::read(&exe).unwrap(), previous);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollback_keeps_the_live_image_when_the_previous_hash_does_not_match() {
+    let dir = env::temp_dir().join(format!("xcr_rollback_bad_hash_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    fs::write(&exe, b"PREVIOUS-NODE-BYTES").unwrap();
+    let candidate = b"CANDIDATE-NODE-BYTES";
+    super::install_staged_executable(&exe, candidate, &dir, 42).unwrap();
+    fs::write(dir.join("node.exe.prev"), b"TAMPERED-PREVIOUS").unwrap();
+    fs::write(
+        dir.join(super::BOOT_GUARD_FILE),
+        "target_build=42\nattempts=2\n",
+    )
+    .unwrap();
+    let err = super::rollback_unhealthy_boot(&dir, &exe).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&exe).unwrap(), candidate);
+    assert!(
+        fs::read_to_string(dir.join(super::BOOT_GUARD_FILE))
+            .unwrap()
+            .contains("attempts=2")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollback_refuses_previous_bytes_when_no_hash_is_stored() {
+    let dir = env::temp_dir().join(format!("xcr_rollback_no_hash_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    fs::write(&exe, b"LIVE-NODE-BYTES").unwrap();
+    fs::write(dir.join("node.exe.prev"), b"OLD-NODE-BYTES").unwrap();
+    fs::write(
+        dir.join(super::BOOT_GUARD_FILE),
+        "target_build=7\nattempts=2\n",
+    )
+    .unwrap();
+    let err = super::rollback_unhealthy_boot(&dir, &exe).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&exe).unwrap(), b"LIVE-NODE-BYTES");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollback_refuses_a_non_regular_previous_image_and_keeps_the_live_bytes() {
+    let dir = env::temp_dir().join(format!("xcr_rollback_non_regular_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    fs::write(&exe, b"LIVE-NODE-BYTES").unwrap();
+    fs::create_dir(dir.join("node.exe.prev")).unwrap();
+    let err = super::install_staged_executable(&exe, b"NEW-NODE-BYTES", &dir, 3).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&exe).unwrap(), b"LIVE-NODE-BYTES");
+    fs::write(
+        dir.join(super::BOOT_GUARD_FILE),
+        "target_build=7\nattempts=2\n",
+    )
+    .unwrap();
+    let err = super::rollback_unhealthy_boot(&dir, &exe).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&exe).unwrap(), b"LIVE-NODE-BYTES");
+
+    let _ = fs::remove_dir(dir.join("node.exe.prev"));
+    fs::write(dir.join("elsewhere.bin"), b"OTHER-BYTES").unwrap();
+    let link = dir.join("node.exe.prev");
+    if symlink_file(&dir.join("elsewhere.bin"), &link) {
+        let err = super::rollback_unhealthy_boot(&dir, &exe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&exe).unwrap(), b"LIVE-NODE-BYTES");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+#[test]
+fn failed_preflight_never_leaves_staged_final_binary_on_disk_or_across_restart() {
+    let Some(target) = PlatformTarget::current() else {
+        return;
+    };
+    let dir = env::temp_dir().join(format!("xcr_preflight_staging_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let rel_seed = [0x61; 32];
+    let authority = ReleaseAuthority::single_signer(&rel_seed);
+    let build = xcr_primitives::BUILD_NUMBER.saturating_add(500);
+    // Synthetic bytes that are NOT a valid executable: preflight `--self-check` MUST fail.
+    let payload = vec![0xA5; 40_000];
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let tree = BinaryChunkTree::build(&payload).unwrap();
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &rel_seed,
+        "0.5.999.badbin",
+        build,
+        1,
+        1,
+        None,
+        10,
+        "unexecutable payload test",
+        vec![art],
+    )
+    .unwrap();
+    let m_txt = manifest.to_manifest_text();
+
+    let mut updater = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([7; 32]),
+        AutoUpdateMode::StageOnly,
+        authority.clone(),
+    );
+    let mut last_err = None;
+    for idx in 0..tree.total_chunks() {
+        let s = idx as usize * NODE_RELEASE_CHUNK_BYTES;
+        let e = ((idx as usize + 1) * NODE_RELEASE_CHUNK_BYTES).min(payload.len());
+        let res = updater.ingest_rpc_seed_chunk(
+            &SeedNodeReleaseChunkWire {
+                manifest_text: if idx == 0 {
+                    m_txt.clone()
+                } else {
+                    String::new()
+                },
+                target: target.as_str().to_owned(),
+                chunk_index: idx,
+                total_chunks: tree.total_chunks(),
+                chunk_bytes: payload[s..e].to_vec(),
+                merkle_proof: tree.prove(idx).unwrap(),
+            },
+            1,
+        );
+        if let Err(err) = res {
+            last_err = Some(err);
+        }
+    }
+    assert!(
+        last_err
+            .as_deref()
+            .is_some_and(|e| e.contains("rejected by pre-flight --self-check")),
+        "expected preflight rejection, got {last_err:?}"
+    );
+    let build_dir = dir.join("releases").join(format!("build-{build}"));
+    let final_path = build_dir.join(NodeSwarmUpdater::binary_file_name(target));
+    assert!(
+        !final_path.exists(),
+        "final binary must never exist after failed preflight: {}",
+        final_path.display()
+    );
+    assert!(build_dir.join("rejected.txt").exists());
+    assert!(!updater.staged_verified_exes.contains_key(&build));
+
+    // Restarting the updater MUST NOT stage the rejected build.
+    let reloaded = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([7; 32]),
+        AutoUpdateMode::StageOnly,
+        authority,
+    );
+    assert!(!reloaded.staged_verified_exes.contains_key(&build));
+    assert!(reloaded.rejected_builds.contains(&build));
     let _ = fs::remove_dir_all(&dir);
 }

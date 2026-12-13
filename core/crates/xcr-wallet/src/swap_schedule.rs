@@ -40,7 +40,7 @@ impl SwapChain {
     }
 
     /// Minimum `their_expiry - our_expiry` when we are the counterparty (the shorter lock).
-    pub fn min_timeout_gap_secs(self) -> u64 {
+    pub const fn min_timeout_gap_secs(self) -> u64 {
         match self {
             Self::Bitcoin | Self::Lightning | Self::Litecoin | Self::Ethereum => 3_600,
             Self::OpStack => 13 * 3_600,
@@ -49,7 +49,7 @@ impl SwapChain {
     }
 
     /// Confirmations the other side's funding lock must already have. Lightning is instant.
-    pub fn min_funding_confirmations(self) -> u32 {
+    pub const fn min_funding_confirmations(self) -> u32 {
         match self {
             Self::Lightning => 0,
             Self::Bitcoin => 6,

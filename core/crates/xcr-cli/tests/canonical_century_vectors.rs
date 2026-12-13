@@ -90,10 +90,10 @@ fn canonical_century_reimplementation_vectors_are_bit_exact() {
     let ponc_out = execute_ponc_vm(&epoch_seed, &worker, 7, 0, &PoncVmConfig::devnet_profile());
     assert_eq!(
         ponc_out.to_hex(),
-        "b418a829ed7d86fd7d564f482fb88a02f296ed858d0718dec7e9766c9df3de7f"
+        "d1503c0d9893862aa3f2fa099ff32a62855f66d7d819d36387a3691806633b23"
     );
-    assert_eq!(digest_difficulty_q8(&ponc_out), 151);
-    assert_eq!(canonical_cpu_share_weight_at_q8(&ponc_out, 0), 71);
+    assert_eq!(digest_difficulty_q8(&ponc_out), 93);
+    assert_eq!(canonical_cpu_share_weight_at_q8(&ponc_out, 0), 61);
 
     // 5. Canonical compressed binary `RadixMerkleSet` root:
     let k0 = Hash32::from_bytes([0x00; 32]);

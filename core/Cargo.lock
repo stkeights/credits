@@ -18,7 +18,7 @@ dependencies = [
 [[package]]
 name = "xcr-bulletproofs"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -48,12 +48,12 @@ dependencies = [
 [[package]]
 name = "xcr-codec"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -63,7 +63,7 @@ dependencies = [
 [[package]]
 name = "xcr-contracts"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-csprng",
  "xcr-primitives",
@@ -82,7 +82,7 @@ dependencies = [
 [[package]]
 name = "xcr-csprng"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 
 [[package]]
 name = "xcr-durable-fs"
@@ -91,7 +91,7 @@ version = "0.5.7"
 [[package]]
 name = "xcr-epoch-kernel"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -168,7 +168,7 @@ dependencies = [
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -177,7 +177,7 @@ dependencies = [
 [[package]]
 name = "xcr-primitives"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 
 [[package]]
 name = "xcr-release"
@@ -201,6 +201,8 @@ dependencies = [
  "xcr-primitives",
  "xcr-release",
  "xcr-secrets",
+ "xcr-stark",
+ "xcr-stark-circuits",
  "xcr-state",
 ]
 
@@ -227,6 +229,7 @@ dependencies = [
  "xcr-primitives",
  "xcr-release",
  "xcr-sdk",
+ "xcr-secrets",
  "xcr-wal-store",
 ]
 
@@ -242,7 +245,7 @@ dependencies = [
 [[package]]
 name = "xcr-stark"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -251,7 +254,7 @@ dependencies = [
 [[package]]
 name = "xcr-stark-circuits"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -261,7 +264,7 @@ dependencies = [
 [[package]]
 name = "xcr-state"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -273,7 +276,7 @@ dependencies = [
 [[package]]
 name = "xcr-state-transition"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
@@ -329,7 +332,7 @@ dependencies = [
 [[package]]
 name = "xcr-wire-protocol"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#36e1edbcefbd0ee11c6de288c91f2c35c888fa98"
+source = "git+https://github.com/xcr-org/xcr-protocol.git#860c8cf15a4738185c9abb172a585e9a3cec74b6"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",

@@ -80,10 +80,22 @@ pub fn derive_release_signing_keypair(master_seed: &[u8; 32]) -> (Scalar, [u8; 3
 /// Derives the deterministic post-quantum `HybridSchnorr25519MlDsa65` release-signing keypair
 /// and 32-byte key-bundle commitment from a 32-byte seed (`docs/QUANTUM_READINESS.md` item 15).
 pub fn derive_hybrid_release_keypair(master_seed: &[u8; 32]) -> (Keypair, [u8; 32]) {
-    let sub_seed = domain_hash("XCR.RELEASE.HYBRID_KEY.V1", &[master_seed]).0;
+    let mut sub_seed = domain_hash("XCR.RELEASE.HYBRID_KEY.V1", &[master_seed]).0;
     let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, sub_seed);
+    xcr_crypto::zeroize_bytes(&mut sub_seed);
     let commitment = kp.public_key().merkle_root.0;
     (kp, commitment)
+}
+
+/// Normalizes manifest `notes` identically before signing and serializing so control characters
+/// or newlines cannot split manifest lines or desync the signed digest from serialized text.
+fn sanitize_manifest_notes(notes: &str) -> String {
+    notes
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// The protocol a release implements and when it must be installed by.
@@ -292,7 +304,7 @@ impl DesktopUpdateManifest {
     ) -> (Self, [u8; 32]) {
         let version = version.into();
         let windows_x86_64_url = windows_x86_64_url.into();
-        let notes = notes.into();
+        let notes = sanitize_manifest_notes(&notes.into());
         let windows_x86_64_sha256 = sha256(binary_bytes);
         let (secret, pub_bytes) = derive_release_signing_keypair(master_seed);
         let digest = Self::signing_digest(
@@ -540,6 +552,13 @@ impl DesktopUpdateManifest {
     /// There is no way to verify a manifest against the classical key alone.
     pub fn verify(&self, authority: &ReleaseAuthority) -> bool {
         !self.version.is_empty()
+            && !self.version.chars().any(char::is_control)
+            && !self.notes.chars().any(char::is_control)
+            && !self.windows_x86_64_url.chars().any(char::is_control)
+            && [&self.macos_aarch64, &self.macos_x86_64, &self.linux_x86_64]
+                .into_iter()
+                .flatten()
+                .all(|(u, _)| !u.chars().any(char::is_control))
             && self.urls_are_https()
             && self.verify_classical_signatures(authority)
             && self.verify_authority_signature(authority)
@@ -567,7 +586,7 @@ impl DesktopUpdateManifest {
         let sha_hex = Hash32(self.windows_x86_64_sha256).to_hex();
         let sig_lo = Hash32::from_bytes(self.schnorr_sig[..32].try_into().unwrap()).to_hex();
         let sig_hi = Hash32::from_bytes(self.schnorr_sig[32..].try_into().unwrap()).to_hex();
-        let clean_notes = self.notes.replace(['\r', '\n'], " ");
+        let clean_notes = sanitize_manifest_notes(&self.notes);
         let mut text = format!(
             "format={UPDATE_MANIFEST_FORMAT}\nversion={}\nbuild_number={}\nwindows_x86_64_url={}\nwindows_x86_64_sha256={sha_hex}\nwindows_x86_64_sig={sig_lo}{sig_hi}\nnotes={clean_notes}\n",
             self.version, self.build_number, self.windows_x86_64_url
@@ -634,55 +653,135 @@ impl DesktopUpdateManifest {
         let mut linux_x86_64_url = None;
         let mut linux_x86_64_sha = None;
 
+        let mut seen_keys = std::collections::BTreeSet::new();
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(v) = line.strip_prefix("format=") {
-                fmt_ok = v.trim() == UPDATE_MANIFEST_FORMAT;
-            } else if let Some(v) = line.strip_prefix("version=") {
-                version = v.trim().to_owned();
-            } else if let Some(v) = line.strip_prefix("build_number=") {
-                build_number = v.trim().parse::<u64>().ok();
-            } else if let Some(v) = line.strip_prefix("windows_x86_64_url=") {
-                url = v.trim().to_owned();
-            } else if let Some(v) = line.strip_prefix("windows_x86_64_sha256=") {
-                sha_bytes = decode_hex_32(v.trim());
-            } else if let Some(v) = line.strip_prefix("windows_x86_64_sig=") {
-                sig_bytes = decode_hex_64(v.trim());
-            } else if let Some(v) = line.strip_prefix("notes=") {
-                notes = v.trim().to_owned();
-            } else if let Some(v) = line.strip_prefix("protocol_version=") {
-                protocol_version = Some(v.trim().parse::<u16>().ok()?);
-            } else if let Some(v) = line.strip_prefix("required_by_epoch=") {
-                required_by_epoch = Some(v.trim().parse::<u64>().ok()?);
-            } else if let Some(v) = line.strip_prefix("schnorr_sig_v2=") {
-                sig_v2 = Some(decode_hex_64(v.trim())?);
-            } else if let Some(v) = line.strip_prefix("macos_aarch64_url=") {
-                macos_aarch64_url = Some(v.trim().to_owned());
-            } else if let Some(v) = line.strip_prefix("macos_aarch64_sha256=") {
-                macos_aarch64_sha = Some(decode_hex_32(v.trim())?);
-            } else if let Some(v) = line.strip_prefix("macos_x86_64_url=") {
-                macos_x86_64_url = Some(v.trim().to_owned());
-            } else if let Some(v) = line.strip_prefix("macos_x86_64_sha256=") {
-                macos_x86_64_sha = Some(decode_hex_32(v.trim())?);
-            } else if let Some(v) = line.strip_prefix("linux_x86_64_url=") {
-                linux_x86_64_url = Some(v.trim().to_owned());
-            } else if let Some(v) = line.strip_prefix("linux_x86_64_sha256=") {
-                linux_x86_64_sha = Some(decode_hex_32(v.trim())?);
-            } else if let Some(v) = line.strip_prefix("hybrid_commitment_v3=") {
-                hybrid_commitment_v3 = Some(decode_hex_32(v.trim())?);
-            } else if let Some(v) = line.strip_prefix("hybrid_sig_v3=") {
-                let raw = xcr_codec::hex::hex_decode(v.trim())?;
-                let quantum_safe = raw
-                    .first()
-                    .and_then(|b| SignatureScheme::from_u8(*b))
-                    .is_some_and(SignatureScheme::is_quantum_safe_account);
-                if !quantum_safe || raw.len() > MAX_MULTISIG_SIGNATURE_BYTES {
-                    return None;
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let v = val.trim();
+            match key {
+                "format" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    fmt_ok = v == UPDATE_MANIFEST_FORMAT;
                 }
-                hybrid_sig_v3 = Some(raw);
+                "version" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    version = v.to_owned();
+                }
+                "build_number" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    build_number = v.parse::<u64>().ok();
+                }
+                "windows_x86_64_url" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    url = v.to_owned();
+                }
+                "windows_x86_64_sha256" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    sha_bytes = decode_hex_32(v);
+                }
+                "windows_x86_64_sig" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    sig_bytes = decode_hex_64(v);
+                }
+                "notes" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    notes = v.to_owned();
+                }
+                "protocol_version" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    protocol_version = Some(v.parse::<u16>().ok()?);
+                }
+                "required_by_epoch" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    required_by_epoch = Some(v.parse::<u64>().ok()?);
+                }
+                "schnorr_sig_v2" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    sig_v2 = Some(decode_hex_64(v)?);
+                }
+                "macos_aarch64_url" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    macos_aarch64_url = Some(v.to_owned());
+                }
+                "macos_aarch64_sha256" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    macos_aarch64_sha = Some(decode_hex_32(v)?);
+                }
+                "macos_x86_64_url" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    macos_x86_64_url = Some(v.to_owned());
+                }
+                "macos_x86_64_sha256" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    macos_x86_64_sha = Some(decode_hex_32(v)?);
+                }
+                "linux_x86_64_url" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    linux_x86_64_url = Some(v.to_owned());
+                }
+                "linux_x86_64_sha256" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    linux_x86_64_sha = Some(decode_hex_32(v)?);
+                }
+                "hybrid_commitment_v3" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    hybrid_commitment_v3 = Some(decode_hex_32(v)?);
+                }
+                "hybrid_sig_v3" => {
+                    if !seen_keys.insert(key) {
+                        return None;
+                    }
+                    let raw = xcr_codec::hex::hex_decode(v)?;
+                    let quantum_safe = raw
+                        .first()
+                        .and_then(|b| SignatureScheme::from_u8(*b))
+                        .is_some_and(SignatureScheme::is_quantum_safe_account);
+                    if !quantum_safe || raw.len() > MAX_MULTISIG_SIGNATURE_BYTES {
+                        return None;
+                    }
+                    hybrid_sig_v3 = Some(raw);
+                }
+                _ => {}
             }
         }
 
@@ -1219,5 +1318,29 @@ mod tests {
         wrong_policy.hybrid_commitment_v3 = Some(*authority.commitment());
         wrong_policy.hybrid_sig_v3 = Some(other_sig.to_bytes());
         assert!(!wrong_policy.verify(&authority));
+    }
+
+    #[test]
+    fn multiline_notes_sanitize_identically_and_duplicate_keys_are_rejected() {
+        let (manifest, authority) = DesktopUpdateManifest::sign_for_binary(
+            &SEED,
+            "0.6.1.1234567",
+            301,
+            URL,
+            "Line one\nwindows_x86_64_url=https://evil.example/a\r\nLine two",
+            FAKE_EXE,
+        );
+        assert!(!manifest.notes.contains('\n'));
+        assert!(!manifest.notes.contains('\r'));
+        let text = manifest.to_manifest_text();
+        let parsed = DesktopUpdateManifest::from_manifest_text(&text).expect("parse sanitized");
+        assert_eq!(parsed, manifest);
+        assert!(parsed.verify(&authority));
+
+        // Duplicate keys in manifest text must be rejected.
+        let dup = format!("{text}notes=override\n");
+        assert!(DesktopUpdateManifest::from_manifest_text(&dup).is_none());
+        let dup_url = format!("{text}windows_x86_64_url=https://evil.example/b\n");
+        assert!(DesktopUpdateManifest::from_manifest_text(&dup_url).is_none());
     }
 }

@@ -71,7 +71,7 @@ impl NodeState {
         kem_ciphertext: &[u8],
     ) -> bool {
         if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, kem_ciphertext)
-            || encrypted_memo.len() > 80
+            || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
         {
             return false;
         }
@@ -264,7 +264,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext)
-            || encrypted_memo.len() > 80
+            || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
         {
             return Ok(Flow::Continue);
         }

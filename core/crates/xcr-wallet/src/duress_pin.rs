@@ -61,23 +61,27 @@ pub(crate) fn refuse_newer_wallet(path: &Path, raw: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Reads the wallet file at `path`. A file a newer version of Credits wrote is refused (kind
-/// [`io::ErrorKind::Unsupported`], telling the user to upgrade), so nothing here opens it or
-/// writes over it.
+/// Reads the wallet file at `path` only when it is private to this user
+/// ([`xcr_sdk::owner_only::read_owner_only_file`]). A file another user can read is refused
+/// ([`io::ErrorKind::PermissionDenied`]) and is not opened. A file a newer version of Credits
+/// wrote is refused ([`io::ErrorKind::Unsupported`], telling the user to upgrade), so nothing
+/// here opens it or writes over it.
 pub fn read_wallet_file(path: &Path) -> io::Result<Vec<u8>> {
-    let raw = fs::read(path)?;
+    let raw = xcr_sdk::owner_only::read_owner_only_file(path)?;
     refuse_newer_wallet(path, &raw)?;
     Ok(raw)
 }
 
 /// Writes a wallet file so a crash never leaves half a file and no other user can read it: a
 /// new owner-only temporary file, `fsync`, a rename over `path`, and the folder synced
-/// ([`xcr_sdk::owner_only::write_owner_only_file`]). A wallet file a newer version of Credits
-/// wrote is never replaced: that is refused like [`read_wallet_file`].
+/// ([`xcr_sdk::owner_only::write_owner_only_file`]). A file that is not private to this user,
+/// and a wallet file a newer version of Credits wrote, are never replaced: both are refused
+/// like [`read_wallet_file`].
 pub fn write_wallet_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    // A file that cannot be read is left to the write itself to report.
-    if let Ok(raw) = fs::read(path) {
-        refuse_newer_wallet(path, &raw)?;
+    match read_wallet_file(path) {
+        Ok(mut raw) => xcr_sdk::wipe_vec(&mut raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     xcr_sdk::owner_only::write_owner_only_file(path, bytes)
 }
@@ -212,7 +216,7 @@ mod tests {
         let one_slot =
             xcr_sdk::seal_legacy_xcrenc03(&main, "hunter22", xcr_crypto::os_random_16(), 1)
                 .unwrap();
-        fs::write(&path, one_slot).unwrap();
+        write_wallet_file(&path, &one_slot).unwrap();
 
         // Unlocking turns the file into the two-slot form.
         let o = unlock_and_pair(&path, "hunter22").unwrap();

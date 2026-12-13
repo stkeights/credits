@@ -178,12 +178,33 @@ pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8
             map.insert(id, rec.to_vec());
         }
     }
+    // H-6: Compact on load if evicted/duplicate records bloated the file past 2x live entries.
+    let live_bytes = map.len().saturating_mul(STEALTH_META_ADDRESS_BYTES);
+    if clean_len > live_bytes.saturating_mul(2) {
+        compact_stealth_directory(data_dir, &map);
+    }
     map
 }
 
+/// Rewrites `stealth_directory.bin` atomically via `replace_file_durably` with only live entries
+/// (`H-6`), reclaiming space left by evictions or duplicate records.
+pub(crate) fn compact_stealth_directory(
+    data_dir: &Path,
+    directory: &BTreeMap<Hash32, Vec<u8>>,
+) {
+    let mut buf = Vec::with_capacity(directory.len().saturating_mul(STEALTH_META_ADDRESS_BYTES));
+    for meta in directory.values() {
+        if meta.len() == STEALTH_META_ADDRESS_BYTES {
+            buf.extend_from_slice(meta);
+        }
+    }
+    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_DIRECTORY_FILE), &buf);
+}
+
 /// Stores a published stealth address under its id if it parses (with a valid ML-KEM key).
-/// Evicts an older entry when [`MAX_STEALTH_DIRECTORY`] is full and omits synchronous per-packet
-/// `fdatasync` (`NODE-17`; flushed periodically via [`sync_stealth_directory_file`]).
+/// Evicts an older entry when [`MAX_STEALTH_DIRECTORY`] is full, omits synchronous per-packet
+/// `fdatasync` (`NODE-17`), and compacts via [`xcr_durable_fs::replace_file_durably`] whenever
+/// the on-disk file exceeds 2x live entries (`H-6`).
 pub(crate) fn accept_stealth_address(
     directory: &mut BTreeMap<Hash32, Vec<u8>>,
     data_dir: &Path,
@@ -215,12 +236,16 @@ pub(crate) fn accept_stealth_address_ordered(
     }
     directory.insert(id, meta_bytes.to_vec());
     order.push_back(id);
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join(STEALTH_DIRECTORY_FILE))
-    {
+    let path = data_dir.join(STEALTH_DIRECTORY_FILE);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(meta_bytes);
+        if let Ok(meta) = f.metadata() {
+            let live_bytes = directory.len().saturating_mul(STEALTH_META_ADDRESS_BYTES);
+            if (meta.len() as usize) > live_bytes.saturating_mul(2) {
+                drop(f);
+                compact_stealth_directory(data_dir, directory);
+            }
+        }
     }
     Some((id, true))
 }
@@ -254,25 +279,51 @@ pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> 
         map.insert(Address::from_bytes(addr), raw[pos..pos + len].to_vec());
         pos += len;
     }
+    let live_bytes: usize = map.values().map(|v| 33 + v.len()).sum();
+    if raw.len() > live_bytes.saturating_mul(2) && !map.is_empty() {
+        compact_stealth_memos(data_dir, &map);
+    }
     map
 }
 
+fn compact_stealth_memos(data_dir: &Path, memos: &BTreeMap<Address, Vec<u8>>) {
+    let total: usize = memos.values().map(|v| 33 + v.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for (addr, memo) in memos {
+        if !memo.is_empty() && memo.len() <= xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+            out.extend_from_slice(addr.as_bytes());
+            out.push(memo.len() as u8);
+            out.extend_from_slice(memo);
+        }
+    }
+    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join("stealth_memos.bin"), &out);
+}
+
+/// Appends a single framed stealth memo record (`32 B addr || 1 B len || memo`) without rewriting
+/// the entire file synchronously (`H-6`); synced periodically via [`sync_stealth_files`].
 pub(super) fn append_stealth_memo(
     data_dir: &Path,
     one_time_address: &Address,
     encrypted_memo: &[u8],
 ) {
-    if encrypted_memo.is_empty() || encrypted_memo.len() > 80 {
+    if encrypted_memo.is_empty()
+        || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+    {
         return;
     }
     let path = data_dir.join("stealth_memos.bin");
-    let mut bytes = match fs::read(&path) {
-        Ok(existing) => existing,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => return,
-    };
-    bytes.extend_from_slice(one_time_address.as_bytes());
-    bytes.push(encrypted_memo.len() as u8);
-    bytes.extend_from_slice(encrypted_memo);
-    let _ = xcr_secrets::write_owner_only_file(&path, &bytes);
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let mut rec = Vec::with_capacity(33 + encrypted_memo.len());
+        rec.extend_from_slice(one_time_address.as_bytes());
+        rec.push(encrypted_memo.len() as u8);
+        rec.extend_from_slice(encrypted_memo);
+        let _ = f.write_all(&rec);
+    }
 }

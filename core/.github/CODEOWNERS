@@ -10,40 +10,25 @@
 
 *                                   @OctoKeights
 
-# Rules layer: what every node must compute identically (docs/UPGRADES.md §10).
-/crates/xcr-types/                  @OctoKeights
-/crates/xcr-codec/                  @OctoKeights
-/crates/xcr-crypto/                 @OctoKeights
-/crates/xcr-os-rng/                 @OctoKeights
-/crates/xcr-ponc/                   @OctoKeights
-/crates/xcr-zk/                     @OctoKeights
-/crates/xcr-stark/                  @OctoKeights
-/crates/xcr-consensus/              @OctoKeights
-/crates/xcr-contracts/              @OctoKeights
-/crates/xcr-wire/                   @OctoKeights
-/crates/xcr-kernel/                 @OctoKeights
+# Node consensus driver, storage, networking, and durable filesystem.
+/crates/xcr-node/                   @OctoKeights
+/crates/xcr-wal-store/              @OctoKeights
+/crates/xcr-p2p/                    @OctoKeights
+/crates/xcr-durable-fs/             @OctoKeights
+/crates/xcr-ledger-executor/        @OctoKeights
+/crates/xcr-net-socket/             @OctoKeights
 
-# Tier 3 parts of the node layer: the state root, log records and how a seal is applied.
-/crates/xcr-storage/                @OctoKeights
-/crates/xcr-node/src/mesh_node/contract_ops.rs     @OctoKeights
-/crates/xcr-node/src/mesh_node/payment_guards.rs   @OctoKeights
-/crates/xcr-node/src/mesh_node/seal_agreement.rs   @OctoKeights
-/crates/xcr-node/src/mesh_node/seal_agreement/     @OctoKeights
+# Wallet, SDK, secrets, and CLI.
+/crates/xcr-wallet/                 @OctoKeights
+/crates/xcr-sdk/                    @OctoKeights
+/crates/xcr-secrets/                @OctoKeights
+/crates/xcr-cli/                    @OctoKeights
 
-# Every pinned wire and storage format.
-/crates/xcr-sdk/tests/vectors/      @OctoKeights
-/crates/xcr-sdk/tests/signing_digest_vectors.rs @OctoKeights
-/crates/xcr-wire/tests/vectors/     @OctoKeights
-/crates/xcr-storage/tests/vectors/  @OctoKeights
-/crates/xcr-crypto/tests/vectors/   @OctoKeights
-/crates/xcr-stark/tests/vectors/    @OctoKeights
-
-# Release signing and the release authority.
+# Release signing, self-update, and launch claims ledger verification.
 /crates/xcr-release/                @OctoKeights
+/crates/xcr-self-update/            @OctoKeights
+/crates/xcr-claims/                 @OctoKeights
 
-# Process, proposals, the claims ledger and the workflows that build releases.
-/docs/GOVERNANCE.md                 @OctoKeights
-/docs/UPGRADES.md                   @OctoKeights
-/docs/CLAIMS.md                     @OctoKeights
-/docs/proposals/                    @OctoKeights
+# CI, release, and security workflows.
 /.github/                           @OctoKeights
+/.github/workflows/                 @OctoKeights

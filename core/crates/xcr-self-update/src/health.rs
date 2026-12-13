@@ -252,7 +252,8 @@ impl NodeSwarmUpdater {
             until_epoch,
         };
         fs::create_dir_all(self.releases_dir())?;
-        fs::write(self.watch_path(), watch.to_text())
+        // Synced write. The caller must not swap the binary when this fails.
+        write_regular_file_atomically(&self.watch_path(), watch.to_text().as_bytes())
     }
 
     /// Reads the watch the replaced release left for this build, if any.
@@ -309,40 +310,36 @@ impl NodeSwarmUpdater {
     /// Goes back to the previous release: records this build as rolled back so it is never
     /// installed again by itself, puts `<exe>.prev` back in place and returns the executable to
     /// start. Logs `[upgrade] ROLLED BACK`.
+    ///
+    /// The live image stays in place until an atomic write of the previous bytes finishes.
+    /// Those bytes are restored only when they match the hash stored beside the boot guard at
+    /// swap time. Symlinks and other non-regular files are refused.
     pub fn roll_back_to_previous(&mut self, why: &str) -> io::Result<PathBuf> {
         let cur_exe = canonical_node_exe(&env::current_exe()?);
-        let prev_exe = if let Some(ext) = cur_exe.extension().and_then(|e| e.to_str()) {
-            cur_exe.with_extension(format!("{ext}.prev"))
-        } else {
-            cur_exe.with_extension("prev")
-        };
-        if !prev_exe.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no previous release at {}", prev_exe.display()),
-            ));
-        }
+        let restored = restore_previous_executable(&self.data_dir, &cur_exe).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                let prev_exe = prev_exe_for(&cur_exe);
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no previous release at {}", prev_exe.display()),
+                )
+            } else {
+                e
+            }
+        })?;
         fs::create_dir_all(self.releases_dir())?;
-        let mut list =
-            fs::read_to_string(self.releases_dir().join(ROLLED_BACK_FILE)).unwrap_or_default();
+        let rolled_back_path = self.releases_dir().join(ROLLED_BACK_FILE);
+        crate::binary_swap::ensure_not_symlink(&rolled_back_path)?;
+        let mut list = fs::read_to_string(&rolled_back_path).unwrap_or_default();
         list.push_str(&format!("{}\n", self.current_build));
-        fs::write(self.releases_dir().join(ROLLED_BACK_FILE), list)?;
-        let aside = cur_exe.with_extension("rolled-back");
-        let _ = fs::remove_file(&aside);
-        fs::rename(&cur_exe, &aside)?;
-        fs::copy(&prev_exe, &cur_exe)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&cur_exe, fs::Permissions::from_mode(0o755));
-        }
+        crate::binary_swap::write_regular_file_atomically(&rolled_back_path, list.as_bytes())?;
         let _ = fs::remove_file(self.watch_path());
         self.safeguards.watch = None;
         eprintln!(
             "[upgrade] ROLLED BACK from build {} to the previous release: {why}",
             self.current_build
         );
-        Ok(cur_exe)
+        Ok(restored)
     }
 }
 

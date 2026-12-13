@@ -74,9 +74,13 @@ struct CliOpts {
     use_testnet: bool,
     /// The `--wallet` file, with how to get its passphrase.
     wallet_path: xcr_cli::WalletFile,
+    /// `--from-phrase`: derive the launch release-signing seed in memory from the operator phrase
+    /// (byte-for-byte compatible with `xcr-operator-keys launch-key`, no wallet file read/written).
+    from_phrase: bool,
     bundle_path: PathBuf,
     amount_override: Option<Amount>,
     chips: u64,
+    chips_given: bool,
     recipient: String,
     memo: String,
     viewing_key: String,
@@ -150,7 +154,9 @@ struct CliOpts {
     collection_name: String,
     schema_name: String,
     param_key: String,
+    param_key_override: Option<String>,
     param_value: u64,
+    param_value_override: Option<u64>,
     vote_choice: String,
     strict_shield: bool,
     /// `--public`: pay a public address publicly, an explicit choice (`docs/ZK_COMPLIANCE.md` §2).
@@ -166,6 +172,7 @@ struct CliOpts {
     use_guardian: bool,
     inactivity_epochs: u64,
     grace_epochs: u64,
+    grace_epochs_override: Option<u64>,
     deeds_recipient_index: u8,
     legacy_recipients: Vec<String>,
     genesis_headers_hex: String,
@@ -298,9 +305,11 @@ fn main() {
     let mut use_testnet = false;
     let mut node_given = false;
     let mut wallet_path = PathBuf::from("./credit.wallet");
+    let mut from_phrase = false;
     let mut bundle_path = PathBuf::from("./cold_tx.bundle");
     let mut amount_override: Option<Amount> = None;
     let mut chips: u64 = 100;
+    let mut chips_given = false;
     let mut recipient = String::from("merchant-default");
     let mut memo = String::new();
     let mut viewing_key = String::new();
@@ -366,7 +375,9 @@ fn main() {
     let mut collection_name = String::from("CREDITS-GENESIS");
     let mut schema_name = String::from("ISO-AUDIT-V1");
     let mut param_key = String::from("min_relay_fee_bits");
+    let mut param_key_override: Option<String> = None;
     let mut param_value: u64 = 500;
+    let mut param_value_override: Option<u64> = None;
     let mut vote_choice = String::from("yes");
     let mut strict_shield = false;
     let mut public_payment = false;
@@ -380,6 +391,7 @@ fn main() {
     let mut use_guardian = false;
     let mut inactivity_epochs: u64 = xcr_sdk::DEFAULT_LEGACY_INACTIVITY_EPOCHS;
     let mut grace_epochs: u64 = xcr_sdk::DEFAULT_LEGACY_GRACE_EPOCHS;
+    let mut grace_epochs_override: Option<u64> = None;
     let mut deeds_recipient_index: u8 = 0;
     let mut legacy_recipients: Vec<String> = Vec::new();
     let mut genesis_headers_hex = String::new();
@@ -452,6 +464,10 @@ fn main() {
                 wallet_path = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            "--from-phrase" => {
+                from_phrase = true;
+                i += 1;
+            }
             "--bundle" if i + 1 < args.len() => {
                 bundle_path = PathBuf::from(&args[i + 1]);
                 i += 2;
@@ -468,6 +484,7 @@ fn main() {
                     eprintln!("invalid --chips integer: {e}");
                     process::exit(2);
                 });
+                chips_given = true;
                 i += 2;
             }
             "--to" if i + 1 < args.len() => {
@@ -776,10 +793,16 @@ fn main() {
             }
             "--param" if i + 1 < args.len() => {
                 param_key = args[i + 1].clone();
+                param_key_override = Some(args[i + 1].clone());
                 i += 2;
             }
             "--value" if i + 1 < args.len() => {
-                param_value = args[i + 1].parse().unwrap_or(500);
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    param_value = v;
+                    param_value_override = Some(v);
+                } else {
+                    param_value = 500;
+                }
                 i += 2;
             }
             "--choice" if i + 1 < args.len() => {
@@ -840,12 +863,14 @@ fn main() {
             "--grace-days" if i + 1 < args.len() => {
                 let days: u64 = args[i + 1].parse().unwrap_or(30);
                 grace_epochs = days.saturating_mul(1_440);
+                grace_epochs_override = Some(grace_epochs);
                 i += 2;
             }
             "--grace-epochs" if i + 1 < args.len() => {
                 grace_epochs = args[i + 1]
                     .parse()
                     .unwrap_or(xcr_sdk::DEFAULT_LEGACY_GRACE_EPOCHS);
+                grace_epochs_override = Some(grace_epochs);
                 i += 2;
             }
             "--deeds-index" if i + 1 < args.len() => {
@@ -990,14 +1015,20 @@ fn main() {
 
     // Passphrases come from standard input (`--password-stdin`) or a no-echo prompt, never from
     // the command line or the environment (`passphrase_input`).
+    // When `--from-phrase` is set, do NOT consume the first `--password-stdin` line for `--wallet`
+    // because the release command reads the launch phrase directly instead of opening any wallet.
     let passphrases = if password_stdin {
         passphrase_input::PassphraseInput::from_stdin().unwrap_or_else(|e| fail(&format!("{e}")))
     } else {
         passphrase_input::PassphraseInput::Terminal
     };
-    let wallet = passphrases
-        .wallet(wallet_path.clone())
-        .unwrap_or_else(|e| fail(&format!("{e}")));
+    let wallet = if from_phrase {
+        xcr_cli::WalletFile::new(wallet_path.clone())
+    } else {
+        passphrases
+            .wallet(wallet_path.clone())
+            .unwrap_or_else(|e| fail(&format!("{e}")))
+    };
 
     // Allow passing `-` to read sensitive secrets/shares/keys from stdin instead of argv:
     let resolve_stdin_secret = |flag: &str, slot: &mut String| {
@@ -1044,9 +1075,11 @@ fn main() {
         node_list: node_list.clone(),
         use_testnet,
         wallet_path: wallet.clone(),
+        from_phrase,
         bundle_path: bundle_path.clone(),
         amount_override,
         chips,
+        chips_given,
         recipient: recipient.clone(),
         memo: memo.clone(),
         viewing_key: viewing_key.clone(),
@@ -1109,7 +1142,9 @@ fn main() {
         collection_name: collection_name.clone(),
         schema_name: schema_name.clone(),
         param_key: param_key.clone(),
+        param_key_override: param_key_override.clone(),
         param_value,
+        param_value_override,
         vote_choice: vote_choice.clone(),
         strict_shield,
         public_payment,
@@ -1123,6 +1158,7 @@ fn main() {
         use_guardian,
         inactivity_epochs,
         grace_epochs,
+        grace_epochs_override,
         deeds_recipient_index,
         legacy_recipients: legacy_recipients.clone(),
         genesis_headers_hex: genesis_headers_hex.clone(),
@@ -1163,6 +1199,7 @@ fn main() {
     // On Mainnet, refuse spending/signing with pre-rotation clock-seeded wallets (`!is_current_seed`),
     // while still permitting inspection, backup, and `move-wallet` migration.
     if xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet
+        && !from_phrase
         && wallet_path.exists()
         && !matches!(
             cmd,

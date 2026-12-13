@@ -513,7 +513,6 @@ impl SealChainStore {
     /// The latest checkpoint seal this node holds without a handover, with the seal of the
     /// checkpoint before it (the one whose committee signs the handover).
     #[cfg(test)]
-    #[cfg(test)]
     pub(super) fn checkpoint_awaiting_handover(&self) -> Option<(&SealLink, &SealLink)> {
         self.checkpoints_awaiting_handover().into_iter().next()
     }
@@ -661,12 +660,7 @@ impl SealChainStore {
                 out.extend_from_slice(&encode_record(&Entry::Handover(handover.clone()), &[]));
             }
         }
-        let tmp = self.path.with_extension("bin.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&out)?;
-        file.sync_all()?;
-        drop(file);
-        xcr_durable_fs::rename_durably(&tmp, &self.path)
+        xcr_durable_fs::replace_file_durably(&self.path, &out)
     }
 }
 

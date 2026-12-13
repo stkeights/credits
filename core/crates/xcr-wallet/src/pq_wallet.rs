@@ -216,22 +216,29 @@ impl ScanCache {
 
     /// Reads and decrypts the cache; `None` if it is missing, from another key, or damaged.
     fn load(path: &Path, ivk: &IncomingViewingKey) -> Option<Self> {
-        let file = fs::read(path).ok()?;
+        let file = xcr_sdk::owner_only::read_owner_only_file(path).ok()?;
         if file.len() < 8 + 12 + 16 || file[..8] != SCAN_CACHE_MAGIC {
             return None;
         }
         let nonce: [u8; 12] = file[8..20].try_into().ok()?;
         let tag: [u8; 16] = file[file.len() - 16..].try_into().ok()?;
         let mut body = file[20..file.len() - 16].to_vec();
-        xcr_crypto::chacha20poly1305::open_in_place(
-            &scan_cache_key(ivk),
+        let mut key = scan_cache_key(ivk);
+        let ok = xcr_crypto::chacha20poly1305::open_in_place(
+            &key,
             &nonce,
             &SCAN_CACHE_MAGIC,
             &mut body,
             &tag,
-        )
-        .then_some(())?;
-        Self::decode(&body)
+        );
+        xcr_sdk::wipe_bytes(&mut key);
+        if !ok {
+            xcr_sdk::wipe_vec(&mut body);
+            return None;
+        }
+        let decoded = Self::decode(&body);
+        xcr_sdk::wipe_vec(&mut body);
+        decoded
     }
 
     /// Encrypts and writes the cache atomically.
@@ -239,17 +246,20 @@ impl ScanCache {
         let mut nonce = [0u8; 12];
         xcr_crypto::os_random_fill(&mut nonce);
         let mut body = self.encode();
+        let mut key = scan_cache_key(ivk);
         let tag = xcr_crypto::chacha20poly1305::seal_in_place(
-            &scan_cache_key(ivk),
+            &key,
             &nonce,
             &SCAN_CACHE_MAGIC,
             &mut body,
         );
+        xcr_sdk::wipe_bytes(&mut key);
         let mut file = Vec::with_capacity(36 + body.len());
         file.extend_from_slice(&SCAN_CACHE_MAGIC);
         file.extend_from_slice(&nonce);
         file.extend_from_slice(&body);
         file.extend_from_slice(&tag);
+        xcr_sdk::wipe_vec(&mut body);
         xcr_sdk::owner_only::write_owner_only_file(path, &file)
     }
 }
@@ -322,7 +332,18 @@ fn scan_from(
             found.push((n, *at));
         }
     }
+    const MAX_POOL_SCAN_PAGES: usize = 65_536;
+    const MAX_POOL_NOTES: usize = 1 << 24;
+    let mut pages = 0usize;
+    let mut expected_total: Option<u32> = None;
     let (pool_balance, node_root) = loop {
+        pages += 1;
+        if pages > MAX_POOL_SCAN_PAGES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "node exceeded maximum note scan pages",
+            ));
+        }
         let resp = rpc_call(
             node_addr,
             &NodeRpcRequest::GetPqPoolNotes {
@@ -340,6 +361,21 @@ fn scan_from(
         else {
             return Err(bad(format!("unexpected node response: {resp:?}")));
         };
+        if (total_notes as usize) > MAX_POOL_NOTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "node reported out-of-bounds pool note count",
+            ));
+        }
+        if let Some(prev_total) = expected_total
+            && total_notes < prev_total
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "node shrank total_notes mid-scan",
+            ));
+        }
+        expected_total = Some(total_notes);
         if notes.is_empty() {
             if tree.len() as u32 != total_notes {
                 return Err(io::Error::new(
@@ -348,6 +384,16 @@ fn scan_from(
                 ));
             }
             break (bal, root);
+        }
+        let next_len = tree
+            .len()
+            .checked_add(notes.len())
+            .ok_or_else(|| bad("pool note count overflow"))?;
+        if next_len > total_notes as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "node returned more notes than declared total_notes",
+            ));
         }
         let encs = notes
             .iter()
@@ -691,7 +737,13 @@ fn select_notes_where(
     Err(bad(format!(
         "not enough in two notes: need {}, largest two hold {}",
         Amount::from_bits(need).format_symbolic(),
-        Amount::from_bits(unspent.iter().take(2).map(|(n, _)| n.value).sum()).format_symbolic()
+        Amount::from_bits(
+            unspent
+                .iter()
+                .take(2)
+                .fold(0u64, |acc, (n, _)| acc.saturating_add(n.value))
+        )
+        .format_symbolic()
     )))
 }
 
@@ -707,7 +759,10 @@ pub fn build_spend_tx(
     let key = pool_spending_key(&load_wallet_seed(wallet_path)?);
     let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
     let out_value = withdraw.map_or(0, |(_, a)| a.bits());
-    let need = pay_value + out_value + fee.bits();
+    let need = pay_value
+        .checked_add(out_value)
+        .and_then(|v| v.checked_add(fee.bits()))
+        .ok_or_else(|| bad("spend amount + fee overflow"))?;
     let picked = select_notes(view, need)?;
     spend_picked(&crate::cli_chain(), &key, view, &picked, pay, withdraw, fee).map(|(tx, _)| tx)
 }
@@ -724,24 +779,36 @@ fn spend_picked(
 ) -> io::Result<(PoolTx, Vec<SpendInput>)> {
     let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
     let out_value = withdraw.map_or(0, |(_, a)| a.bits());
-    let need = pay_value + out_value + fee.bits();
-    let total: u64 = picked.iter().map(|(n, _)| n.value).sum();
-    let inputs: Vec<SpendInput> = picked
+    let need = pay_value
+        .checked_add(out_value)
+        .and_then(|v| v.checked_add(fee.bits()))
+        .ok_or_else(|| bad("spend amount + fee overflow"))?;
+    let total = picked
         .iter()
-        .map(|(note, pos)| SpendInput {
+        .try_fold(0u64, |acc, (n, _)| acc.checked_add(n.value))
+        .ok_or_else(|| bad("input note sum overflow"))?;
+    let mut inputs = Vec::with_capacity(picked.len());
+    for (note, pos) in picked {
+        let path = view
+            .tree
+            .path(*pos)
+            .ok_or_else(|| bad(format!("note position {pos} out of tree bounds")))?;
+        inputs.push(SpendInput {
             note: note.clone(),
             position: *pos,
-            path: view.tree.path(*pos).unwrap(),
+            path,
             ask: key.ask,
             nk: key.nk,
-        })
-        .collect();
+        });
+    }
     let mut outputs = Vec::new();
     if let Some((to, amount, memo)) = pay {
         let addr = address_from_uri(to).ok_or_else(|| bad("invalid address/shielded: address"))?;
         outputs.push(new_note(&addr, amount.bits(), memo)?);
     }
-    let change = total - need;
+    let change = total
+        .checked_sub(need)
+        .ok_or_else(|| bad("selected notes do not cover spend amount + fee"))?;
     // Every transaction has at least one output; an unshield with no change sends 0 to self.
     if change > 0 || outputs.is_empty() {
         outputs.push(new_note(&key.address(), change, b"change")?);
@@ -933,9 +1000,17 @@ pub fn consolidate_until_covered(
 ) -> io::Result<PoolView> {
     let seed = load_wallet_seed(wallet_path)?;
     let key = pool_spending_key(&seed);
-    let self_uri = address_to_uri(&key.address());
+    let self_addr = key.address();
     let mut view = cli_pool_scan(wallet_path, node_addr)?;
+    const MAX_CONSOLIDATION_ROUNDS: usize = 64;
+    let mut rounds = 0usize;
     while select_notes(&view, need).is_err() {
+        rounds += 1;
+        if rounds > MAX_CONSOLIDATION_ROUNDS {
+            return Err(bad(
+                "exceeded maximum note consolidation rounds; retry after pending notes settle",
+            ));
+        }
         let mut unspent: Vec<(Note, u32)> = view
             .notes
             .iter()
@@ -945,8 +1020,14 @@ pub fn consolidate_until_covered(
         if unspent.len() <= 2 {
             break;
         }
-        let total_unspent: u64 = unspent.iter().map(|(n, _)| n.value).sum();
-        if total_unspent < need.saturating_add(fee.bits()) {
+        let total_unspent = unspent
+            .iter()
+            .try_fold(0u64, |acc, (n, _)| acc.checked_add(n.value))
+            .ok_or_else(|| bad("unspent note sum overflow"))?;
+        let need_with_fee = need
+            .checked_add(fee.bits())
+            .ok_or_else(|| bad("consolidation need + fee overflow"))?;
+        if total_unspent < need_with_fee {
             return Err(bad(format!(
                 "insufficient shielded pool balance: need {} (plus merge fee), total unspent is {}",
                 Amount::from_bits(need).format_symbolic(),
@@ -956,23 +1037,31 @@ pub fn consolidate_until_covered(
         // Merge the two largest notes first so fewer consolidation rounds are needed.
         unspent.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
         let pair = &unspent[..2];
-        let pair_sum = pair[0].0.value + pair[1].0.value;
+        let pair_sum = pair[0]
+            .0
+            .value
+            .checked_add(pair[1].0.value)
+            .ok_or_else(|| bad("consolidation pair sum overflow"))?;
         let Some(merged_val) = pair_sum.checked_sub(fee.bits()).filter(|&v| v > 0) else {
             return Err(bad(
                 "unspent notes are too small to cover consolidation fee",
             ));
         };
-        let inputs: Vec<SpendInput> = pair
-            .iter()
-            .map(|(note, pos)| SpendInput {
+        let mut inputs = Vec::with_capacity(pair.len());
+        for (note, pos) in pair {
+            let path = view
+                .tree
+                .path(*pos)
+                .ok_or_else(|| bad(format!("note position {pos} out of tree bounds")))?;
+            inputs.push(SpendInput {
                 note: note.clone(),
                 position: *pos,
-                path: view.tree.path(*pos).unwrap(),
+                path,
                 ask: key.ask,
                 nk: key.nk,
-            })
-            .collect();
-        let out = new_note(&address_from_uri(&self_uri).unwrap(), merged_val, b"merge")?;
+            });
+        }
+        let out = new_note(&self_addr, merged_val, b"merge")?;
         let merge_tx = build_pool_tx(
             &crate::cli_chain(),
             view.tree.root(),
@@ -1070,13 +1159,14 @@ pub fn cli_pool_legacy_sweep(
 ) -> io::Result<Vec<(Amount, NodeRpcResponse)>> {
     let lsk = LegacySweepKey::from_uri(legacy_key_uri)
         .ok_or_else(|| bad("invalid `xcrlegacy1_...` LegacySweepKey URI"))?;
+    const MAX_LEGACY_SWEEP_ROUNDS: usize = 256;
     let mut results = Vec::new();
-    loop {
+    for _ in 0..MAX_LEGACY_SWEEP_ROUNDS {
         let view = scan_pool(node_addr, &lsk.fvk.incoming, Some(&lsk.fvk.nk), None)?;
         let mut unspent: Vec<(Note, u32)> = view
             .notes
             .iter()
-            .filter(|(_, _, s)| *s == Some(false) && n_gt_zero(&n_val(s)))
+            .filter(|(_, _, s)| *s == Some(false))
             .map(|(n, p, _)| (n.clone(), *p))
             .filter(|(n, _)| n.value > 0)
             .collect();
@@ -1085,21 +1175,28 @@ pub fn cli_pool_legacy_sweep(
         }
         unspent.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
         let batch: Vec<(Note, u32)> = unspent.into_iter().take(2).collect();
-        let batch_sum: u64 = batch.iter().map(|(n, _)| n.value).sum();
+        let batch_sum = batch
+            .iter()
+            .try_fold(0u64, |acc, (n, _)| acc.checked_add(n.value))
+            .ok_or_else(|| bad("legacy sweep batch sum overflow"))?;
         let Some(swept_bits) = batch_sum.checked_sub(fee.bits()).filter(|&v| v > 0) else {
             break;
         };
-        let inputs: Vec<LegacySweepInput> = batch
-            .iter()
-            .map(|(note, pos)| LegacySweepInput {
+        let mut inputs = Vec::with_capacity(batch.len());
+        for (note, pos) in &batch {
+            let path = view
+                .tree
+                .path(*pos)
+                .ok_or_else(|| bad(format!("note position {pos} out of tree bounds")))?;
+            inputs.push(LegacySweepInput {
                 note: note.clone(),
                 position: *pos,
-                path: view.tree.path(*pos).unwrap(),
+                path,
                 ak: lsk.ak,
                 nk: lsk.fvk.nk,
                 lsk: lsk.lsk,
-            })
-            .collect();
+            });
+        }
         let dummy = new_note(&lsk.dummy_address(), 0, b"")?;
         let tx = build_legacy_sweep_pool_tx(
             &crate::cli_chain(),
@@ -1112,26 +1209,22 @@ pub fn cli_pool_legacy_sweep(
         )
         .map_err(|e| bad(e.to_string()))?;
         let resp = submit(node_addr, &tx)?;
-        let ok = matches!(
-            resp,
-            NodeRpcResponse::ContractReceipt { accepted: true, .. }
-        );
+        let settled_id = match &resp {
+            NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id,
+                ..
+            } => Some(*contract_id),
+            _ => None,
+        };
         results.push((Amount::from_bits(swept_bits), resp));
-        if !ok {
+        if let Some(cid) = settled_id {
+            wait_pool_spend_settled(cid, node_addr, POOL_SETTLE_TIMEOUT)?;
+        } else {
             break;
         }
     }
     Ok(results)
-}
-
-#[inline]
-fn n_val(_s: &Option<bool>) -> u64 {
-    1
-}
-
-#[inline]
-fn n_gt_zero(v: &u64) -> bool {
-    *v > 0
 }
 
 /// Submits an already-built transaction (for tests and offline signing).
@@ -1167,9 +1260,17 @@ pub fn admit_innocent_payment(
 
 /// Every note commitment in the pool, in order, checked against the node's root.
 pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> {
+    const MAX_POOL_SCAN_PAGES: usize = 65_536;
+    const MAX_POOL_NOTES: usize = 1 << 24;
     let mut tree = NoteTree::new();
     let mut out = Vec::new();
+    let mut pages = 0usize;
+    let mut expected_total: Option<u32> = None;
     loop {
+        pages += 1;
+        if pages > MAX_POOL_SCAN_PAGES {
+            return Err(bad("node exceeded maximum note commitment scan pages"));
+        }
         let resp = rpc_call(
             node_addr,
             &NodeRpcRequest::GetPqPoolNotes {
@@ -1186,11 +1287,27 @@ pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> 
         else {
             return Err(bad(format!("unexpected node response: {resp:?}")));
         };
+        if (total_notes as usize) > MAX_POOL_NOTES {
+            return Err(bad("node reported out-of-bounds pool note count"));
+        }
+        if let Some(prev_total) = expected_total
+            && total_notes < prev_total
+        {
+            return Err(bad("node shrank total_notes mid-scan"));
+        }
+        expected_total = Some(total_notes);
         if notes.is_empty() {
             if out.len() as u32 != total_notes || digest_bytes(&tree.root()) != root {
                 return Err(bad("node returned an inconsistent note listing"));
             }
             return Ok(out);
+        }
+        let next_len = out
+            .len()
+            .checked_add(notes.len())
+            .ok_or_else(|| bad("pool note count overflow"))?;
+        if next_len > total_notes as usize {
+            return Err(bad("node returned more notes than declared total_notes"));
         }
         for raw in &notes {
             let cm = note_from_bytes(raw)

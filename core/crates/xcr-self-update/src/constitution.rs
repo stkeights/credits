@@ -99,6 +99,11 @@ pub fn print_money_report(challenge_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum stdout bytes accepted from a child pre-flight / constitution check (1 MiB).
+const MAX_CHILD_STDOUT_BYTES: u64 = 1024 * 1024;
+/// Maximum stderr bytes captured from a child pre-flight / constitution check (64 KiB).
+const MAX_CHILD_STDERR_BYTES: u64 = 64 * 1024;
+
 /// Runs `program` with `args`, waiting at most `timeout`, and returns what it printed if it
 /// exited with success.
 pub(super) fn run_bounded(
@@ -120,12 +125,22 @@ pub(super) fn run_bounded(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to start {}: {e}", program.display()))?;
-    // Read while it runs, so a large report cannot fill the pipe and stall it.
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
+    // Drain both stdout and stderr concurrently with strict byte caps so an adversarial staged
+    // binary can neither deadlock on a full pipe nor OOM the running node.
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(MAX_CHILD_STDOUT_BYTES.saturating_add(1))
+            .read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(MAX_CHILD_STDERR_BYTES).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -146,19 +161,26 @@ pub(super) fn run_bounded(
             }
         }
     };
-    let out = reader.join().unwrap_or_default();
+    let out_bytes = stdout_reader.join().unwrap_or_default();
+    let err = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if out_bytes.len() as u64 > MAX_CHILD_STDOUT_BYTES {
+        return Err(format!(
+            "{} output exceeded {} bytes",
+            program.display(),
+            MAX_CHILD_STDOUT_BYTES
+        ));
+    }
     if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
         return Err(format!(
             "{} failed ({status}): {}",
             program.display(),
             err.trim()
         ));
     }
-    Ok(out)
+    String::from_utf8(out_bytes)
+        .map_err(|_| format!("{} emitted non-UTF8 output", program.display()))
 }
 
 #[cfg(test)]

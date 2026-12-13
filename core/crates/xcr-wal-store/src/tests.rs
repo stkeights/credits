@@ -962,14 +962,19 @@ fn full_scan_audit(ledger: &PersistentLedger) -> (u128, SupplyCheckReport, u32, 
         .map(|s| s.archived_bits as u128)
         .sum();
     let total = accounts_u128 + stealth_u128 + locked_u128 + archived_u128;
+    let max_u64 = u128::from(u64::MAX);
+    let fits_u64 = accounts_u128 <= max_u64
+        && stealth_u128 <= max_u64
+        && locked_u128 <= max_u64
+        && archived_u128 <= max_u64;
     let report = SupplyCheckReport {
-        accounts_total: Amount::from_bits(accounts_u128 as u64),
-        stealth_utxos_total: Amount::from_bits(stealth_u128 as u64),
-        locked_contracts_total: Amount::from_bits(locked_u128 as u64),
-        archived_accounts_total: Amount::from_bits(archived_u128 as u64),
+        accounts_total: Amount::from_bits(accounts_u128.min(max_u64) as u64),
+        stealth_utxos_total: Amount::from_bits(stealth_u128.min(max_u64) as u64),
+        locked_contracts_total: Amount::from_bits(locked_u128.min(max_u64) as u64),
+        archived_accounts_total: Amount::from_bits(archived_u128.min(max_u64) as u64),
         circulating_supply: ledger.circulating_supply,
         total_burned: ledger.total_burned,
-        delta_conservation_verified: true,
+        delta_conservation_verified: fits_u64 && total <= u128::from(ledger.circulating_supply.bits()),
     };
     let open_sv = ledger.script_vaults.values().filter(|v| !v.spent).count() as u32;
     let max_seq = ledger
@@ -1548,6 +1553,63 @@ fn a_group_reaches_the_wal_all_at_once_when_it_is_committed() {
     assert_ne!(root, after);
     assert_eq!(reopened.state_merkle_root(), after);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// C-3: `group_pending_path` must not duplicate directory components on relative `--data-dir`
+/// paths; `begin_group()`, `commit_group()`, and `recover_pending_group()` must all succeed.
+#[test]
+fn relative_wal_path_group_commit_and_pending_recovery_succeed() {
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let rel_dir = std::path::PathBuf::from(format!("./rel-test-wal-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&rel_dir);
+    let _cleanup = CleanupDir(rel_dir.clone());
+    let wal = rel_dir.join("credit.wal");
+
+    let pending_path = crate::ledger::group_pending_path(&wal);
+    assert_eq!(
+        pending_path,
+        rel_dir.join("credit.wal.pending"),
+        "group_pending_path must not duplicate relative directory components"
+    );
+
+    let (a, record_a) = account_record(0xC1, 10);
+    let (b, record_b) = account_record(0xC2, 20);
+    let (c, record_c) = account_record(0xC3, 30);
+    let (d, record_d) = account_record(0xC4, 40);
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    ledger.append_nosync(record_a).unwrap();
+    ledger.begin_group();
+    ledger.append(record_b).unwrap();
+    ledger.commit_group().unwrap();
+    assert!(!pending_path.exists());
+    let len_before = fs::metadata(&wal).unwrap().len();
+    let next = ledger.next_seq;
+    drop(ledger);
+
+    // Simulate a torn group write leaving a `.pending` sidecar next to the relative WAL path.
+    let mut frames = Vec::new();
+    record_c.encode_frame_into(next, &mut frames).unwrap();
+    record_d.encode_frame_into(next + 1, &mut frames).unwrap();
+    let mut pending = len_before.to_le_bytes().to_vec();
+    pending.extend_from_slice(&frames);
+    fs::write(&pending_path, &pending).unwrap();
+    let mut first = Vec::new();
+    record_c.encode_frame_into(next, &mut first).unwrap();
+    append_raw(&wal, &first);
+
+    let recovered = PersistentLedger::open(&wal).unwrap();
+    assert!(recovered.accounts.contains_key(&a));
+    assert!(recovered.accounts.contains_key(&b));
+    assert!(recovered.accounts.contains_key(&c));
+    assert!(recovered.accounts.contains_key(&d));
+    assert!(!pending_path.exists());
 }
 
 #[test]

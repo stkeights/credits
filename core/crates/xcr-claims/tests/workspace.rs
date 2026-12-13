@@ -69,7 +69,7 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
         .filter(|l| l.starts_with("source ="))
         .filter(|l| {
             !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
-                && !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                && !l.starts_with("source = \"git+https://github.com/xcr-org/xcr-immutable.git")
         })
         .collect();
     assert!(
@@ -86,7 +86,6 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
         })
         .collect();
     let members = members();
-    let local_patch_active = root().join(".cargo/local-patch.toml").is_file();
     const IMMUTABLE_CRATES: &[&str] = &[
         "xcr-primitives",
         "xcr-codec",
@@ -103,31 +102,19 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
         "xcr-contracts",
         "xcr-state-transition",
     ];
-    if local_patch_active {
-        for &pkg in &local_names {
-            assert!(
-                members.iter().any(|m| m == pkg) || IMMUTABLE_CRATES.contains(&pkg),
-                "unexpected local package in Cargo.lock under local-patch: {pkg}"
-            );
-        }
+    // Whether protocol crates are resolved via `.cargo/local-patch.toml` path overrides or a
+    // sibling checkout, every sourceless package in `Cargo.lock` must be either a workspace member
+    // or one of the pinned protocol crates, and every workspace member must be present.
+    for &pkg in &local_names {
         assert!(
-            members.iter().all(|m| local_names.contains(&m.as_str())),
-            "missing workspace member in Cargo.lock"
-        );
-    } else {
-        // Protocol crates are path dependencies in ../immutable, so they show up
-        // in this lockfile as local packages alongside the core workspace members.
-        for &pkg in &local_names {
-            assert!(
-                members.iter().any(|m| m == pkg) || IMMUTABLE_CRATES.contains(&pkg),
-                "unexpected local package in Cargo.lock: {pkg}"
-            );
-        }
-        assert!(
-            members.iter().all(|m| local_names.contains(&m.as_str())),
-            "missing workspace member in Cargo.lock"
+            members.iter().any(|m| m == pkg) || IMMUTABLE_CRATES.contains(&pkg),
+            "unexpected local package in Cargo.lock: {pkg}"
         );
     }
+    assert!(
+        members.iter().all(|m| local_names.contains(&m.as_str())),
+        "missing workspace member in Cargo.lock"
+    );
     for dir in fs::read_dir(root().join("crates")).unwrap().flatten() {
         let name = dir.file_name().to_string_lossy().into_owned();
         if dir.path().join("Cargo.toml").exists() {

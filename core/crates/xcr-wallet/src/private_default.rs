@@ -283,27 +283,30 @@ pub struct PaySent {
 
 /// Parses a direct payable `Account` destination (`address:...`, raw 64-hex, or an `xcr:` payment
 /// request wrapping one), returning `(target_addr, canonical_text, final_amount, final_memo)`.
+/// Refuses with `InvalidInput` if an `xcr:` URI carries a non-zero `amount=` that disagrees with
+/// a non-zero explicit `fallback_amount`.
 fn parse_public_account_target<'a>(
     to: &'a str,
     fallback_amount: Amount,
     explicit_memo: &'a str,
-) -> Option<(Address, String, Amount, String)> {
+) -> io::Result<Option<(Address, String, Amount, String)>> {
     let trimmed = to.trim();
     if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
-        return Some((
+        return Ok(Some((
             addr,
             trimmed.to_owned(),
             fallback_amount,
             explicit_memo.trim().to_owned(),
-        ));
+        )));
     }
-    let req = PaymentRequestUri::parse(trimmed)?;
+    let Some(req) = PaymentRequestUri::parse(trimmed) else {
+        return Ok(None);
+    };
     let rcpt = req.recipient.trim();
-    let addr = xcr_crypto::parse_payable_address(rcpt)?;
-    let final_amount = req
-        .amount
-        .filter(|a| !a.is_zero())
-        .unwrap_or(fallback_amount);
+    let Some(addr) = xcr_crypto::parse_payable_address(rcpt) else {
+        return Ok(None);
+    };
+    let final_amount = crate::transfers::reconcile_uri_amount(req.amount, fallback_amount)?;
     let final_memo = if !explicit_memo.trim().is_empty() {
         explicit_memo.trim().to_owned()
     } else {
@@ -312,7 +315,7 @@ fn parse_public_account_target<'a>(
             (i, m) => i.or(m).unwrap_or_default(),
         }
     };
-    Some((addr, rcpt.to_owned(), final_amount, final_memo))
+    Ok(Some((addr, rcpt.to_owned(), final_amount, final_memo)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,13 +333,18 @@ fn pay_public_account_direct(
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let free_resp = cli_free_transfer_with_seed(seed, recipient_text, amount, now_unix, node_addr)?;
-    match &free_resp {
-        NodeRpcResponse::ContractReceipt {
+    let free_ineligible = crate::free_transfers::free_transfer_ineligible_before_signing(
+        seed, amount, now_unix, node_addr,
+    )?;
+    if free_ineligible.is_none() {
+        let free_resp =
+            cli_free_transfer_with_seed(seed, recipient_text, amount, now_unix, node_addr)?;
+        if let NodeRpcResponse::ContractReceipt {
             accepted: true,
             contract_id,
             ..
-        } => {
+        } = &free_resp
+        {
             crate::recipient_shield::remember_paid(seed, shield_to);
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wallet_path, "history"),
@@ -346,14 +354,23 @@ fn pay_public_account_direct(
                 contract_id.to_hex(),
                 memo,
             );
-            return Ok(free_resp);
         }
-        NodeRpcResponse::ContractReceipt {
+        // NEVER fall through to ParallelLanePay after signing & submitting a FreeDailyTransfer,
+        // because an untrusted RPC could broadcast the free transfer while returning rejected.
+        return Ok(free_resp);
+    }
+
+    if fee.is_zero() {
+        return Ok(NodeRpcResponse::ContractReceipt {
             accepted: false,
-            message,
-            ..
-        } if message.contains("pay the normal fee") && !fee.is_zero() => {}
-        _ => return Ok(free_resp),
+            contract_id: Hash32::ZERO,
+            amount,
+            new_state_root: Hash32::ZERO,
+            message: format!(
+                "{} — pay the normal fee",
+                free_ineligible.unwrap_or("free transfer unavailable")
+            ),
+        });
     }
 
     // All daily free transfers are used (or the transfer dips into the last 1.000000 XCR):
@@ -368,7 +385,10 @@ fn pay_public_account_direct(
         DEFAULT_RPC_TIMEOUT,
     )?
     else {
-        return Ok(free_resp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected GetDeedsAndEndorsements reply",
+        ));
     };
     let lane_fee = Amount::from_bits(fee.bits().max(MIN_BASE_FEE_BITS));
     let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
@@ -430,7 +450,7 @@ pub fn cli_pay(
         .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
     if let PayRoute::Public { .. } = route {
         if let Some((target_addr, rcpt_text, final_amount, final_memo)) =
-            parse_public_account_target(to, amount, memo)
+            parse_public_account_target(to, amount, memo)?
         {
             let seed = load_wallet_seed(wallet_path)?;
             let shield_to = crate::recipient_shield::ShieldTo {
@@ -474,12 +494,24 @@ pub fn cli_pay(
             confirmed_in: started.elapsed(),
         });
     }
-    crate::recipient_shield::gate(
-        &load_wallet_seed(wallet_path)?,
-        &crate::recipient_shield::ShieldTo::text(to),
-        amount,
-    )?;
+    let seed = load_wallet_seed(wallet_path)?;
+    let shield_to = crate::recipient_shield::ShieldTo::text(to);
+    crate::recipient_shield::gate(&seed, &shield_to, amount)?;
     let shield = cli_auto_shield(wallet_path, fee, node_addr)?;
+    if let AutoShield::Shielded {
+        amount: shielded_amt,
+        tx_id,
+    } = &shield
+    {
+        EncryptedActivityLog::append_and_persist(
+            &cli_sidecar_path(wallet_path, "history"),
+            &seed,
+            xcr_sdk::KIND_TO_PRIVATE,
+            *shielded_amt,
+            tx_id.to_hex(),
+            "auto-shield",
+        );
+    }
     let need = amount.bits().saturating_add(fee.bits());
     let have = cli_pool_scan(wallet_path, node_addr)?.unspent_value();
     if have < need {
@@ -504,6 +536,22 @@ pub fn cli_pay(
     )?;
     let started = Instant::now();
     let answer = submit(node_addr, &tx)?;
+    if let NodeRpcResponse::ContractReceipt {
+        accepted: true,
+        contract_id,
+        ..
+    } = &answer
+    {
+        crate::recipient_shield::remember_paid(&seed, &shield_to);
+        EncryptedActivityLog::append_and_persist(
+            &cli_sidecar_path(wallet_path, "history"),
+            &seed,
+            xcr_sdk::KIND_SENT,
+            amount,
+            contract_id.to_hex(),
+            memo,
+        );
+    }
     Ok(PaySent {
         route,
         shield: Some(shield),

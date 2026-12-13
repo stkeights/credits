@@ -93,11 +93,7 @@ impl NodeState {
     /// Relays a PoNC compute share across all peers on small meshes (`<= 4` sessions), or pushes
     /// immediately to `EAGER_GOSSIP_FANOUT` (`3`) eager peers while marking `sketch_tracker`
     /// dirty so remaining lazy peers reconcile via `64-bit` short-ID sketches (`IFR-20`).
-    pub(super) fn broadcast_share_gossip(
-        &mut self,
-        exclude: Option<SocketAddr>,
-        msg: &P2pMessage,
-    ) {
+    pub(super) fn broadcast_share_gossip(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
         self.sketch_tracker.mark_shares_dirty();
         if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
             broadcast_encrypted(&mut self.endpoint, &mut self.sessions, exclude, msg);
@@ -338,7 +334,9 @@ impl NodeState {
                 );
             }
             // A bundle determines its own address; keep it if that validator is known
-            // (has a share or sits on a committee), or while there's room.
+            // (has a share, sits on a current/recent committee, or is the direct peer), or
+            // while there's room. Relay (`broadcast_encrypted`) ONLY for known validators (`M-4`)
+            // so unknown random key bundles are never amplified across the mesh.
             let pk = PublicKey {
                 scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
                 merkle_root: bundle.commitment(),
@@ -348,7 +346,11 @@ impl NodeState {
                 || self
                     .committee
                     .as_ref()
-                    .is_some_and(|c| c.get_member(&addr).is_some());
+                    .is_some_and(|c| c.get_member(&addr).is_some())
+                || self
+                    .committee_history
+                    .iter()
+                    .any(|c| c.get_member(&addr).is_some());
             if !self.validator_bundles.contains_key(&addr)
                 && (known || self.validator_bundles.len() < MAX_VALIDATOR_BUNDLES)
             {
@@ -360,12 +362,14 @@ impl NodeState {
                 }
                 self.seal_chain.learn_bundle(&bundle);
                 self.validator_bundles.insert(addr, bundle.clone());
-                broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    Some(src),
-                    &P2pMessage::ValidatorKeyBundle { bundle },
-                );
+                if known {
+                    broadcast_encrypted(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        Some(src),
+                        &P2pMessage::ValidatorKeyBundle { bundle },
+                    );
+                }
             }
         }
         Ok(Flow::Continue)

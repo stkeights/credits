@@ -168,7 +168,44 @@ pub fn cli_node_release_sign(
     https_url_hint: &str,
     notes: &str,
 ) -> io::Result<SignedNodeReleaseSummary> {
-    let seed = crate::release_cli::load_release_seed(wallet_path)?;
+    let mut seed = crate::release_cli::load_release_seed(wallet_path)?;
+    let res = cli_node_release_sign_with_seed(
+        &seed,
+        default_binary_path,
+        target_spec,
+        version,
+        build_number,
+        protocol_version,
+        required_by_epoch,
+        rollout_window_epochs,
+        https_url_hint,
+        notes,
+    );
+    xcr_sdk::wipe_bytes(&mut seed);
+    res
+}
+
+/// In-memory seed variant of [`cli_node_release_sign`] (used by `--from-phrase` without writing
+/// any wallet file).
+#[allow(clippy::too_many_arguments)]
+pub fn cli_node_release_sign_with_seed(
+    seed: &[u8; 32],
+    default_binary_path: &Path,
+    target_spec: &str,
+    version: &str,
+    build_number: u64,
+    protocol_version: u16,
+    required_by_epoch: Option<u64>,
+    rollout_window_epochs: u64,
+    https_url_hint: &str,
+    notes: &str,
+) -> io::Result<SignedNodeReleaseSummary> {
+    if !xcr_sdk::is_current_seed(seed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "release signing seed was made by an earlier build and its key can be guessed",
+        ));
+    }
     let artifacts = build_release_artifacts(target_spec, default_binary_path, https_url_hint)?;
     let proto_ver = if protocol_version == 0 {
         xcr_sdk::desktop_update::DEFAULT_PROTOCOL_VERSION
@@ -176,7 +213,7 @@ pub fn cli_node_release_sign(
         protocol_version
     };
     let (manifest, authority) = NodeReleaseManifest::sign(
-        &seed,
+        seed,
         version,
         build_number,
         proto_ver,
@@ -385,8 +422,9 @@ pub fn cli_node_release_signal(
         }
     }
     let key_path = node_data_dir.join(NODE_IDENTITY_FILE);
-    let raw = fs::read(&key_path)?;
+    let mut raw = fs::read(&key_path)?;
     if raw.len() != 40 || &raw[..8] != NODE_KEY_MAGIC {
+        xcr_sdk::wipe_vec(&mut raw);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} is not a node identity file", key_path.display()),
@@ -394,8 +432,9 @@ pub fn cli_node_release_signal(
     }
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&raw[8..40]);
+    xcr_sdk::wipe_vec(&mut raw);
     let identity = xcr_crypto::PeerIdentity::from_seed(seed);
-    seed.fill(0);
+    xcr_sdk::wipe_bytes(&mut seed);
     let mut key = identity.validator_keypair_clone();
     let signal = xcr_sdk::ReleaseBuildSignal::sign(
         &mut key,

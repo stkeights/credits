@@ -122,21 +122,38 @@ impl HolePunchPlan {
         buf
     }
 
+    /// The return-routability cookie echoed by a hole-punch probe, if this layout has one.
+    ///
+    /// The 53-byte `XCPP` probe and `P2pHandshakePacket::HolePunchProbe` do not carry one.
+    /// Their tag is an unkeyed hash, so a probe must not be dialed or stored from its UDP
+    /// source. Callers ignore the probe when this returns `None`.
+    #[must_use]
+    pub fn return_routability_cookie(payload: &[u8]) -> Option<[u8; 8]> {
+        // Neither layout has a cookie field. The argument is the probe bytes a caller would
+        // otherwise treat as authorization.
+        let _ = payload;
+        None
+    }
+
     /// Verifies an incoming hole-punch probe payload intended for `local_address`, returning
-    /// `(remote_sender_address, probe_seq)` if valid.
+    /// `(remote_sender_address, session_nonce, probe_seq)` if the session nonce matches an
+    /// active local [`HolePunchPlan`] (`expected_session_nonce = Some(nonce)`) and the tag
+    /// matches (`C-5`).
+    ///
+    /// Passing `expected_session_nonce = None` always fails closed (`None`) so unsolicited
+    /// probes without an active plan can never be accepted.
     #[must_use]
     pub fn verify_probe_payload(
         payload: &[u8],
         local_address: &Address,
         expected_session_nonce: Option<u64>,
     ) -> Option<(Address, u64, u8)> {
+        let exp = expected_session_nonce?;
         if payload.len() != 53 || payload[0..4] != HOLE_PUNCH_PROBE_MAGIC {
             return None;
         }
         let nonce = u64::from_le_bytes(payload[4..12].try_into().ok()?);
-        if let Some(exp) = expected_session_nonce
-            && nonce != exp
-        {
+        if nonce != exp {
             return None;
         }
         let sender = Address::from_bytes(payload[12..44].try_into().ok()?);
@@ -167,7 +184,7 @@ impl HolePunchPlan {
         let mut sent = 0usize;
         for seq in 0..count {
             let probe = self.encode_probe_payload(local_address, seq);
-            endpoint.send_1rtt_raw(self.target_external_addr, ChannelTag::P2pHandshake, &probe)?;
+            endpoint.send_hole_punch_probe(self.target_external_addr, &probe)?;
             sent += 1;
         }
         Ok(sent)

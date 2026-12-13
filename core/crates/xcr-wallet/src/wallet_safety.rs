@@ -69,7 +69,7 @@ pub fn notebook_path(dir: &Path, wallet: Address) -> PathBuf {
 }
 
 /// What the apps show. Lives in their UI snapshot; empty while locked.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct SafetyView {
     pub notebook: WalletNotebook,
     /// Newest first. Kept only while the app runs.
@@ -82,6 +82,40 @@ pub struct SafetyView {
     pub duress_on: bool,
     /// Just after setting a duress PIN: the decoy's address and recovery words, shown once.
     pub new_decoy: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for SafetyView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SafetyView")
+            .field("notebook", &self.notebook)
+            .field("alerts", &self.alerts)
+            .field("unseen", &self.unseen)
+            .field("send_envelope", &self.send_envelope)
+            .field("duress_on", &self.duress_on)
+            .field(
+                "new_decoy",
+                &self
+                    .new_decoy
+                    .as_ref()
+                    .map(|(addr, _)| (addr.as_str(), "[redacted]")),
+            )
+            .finish()
+    }
+}
+
+fn wipe_new_decoy(slot: &mut Option<(String, String)>) {
+    if let Some((addr, words)) = slot.take() {
+        let mut a = addr.into_bytes();
+        let mut w = words.into_bytes();
+        xcr_sdk::wipe_vec(&mut a);
+        xcr_sdk::wipe_vec(&mut w);
+    }
+}
+
+impl Drop for SafetyView {
+    fn drop(&mut self) {
+        wipe_new_decoy(&mut self.new_decoy);
+    }
 }
 
 impl SafetyView {
@@ -99,8 +133,10 @@ impl SafetyView {
         decoy_seed: &[u8; 32],
         network: xcr_consensus::NetworkProfile,
     ) {
-        let keys = xcr_sdk::network_seed(decoy_seed, network);
+        wipe_new_decoy(&mut self.new_decoy);
+        let mut keys = xcr_sdk::network_seed(decoy_seed, network);
         let addr = xcr_sdk::account_keypair(&keys).address().short_hex();
+        xcr_sdk::wipe_bytes(&mut keys);
         self.new_decoy = Some((addr, encode_mnemonic_24(decoy_seed)));
     }
 }
@@ -188,7 +224,7 @@ pub fn apply(action: SafetyAction, view: &mut SafetyView) -> Result<bool, String
             return Ok(false);
         }
         SafetyAction::DismissNewDecoy => {
-            view.new_decoy = None;
+            wipe_new_decoy(&mut view.new_decoy);
             return Ok(false);
         }
     }

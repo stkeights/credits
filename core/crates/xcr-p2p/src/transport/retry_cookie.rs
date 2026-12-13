@@ -210,7 +210,18 @@ pub(crate) fn decode_cookie_reply(datagram: &[u8]) -> Option<([u8; 8], [u8; 8])>
 pub(crate) enum PreauthSend {
     RetryCookie,
     Handshake,
+    /// Unverified non-loopback `ClientRpcResponse` (`H-2`): capped at `3 * received`, with a
+    /// strict single-datagram allowance (`<= 160 B`, `<= 5 * received`) solely for tiny
+    /// fixed-size status/telemetry probes (`GetStatus`, `GetNetworkTelemetry`) when at least
+    /// one request datagram was received.
+    RpcResponse,
 }
+
+/// Maximum wire bytes of a single tiny unverified RPC probe reply (`Status` = 131 B,
+/// `NetworkTelemetry` = 143 B) permitted before return-routability cookie verification (`H-2`).
+pub(crate) const PREAUTH_TINY_RPC_PROBE_MAX: u64 = 160;
+/// Amplification bound for tiny fixed-size probe replies (`<= 160 B`).
+pub(crate) const PREAUTH_TINY_RPC_PROBE_AMPLIFICATION: u64 = 5;
 
 /// Bytes received from one unverified address, and bytes already sent back, before the
 /// handshake completes. This is a pair of counters: it does not allocate handshake state.
@@ -229,9 +240,10 @@ impl PreauthByteCount {
     /// `true` when `outgoing` bytes may be sent.
     ///
     /// After at least one byte has arrived, the send is allowed when
-    /// `sent + outgoing <= 3 * received`. With nothing received, the only allowed send is one
-    /// retry cookie strictly shorter than [`PREAUTH_ZERO_RECEIVE_COOKIE_MAX`]. A refused send
-    /// does not change the counters.
+    /// `sent + outgoing <= 3 * received` (or for a tiny single-datagram `RpcResponse` probe
+    /// `<= 160 B`, when `sent + outgoing <= 5 * received`). With nothing received, the only
+    /// allowed send is one retry cookie strictly shorter than [`PREAUTH_ZERO_RECEIVE_COOKIE_MAX`].
+    /// A refused send does not change the counters.
     pub(crate) fn allow(&mut self, outgoing: u64, kind: PreauthSend) -> bool {
         if outgoing == 0 {
             return true;
@@ -250,9 +262,15 @@ impl PreauthByteCount {
         let Some(sum) = self.sent.checked_add(outgoing) else {
             return false;
         };
-        let fits = match self.received.checked_mul(PREAUTH_AMPLIFICATION) {
+        let factor = if kind == PreauthSend::RpcResponse && outgoing <= PREAUTH_TINY_RPC_PROBE_MAX
+        {
+            PREAUTH_TINY_RPC_PROBE_AMPLIFICATION
+        } else {
+            PREAUTH_AMPLIFICATION
+        };
+        let fits = match self.received.checked_mul(factor) {
             Some(limit) => sum <= limit,
-            // Three times `received` does not fit. Allowing the send would drop the cap.
+            // Multiple of `received` does not fit. Allowing the send would drop the cap.
             None => false,
         };
         if fits {

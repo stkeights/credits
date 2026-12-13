@@ -226,6 +226,8 @@ pub(super) fn record_vote(
         new_state_root: ledger.state_merkle_root(),
         message: format!("1-RTT P2P quorum finalized ({voters} independent validators)"),
     };
-    let _ = send_rpc_reply(endpoint, completed.client_addr, &client_reply);
+    if NodeState::is_real_client(completed.client_addr) {
+        let _ = send_rpc_reply(endpoint, completed.client_addr, &client_reply);
+    }
     Ok(())
 }

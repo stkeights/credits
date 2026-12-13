@@ -42,7 +42,10 @@ use std::time::Duration;
 use crate::node_rpc::PersistentRpcChannel;
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
-use xcr_crypto::{Scalar, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo};
+use xcr_crypto::{
+    Scalar, derive_stealth_output_with_memo_key, domain_hash, os_random_32, seal_stealth_memo,
+    zeroize_bytes,
+};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32, Transaction, TransactionKind};
 use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, parse_decimal_xcr};
@@ -51,6 +54,30 @@ use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::stealth::cli_stealth_address;
 use crate::transfers::resolve_recipient_destination;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+
+/// Splits a single multi-payout leg `dest:amount_xcr[:memo]` without breaking on the scheme colon
+/// inside `address:...`, `address/private:...`, `address/shielded:...`, or `xcr:...` destinations.
+fn split_payout_leg(item: &str) -> (&str, &str, &str) {
+    let prefix_skip = [
+        "address/private:",
+        "address/shielded:",
+        "address:",
+        "xcr:",
+    ]
+    .iter()
+    .find_map(|prefix| item.starts_with(prefix).then_some(prefix.len()))
+    .unwrap_or(0);
+    let Some(rel_sep) = item[prefix_skip..].find(':') else {
+        return (item.trim(), "", "");
+    };
+    let sep = prefix_skip + rel_sep;
+    let dest = item[..sep].trim();
+    let rest = &item[sep + 1..];
+    match rest.split_once(':') {
+        Some((amt_s, note)) => (dest, amt_s.trim(), note.trim()),
+        None => (dest, rest.trim(), ""),
+    }
+}
 
 /// Multi-recipient batch payout (`"dest1:4.50:Coffee,dest2:0.50:Tip"`), pre-validating total balance
 /// and proving all `672B` Bulletproofs in parallel across CPU cores before pipelining over 1 socket!
@@ -65,10 +92,7 @@ pub fn cli_send_multi_payout(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut parts = item.splitn(3, ':');
-        let dest = parts.next().unwrap_or("").trim();
-        let amt_s = parts.next().unwrap_or("").trim();
-        let note = parts.next().unwrap_or("").trim();
+        let (dest, amt_s, note) = split_payout_leg(item);
         let amt = parse_decimal_xcr(amt_s)
             .filter(|a| !a.is_zero())
             .ok_or_else(|| {
@@ -165,11 +189,15 @@ pub fn cli_send_multi_payout(
             let seq_nonce = base_nonce + idx as u64;
             let m_copy = master;
             handles.push(s.spawn(move || {
+                // Same domain as a batch output. Fresh OS entropy so a replacement at this
+                // account nonce is not the same ephemeral. The recipient scans `ephemeral_pub`.
+                let mut os_ent = os_random_32();
                 let eph_seed = domain_hash(
                     "XCR.CLI.BATCH_EPH.V1",
-                    &[&m_copy, &seq_nonce.to_le_bytes(), dest.as_bytes()],
+                    &[&m_copy, &seq_nonce.to_le_bytes(), dest.as_bytes(), &os_ent],
                 )
                 .0;
+                zeroize_bytes(&mut os_ent);
                 // Recipients were parsed (and their ML-KEM keys checked) above.
                 let (stealth_out, _stealth_tweak, memo_key) =
                     derive_stealth_output_with_memo_key(&meta, &eph_seed)

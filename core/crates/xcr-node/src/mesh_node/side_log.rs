@@ -150,9 +150,7 @@ impl SideLog {
             frame(self.domain, body, &mut out);
             count += 1;
         }
-        let tmp = self.path.with_extension("tmp");
-        let done = fs::write(&tmp, &out).and_then(|()| fs::rename(&tmp, &self.path));
-        if done.is_ok() {
+        if xcr_durable_fs::replace_file_durably(&self.path, &out).is_ok() {
             self.records = count;
         }
     }

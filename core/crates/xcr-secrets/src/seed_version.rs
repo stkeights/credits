@@ -81,13 +81,16 @@ pub fn new_master_seed() -> [u8; 32] {
         // Candidates are hashes of one secret OS value and a counter, so they're as unpredictable
         // as the OS value itself. A fresh OS value per round keeps the search short in the
         // vanishingly rare case that 2^20 candidates all miss.
-        let base = xcr_crypto::os_random_32();
+        let mut base = xcr_crypto::os_random_32();
         for counter in 0u64..(1 << 20) {
-            let candidate = domain_hash(CANDIDATE_TAG, &[&base, &counter.to_le_bytes()]).0;
+            let mut candidate = domain_hash(CANDIDATE_TAG, &[&base, &counter.to_le_bytes()]).0;
             if is_current_seed(&candidate) {
+                crate::wipe_bytes(&mut base);
                 return candidate;
             }
+            crate::wipe_bytes(&mut candidate);
         }
+        crate::wipe_bytes(&mut base);
     }
 }
 

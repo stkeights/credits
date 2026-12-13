@@ -76,18 +76,11 @@ impl NodeState {
                 .iter()
                 .any(|c| c.get_member(&peer.address).is_some());
         let session_secret = *peer.cipher.session_id.as_bytes();
+        let peer_address = peer.address;
 
-        // 1. Deduplicate per `PeerIdentity` (`peer.address`) so one identity cannot open 1,000 sockets:
-        let stale_same_id: Vec<SocketAddr> = self
-            .sessions
-            .iter()
-            .filter(|(s_addr, existing)| **s_addr != src && existing.address == peer.address)
-            .map(|(&s_addr, _)| s_addr)
-            .collect();
-        for old_sock in stale_same_id {
-            self.sessions.remove(&old_sock);
-            self.endpoint.clear_peer_session(&old_sock);
-        }
+        // Caps run while any earlier socket for this identity is still in the table.
+        // Those sockets are removed only after this one is admitted. A rejected handshake
+        // then leaves the existing session in place.
 
         // 2a. Enforce `/16` IPv4 (`+ ::ffff:`) and `/48` IPv6 cap (`MAX_PEER_SESSIONS_PER_SUBNET`,
         // `IFR-09`) across inbound and discovered peers (loopback and explicit `seed_peers` exempt):
@@ -101,6 +94,7 @@ impl NodeState {
                     .iter()
                     .filter(|(s, p)| {
                         xcr_consensus::IpSubnetBucket::of_ip(s.ip()) == target_bucket
+                            && p.address != peer_address
                             && !self.is_protected_session_peer(s, &p.address)
                     })
                     .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
@@ -128,7 +122,9 @@ impl NodeState {
                     .sessions
                     .iter()
                     .filter(|(s, p)| {
-                        s.ip() == src.ip() && !self.is_protected_session_peer(s, &p.address)
+                        s.ip() == src.ip()
+                            && p.address != peer_address
+                            && !self.is_protected_session_peer(s, &p.address)
                     })
                     .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
                     .map(|(&s, _)| s)
@@ -146,7 +142,9 @@ impl NodeState {
             let evict = self
                 .sessions
                 .iter()
-                .filter(|(s, p)| !self.is_protected_session_peer(s, &p.address))
+                .filter(|(s, p)| {
+                    p.address != peer_address && !self.is_protected_session_peer(s, &p.address)
+                })
                 .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
                 .map(|(&s, _)| s);
             if let Some(victim) = evict {
@@ -157,13 +155,59 @@ impl NodeState {
             }
         }
 
+        let is_outbound = peer.outbound;
         self.sessions.insert(src, peer);
-        self.endpoint.set_peer_session_key(src, session_secret);
+        self.endpoint
+            .set_peer_session_keys(src, session_secret, is_outbound);
         if protected {
             self.endpoint.set_peer_protected(src, true);
         }
         self.dial_failures.remove(&src);
+
+        // One identity, one socket: drop the previous ones now that this one is in the table.
+        let stale_same_id: Vec<SocketAddr> = self
+            .sessions
+            .iter()
+            .filter(|(s_addr, existing)| **s_addr != src && existing.address == peer_address)
+            .map(|(&s_addr, _)| s_addr)
+            .collect();
+        for old_sock in stale_same_id {
+            self.sessions.remove(&old_sock);
+            self.endpoint.clear_peer_session(&old_sock);
+        }
         true
+    }
+
+    /// Accepts a hole-punch probe ONLY when it matches an active, short-lived local
+    /// [`HolePunchPlan`] registered for `src` with a non-`None` `expected_session_nonce` (`C-5`).
+    /// Unsolicited unauthenticated probes without an active plan are dropped without dialing or
+    /// modifying `known_targets`.
+    fn remember_probe_source(&mut self, src: SocketAddr, payload: &[u8]) {
+        const HOLE_PUNCH_PLAN_TTL: Duration = Duration::from_secs(15);
+        let now = Instant::now();
+        self.pending_hole_punch_plans
+            .retain(|_, (_, created)| now.saturating_duration_since(*created) < HOLE_PUNCH_PLAN_TTL);
+        let canon_src = xcr_p2p::canonical_peer_addr(src);
+        let Some((plan, _)) = self.pending_hole_punch_plans.get(&canon_src).copied() else {
+            return;
+        };
+        let Some((sender, nonce, _seq)) = HolePunchPlan::verify_probe_payload(
+            payload,
+            &self.local_address,
+            Some(plan.session_nonce),
+        ) else {
+            return;
+        };
+        if sender != plan.target_peer || nonce != plan.session_nonce {
+            return;
+        }
+        self.pending_hole_punch_plans.remove(&canon_src);
+        if self.known_targets.len() < MAX_KNOWN_TARGETS
+            && peer_subnet_admission_allowed(canon_src, &self.known_targets, &self.cfg.seed_peers)
+            && peer_subnet_admission_allowed(canon_src, self.sessions.keys(), &self.cfg.seed_peers)
+        {
+            self.known_targets.insert(canon_src);
+        }
     }
 
     /// Exchange LAN/DHT peers and re-gossip this epoch's shares every second.
@@ -171,17 +215,9 @@ impl NodeState {
         if self.last_peer_gossip.elapsed() >= Duration::from_millis(1_000) {
             if let Some(ref lan) = self.lan_beacon {
                 let _ = lan.send_beacon();
-                for desc in lan.poll_discovered_peers() {
-                    let addr = xcr_p2p::canonical_peer_addr(desc.socket_addr);
-                    if desc.address != self.local_address
-                        && addr != self.actual_bind
-                        && addr.port() != 0
-                        && xcr_p2p::is_lan_or_loopback_ip(addr.ip())
-                        && self.known_targets.len() < MAX_KNOWN_TARGETS
-                    {
-                        self.known_targets.insert(addr);
-                    }
-                }
+                // The beacon MAC is an unkeyed hash and the beacon path has no per-node
+                // key, so the port in the frame is not a dial target. Drain the socket only.
+                let _ = lan.poll_discovered_peers();
             }
             if !self.sessions.is_empty() {
                 self.last_peer_gossip = Instant::now();
@@ -261,42 +297,14 @@ impl NodeState {
     pub(super) fn on_handshake(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         {
             let Some(hs) = P2pHandshakePacket::decode(&frame.payload) else {
-                let canon_src = xcr_p2p::canonical_peer_addr(src);
-                if HolePunchPlan::verify_probe_payload(&frame.payload, &self.local_address, None)
-                    .is_some()
-                    && self.known_targets.len() < MAX_KNOWN_TARGETS
-                    && peer_subnet_admission_allowed(
-                        canon_src,
-                        &self.known_targets,
-                        &self.cfg.seed_peers,
-                    )
-                    && peer_subnet_admission_allowed(
-                        canon_src,
-                        self.sessions.keys(),
-                        &self.cfg.seed_peers,
-                    )
-                {
-                    self.known_targets.insert(canon_src);
-                }
+                // The 53-byte probe is not a handshake flight. It carries no
+                // return-routability cookie, so it does not authorize dialing `src`.
+                self.remember_probe_source(src, &frame.payload);
                 return Ok(Flow::Continue);
             };
             match hs {
                 P2pHandshakePacket::HolePunchProbe { .. } => {
-                    let canon_src = xcr_p2p::canonical_peer_addr(src);
-                    if self.known_targets.len() < MAX_KNOWN_TARGETS
-                        && peer_subnet_admission_allowed(
-                            canon_src,
-                            &self.known_targets,
-                            &self.cfg.seed_peers,
-                        )
-                        && peer_subnet_admission_allowed(
-                            canon_src,
-                            self.sessions.keys(),
-                            &self.cfg.seed_peers,
-                        )
-                    {
-                        self.known_targets.insert(canon_src);
-                    }
+                    self.remember_probe_source(src, &frame.payload);
                 }
                 // Flight 1: a node wants a session. Answer with fresh keys; who it is comes
                 // later, and until then it is only a source address with no session. Nothing
@@ -602,7 +610,15 @@ impl NodeState {
                     // A suggestion to dial, not yet a peer: it enters the routing table (and is
                     // passed on to others) only once it says `Hello` itself.
                     let canon = xcr_p2p::canonical_peer_addr(peer_desc.socket_addr);
-                    if self.known_targets.len() < MAX_KNOWN_TARGETS
+                    // H-7: Reject un-dialable addresses, loopback from non-loopback peers, and
+                    // non-public suggestions from public peers (unless LocalDevnet).
+                    let ssrf_safe = self.cfg.network == NetworkProfile::LocalDevnet
+                        || ((!canon.ip().is_loopback() || src.ip().is_loopback())
+                            && (!xcr_p2p::is_public_ip(&src.ip())
+                                || xcr_p2p::is_public_ip(&canon.ip())));
+                    if self.endpoint.can_dial(&canon)
+                        && ssrf_safe
+                        && self.known_targets.len() < MAX_KNOWN_TARGETS
                         && peer_subnet_admission_allowed(
                             canon,
                             &self.known_targets,
@@ -665,11 +681,42 @@ impl NodeState {
         let P2pMessage::HolePunchRendezvous { peer } = msg else {
             unreachable!("dispatched by message type")
         };
+        const MAX_RENDEZVOUS_PER_PEER_PER_MIN: u32 = 4;
+        const MAX_RENDEZVOUS_RATE_ENTRIES: usize = 2_048;
+        const MAX_PENDING_HOLE_PUNCH_PLANS: usize = 64;
+        const HOLE_PUNCH_PLAN_TTL: Duration = Duration::from_secs(15);
+
+        let now = Instant::now();
+        // H-7: Per-peer rate limit on `on_hole_punch_rendezvous` to prevent probe reflection spam.
+        let canon_src = xcr_p2p::canonical_peer_addr(src);
+        self.hole_punch_rendezvous_limits
+            .retain(|_, (since, _)| now.saturating_duration_since(*since) < Duration::from_secs(60));
+        if !self.hole_punch_rendezvous_limits.contains_key(&canon_src)
+            && self.hole_punch_rendezvous_limits.len() >= MAX_RENDEZVOUS_RATE_ENTRIES
+            && let Some(oldest) = self
+                .hole_punch_rendezvous_limits
+                .iter()
+                .min_by_key(|(_, (since, _))| *since)
+                .map(|(k, _)| *k)
+        {
+            self.hole_punch_rendezvous_limits.remove(&oldest);
+        }
+        let rl = self
+            .hole_punch_rendezvous_limits
+            .entry(canon_src)
+            .or_insert((now, 0));
+        if rl.1 >= MAX_RENDEZVOUS_PER_PEER_PER_MIN {
+            return Ok(Flow::Continue);
+        }
+        rl.1 += 1;
+
         let addr = xcr_p2p::canonical_peer_addr(peer.socket_addr);
         // `NODE-07`: Never insert unverified `PeerDescriptor`s into `self.dht` (only `on_hello`
         // after mutual PQ handshake may do so!), require a routable public IP when introduced by
         // a public peer, and enforce `MAX_KNOWN_TARGETS`.
-        let allowed_family = !xcr_p2p::is_public_ip(&src.ip()) || xcr_p2p::is_public_ip(&addr.ip());
+        let allowed_family = self.cfg.network == NetworkProfile::LocalDevnet
+            || ((!addr.ip().is_loopback() || src.ip().is_loopback())
+                && (!xcr_p2p::is_public_ip(&src.ip()) || xcr_p2p::is_public_ip(&addr.ip())));
         if peer.address != self.local_address
             && addr != self.actual_bind
             && self.endpoint.can_dial(&addr)
@@ -684,13 +731,48 @@ impl NodeState {
                     )))
         {
             self.known_targets.insert(addr);
-            let probe_payload = P2pHandshakePacket::HolePunchProbe {
-                sender: self.local_address,
+            // C-5: Register a short-lived local `HolePunchPlan` with a shared session nonce
+            // derived from the authenticated introducer + sorted peer pair + minute bucket so
+            // only matching probes are accepted.
+            let introducer_addr = self
+                .sessions
+                .get(&canon_src)
+                .map(|s| s.address)
+                .unwrap_or(Address::ZERO);
+            let (lo, hi) = if self.local_address.0 <= peer.address.0 {
+                (self.local_address.0, peer.address.0)
+            } else {
+                (peer.address.0, self.local_address.0)
+            };
+            let bucket = current_unix_secs() / 60;
+            let nonce_hash = domain_hash(
+                "XCR.HOLE_PUNCH.SESSION_NONCE.V1",
+                &[introducer_addr.as_bytes(), &lo, &hi, &bucket.to_le_bytes()],
+            );
+            let session_nonce = u64::from_le_bytes(nonce_hash.0[..8].try_into().unwrap());
+            let plan = HolePunchPlan {
+                session_nonce,
+                target_peer: peer.address,
+                target_static_x25519: peer.static_x25519,
+                target_external_addr: addr,
+                probe_packets: HolePunchPlan::DEFAULT_PROBE_PACKETS,
+                retry_spacing_ms: HolePunchPlan::DEFAULT_RETRY_SPACING_MS,
+            };
+            self.pending_hole_punch_plans
+                .retain(|_, (_, c)| now.saturating_duration_since(*c) < HOLE_PUNCH_PLAN_TTL);
+            if !self.pending_hole_punch_plans.contains_key(&addr)
+                && self.pending_hole_punch_plans.len() >= MAX_PENDING_HOLE_PUNCH_PLANS
+                && let Some(oldest) = self
+                    .pending_hole_punch_plans
+                    .iter()
+                    .min_by_key(|(_, (_, c))| *c)
+                    .map(|(k, _)| *k)
+            {
+                self.pending_hole_punch_plans.remove(&oldest);
             }
-            .encode();
-            let _ = self
-                .endpoint
-                .send_1rtt_raw(addr, ChannelTag::P2pHandshake, &probe_payload);
+            self.pending_hole_punch_plans.insert(addr, (plan, now));
+            let probe_payload = plan.encode_probe_payload(&self.local_address, 0);
+            let _ = self.endpoint.send_hole_punch_probe(addr, &probe_payload);
         }
         Ok(Flow::Continue)
     }

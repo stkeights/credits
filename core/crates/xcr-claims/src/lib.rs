@@ -575,7 +575,7 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
                     .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
                     .or_else(|| {
                         l.strip_prefix(
-                            "source = \"git+https://github.com/xcr-org/xcr-protocol.git",
+                            "source = \"git+https://github.com/xcr-org/xcr-immutable.git",
                         )
                     })?;
                 let (_, sha) = s.trim_end_matches('"').rsplit_once('#')?;
@@ -617,7 +617,7 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for dir_name in ["../immutable", "../xcr-protocol", "../xcr-immutable"] {
+    for dir_name in ["../protocol", "../xcr-protocol", "../xcr-immutable"] {
         let sibling = root.join(dir_name);
         if sibling.join("crates").is_dir() {
             return Some(sibling);
@@ -626,7 +626,7 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolves a `crates/<name>/...` test path in `root` or in `xcr-immutable/crates/<group>/<name>/...`.
+/// Resolves a `crates/<name>/...` test path in `root` or in `protocol/crates/<group>/<name>/...`.
 fn resolve_test_file(root: &Path, rel_path: &str) -> Option<PathBuf> {
     let direct = root.join(rel_path);
     if direct.is_file() {

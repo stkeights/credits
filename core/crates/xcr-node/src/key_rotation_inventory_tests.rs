@@ -241,7 +241,7 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
         }
     }
     for dir_name in [
-        "../immutable/crates",
+        "../protocol/crates",
         "../xcr-protocol/crates",
         "../xcr-immutable/crates",
     ] {
@@ -250,7 +250,7 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
             return sibling;
         }
     }
-    core_root.join("../immutable/crates")
+    core_root.join("../protocol/crates")
 }
 
 /// The non-test lines of every scanned source: `(file under crates/, line number, line)`. An

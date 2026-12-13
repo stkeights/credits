@@ -214,5 +214,5 @@ pub fn cli_claim_bearer_voucher(
             voucher.memo.as_deref().unwrap_or(""),
         );
     }
-    Ok((account_addr, voucher.memo, resp))
+    Ok((account_addr, voucher.memo.clone(), resp))
 }

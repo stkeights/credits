@@ -69,9 +69,9 @@ pub use mesh_node::{
     local_gpu_zk_evals_per_sec, local_ponc_epoch_weight, local_ponc_hashrate_hps, pay_to_bytes,
     pay_to_handle_bytes, pay_to_pubkey, pay_to_target, read_pay_to_target, register_gpu_zk_prover,
     resolve_epoch_reward_pubkey, reward_policy_digest, run_mesh_peer,
-    set_devnet_genesis_standby_rehearsal,
     run_mesh_peer_with_reward_pubkey, save_reward_policy_to_dir, set_aside_refused_data_folder,
-    set_gpu_zk_boost_enabled, set_ponc_miner_threads, start_gpu_worker,
+    set_devnet_genesis_standby_rehearsal, set_gpu_zk_boost_enabled, set_ponc_miner_threads,
+    start_gpu_worker,
 };
 pub use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 pub use xcr_crypto::format_payable_address as format_node_payable_address;
@@ -116,84 +116,27 @@ pub use xcr_state_transition::account_ops::{
     MAX_TESTNET_STARTING_GRANT_XCR, capped_starting_grant,
 };
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use xcr_crypto::format_payable_address;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
-use xcr_state::{AuthenticatedStateTree, StateLeaf};
+use xcr_state::StateLeaf;
 use xcr_wal_store::PersistentLedger;
 
-const MAX_CACHED_STATE_TREES: usize = 8;
-type StateTreeCacheKey = (usize, EpochId, Hash32);
-type CachedStateTree = (StateTreeCacheKey, Arc<AuthenticatedStateTree>);
-
-static STATE_TREE_CACHE: OnceLock<Mutex<VecDeque<CachedStateTree>>> = OnceLock::new();
-
-/// Builds a compact `O(log2 N)` Merkle `LightAccountProof` RPC reply from `ledger.accounts`,
-/// caching up to [`MAX_CACHED_STATE_TREES`] recent `AuthenticatedStateTree` snapshots keyed by
-/// `(accounts.len(), latest_epoch, state_merkle_root())` (`NODE-13`).
+/// Builds a compact `O(log N)` Merkle `LightAccountProof` RPC reply directly from
+/// `ledger.state_tree`, binding `authenticated_root` to the canonical consensus
+/// `ledger.state_merkle_root()` (`XCR.STORAGE.STATE_ROOT.V3`).
 pub fn build_light_account_proof(ledger: &PersistentLedger, address: &Address) -> NodeRpcResponse {
-    let key: StateTreeCacheKey = (
-        ledger.accounts.len(),
-        ledger.latest_epoch,
-        ledger.state_merkle_root(),
-    );
-    let cache_mutex = STATE_TREE_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let cached_tree = {
-        let mut guard = cache_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            let entry = guard.remove(pos).expect("checked index");
-            let tree = Arc::clone(&entry.1);
-            guard.push_back(entry);
-            Some(tree)
-        } else {
-            None
-        }
-    };
-
-    let expected_sp = ledger.accounts.get(address);
-    if let Some(tree) = cached_tree {
-        let proof = tree.prove(address);
-        let consistent = match (&proof, expected_sp) {
-            (Some((leaf, _)), Some(sp)) => *leaf == StateLeaf::of_account(*address, &sp.state),
-            (None, None) => true,
-            _ => false,
-        };
-        if consistent {
-            return light_account_proof_reply(tree.root(), proof);
-        }
-    }
-
-    let leaves = ledger
-        .accounts
-        .iter()
-        .map(|(&addr, sp)| StateLeaf::of_account(addr, &sp.state))
-        .collect();
-    let tree = Arc::new(AuthenticatedStateTree::build(leaves));
-    let authenticated_root = tree.root();
-    let proof = tree.prove(address);
-    {
-        let mut guard = cache_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|(k, _)| *k != key);
-        if guard.len() >= MAX_CACHED_STATE_TREES {
-            guard.pop_front();
-        }
-        guard.push_back((key, tree));
-    }
+    let authenticated_root = ledger.state_merkle_root();
+    let proof = ledger.prove_account(address);
     light_account_proof_reply(authenticated_root, proof)
 }
 
 fn light_account_proof_reply(
     authenticated_root: Hash32,
-    proof: Option<(StateLeaf, xcr_state::StateInclusionProof)>,
+    proof: Option<(StateLeaf, xcr_state::RadixAccountProof)>,
 ) -> NodeRpcResponse {
     let (found, leaf, branch) = match proof {
         Some((leaf, branch)) => (true, Some(leaf), branch.to_bytes()),
@@ -379,11 +322,11 @@ pub fn handle_inspect_query(
 }
 
 #[cfg(test)]
-mod offline_partition_heal_tests;
-#[cfg(test)]
 mod key_rotation_inventory_tests;
 #[cfg(test)]
 mod key_rotation_tests;
+#[cfg(test)]
+mod offline_partition_heal_tests;
 
 #[cfg(test)]
 mod btc_genesis {
@@ -401,7 +344,7 @@ mod btc_genesis {
                 panic!(
                     "MAINNET_BTC_GENESIS_CHECKPOINT is not pinned: this build can never unlock Mainnet \
                      Epoch 0. Pin a Bitcoin block 24 to 48 hours older than {MAINNET_GENESIS_ISO8601} in \
-                     xcr-immutable/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
+                     protocol/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
                      readiness release (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin genesis checkpoint\")."
                 );
             };

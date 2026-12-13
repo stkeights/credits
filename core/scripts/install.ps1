@@ -1,4 +1,4 @@
-﻿## ============================================================================================== ##
+## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -37,25 +37,30 @@
 #   Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/xcr-org/xcr-core/<tag>/scripts/install.ps1 -OutFile install.ps1
 #   $env:XCR_VERSION = "<tag>"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 #
-# Installs xcr-cli.exe from an updated version of xcr-core: the newest updated version on a channel
-# ($env:XCR_CHANNEL, default testnet), or the updated version named in $env:XCR_VERSION (a tag).
+# Installs xcr-cli.exe from the updated version named in $env:XCR_VERSION. That tag is immutable:
+# it must match ^v[0-9].* and must not be a branch name (main, master, or HEAD). This script does not
+# follow the release-channels branch and does not ask GitHub which updated version is "latest".
 # For the live 60-FPS terminal wallet, miner, and server node (`xcr-console.exe`), see https://github.com/xcr-org/xcr-console.
 #
 # What it checks. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1): every archive's
 # name and SHA-256, the tag and the channel, approved with the authentication key and the release key.
-# The newest updated version on a channel is the manifest on the
-# `release-channels` branch, so this script never asks GitHub which updated version is "latest". The
-# manifest is checked by xcr-release-verify.exe, a small program this script downloads and checks
-# against the SHA-256 pinned below, with the authentication key and the release key pinned below. A manifest or archive
-# that fails is refused and nothing is installed.
+# The manifest is checked by xcr-release-verify.exe, downloaded from the immutable tag in $VerifierTag
+# and checked against the SHA-256 pinned below, with the authentication key and the release key pinned
+# below. A manifest or archive that fails is refused and nothing is installed. $VerifierTag must match
+# ^v[0-9].* as well (main, master, and HEAD are refused) whenever the verifier is taken from GitHub.
 #
 # Until the release key is pinned there is no authorisation key to check. For a testnet
-# updated version the script then says so and checks the archive only against the .sha256 file published
-# next to it, which catches a damaged download but not a forged updated version. A Mainnet updated version
-# ($env:XCR_CHANNEL = "mainnet", or a tag without "testnet" in it, the rule release.yml uses) is
-# never installed that way: without the authentication key and the release key the script stops with exit code 1.
+# updated version (the tag contains "testnet" and matches ^v[0-9].*) the script then says so and
+# checks the archive only against the .sha256 file published next to it, which catches a damaged
+# download but not a forged updated version. A non-testnet archive is never installed that way.
+# It requires a detached signature file next to the archive, named <archive>.hybrid-sig, checked by
+# xcr-release-verify or by `xcr-cli release-verify` (xcr-console has no such check and cannot clear
+# the install). The keys are the ones already pinned in this script; it does not embed another public
+# key. A fresh machine with no verifier, or a script whose release key is still the placeholder,
+# stops with exit code 1 instead of trusting the .sha256 file.
+# ($env:XCR_CHANNEL = "mainnet", or a tag without "testnet" in it, the rule release.yml uses, is that case.)
 #
-# Settings: $env:XCR_VERSION (a tag), $env:XCR_CHANNEL (testnet or mainnet), $env:XCR_INSTALL_DIR.
+# Settings: $env:XCR_VERSION (an immutable tag), $env:XCR_CHANNEL (testnet or mainnet), $env:XCR_INSTALL_DIR.
 # For tests: $env:XCR_RELEASE_URL, a directory URL holding the release files and its
 # credits-archives.manifest, and $env:XCR_VERIFIER_URL, the verifier's URL. Neither can make an
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
@@ -78,6 +83,19 @@ $VerifierSha256 = ""
 
 # A tag, channel or file name is letters, digits, '.', '_' and '-' only.
 function Test-Plain([string]$Name) { return $Name -cmatch '^[A-Za-z0-9_][A-Za-z0-9._-]*$' }
+# An immutable release tag matches ^v[0-9].* and is not a branch name.
+function Test-ImmutableTag([string]$Name) {
+    return ($Name -cmatch '^v[0-9]') -and ($Name -cne "main") -and ($Name -cne "master") -and ($Name -cne "HEAD")
+}
+function Assert-ImmutableTag([string]$Name, [string]$Label) {
+    if (-not (Test-ImmutableTag $Name)) {
+        throw "$Label '$Name' must be an immutable release tag matching ^v[0-9].* . Refusing branch names main, master, and HEAD. Nothing was installed."
+    }
+}
+function Test-ReleaseUrlIsBranch {
+    $Url = [string]$env:XCR_RELEASE_URL
+    return ($Url -like "*/release-channels/*") -or ($Url -like "*refs/heads/main*") -or ($Url -like "*refs/heads/master*") -or ($Url -like "*refs/heads/HEAD*")
+}
 if (-not (Test-Plain $Channel)) { throw "XCR_CHANNEL '$Channel' is not a channel name" }
 if ($Tag -and -not (Test-Plain $Tag)) { throw "XCR_VERSION '$Tag' is not a tag" }
 
@@ -97,8 +115,8 @@ function Get-ReleaseBase([string]$ReleaseTag) {
 }
 function Get-ManifestUrl {
     if ($env:XCR_RELEASE_URL) { return "$($env:XCR_RELEASE_URL)/credits-archives.manifest" }
-    if ($Tag) { return "https://github.com/$Repo/releases/download/$Tag/credits-archives.manifest" }
-    return "https://raw.githubusercontent.com/$Repo/release-channels/$Channel.manifest"
+    if (Test-ImmutableTag $Tag) { return "https://github.com/$Repo/releases/download/$Tag/credits-archives.manifest" }
+    throw "Set XCR_VERSION to an immutable release tag matching ^v[0-9].* . This installer does not follow a branch."
 }
 
 $Pinned = ($ReleaseAuthorityKey.Length -gt 2 -and ($ReleaseAuthorityKey.Substring(2) -match '[^0]'))
@@ -110,6 +128,14 @@ try {
     if ($Pinned) {
         if (-not $VerifierTag -or -not $VerifierSha256) {
             throw "This installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version. Nothing was installed. Use the install.ps1 of a later tag (https://github.com/$Repo/releases)."
+        }
+        if ($VerifierTag -eq "main" -or $VerifierTag -eq "master" -or $VerifierTag -eq "HEAD" -or ($VerifierTag -cnotmatch '^v[0-9]' -and -not $env:XCR_VERIFIER_URL)) {
+            throw "VerifierTag '$VerifierTag' must be an immutable release tag matching ^v[0-9].* (not a branch name main, master, or HEAD). Nothing was installed."
+        }
+        if ($Tag) {
+            Assert-ImmutableTag $Tag "XCR_VERSION"
+        } elseif ((-not $env:XCR_RELEASE_URL) -or (Test-ReleaseUrlIsBranch)) {
+            throw "Set XCR_VERSION to an immutable release tag matching ^v[0-9].* (for example v1.2.3-testnet). This installer does not follow branch names (main, master, HEAD) or the release-channels branch. Nothing was installed."
         }
         $Verifier = Join-Path $TmpDir "xcr-release-verify.exe"
         Write-Host "==> Downloading the release verifier (xcr-release-verify, $VerifierTag)..."
@@ -130,26 +156,58 @@ try {
         $ResolvedTag = ($Listing | Where-Object { $_ -like "tag=*" } | Select-Object -First 1).Substring(4)
         $Archive     = ($Listing | Where-Object { $_ -like "file=*" } | Select-Object -First 1).Substring(5)
         if (-not (Test-Plain $ResolvedTag) -or -not (Test-Plain $Archive)) { throw "Unexpected verifier output." }
+        Assert-ImmutableTag $ResolvedTag "The signed manifest tag"
 
         $ArchivePath = Join-Path $TmpDir $Archive
         Write-Host "==> Downloading $Archive..."
         Get-Url "$(Get-ReleaseBase $ResolvedTag)/$Archive" $ArchivePath
-        # A Mainnet updated version must be signed by a k-of-n release policy, never a single key.
+        # Mainnet accepts a pinned launch key. A k-of-n policy, once pinned, does not.
         $Mainnet = if ($Channel -eq "mainnet" -or $ResolvedTag -notlike "*testnet*") { @("--mainnet") } else { @() }
         & $Verifier $Manifest --target $Target @Expect --archive $ArchivePath @Mainnet @Keys | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "$Archive doesn't match the signed manifest; nothing was installed." }
+        # Non-testnet archives publish <archive>.hybrid-sig beside the archive. The signed manifest
+        # above is what xcr-release-verify checks. When the detached file is there, the same verifier
+        # and the same pinned keys must accept it. A missing file is not a pass on a sibling .sha256.
+        if ($Channel -eq "mainnet" -or $ResolvedTag -notlike "*testnet*") {
+            $SigPath = "$ArchivePath.hybrid-sig"
+            $GotSig = $false
+            try {
+                Get-Url "$(Get-ReleaseBase $ResolvedTag)/$Archive.hybrid-sig" $SigPath
+                $GotSig = $true
+            } catch {}
+            if ($GotSig) {
+                & $Verifier $SigPath --target $Target @Expect --archive $ArchivePath @Mainnet @Keys | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "$Archive.hybrid-sig was refused by xcr-release-verify; nothing was installed." }
+            }
+        }
         Write-Host "==> Verified: the authentication key and the release key match."
     } else {
         # Mainnet fails closed: no pinned key means no verified signature, so nothing is installed.
+        # A non-testnet archive needs <archive>.hybrid-sig. A .sha256 file from the same URL is not enough.
         function Stop-UnsignedMainnet([string]$What) {
             # Like every refusal here, a terminating error: exit code 1 under -File.
-            throw "$What is a Mainnet updated version, and Mainnet installs one only when the authentication key and the release key both match. This installer doesn't pin the release key yet, so it can't check one. Nothing was installed. Use the install.ps1 of a later tag, or build from source."
+            $VerifierNote = "No verifier binary (xcr-release-verify, xcr-cli, or xcr-console) is available on this machine. Refusing to install a non-testnet archive on a SHA-256 file from the same URL."
+            foreach ($Cmd in @("xcr-release-verify", "xcr-release-verify.exe", "xcr-cli", "xcr-cli.exe", "xcr-console", "xcr-console.exe")) {
+                if (Get-Command $Cmd -ErrorAction SilentlyContinue) {
+                    $VerifierNote = "A verifier binary is on this machine, but the release authority key is not pinned yet, so <archive>.hybrid-sig cannot be accepted. Refusing to install on a SHA-256 file from the same URL."
+                    break
+                }
+            }
+            throw "$What is a Mainnet updated version, and Mainnet installs one only when the authentication key and the release key both match. This installer doesn't pin the release key yet, so it can't check one. Nothing was installed. Use the install.ps1 of a later tag, or build from source. A non-testnet archive requires the detached signature file <archive>.hybrid-sig next to the archive, checked with the keys already pinned in this script (it does not embed another public key). $VerifierNote"
+        }
+        if ($Tag -eq "main" -or $Tag -eq "master" -or $Tag -eq "HEAD") {
+            throw "XCR_VERSION '$Tag' is a branch name. Release installs require an immutable tag matching ^v[0-9].* . Nothing was installed."
         }
         if ($Channel -eq "mainnet") { Stop-UnsignedMainnet "Channel mainnet" }
         if ($Tag -and $Tag -notlike "*testnet*") { Stop-UnsignedMainnet "Updated version $Tag" }
+        if ($Tag) {
+            Assert-ImmutableTag $Tag "XCR_VERSION"
+        } elseif ((-not $env:XCR_RELEASE_URL) -or (Test-ReleaseUrlIsBranch)) {
+            throw "Set XCR_VERSION to an immutable release tag matching ^v[0-9].* (for example v1.2.3-testnet). This installer does not follow branch names (main, master, HEAD) or the release-channels branch. Nothing was installed."
+        }
         Write-Warning "The Credits release key is not pinned yet, so this installer can't check an updated version. The archive is checked only against the SHA-256 file published next to it: that catches a damaged download, not a forged updated version. Testnet only: a Mainnet updated version is refused until the key is pinned."
         $ResolvedTag = $Tag
-        if (-not $ResolvedTag) {
+        if (-not $ResolvedTag -and $env:XCR_RELEASE_URL) {
             try {
                 $Manifest = Join-Path $TmpDir "manifest"
                 Get-Url (Get-ManifestUrl) $Manifest
@@ -157,16 +215,10 @@ try {
                 if ($Line) { $ResolvedTag = $Line.Substring(4) }
             } catch {}
         }
-        if (-not $ResolvedTag) {
-            # GitHub's "latest" skips pre-releases, which every testnet release is: ask for the
-            # newest release of any kind instead.
-            try {
-                $Newest = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=1"
-                if ($Newest -and $Newest[0].tag_name) { $ResolvedTag = $Newest[0].tag_name }
-            } catch {}
-        }
-        if (-not (Test-Plain $ResolvedTag)) { throw "Couldn't find an updated version to install; set XCR_VERSION to a tag." }
+        if (-not (Test-Plain $ResolvedTag)) { throw "Couldn't find an updated version to install; set XCR_VERSION to an immutable tag matching ^v[0-9].* ." }
         if ($ResolvedTag -notlike "*testnet*") { Stop-UnsignedMainnet "Release $ResolvedTag" }
+        Assert-ImmutableTag $ResolvedTag "Release"
+        # Testnet only. A tag without "testnet" was refused above and is not checked with this file.
         $Archive     = "credits-$ResolvedTag-$Target.tar.gz"
         $ArchivePath = Join-Path $TmpDir $Archive
         $ShaPath     = Join-Path $TmpDir "$Archive.sha256"

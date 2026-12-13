@@ -102,15 +102,22 @@ impl NodeState {
         } else {
             self.share_dag.min_difficulty_q8.min(bounded_epoch_q8)
         };
+        if self.share_dag.shares().is_empty()
+            && self.share_dag.weight_base_q8 != bounded_epoch_q8
+        {
+            self.share_dag.set_baseline_difficulty_q8(bounded_epoch_q8);
+        }
         if self.share_dag.min_difficulty_q8 != active_min_q8 {
             self.share_dag.set_min_difficulty_q8(active_min_q8);
         }
+        let weight_base_q8 = self.share_dag.weight_base_q8;
         self.bg_ponc_pool.sync_epoch(
             self.active_epoch,
             self.active_epoch_seed,
             own_share_reward(&active_rules, &self.local_reward_pk),
             self.rules.share_signal_bits_at(self.active_epoch),
             active_min_q8,
+            weight_base_q8,
             &active_rules,
             mining_active,
         );
@@ -132,18 +139,20 @@ impl NodeState {
                 }
                 let r = self.rules.rules_at(self.active_epoch);
                 let sig_bits = self.rules.share_signal_bits_at(self.active_epoch);
-                let (maybe_own_share, next_nonce) = ComputeShare::try_mine_cpu_share_budget(
-                    self.active_epoch,
-                    &self.active_epoch_seed,
-                    self.local_address,
-                    own_share_reward(r, &self.local_reward_pk),
-                    Vec::new(),
-                    self.main_loop_mine_nonce,
-                    32,
-                    sig_bits,
-                    active_min_q8,
-                    &r.ponc_vm,
-                );
+                let (maybe_own_share, next_nonce) =
+                    ComputeShare::try_mine_cpu_share_budget_with_baseline(
+                        self.active_epoch,
+                        &self.active_epoch_seed,
+                        self.local_address,
+                        own_share_reward(r, &self.local_reward_pk),
+                        Vec::new(),
+                        self.main_loop_mine_nonce,
+                        32,
+                        sig_bits,
+                        active_min_q8,
+                        weight_base_q8,
+                        &r.ponc_vm,
+                    );
                 self.main_loop_mine_nonce = next_nonce;
                 if let Some(own_share) = maybe_own_share
                     && self.share_dag.upsert_best_cpu_share(own_share.clone()) == Ok(true)

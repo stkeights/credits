@@ -49,6 +49,32 @@ pub(super) fn prune_spent_stealth_entries(
     memos.retain(|addr, _| unspent(addr));
 }
 
+/// The supply floor on `schedule`, and the first epoch it applies. `0` basis points means the
+/// network has no floor. A floor that turns on at a later fixed epoch does not cover the
+/// settlements before it.
+fn legacy_supply_floor_rule(schedule: &RuleSchedule) -> (u16, u64) {
+    let late = schedule
+        .rules_at(EpochId(u64::MAX))
+        .legacy_supply_floor_bps;
+    if late == 0 {
+        return (0, 0);
+    }
+    if schedule.rules_at(EpochId(0)).legacy_supply_floor_bps != 0 {
+        return (late, 0);
+    }
+    let mut lo = 0u64;
+    let mut hi = u64::MAX;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if schedule.rules_at(EpochId(mid)).legacy_supply_floor_bps == 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (late, lo)
+}
+
 /// Runs a live distributed P2P Credits node (`xcr-headless-node peer`).
 pub fn run_mesh_peer(cfg: MeshPeerConfig) -> io::Result<()> {
     run_mesh_peer_with_reward_pubkey(cfg, None)
@@ -102,7 +128,21 @@ pub(super) fn build_mesh_node_state(
     };
 
     let wal_path = cfg.data_dir.join("credit.wal");
-    let ledger = PersistentLedger::open(&wal_path)?;
+    let floor_schedule = match cfg.rules.clone() {
+        Some(schedule) if schedule.network() == cfg.network => schedule,
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the rule schedule given is for a different network",
+            ));
+        }
+        None => RuleSchedule::for_network(cfg.network),
+    };
+    // Replay uses the floor in force at genesis. A floor that turns on later is applied to new
+    // settlements after the tally is loaded; replaying it onto a compacted log from before that
+    // epoch would refuse a restatement of burns the old rules allowed.
+    let genesis_floor = floor_schedule.rules_at(EpochId(0)).legacy_supply_floor_bps;
+    let mut ledger = PersistentLedger::open_with_legacy_supply_floor(&wal_path, genesis_floor, 0)?;
     // The money rules (`docs/UPGRADES.md` §12): a ledger holding more than the emission
     // schedule allows is never run on.
     xcr_epoch_kernel::money::check_issued_within_schedule(
@@ -173,48 +213,70 @@ pub(super) fn build_mesh_node_state(
     known_targets.extend(anchors.addrs());
     known_targets.remove(&actual_bind);
 
-    let mut rules = match cfg.rules.clone() {
-        None => RuleSchedule::for_network(cfg.network),
-        Some(s) if s.network() == cfg.network => s,
-        Some(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the rule schedule given is for a different network",
-            ));
-        }
-    };
+    let mut rules = floor_schedule;
     install_persisted_signal_tally(&mut rules, &ledger);
-    let active_epoch = if ledger.circulating_supply.is_zero() {
-        EpochId(0)
+    let (floor_bps, floor_from_epoch) = legacy_supply_floor_rule(&rules);
+    ledger.legacy_supply_floor_bps = floor_bps;
+    ledger.legacy_supply_floor_from_epoch = floor_from_epoch;
+    // A zero circulating balance is not Epoch 0: fees can burn the supply of a chain that has
+    // already settled. Nothing has been settled only when the log still shows epoch 0, no coins
+    // issued, none burned, and no miner balance. Otherwise the node resumes one epoch after the
+    // last settlement. A certified seal of that epoch, when the chain has one, supplies the seed
+    // and committee further down.
+    let settled = ledger.latest_epoch.0 > 0
+        || !ledger.circulating_supply.is_zero()
+        || !ledger.total_burned.is_zero()
+        || !ledger.miner_balances.is_empty();
+    let mut active_epoch = if settled {
+        EpochId(ledger.latest_epoch.0.saturating_add(1))
     } else {
-        EpochId(ledger.latest_epoch.0 + 1)
+        EpochId(0)
     };
+    // When a certified seal closed the ledger's latest epoch, resume in the epoch that seal
+    // opened — including after a burn has taken circulating supply back to zero. A seal past
+    // the ledger was not committed with it and is dropped when the chain is opened.
+    if settled
+        && let Some(sealed) = retained_seal_epochs(&cfg.data_dir)
+            .into_iter()
+            .max()
+        && sealed == ledger.latest_epoch.0
+    {
+        active_epoch = EpochId(sealed.saturating_add(1));
+    }
     let local_reward_pk =
         resolve_epoch_reward_pubkey(&cfg.data_dir, active_epoch, &ledger, &fallback_node_pubkey);
     let mut active_epoch_seed = derive_epoch_seed(cfg.network, active_epoch, &Hash32::ZERO);
     let rehearse = genesis::devnet_genesis_standby_rehearsal(cfg.network);
-    let mut standby_locked = (cfg.network == NetworkProfile::Mainnet || rehearse)
-        && ledger.circulating_supply.is_zero()
-        && ledger.latest_epoch == EpochId(0);
+    // Mainnet (and the devnet rehearsal) stays in standby at Epoch 0 until a verified header
+    // chain has set the seed. A zero balance does not start the network, and it does not by
+    // itself end standby. A node that already has a settled epoch is not in standby: it resumes
+    // from the last certified seal.
+    let mut standby_locked =
+        (cfg.network == NetworkProfile::Mainnet || rehearse) && active_epoch == EpochId(0);
     // Mainnet leaves standby in exactly one way: a Bitcoin header chain that
     // `VerifiableGenesisBeacon::from_mainnet_bitcoin_chain` accepts against the checkpoint
-    // compiled into this release. A proof kept from an earlier run is checked again like any
-    // other; a bare block hash (the old `genesis_beacon.txt` and `--genesis-beacon`) unlocks
-    // nothing. The local-devnet rehearsal uses a separate easy checkpoint and never this path.
+    // compiled into this release. That checkpoint is still unset, so this build cannot unlock
+    // Mainnet. A proof kept from an earlier run is checked again like any other; a bare block
+    // hash (the old `genesis_beacon.txt` and `--genesis-beacon`) unlocks nothing. The
+    // local-devnet rehearsal uses a separate easy checkpoint and never this path.
     let mut genesis_proof: Option<GenesisUnlock> = None;
+    let mut verified_epoch0_seed: Option<Hash32> = None;
     let beacon_file = cfg.data_dir.join("genesis_beacon.txt");
     let genesis_headers_file = cfg.data_dir.join("genesis_headers.bin");
     if rehearse
         && let Ok(raw_hdrs) = fs::read(&genesis_headers_file)
         && let Some(proof) = BitcoinGenesisChainProof::from_bytes(&raw_hdrs)
-        && let Ok((b, crossing)) =
-            VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
-                current_unix_secs(),
-                &proof,
-            )
+        && let Ok((b, crossing)) = VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
+            current_unix_secs(),
+            &proof,
+        )
     {
+        let epoch0_seed = b.derive_epoch0_seed();
+        verified_epoch0_seed = Some(epoch0_seed);
+        if active_epoch == EpochId(0) {
+            active_epoch_seed = epoch0_seed;
+        }
         if standby_locked {
-            active_epoch_seed = b.derive_epoch0_seed();
             standby_locked = false;
             println!(
                 "[GENESIS] devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
@@ -230,10 +292,14 @@ pub(super) fn build_mesh_node_state(
         && let Ok((b, crossing)) =
             VerifiableGenesisBeacon::from_mainnet_bitcoin_chain(current_unix_secs(), &proof)
     {
-        if standby_locked {
-            active_epoch_seed = b.derive_epoch0_seed();
-            standby_locked = false;
+        let epoch0_seed = b.derive_epoch0_seed();
+        verified_epoch0_seed = Some(epoch0_seed);
+        // A node that is already out of standby still takes the Bitcoin-derived Epoch 0 seed.
+        // The working seed of a later epoch stays the one its certified seal recorded.
+        if active_epoch == EpochId(0) {
+            active_epoch_seed = epoch0_seed;
         }
+        standby_locked = false;
         // Kept after `Epoch 0` too, to answer peers that join later.
         genesis_proof = Some(GenesisUnlock {
             proof: proof.canonical(&crossing),
@@ -333,6 +399,7 @@ pub(super) fn build_mesh_node_state(
         own_share_reward(rules.rules_at(active_epoch), &local_reward_pk),
         rules.share_signal_bits_at(active_epoch),
         share_dag.min_difficulty_q8,
+        share_dag.weight_base_q8,
         rules.rules_at(active_epoch),
         !standby_locked && !awaiting_initial_sync,
     );
@@ -386,7 +453,8 @@ pub(super) fn build_mesh_node_state(
     let epoch0_seed = match seal_chain.genesis() {
         Some(genesis) => genesis.header.epoch_seed,
         None if active_epoch == EpochId(0) => active_epoch_seed,
-        None => derive_epoch_seed(cfg.network, EpochId(0), &Hash32::ZERO),
+        None => verified_epoch0_seed
+            .unwrap_or_else(|| derive_epoch_seed(cfg.network, EpochId(0), &Hash32::ZERO)),
     };
     if active_epoch > EpochId(0) {
         match seal_chain.last() {
@@ -454,7 +522,7 @@ pub(super) fn build_mesh_node_state(
     let verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)> = BTreeMap::new();
     let in_flight_peer_votes: BTreeMap<Hash32, Vec<(SocketAddr, u64)>> = BTreeMap::new();
     let in_flight_client_txs: BTreeSet<Hash32> = BTreeSet::new();
-    let pool_book = PoolSpendBook::open(&cfg.data_dir);
+    let pool_book = PoolSpendBook::open(&cfg.data_dir)?;
     let mut commit_tracker = CommitTracker::open(&cfg.data_dir)?;
     commit_tracker.note_epoch_opened(active_epoch, last_seal_time_unix);
     let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir)?;
@@ -610,6 +678,8 @@ pub(super) fn build_mesh_node_state(
         non_equivocation_locks,
         peers_seen,
         pending_handshakes,
+        pending_hole_punch_plans: BTreeMap::new(),
+        hole_punch_rendezvous_limits: BTreeMap::new(),
         pending_votes,
         pending_pool_votes: BTreeMap::new(),
         pending_stealth_gossip: VecDeque::new(),
@@ -649,6 +719,7 @@ pub(super) fn build_mesh_node_state(
         validator_bundles,
         verified_cache,
         vote_cache,
+        vote_reissue_guard: BTreeMap::new(),
         vote_queue,
         vote_queue_since,
         wan_sync,

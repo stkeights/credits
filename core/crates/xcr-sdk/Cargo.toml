@@ -15,6 +15,8 @@ xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-release = { path = "../xcr-release" }
 xcr-secrets = { path = "../xcr-secrets" }
 xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }

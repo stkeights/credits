@@ -147,9 +147,10 @@ pub(crate) fn cmd_encrypt_wallet(opts: &CliOpts) {
         passphrases,
         ..
     } = opts.clone();
-    let raw = std::fs::read(wallet_path.path())
+    let mut raw = std::fs::read(wallet_path.path())
         .unwrap_or_else(|e| fail(&format!("encrypt-wallet failed: {e}")));
     let encrypted = xcr_sdk::is_encrypted_wallet_bytes(&raw);
+    xcr_sdk::wipe_vec(&mut raw);
     // An unencrypted wallet's "own" passphrase is the one it is about to get.
     let new_pass = match (encrypted, wallet_path.new_file_passphrase()) {
         (false, Some(given)) => xcr_sdk::ZeroizingPassphrase::from(given),
@@ -238,12 +239,16 @@ pub(crate) fn cmd_move_wallet(opts: &CliOpts) {
         let new_wallet = if new_path.exists() {
             passphrases.other_wallet(new_path.clone())
         } else if wallet_path.is_file()
-            && std::fs::read(wallet_path.path())
-                .is_ok_and(|raw| xcr_sdk::is_encrypted_wallet_bytes(&raw))
+            && std::fs::read(wallet_path.path()).is_ok_and(|mut raw| {
+                let enc = xcr_sdk::is_encrypted_wallet_bytes(&raw);
+                xcr_sdk::wipe_vec(&mut raw);
+                enc
+            })
         {
             // Open the old wallet first, so its passphrase is the first one asked for.
-            if let Err(e) = xcr_cli::load_master_seed(&wallet_path) {
-                fail(&format!("move-wallet failed: {e}"));
+            match xcr_cli::load_master_seed(&wallet_path) {
+                Ok(mut seed) => xcr_sdk::wipe_bytes(&mut seed),
+                Err(e) => fail(&format!("move-wallet failed: {e}")),
             }
             let pass = passphrases
                 .new_passphrase(&new_path.display().to_string())

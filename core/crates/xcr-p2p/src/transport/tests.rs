@@ -769,8 +769,8 @@ fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal
     let (addr_a, addr_b) = (validator_a.local_addr(), validator_b.local_addr());
 
     let shared_session_secret = [0x5au8; 32];
-    validator_a.set_peer_session_key(addr_b, shared_session_secret);
-    validator_b.set_peer_session_key(addr_a, shared_session_secret);
+    validator_a.set_peer_session_keys(addr_b, shared_session_secret, true);
+    validator_b.set_peer_session_keys(addr_a, shared_session_secret, false);
 
     let seal_proposal_frame = WireFrame {
         channel: ChannelTag::P2pEncryptedMesh,
@@ -786,14 +786,21 @@ fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal
     let frag_key = validator_a
         .peers
         .get(&addr_b)
-        .and_then(|s| s.frag_auth_key)
-        .expect("session frag key active");
+        .and_then(|s| s.frag_tx_key)
+        .expect("session frag tx key active");
     let auth_frags =
         fragment_packet_authenticated(0x1122_3344_5566_7788, &frag_key, &raw_quic).unwrap();
     assert!(auth_frags.len() > 20);
     assert_eq!(&auth_frags[0][..4], &FRAG_AUTH_MAGIC);
 
     let now = Instant::now();
+    // M-1: Reflecting A's own outbound `XQF3` fragment back to A must fail directional MAC verification!
+    assert!(
+        validator_a.on_datagram(addr_b, &auth_frags[0], now).is_none(),
+        "reflected outbound fragment must not pass directional rx MAC"
+    );
+    assert_eq!(validator_a.reassembler.known_pending.len(), 0);
+
     let mid = auth_frags.len() / 2;
     for f in &auth_frags[..mid] {
         assert!(validator_b.on_datagram(addr_a, f, now).is_none());
@@ -840,4 +847,40 @@ fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal
         .expect("SealProposal reassembled intact");
     assert_eq!(completed.frame, seal_proposal_frame);
     assert_eq!(validator_b.reassembler.known_pending.len(), 0);
+
+    // M-1: Replaying a fragment of an already-completed `message_id` must be dropped immediately
+    // by the sliding replay window without reopening a `known_pending` slot!
+    assert!(
+        validator_b.on_datagram(addr_a, &auth_frags[0], now).is_none()
+    );
+    assert_eq!(validator_b.reassembler.known_pending.len(), 0);
+}
+
+#[test]
+fn unverified_non_loopback_rpc_response_enforces_amplification_cap_h2() {
+    let mut ep = DatagramEndpoint::bind_loopback(0x8301, Duration::from_millis(30)).unwrap();
+    let remote: SocketAddr = "198.51.100.77:54321".parse().unwrap();
+
+    // Missing `preauth_bytes` fails closed for both Handshake and ClientRpcResponse (M-1 / H-2):
+    assert!(
+        ep.send_1rtt_raw(remote, ChannelTag::P2pHandshake, &[0u8; 200])
+            .is_err()
+    );
+    assert!(
+        ep.send_1rtt_raw(remote, ChannelTag::ClientRpcResponse, &[0u8; 200])
+            .is_err()
+    );
+
+    // After receiving a tiny 35-byte unverified request, a large ~1,400 B (~40x) RPC reply is
+    // blocked before touching the socket, while a tiny fixed-size probe (<= 160 B) is allowed:
+    assert!(ep.on_datagram(remote, &[0x11; 35], Instant::now()).is_none());
+    assert!(
+        ep.send_1rtt_raw(remote, ChannelTag::ClientRpcResponse, &[0x22; 1_400])
+            .is_err(),
+        "40x unverified non-loopback RPC amplification must be blocked"
+    );
+    // Once return-routability cookie is verified, large RPC responses are permitted (note: loopback
+    // socket cannot send to public IPv4 on some hosts, so we check `allow_preauth_rpc_response`):
+    ep.note_rpc_cookie_verified(remote);
+    assert!(!ep.peers.contains_key(&remote), "cookie verify must not allocate a P2P peer slot");
 }

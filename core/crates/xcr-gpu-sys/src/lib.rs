@@ -638,6 +638,7 @@ mod imp {
                     return None;
                 }
 
+                let mut chosen_plat = ptr::null_mut();
                 let mut chosen_dev = ptr::null_mut();
                 for &plat in &platforms[..(num_platforms as usize).min(8)] {
                     let mut dev = ptr::null_mut();
@@ -646,6 +647,7 @@ mod imp {
                         && n_dev > 0
                         && !dev.is_null()
                     {
+                        chosen_plat = plat;
                         chosen_dev = dev;
                         break;
                     }
@@ -670,9 +672,11 @@ mod imp {
                     .unwrap_or(actual_len.min(127));
                 let device_name = String::from_utf8_lossy(&name_buf[..end]).trim().to_owned();
 
+                const CL_CONTEXT_PLATFORM: isize = 0x1084;
+                let ctx_props: [isize; 3] = [CL_CONTEXT_PLATFORM, chosen_plat as isize, 0];
                 let mut err = 0i32;
                 let ctx = create_ctx(
-                    ptr::null(),
+                    ctx_props.as_ptr(),
                     1,
                     &chosen_dev,
                     ptr::null(),

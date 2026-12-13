@@ -87,6 +87,7 @@ pub(super) struct MinerTargetState {
     /// PoNC difficulty, upgrade signal bits, and VM profile in force at `epoch`.
     pub(super) signal_bits: u32,
     pub(super) min_difficulty_q8: u32,
+    pub(super) weight_base_q8: u32,
     pub(super) vm_cfg: PoncVmConfig,
     pub(super) enabled: bool,
     pub(super) stop_all: bool,
@@ -108,6 +109,7 @@ impl BackgroundPoncPool {
             signal_bits: 0,
             // Replaced by `sync_epoch` before mining is enabled.
             min_difficulty_q8: 0,
+            weight_base_q8: 0,
             vm_cfg: PoncVmConfig::devnet_profile(),
             enabled: false,
             stop_all: !enable_pool,
@@ -138,6 +140,7 @@ impl BackgroundPoncPool {
                             reward,
                             signal_bits,
                             min_difficulty_q8,
+                            weight_base_q8,
                             vm_cfg,
                             enabled,
                             stop_all,
@@ -150,6 +153,7 @@ impl BackgroundPoncPool {
                                 guard.reward,
                                 guard.signal_bits,
                                 guard.min_difficulty_q8,
+                                guard.weight_base_q8,
                                 guard.vm_cfg,
                                 guard.enabled,
                                 guard.stop_all,
@@ -182,21 +186,26 @@ impl BackgroundPoncPool {
                             step = step.wrapping_add(1);
                             let digest =
                                 execute_ponc_vm(&seed, &worker, nonce, signal_bits, &vm_cfg);
-                            let weight =
-                                canonical_cpu_share_weight_at_q8(&digest, min_difficulty_q8);
+                            let weight = canonical_cpu_share_weight_at_q8_with_baseline(
+                                &digest,
+                                min_difficulty_q8,
+                                weight_base_q8,
+                            );
                             if weight > min_needed {
-                                let (maybe_sh, _) = ComputeShare::try_mine_cpu_share_budget(
-                                    epoch,
-                                    &seed,
-                                    author,
-                                    reward,
-                                    Vec::new(),
-                                    nonce,
-                                    1,
-                                    signal_bits,
-                                    min_difficulty_q8,
-                                    &vm_cfg,
-                                );
+                                let (maybe_sh, _) =
+                                    ComputeShare::try_mine_cpu_share_budget_with_baseline(
+                                        epoch,
+                                        &seed,
+                                        author,
+                                        reward,
+                                        Vec::new(),
+                                        nonce,
+                                        1,
+                                        signal_bits,
+                                        min_difficulty_q8,
+                                        weight_base_q8,
+                                        &vm_cfg,
+                                    );
                                 if let Some(sh) = maybe_sh {
                                     min_needed = sh.verified_weight;
                                     best_in_batch = Some(sh);
@@ -268,6 +277,7 @@ impl BackgroundPoncPool {
         reward: Option<Address>,
         signal_bits: u32,
         min_difficulty_q8: u32,
+        weight_base_q8: u32,
         rules: &ProtocolRules,
         enabled: bool,
     ) {
@@ -284,6 +294,7 @@ impl BackgroundPoncPool {
             guard.top2_weights = [0, 0];
         }
         guard.min_difficulty_q8 = min_difficulty_q8;
+        guard.weight_base_q8 = weight_base_q8;
         guard.vm_cfg = rules.ponc_vm;
         guard.enabled = enabled;
         if !enabled {

@@ -295,6 +295,17 @@ pub fn resolve_stealth_target(
     contacts: Option<&crate::handles::LocalHandleBook>,
     lookup_handle: &mut dyn FnMut(&str) -> std::io::Result<HandleLookup>,
 ) -> Result<StealthTarget, ResolveError> {
+    resolve_stealth_target_for_network(input, contacts, None, lookup_handle)
+}
+
+/// Like [`resolve_stealth_target`], verifying that any remote `.well-known/xcr-pay.json` handle
+/// advertises `expected_network` when `Some(chain_id)` is supplied.
+pub fn resolve_stealth_target_for_network(
+    input: &str,
+    contacts: Option<&crate::handles::LocalHandleBook>,
+    expected_network: Option<&str>,
+    lookup_handle: &mut dyn FnMut(&str) -> std::io::Result<HandleLookup>,
+) -> Result<StealthTarget, ResolveError> {
     let t = input.trim();
     if t.is_empty() {
         return Err(ResolveError::Empty);
@@ -307,7 +318,12 @@ pub fn resolve_stealth_target(
         });
     }
     if let Some(req) = PaymentRequestUri::parse(t) {
-        let inner = resolve_stealth_target(&req.recipient, contacts, lookup_handle)?;
+        let inner = resolve_stealth_target_for_network(
+            &req.recipient,
+            contacts,
+            expected_network,
+            lookup_handle,
+        )?;
         let memo = match (req.invoice, req.memo) {
             (Some(i), Some(m)) => Some(format!("{i}: {m}")),
             (i, m) => i.or(m),
@@ -348,10 +364,12 @@ pub fn resolve_stealth_target(
                 Err(e) => return Err(ResolveError::Lookup(code, e)),
             }
         }
-        Some(Recipient::Remote(r)) => {
-            crate::handles::resolve_remote_handle(&r, std::time::Duration::from_millis(2_500))
-                .map_err(|e| ResolveError::Lookup(r, e))?
-        }
+        Some(Recipient::Remote(r)) => crate::handles::resolve_remote_handle_for_network(
+            &r,
+            expected_network,
+            std::time::Duration::from_millis(2_500),
+        )
+        .map_err(|e| ResolveError::Lookup(r, e))?,
         Some(Recipient::Stealth(_)) => unreachable!("stealth URIs are handled above"),
         Some(Recipient::Account(p)) => return Err(ResolveError::PublicAccount(p)),
         None => return Err(ResolveError::Unrecognized(t.to_owned())),

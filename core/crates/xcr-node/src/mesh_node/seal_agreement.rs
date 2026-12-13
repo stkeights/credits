@@ -103,8 +103,9 @@ const SEAL_DIRECT_MESH: usize = 8;
 /// Peers one relay reaches on a wider mesh before the window moves on.
 const SEAL_RELAY_FANOUT: usize = 6;
 /// Extra round time per committee member past [`SEAL_TIMEOUT_FREE_MEMBERS`].
-/// Enough for one hybrid vote check and its copies, on a debug build sharing the machine.
-const SEAL_TIMEOUT_PER_MEMBER_MS: u64 = 250;
+/// One hybrid vote check on a debug build that is sharing the machine with the rest of the
+/// committee, plus passing that vote on.
+const SEAL_TIMEOUT_PER_MEMBER_MS: u64 = 2_000;
 /// Where that extra wait stops, so a large committee still replaces a silent proposer.
 const SEAL_TIMEOUT_MEMBER_CAP_MS: u64 = 8_000;
 /// Members at or below this add no extra wait. Four is the mesh a small epoch already serves.
@@ -134,6 +135,19 @@ fn seal_timeouts(epoch_interval: Duration, members: usize) -> SealTimeouts {
         precommit_ms: vote_ms,
         round_delta_ms: vote_ms / 2,
     }
+}
+
+/// Relay hops for a committee of `members` when each hop reaches [`SEAL_RELAY_FANOUT`] new peers.
+fn relay_hops(members: usize) -> u64 {
+    let fan = SEAL_RELAY_FANOUT as u64;
+    let need = members as u64;
+    let mut covered = 1u64;
+    let mut hops = 0u64;
+    while covered < need && hops < 8 {
+        covered = covered.saturating_add(covered.saturating_mul(fan.saturating_sub(1)).max(fan));
+        hops += 1;
+    }
+    hops.max(1)
 }
 
 mod catch_up;
@@ -274,16 +288,25 @@ impl NodeState {
 
 /// Writes `state` so that it is on disk before the vote it records is sent.
 fn save_seal_safety_state(data_dir: &Path, state: &SealSafetyState) -> io::Result<()> {
-    let tmp = data_dir.join(format!("{SEAL_VOTES_FILE}.tmp"));
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(&state.encode())?;
-    file.sync_all()?;
-    drop(file);
-    xcr_durable_fs::rename_durably(&tmp, &data_dir.join(SEAL_VOTES_FILE))
+    xcr_durable_fs::replace_file_durably(&data_dir.join(SEAL_VOTES_FILE), &state.encode())
 }
 
-fn load_seal_safety_state(data_dir: &Path) -> Option<SealSafetyState> {
-    SealSafetyState::decode(&fs::read(data_dir.join(SEAL_VOTES_FILE)).ok()?)
+/// Loads this validator's persisted seal-voting safety record (`seal_votes.bin`).
+///
+/// H-5: Fails CLOSED (`Err`) on any corrupt or unreadable existing file so a validator never
+/// forgets prior votes and equivocates; only `ErrorKind::NotFound` is treated as fresh state.
+fn load_seal_safety_state(data_dir: &Path) -> io::Result<Option<SealSafetyState>> {
+    let bytes = match fs::read(data_dir.join(SEAL_VOTES_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    SealSafetyState::decode(&bytes).map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt {SEAL_VOTES_FILE} validator safety file"),
+        )
+    })
 }
 
 #[cfg(test)]

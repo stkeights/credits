@@ -70,7 +70,10 @@ impl NodeState {
             let Some(round) = self.seal.round.as_mut() else {
                 return Ok(());
             };
-            let actions = match load_seal_safety_state(&self.cfg.data_dir) {
+            // H-5: Fail closed if `seal_votes.bin` exists but is corrupt/unreadable so this
+            // validator refuses to vote rather than risking equivocation.
+            let safety = load_seal_safety_state(&self.cfg.data_dir)?;
+            let actions = match safety {
                 Some(state) if state.epoch == round.engine.epoch() => round.engine.resume(&state),
                 _ => round.engine.start(),
             };
@@ -103,21 +106,20 @@ impl NodeState {
                 }
             });
         }
-        // One vote interval of grace, and only while a datagram is already waiting. A socket
-        // that stays full past that still times out, so a silent proposer is replaced.
-        let hold_ms = seal_timeouts(self.cfg.epoch_interval, self.seal_committee_len()).prevote_ms;
-        let defer = !due.is_empty()
-            && self.endpoint.has_pending_datagram()
-            && self
-                .seal
-                .round
-                .as_ref()
-                .is_some_and(|round| round.timeout_hold_until.is_none_or(|until| now < until));
-        if defer {
+        // While datagrams are still unread, the round has not failed: those packets may be
+        // the votes. The wait stops after one hybrid check per member, so a full socket
+        // cannot hold a silent proposer in place forever.
+        let members_now = self.seal_committee_len().max(1) as u64;
+        let backlog_cap = Duration::from_millis(members_now.saturating_mul(2_000).min(45_000));
+        let pending = !due.is_empty() && self.endpoint.has_pending_datagram();
+        let within_cap = self.seal.round.as_ref().is_some_and(|round| {
+            round
+                .timeout_hold_until
+                .is_none_or(|started| now.saturating_duration_since(started) < backlog_cap)
+        });
+        if pending && within_cap {
             if let Some(round) = self.seal.round.as_mut() {
-                round
-                    .timeout_hold_until
-                    .get_or_insert_with(|| now + Duration::from_millis(hold_ms));
+                round.timeout_hold_until.get_or_insert(now);
                 round.timers.extend(due);
             }
         } else {
@@ -181,7 +183,10 @@ impl NodeState {
         let mut gossip_every =
             (self.cfg.epoch_interval / 4).clamp(Duration::from_millis(100), Duration::from_secs(1));
         if members > SEAL_DIRECT_MESH {
-            gossip_every = gossip_every.max(Duration::from_millis(vote_ms));
+            // Several relay hops have to finish inside one vote step. Waiting the whole step
+            // between repeats means a vote never reaches the second hop before the round ends.
+            let hops = super::relay_hops(members);
+            gossip_every = Duration::from_millis((vote_ms / (hops + 1)).max(50));
         }
         let socket_busy = self.endpoint.has_pending_datagram();
         let gossip_due = self.seal.round.as_ref().is_some_and(|round| {
@@ -309,8 +314,8 @@ impl NodeState {
     /// Applies a seal and moves this node to the next epoch: runs the contract operations it
     /// lists, in order and at its time, pays out what has fallen due by then, then pays the
     /// epoch's rewards. All of it is written to the WAL together. `link` is the seal with what
-    /// proves it; it is recorded in the chain of applied seals first, so the record is never
-    /// behind the ledger.
+    /// proves it; it is recorded in the chain of applied seals only after that ledger group
+    /// commits, so a later failure does not leave a seal for a group that did not commit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_seal(
         &mut self,
@@ -339,7 +344,6 @@ impl NodeState {
             &self.last_seal_shares,
         );
         let elects = link.header.next_committee_root;
-        self.seal_chain.append(link, &self.validator_bundles)?;
         // The supply the seal's outcome was computed with: before its own operations.
         let supply = supply_before_seal(&self.ledger);
         self.ledger.begin_group();
@@ -386,9 +390,10 @@ impl NodeState {
             self.last_epoch_difficulty_q8,
             &self.last_seal_shares,
         );
-        self.share_dag.set_min_difficulty_q8(next_bounded_q8);
+        self.share_dag.set_baseline_difficulty_q8(next_bounded_q8);
         self.after_seal_pool_spends(epoch)?;
         self.ledger.commit_group()?;
+        self.seal_chain.append(link, &self.validator_bundles)?;
         tidy_ledger_after_seal(&mut self.ledger, epoch, time_unix);
         self.tidy_pool_spends(epoch);
         self.fee_rooms

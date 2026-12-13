@@ -638,6 +638,64 @@ fn a_validator_checks_the_time_a_seal_carries() {
     );
 }
 
+/// A seal dated before this node opened Epoch 0 used to be [`Verdict::Valid`] with no known-work
+/// or freshness check. It is held to the same judgment as a seal dated after open, and nothing
+/// is valid until this node's own epoch interval has elapsed.
+#[test]
+fn judge_genesis_seal_before_open_keeps_known_work_and_freshness() {
+    let b = bench(3);
+    let known = settled_knowledge(&b);
+    let full = select_seal_shares(&b.dag, &b.meta);
+    let censored_author = b.keys[2].address();
+    let censored: SealShares = full
+        .iter()
+        .cloned()
+        .filter(|(share, _, _)| share.author != censored_author)
+        .collect();
+    let epoch = Duration::from_secs(4);
+    let opened = NOW - epoch.as_secs();
+    let judge = |shares: &SealShares, time: u64, now: u64, opened_unix: u64| {
+        let verified = verify_seal_shares(&b.rules, EpochId(0), &b.seed, &[], shares)
+            .expect("the bench's shares verify");
+        let authors = author_shares(shares, |author| verified.author_weight(author));
+        judge_genesis_seal(
+            time,
+            &verified,
+            &authors,
+            now,
+            Duration::from_secs(now.saturating_sub(opened_unix)),
+            epoch,
+            &known,
+            &b.dag,
+            &b.meta,
+        )
+    };
+
+    // Before open, and this node's interval has not elapsed. The old early return was Valid.
+    assert_eq!(judge(&full, NOW - 1, NOW, NOW), Verdict::Invalid);
+    // The interval has elapsed, but the seal still omits a miner this node has known of.
+    assert_eq!(judge(&censored, opened - 1, NOW, opened), Verdict::Invalid);
+    // The same pre-open time is accepted once known work, freshness, and the interval agree.
+    assert_eq!(judge(&full, opened - 1, NOW, opened), Verdict::Valid);
+    // Freshness is not skipped because the seal is older than this node's open.
+    assert_eq!(
+        judge(&full, NOW - SEAL_TIME_MAX_BEHIND_SECS - 1, NOW, opened),
+        Verdict::Invalid
+    );
+    // One second short of the local interval is not yet a valid Epoch 0.
+    assert_eq!(judge(&full, NOW, NOW, NOW - 3), Verdict::Invalid);
+    assert_eq!(judge(&full, NOW, NOW, opened), Verdict::Valid);
+    // Ahead of the clock by more than the allowed bound stays invalid.
+    assert_eq!(
+        judge(&full, NOW + SEAL_TIME_MAX_AHEAD_SECS + 1, NOW, opened),
+        Verdict::Invalid
+    );
+    assert_eq!(
+        judge(&full, NOW + SEAL_TIME_MAX_AHEAD_SECS, NOW, opened),
+        Verdict::Valid
+    );
+}
+
 /// Proves CLAIM-SAFE-10.
 #[test]
 fn consensus_time_moves_at_least_a_second_and_at_most_three_epochs_per_seal() {
@@ -759,7 +817,7 @@ fn a_validators_votes_survive_a_restart() {
     let dir = std::env::temp_dir().join(format!("xcr_seal_votes_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), None);
+    assert_eq!(load_seal_safety_state(&dir).unwrap(), None);
     let id = Hash32::from_bytes([9; 32]);
     let mut state = SealSafetyState {
         epoch: EpochId(41),
@@ -770,13 +828,14 @@ fn a_validators_votes_survive_a_restart() {
     state.signed.insert((0, SealVoteKind::Prevote), None);
     state.signed.insert((1, SealVoteKind::Prevote), Some(id));
     save_seal_safety_state(&dir, &state).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), Some(state.clone()));
+    assert_eq!(load_seal_safety_state(&dir).unwrap(), Some(state.clone()));
     state.signed.insert((1, SealVoteKind::Precommit), Some(id));
     save_seal_safety_state(&dir, &state).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), Some(state));
-    // A damaged file is not mistaken for a record of votes.
+    assert_eq!(load_seal_safety_state(&dir).unwrap(), Some(state));
+    // H-5: A damaged safety file fails CLOSED (`InvalidData`) instead of wiping prior votes.
     fs::write(dir.join(SEAL_VOTES_FILE), [1, 2, 3]).unwrap();
-    assert_eq!(load_seal_safety_state(&dir), None);
+    let err = load_seal_safety_state(&dir).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -798,7 +857,7 @@ fn round_timeouts_follow_the_epoch_length() {
         400
     );
     let wide = seal_timeouts(Duration::from_millis(2_000), 20);
-    let extra = 16 * SEAL_TIMEOUT_PER_MEMBER_MS;
+    let extra = SEAL_TIMEOUT_MEMBER_CAP_MS;
     assert_eq!(
         (wide.propose_ms, wide.prevote_ms, wide.round_delta_ms),
         (400 + extra, 150 + extra, (150 + extra) / 2)

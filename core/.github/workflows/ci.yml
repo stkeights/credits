@@ -28,6 +28,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 0 || 1 }}
+          persist-credentials: false
 
       # Commits that Claude or another AI agent makes for the maintainer name the maintainer as
       # author and the agent as a Co-Authored-By trailer (CONTRIBUTING.md, "Commits made with an AI
@@ -145,11 +146,13 @@ jobs:
   # run nightly (nightly.yml).
   network-tests:
     name: Network and attack tests (Linux)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Checkout the rules (pinned revision)
         shell: bash
@@ -197,6 +200,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Checkout the rules (pinned revision)
         shell: bash
@@ -240,6 +245,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Checkout the rules (pinned revision)
         shell: bash
@@ -304,6 +311,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Checkout the rules (pinned revision)
         shell: bash

@@ -107,6 +107,10 @@ pub use release_probe::release_probe;
 pub use wal_frame_io::*;
 
 #[cfg(test)]
+mod edge_case_atomic_tests;
+#[cfg(test)]
+mod edge_case_heal_tests;
+#[cfg(test)]
 mod state_tests;
 #[cfg(test)]
 mod tests;

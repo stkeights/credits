@@ -52,7 +52,7 @@ use crate::qr::{QrCode, QrError};
 
 /// Single `K-of-N` Shamir Guardian Share (`x in 1..=16`, `y` = 32-byte evaluation vector,
 /// plus optional 4-byte `GF(256)` evaluation of the secret MAC for tamper detection).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShamirShare {
     pub threshold: u8,
     pub total_shares: u8,
@@ -60,6 +60,28 @@ pub struct ShamirShare {
     pub set_id: [u8; 4],
     pub y: [u8; 32],
     pub mac_share: Option<[u8; 4]>,
+}
+
+impl fmt::Debug for ShamirShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShamirShare")
+            .field("threshold", &self.threshold)
+            .field("total_shares", &self.total_shares)
+            .field("index", &self.index)
+            .field("set_id", &self.set_id)
+            .field("y", &"[redacted]")
+            .field("mac_share", &self.mac_share.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+impl Drop for ShamirShare {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.y);
+        if let Some(ref mut mac) = self.mac_share {
+            xcr_secrets::wipe_bytes(mac);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

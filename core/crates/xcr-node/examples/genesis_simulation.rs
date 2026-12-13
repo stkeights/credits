@@ -193,7 +193,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     // 2. Epoch 0 Fair-Launch PoNC + Protocol-Native Share-DAG (3 consumer laptops + 1 ZK server).
     let vm_cfg = PoncVmConfig::devnet_profile();
     let epoch0_seed = domain_hash("XCR.GENESIS.SEED.V1", &[b"Credits-For-All-Block-0"]);
-    let mut dag = EpochShareDag::new(EpochId(0), epoch0_seed, 3, vm_cfg);
+    let mut dag = EpochShareDag::new(EpochId(0), epoch0_seed, 3, vm_cfg).with_recursive_zk(true);
 
     let v_laptop_1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x01; 32]);
     let v_laptop_2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x02; 32]);
@@ -314,6 +314,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         tax_amount: Amount::from_chips(45).expect("0.45 XCR VAT"),
     };
 
+    let alice_before_payment = alice.account.clone();
     let payment = alice.build_fast_payment(
         &chain,
         &merchant.stealth_meta_address(),
@@ -334,7 +335,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     assert!(udp_weight >= quorum_threshold);
 
     let mut fast_engine = FastPathEngine::new(committee.clone(), chain);
-    fast_engine.register_account(alice.account_public_key(), alice.account.clone());
+    fast_engine.register_account(alice.account_public_key(), alice_before_payment);
     let mut quorum_signers = vec![
         (v_laptop_1.address(), v_laptop_1),
         (v_laptop_2.address(), v_laptop_2),
@@ -363,13 +364,44 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         vec![payment.transaction.id],
     )
     .expect("signed r0_anchor");
-    bft_dag.insert_vertex(r0_anchor.clone());
+    let r0_b = DagVertex::sign(
+        chain,
+        dag_epoch,
+        0,
+        &mut quorum_signers[1].1,
+        vec![],
+        vec![],
+    )
+    .expect("signed r0_b");
+    let r0_c = DagVertex::sign(
+        chain,
+        dag_epoch,
+        0,
+        &mut quorum_signers[2].1,
+        vec![],
+        vec![],
+    )
+    .expect("signed r0_c");
+    let r0_d = DagVertex::sign(
+        chain,
+        dag_epoch,
+        0,
+        &mut quorum_signers[3].1,
+        vec![],
+        vec![],
+    )
+    .expect("signed r0_d");
+    assert!(bft_dag.insert_vertex(r0_anchor.clone()));
+    assert!(bft_dag.insert_vertex(r0_b.clone()));
+    assert!(bft_dag.insert_vertex(r0_c.clone()));
+    assert!(bft_dag.insert_vertex(r0_d.clone()));
+    let r0_parents = vec![r0_anchor.id, r0_b.id, r0_c.id, r0_d.id];
     let r1_a = DagVertex::sign(
         chain,
         dag_epoch,
         1,
         &mut quorum_signers[0].1,
-        vec![r0_anchor.id],
+        r0_parents.clone(),
         vec![],
     )
     .expect("signed r1_a");
@@ -378,7 +410,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         dag_epoch,
         1,
         &mut quorum_signers[1].1,
-        vec![r0_anchor.id],
+        r0_parents.clone(),
         vec![],
     )
     .expect("signed r1_b");
@@ -387,13 +419,13 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         dag_epoch,
         1,
         &mut quorum_signers[2].1,
-        vec![r0_anchor.id],
+        r0_parents,
         vec![],
     )
     .expect("signed r1_c");
-    bft_dag.insert_vertex(r1_a.clone());
-    bft_dag.insert_vertex(r1_b.clone());
-    bft_dag.insert_vertex(r1_c.clone());
+    assert!(bft_dag.insert_vertex(r1_a.clone()));
+    assert!(bft_dag.insert_vertex(r1_b.clone()));
+    assert!(bft_dag.insert_vertex(r1_c.clone()));
     let r2_a = DagVertex::sign(
         chain,
         dag_epoch,
@@ -513,7 +545,10 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         wave.shard_roots.iter().map(|r| r.settled_tx_count).sum();
 
     let state_tree = AuthenticatedStateTree::build(state_leaves.clone());
-    let mut mobile_client = MobileLightClient::from_genesis();
+    let epoch1_committee_root = MobileLightClient::committee_root(&fast_engine.committee);
+    let mut mobile_client =
+        MobileLightClient::from_genesis_with_committee_root(&chain, epoch1_committee_root)
+            .expect("pin genesis committee root");
     let epoch1_hdr = EpochStateHeader {
         epoch: EpochId(1),
         prev_header_hash: Hash32::ZERO,
@@ -523,7 +558,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         circulating_supply: Amount::from_bits(99_999_850),
         total_burned: Amount::from_bits(150),
         verified_tx_count: sharded_parallel_txs_settled + 1,
-        next_committee_root: Hash32::ZERO,
+        next_committee_root: epoch1_committee_root,
     };
     let epoch1_proof = SuccinctEpochProof::prove_epoch_transition(
         &mobile_client.inductive_chain_seal,

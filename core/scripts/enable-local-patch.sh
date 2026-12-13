@@ -21,7 +21,7 @@ resolve_repo() {
     fi
 }
 
-PROTO_REPO="$(resolve_repo xcr-immutable xcr-protocol)"
+PROTO_REPO="$(resolve_repo xcr-protocol xcr-immutable)"
 SHARED_REPO="$(resolve_repo xcr-ui xcr-client-shared)"
 
 discover_entries() {
@@ -168,7 +168,7 @@ $repo_dir/ios/.cargo/local-patch.toml|../../"
     for k in $kinds; do
         case "$k" in
             proto)
-                for url in "https://github.com/xcr-org/xcr-protocol.git" "https://github.com/xcr-org/xcr-protocol.git"; do
+                for url in "https://github.com/xcr-org/xcr-protocol.git" "https://github.com/xcr-org/xcr-immutable.git"; do
                     if repo_uses_url "$repo_dir" "$url"; then
                         printf '[patch."%s"]\n' "$url" >> "$tmp_body"
                         write_proto_entries >> "$tmp_body"

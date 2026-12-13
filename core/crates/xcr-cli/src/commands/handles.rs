@@ -41,7 +41,7 @@ use xcr_cli::{
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_sdk::{LocalHandleBook, resolve_remote_handle};
+use xcr_sdk::{LocalHandleBook, resolve_remote_handle_for_network};
 
 use crate::{CliOpts, fail};
 
@@ -88,7 +88,11 @@ pub(crate) fn cmd_resolve(opts: &CliOpts) {
         if let Some(meta) = book.resolve(&handle_arg) {
             println!("Resolved Local Alias `{handle_arg}` -> {}", meta.to_uri());
         } else {
-            match resolve_remote_handle(&handle_arg, Duration::from_secs(3)) {
+            match resolve_remote_handle_for_network(
+                &handle_arg,
+                Some(xcr_cli::cli_chain().chain_id),
+                Duration::from_secs(3),
+            ) {
                 Ok(meta) => {
                     println!("Resolved Remote Handle `{handle_arg}` -> {}", meta.to_uri())
                 }

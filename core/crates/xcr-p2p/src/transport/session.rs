@@ -36,6 +36,8 @@
 
 use std::time::Instant;
 
+use crate::transport::fragments::FragReplayWindow;
+
 pub(crate) struct PeerSession {
     pub(super) next_1rtt_seq: u64,
     pub(super) established: bool,
@@ -43,8 +45,12 @@ pub(crate) struct PeerSession {
     /// anchor ([`super::DatagramEndpoint::set_peer_protected`]).
     pub(super) protected: bool,
     pub(super) last_active: Instant,
-    /// Per-session fragment authentication key derived from `SessionCipher::session_id` (`NODE-04`).
-    pub(super) frag_auth_key: Option<[u8; 32]>,
+    /// Directional per-session `XQF3` fragment authentication key for outbound datagrams (`M-1`).
+    pub(super) frag_tx_key: Option<[u8; 32]>,
+    /// Directional per-session `XQF3` fragment authentication key for inbound datagrams (`M-1`).
+    pub(super) frag_rx_key: Option<[u8; 32]>,
+    /// Sliding 128-bit replay window tracking completed `XQF3` `message_id`s (`M-1`).
+    pub(super) frag_replay: FragReplayWindow,
     /// The return-routability cookie this peer handed us, and when: echoed in every fragment we
     /// send it, and readable through [`super::DatagramEndpoint::peer_cookie`].
     pub(super) send_cookie: Option<([u8; 8], Instant)>,
@@ -54,7 +60,10 @@ pub(crate) struct PeerSession {
 
 impl Drop for PeerSession {
     fn drop(&mut self) {
-        if let Some(ref mut key) = self.frag_auth_key {
+        if let Some(ref mut key) = self.frag_tx_key {
+            xcr_crypto::zeroize_bytes(key);
+        }
+        if let Some(ref mut key) = self.frag_rx_key {
             xcr_crypto::zeroize_bytes(key);
         }
     }
@@ -67,7 +76,9 @@ impl PeerSession {
             established: false,
             protected: false,
             last_active: now,
-            frag_auth_key: None,
+            frag_tx_key: None,
+            frag_rx_key: None,
+            frag_replay: FragReplayWindow::default(),
             send_cookie: None,
             cookie_requested: None,
         }

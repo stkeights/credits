@@ -155,10 +155,22 @@ pub(crate) fn split_handle_authority(host_port: &str) -> Option<(&str, Option<u1
     Some((host, port))
 }
 
-/// Resolves a domain handle (`user@host[:port]` or `$host[:port]`) over HTTP/1.1 via
-/// `GET /.well-known/xcr-pay.json?user=<user>`, cryptographically verifying that the returned
-/// `stealth_uri` contains a valid canonical Curve25519 `spend_pub` point.
+/// Resolves a domain handle (`user@host[:port]` or `$host[:port]`) over HTTP/1.1 (loopback
+/// only) or HTTPS (`curl --max-redirs 0`) via `GET /.well-known/xcr-pay.json?user=<user>`,
+/// cryptographically verifying that the returned `stealth_uri` contains a valid canonical
+/// Curve25519 `spend_pub` point.
 pub fn resolve_remote_handle(handle: &str, timeout: Duration) -> io::Result<StealthMetaAddress> {
+    resolve_remote_handle_for_network(handle, None, timeout)
+}
+
+/// Like [`resolve_remote_handle`], and when `expected_network` is `Some(chain_id)` also checks
+/// that the returned JSON `"network"` field matches `chain_id` (refusing cross-network handle
+/// substitution such as paying a testnet handle on mainnet).
+pub fn resolve_remote_handle_for_network(
+    handle: &str,
+    expected_network: Option<&str>,
+    timeout: Duration,
+) -> io::Result<StealthMetaAddress> {
     let trimmed = handle.trim();
     let (user, host_port) = if let Some(rest) = trimmed.strip_prefix('$') {
         ("default", rest)
@@ -177,31 +189,34 @@ pub fn resolve_remote_handle(handle: &str, timeout: Duration) -> io::Result<Stea
         ));
     };
 
-    let Some((host_only, _port)) = split_handle_authority(host_port) else {
+    let Some((host_only, port)) = split_handle_authority(host_port) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid handle host authority",
         ));
     };
 
-    // Check whether the target is strictly loopback (`127.0.0.1` / `::1`) for local gateway use;
-    // any non-loopback remote domain MUST resolve over TLS 1.2+ HTTPS (`:443` by default), never
-    // plaintext HTTP `:80`, so LAN/ISP attackers cannot hijack `@handle` stealth destinations!
-    let is_loopback_target = if host_port.contains(':') {
-        host_port
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .is_some_and(|sa| sa.ip().to_canonical().is_loopback())
-    } else {
-        matches!(host_only, "localhost" | "127.0.0.1" | "::1")
-    };
+    // Only literal loopback authorities may use plaintext HTTP for local gateway development.
+    // Never probe DNS to decide loopback: a hostile remote domain pointing A/AAAA at 127.0.0.1
+    // must NOT downgrade to plaintext HTTP or hit local services.
+    let is_loopback_target = is_literal_loopback_host(host_only);
 
     let body = if is_loopback_target {
-        let addr_spec = if host_port.contains(':') {
-            host_port.to_owned()
-        } else {
-            format!("{host_port}:80")
+        let addr_spec = match port {
+            Some(p) => {
+                if host_only.contains(':') {
+                    format!("[{host_only}]:{p}")
+                } else {
+                    format!("{host_only}:{p}")
+                }
+            }
+            None => {
+                if host_only.contains(':') {
+                    format!("[{host_only}]:80")
+                } else {
+                    format!("{host_only}:80")
+                }
+            }
         };
         let sock_addr: SocketAddr = addr_spec.to_socket_addrs()?.next().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "could not resolve handle host")
@@ -239,7 +254,7 @@ pub fn resolve_remote_handle(handle: &str, timeout: Duration) -> io::Result<Stea
         })?;
         b.to_owned()
     } else {
-        if host_port.ends_with(":80") {
+        if port == Some(80) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "remote @handle resolution refuses plaintext port 80; use HTTPS",
@@ -254,14 +269,20 @@ pub fn resolve_remote_handle(handle: &str, timeout: Duration) -> io::Result<Stea
             .args([
                 "--proto",
                 "=https",
+                "--proto-redir",
+                "=https",
                 "--tlsv1.2",
-                "-fsSL",
+                "--max-redirs",
+                "0",
+                "--globoff",
+                "-fsS",
                 "--max-filesize",
                 "16384",
                 "--max-time",
                 &secs,
                 "-H",
                 "Accept: application/json",
+                "--",
                 &url,
             ])
             .output()
@@ -282,6 +303,23 @@ pub fn resolve_remote_handle(handle: &str, timeout: Duration) -> io::Result<Stea
         })?
     };
 
+    if let Some(expected) = expected_network {
+        let reported = extract_json_string_field(&body, "network").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing `network` in .well-known/xcr-pay.json",
+            )
+        })?;
+        if !handle_networks_match(expected, &reported) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "handle `{handle}` is for network `{reported}`, not active network `{expected}`"
+                ),
+            ));
+        }
+    }
+
     let uri = extract_json_string_field(&body, "stealth_uri").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -294,6 +332,44 @@ pub fn resolve_remote_handle(handle: &str, timeout: Duration) -> io::Result<Stea
             "invalid Curve25519 StealthMetaAddress in .well-known/xcr-pay.json",
         )
     })
+}
+
+fn is_literal_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn canonical_network_family(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("mainnet") {
+        Some("mainnet")
+    } else if lower.contains("testnet") || lower.contains("p2p mesh") {
+        Some("testnet")
+    } else if lower.contains("devnet") {
+        Some("devnet")
+    } else {
+        None
+    }
+}
+
+fn handle_networks_match(expected: &str, reported: &str) -> bool {
+    let exp = expected.trim();
+    let rep = reported.trim();
+    if exp.is_empty() || rep.is_empty() {
+        return false;
+    }
+    if exp.eq_ignore_ascii_case(rep) {
+        return true;
+    }
+    // If both are explicit `xcr-...` chain IDs, they must match verbatim.
+    if exp.to_ascii_lowercase().starts_with("xcr-")
+        && rep.to_ascii_lowercase().starts_with("xcr-")
+    {
+        return false;
+    }
+    match (canonical_network_family(exp), canonical_network_family(rep)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Formats the `.well-known/xcr-pay.json` payload served by `xcr-gateway` so any merchant
@@ -325,14 +401,7 @@ fn escape_json(s: &str) -> String {
 }
 
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let after_key = &json[idx + needle.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
-    let inner = rest.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    Some(inner[..end].to_owned())
+    crate::http_client::json_string_field(json, key)
 }
 
 #[cfg(test)]
@@ -411,5 +480,75 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_handle_verifies_network_and_parses_escaped_json_strings() {
+        let kp = StealthKeypair::from_seed(&[0x39; 32]);
+        let meta = kp.meta_address();
+
+        // Decoy `"stealth_uri":` inside another string value must not hijack extraction.
+        let escaped = format!(
+            r#"{{"note":"ignore \"stealth_uri\": \"bad\"","network":"Global Public Testnet","stealth_uri":"{}"}}"#,
+            meta.to_uri()
+        );
+        assert_eq!(
+            extract_json_string_field(&escaped, "stealth_uri").as_deref(),
+            Some(meta.to_uri().as_str())
+        );
+
+        assert!(handle_networks_match(
+            "xcr-testnet-beta-2027",
+            "Global Public Testnet"
+        ));
+        assert!(handle_networks_match("xcr-mainnet-v1", "Mainnet"));
+        assert!(!handle_networks_match(
+            "xcr-mainnet-v1",
+            "Global Public Testnet"
+        ));
+        assert!(!handle_networks_match(
+            "xcr-mainnet-v1",
+            "xcr-testnet-beta-2027"
+        ));
+        assert!(!is_literal_loopback_host("127.0.0.1.nip.io"));
+        assert!(is_literal_loopback_host("127.0.0.1"));
+        assert!(is_literal_loopback_host("localhost"));
+        assert!(is_literal_loopback_host("::1"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let json_body = format_well_known_pay_json("coffee", &meta, "xcr-testnet-beta-2027");
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = sock.read(&mut req);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let handle = format!("coffee@127.0.0.1:{port}");
+        assert!(
+            resolve_remote_handle_for_network(
+                &handle,
+                Some("xcr-mainnet-v1"),
+                Duration::from_secs(2)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_remote_handle_for_network(
+                &handle,
+                Some("xcr-testnet-beta-2027"),
+                Duration::from_secs(2)
+            )
+            .unwrap(),
+            meta
+        );
     }
 }

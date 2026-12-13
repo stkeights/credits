@@ -35,7 +35,7 @@
 //! **Minimal plain-HTTP/1.1 client and flat JSON field helpers** used by wallets on local networks.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Largest HTTP response a wallet reads.
@@ -67,6 +67,12 @@ pub fn http_request_limited(
             "this wallet can't open https:// links yet; ask for an http:// link on your own network, or a code to paste",
         ));
     }
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP method",
+        ));
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an http:// link"))?;
@@ -74,21 +80,39 @@ pub fn http_request_limited(
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    if host_port.is_empty() || host_port.contains(['@', ' ']) || path.contains([' ', '\r', '\n']) {
+    if host_port.is_empty()
+        || host_port.contains(['@', ' ', '\r', '\n'])
+        || host_port.bytes().any(|b| b.is_ascii_control())
+        || path.contains([' ', '\r', '\n'])
+        || path.bytes().any(|b| b.is_ascii_control())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "malformed link",
         ));
     }
-    let addr_spec = if host_port.contains(':') {
-        host_port.to_owned()
+    let (host_only, port) = crate::handles::split_handle_authority(host_port)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "malformed link host"))?;
+    let port = port.unwrap_or(80);
+    let addr_spec = if host_only.contains(':') {
+        format!("[{host_only}]:{port}")
     } else {
-        format!("{host_port}:80")
+        format!("{host_only}:{port}")
     };
-    let sock = addr_spec
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "couldn't find that host"))?;
+    let literal_loopback = host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "::1";
+    let addrs: Vec<SocketAddr> = addr_spec.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "couldn't find that host",
+        ));
+    }
+    for sa in &addrs {
+        validate_http_target_ip(sa.ip(), literal_loopback)?;
+    }
+    let sock = addrs[0];
     let mut stream = TcpStream::connect_timeout(&sock, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -127,6 +151,57 @@ pub fn http_request_limited(
         body.to_owned()
     };
     Ok((status, body))
+}
+
+/// Enforces SSRF IP filtering for [`http_request_limited`].
+///
+/// Literal loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) may connect only to loopback IPs.
+/// Non-loopback targets are refused if they resolve to loopback, private RFC1918/ULA, link-local
+/// (including cloud metadata `169.254.169.254`), CGNAT, unspecified, broadcast, or multicast IPs.
+fn validate_http_target_ip(ip: IpAddr, literal_loopback: bool) -> io::Result<()> {
+    let canonical = ip.to_canonical();
+    if literal_loopback {
+        if canonical.is_loopback() {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "loopback hostname resolved to a non-loopback address",
+        ));
+    }
+    if is_blocked_ssrf_ip(canonical) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refused connection to private, loopback, link-local, or non-routable IP address",
+        ));
+    }
+    Ok(())
+}
+
+fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// Decodes HTTP/1.1 `Transfer-Encoding: chunked` body chunks.
@@ -282,5 +357,49 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn ssrf_filter_blocks_private_link_local_and_loopback_for_non_loopback_targets() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        for blocked in [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("fc00::1".parse().unwrap()),
+        ] {
+            assert_eq!(
+                validate_http_target_ip(blocked, false).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "expected SSRF filter to reject {blocked}"
+            );
+        }
+        assert!(validate_http_target_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), true).is_ok());
+        assert!(validate_http_target_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), false).is_ok());
+
+        // Direct HTTP requests to metadata / RFC1918 IPs fail immediately with PermissionDenied.
+        let err = http_request(
+            "GET",
+            "http://169.254.169.254/latest/meta-data/",
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = http_request(
+            "GET",
+            "http://10.0.0.1:8080/internal",
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

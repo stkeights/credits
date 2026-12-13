@@ -66,6 +66,15 @@ jobs:
 
       # Mainnet ships only when every claim required for launch is active and proven
       # (docs/TESTING.md, launch readiness).
+      - name: Checkout the document library
+        if: ${{ !contains(github.ref_name, 'testnet') }}
+        shell: bash
+        run: |
+          set -eu
+          if [ ! -f ../.github/docs/CLAIMS.md ]; then
+            git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
+          fi
+
       - name: Launch readiness gate (claims ledger)
         if: ${{ !contains(github.ref_name, 'testnet') }}
         run: cargo run -q -p xcr-claims -- report --require-launch

@@ -256,9 +256,9 @@ impl Owner {
         fs::create_dir_all(&dir).unwrap();
         let wallet = dir.join("credit.wallet");
         let real = xcr_sdk::new_master_seed();
-        fs::write(
+        xcr_sdk::owner_only::write_owner_only_file(
             &wallet,
-            xcr_sdk::seal_paired_wallet(&real, PASSWORD).unwrap(),
+            &xcr_sdk::seal_paired_wallet(&real, PASSWORD).unwrap(),
         )
         .unwrap();
         let decoy = set_duress_pin(&wallet, PASSWORD, PIN, None).unwrap();
@@ -652,7 +652,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     // Two drills, two SOS, one ordinary: all alike.
     assert_eq!(shapes.len(), 5, "{shapes:?}");
     assert!(
-        shapes.iter().all(|s| *s == (SOS_CARRIER_AMOUNT, 80, 1_088)),
+        shapes.iter().all(|s| *s == (SOS_CARRIER_AMOUNT, 92, 1_088)),
         "{shapes:?}"
     );
 
