@@ -4,7 +4,7 @@
 //! Standalone keyless CLI entrypoint for `xcr-explorer`.
 
 use std::env;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{self, Command};
 
@@ -15,9 +15,32 @@ use xcr_explorer::{
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 
+fn browser_url_for(local: SocketAddr) -> String {
+    let host = match local.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("http://{}", SocketAddr::new(host, local.port()))
+}
+
+fn is_safe_browser_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() <= 256
+        && url.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']')
+        })
+}
+
 fn try_open_browser(url: &str) {
+    if !is_safe_browser_url(url) {
+        return;
+    }
     if cfg!(target_os = "windows") {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     } else if cfg!(target_os = "macos") {
         let _ = Command::new("open").arg(url).spawn();
     } else {
@@ -124,7 +147,7 @@ fn main() {
         eprintln!("failed to bind --http {bind}: {e}");
         process::exit(1);
     });
-    let browser_url = format!("http://{}", listener.local_addr().unwrap());
+    let browser_url = browser_url_for(listener.local_addr().unwrap());
 
     println!("==========================================================================");
     println!(
@@ -155,5 +178,21 @@ mod tests {
         assert_eq!(parsed[0].1, "127.0.0.1:9501".parse().unwrap());
         assert_eq!(parsed[1].0, "127.0.0.1:9502");
         assert!(parse_seeds("Bad=not_an_ip").is_err());
+    }
+
+    #[test]
+    fn browser_url_maps_unspecified_bind_to_loopback_and_rejects_shell_chars() {
+        assert_eq!(
+            browser_url_for("0.0.0.0:8080".parse().unwrap()),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            browser_url_for("[::]:8080".parse().unwrap()),
+            "http://[::1]:8080"
+        );
+        assert!(is_safe_browser_url("http://127.0.0.1:8080"));
+        assert!(is_safe_browser_url("http://[::1]:8080"));
+        assert!(!is_safe_browser_url("http://127.0.0.1:8080/&calc.exe"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
     }
 }

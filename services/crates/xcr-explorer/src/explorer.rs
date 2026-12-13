@@ -42,7 +42,7 @@
 //! `<256B` Merkle inclusion proof verification.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::thread;
@@ -53,58 +53,15 @@ use xcr_consensus::{
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
 use xcr_primitives::{Amount, Hash32};
-use xcr_sdk::{QrCode, format_pay_button_json};
-use xcr_state::{StateInclusionProof, StateLeaf};
+use xcr_sdk::QrCode;
+use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
-use xcr_http_kit::jsonrpc::handle_jsonrpc_post;
+use xcr_http_kit::jsonrpc::handle_jsonrpc_post_readonly;
 use xcr_http_kit::{Incoming, Intake, json_escape, percent_decode, query_param};
-
-const EMBED_CHECKOUT_JS: &str = r##"(function(){
-  const scriptEl = document.currentScript || document.querySelector('script[src*="xcr-checkout.js"]');
-  const origin = scriptEl ? new URL(scriptEl.src, window.location.href).origin : window.location.origin;
-  function escapeHtml(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  }
-  function intentOf(el) {
-    const d = el.dataset;
-    if (!d.invoice || !/^[0-9]+$/.test(d.amountBits || '') || !/^[0-9]+$/.test(d.expires || '') || !/^[0-9a-fA-F]{64}$/.test(d.sig || '')) return null;
-    return { invoice: d.invoice, bits: d.amountBits, expires: d.expires, sig: d.sig };
-  }
-  function intentQuery(it) {
-    return `invoice=${encodeURIComponent(it.invoice)}&amount_bits=${it.bits}&expires=${it.expires}&sig=${it.sig}`;
-  }
-  function formatXcr(bits) {
-    const b = BigInt(bits);
-    const frac = String(b % 1000000n).padStart(6, '0').replace(/0+$/, '');
-    return (b / 1000000n).toString() + (frac ? '.' + frac.padEnd(2, '0') : '.00');
-  }
-  function mountButton(el) {
-    if (el.dataset.xcrMounted) return;
-    el.dataset.xcrMounted = '1';
-    const it = intentOf(el);
-    const btn = document.createElement('button');
-    btn.style.cssText = 'background:#76b82a;color:#0b1105;border:none;border-radius:9px;padding:10px 18px;font:700 14px system-ui,sans-serif;cursor:pointer;';
-    if (!it) {
-      btn.textContent = '\u2200 Checkout unavailable';
-      btn.disabled = true;
-      el.appendChild(btn);
-      return;
-    }
-    btn.textContent = `\u2200 Pay ${escapeHtml(formatXcr(it.bits))} XCR`;
-    btn.onclick = async () => {
-      const info = await fetch(`${origin}/api/invoice-uri?${intentQuery(it)}`).then(r => r.json()).catch(() => ({}));
-      if (info.uri) window.open(String(info.uri), '_self');
-    };
-    el.appendChild(btn);
-  }
-  function initAll() { document.querySelectorAll('.xcr-pay-button').forEach(mountButton); }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initAll);
-  else initAll();
-})();
-"##;
 
 struct NodeSample {
     endpoint: SocketAddr,
+    trusted_seed: bool,
     online: bool,
     epoch: u64,
     circulating_supply: Amount,
@@ -123,7 +80,7 @@ fn is_plain_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_@.-:".contains(&b))
 }
 
-fn probe_single_node(ep: SocketAddr) -> NodeSample {
+fn probe_single_node(ep: SocketAddr, trusted_seed: bool) -> NodeSample {
     if let Ok(NodeRpcResponse::NetworkTelemetry {
         epoch,
         circulating_supply,
@@ -138,6 +95,7 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
     ) {
         return NodeSample {
             endpoint: ep,
+            trusted_seed,
             online: true,
             epoch: epoch.0,
             circulating_supply,
@@ -157,6 +115,7 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
             ..
         }) => NodeSample {
             endpoint: ep,
+            trusted_seed,
             online: true,
             epoch: epoch.0,
             circulating_supply,
@@ -166,6 +125,7 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
         },
         _ => NodeSample {
             endpoint: ep,
+            trusted_seed,
             online: false,
             epoch: 0,
             circulating_supply: Amount::ZERO,
@@ -176,8 +136,8 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
     }
 }
 
-/// Probes initial introducer hints in parallel and dynamically expands to additional live mesh
-/// nodes via `GetPeers`, so retiring any bootstrap IP never blinds network health checks.
+/// Probes configured trusted seeds in parallel and optionally probes discovered mesh peers
+/// (marked `trusted_seed = false`, NEVER permitted to vote on canonical `state_root` or `epoch`).
 fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
     let mut known: BTreeSet<SocketAddr> = seeds.iter().map(|(_, ep)| *ep).collect();
     let mut samples: Vec<NodeSample> = Vec::with_capacity(known.len() + 8);
@@ -185,7 +145,7 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(known.len());
         for &ep in &known {
-            handles.push(s.spawn(move || probe_single_node(ep)));
+            handles.push(s.spawn(move || probe_single_node(ep, true)));
         }
         for h in handles {
             if let Ok(p) = h.join() {
@@ -194,10 +154,10 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
         }
     });
 
-    // Ask up to 3 reachable introducers for additional live nodes in the mesh:
+    // Ask up to 3 reachable trusted seeds for additional live nodes in the mesh (observational only):
     let online_introducers: Vec<SocketAddr> = samples
         .iter()
-        .filter(|p| p.online)
+        .filter(|p| p.online && p.trusted_seed)
         .take(3)
         .map(|p| p.endpoint)
         .collect();
@@ -226,7 +186,7 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(discovered.len());
             for ep in discovered {
-                handles.push(s.spawn(move || probe_single_node(ep)));
+                handles.push(s.spawn(move || probe_single_node(ep, false)));
             }
             for h in handles {
                 if let Ok(p) = h.join() {
@@ -237,6 +197,77 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
     }
 
     samples
+}
+
+/// Probes only configured trusted seeds in parallel to establish quorum canonical state.
+fn sample_trusted_seeds(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
+    let known: BTreeSet<SocketAddr> = seeds.iter().map(|(_, ep)| *ep).collect();
+    let mut samples: Vec<NodeSample> = Vec::with_capacity(known.len());
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(known.len());
+        for &ep in &known {
+            handles.push(s.spawn(move || probe_single_node(ep, true)));
+        }
+        for h in handles {
+            if let Ok(p) = h.join() {
+                samples.push(p);
+            }
+        }
+    });
+    samples
+}
+
+/// Selects the canonical ledger sample by strict majority quorum across configured trusted seeds
+/// (`trusted_seed == true`). Untrusted peers discovered via `GetPeers` never vote, and a single
+/// rogue seed claiming `epoch = u64::MAX` cannot override an honest majority.
+///
+/// Returns `(selected_sample, consensus_synced)`.
+fn select_canonical_sample(samples: &[NodeSample]) -> (Option<&NodeSample>, bool) {
+    let trusted_online: Vec<&NodeSample> = samples
+        .iter()
+        .filter(|p| p.online && p.trusted_seed)
+        .collect();
+    if trusted_online.is_empty() {
+        return (None, false);
+    }
+    let quorum = (trusted_online.len() / 2) + 1;
+    let mut groups: BTreeMap<(u64, Option<[u8; 32]>), Vec<&NodeSample>> = BTreeMap::new();
+    for s in &trusted_online {
+        groups
+            .entry((s.epoch, s.state_root.map(|r| r.0)))
+            .or_default()
+            .push(*s);
+    }
+
+    // 1. Prefer strict majority quorum agreement on exact `(epoch, state_root)`.
+    if let Some((_, members)) = groups
+        .iter()
+        .filter(|(_, m)| m.len() >= quorum)
+        .max_by_key(|((epoch, _), m)| (m.len(), *epoch))
+    {
+        let rep = members
+            .iter()
+            .copied()
+            .max_by_key(|s| s.finalized_tx_count);
+        return (rep, true);
+    }
+
+    // 2. No exact-epoch majority (e.g. nodes mid-transition between consecutive epochs):
+    //    never trust a single outlier's `max_by_key(epoch)`; pick the highest-vote group
+    //    breaking ties by median/lowest epoch, and mark `consensus_synced = false`.
+    let max_votes = groups.values().map(Vec::len).max().unwrap_or(0);
+    let mut top_groups: Vec<((u64, Option<[u8; 32]>), &Vec<&NodeSample>)> = groups
+        .iter()
+        .filter(|(_, m)| m.len() == max_votes)
+        .map(|(k, m)| (*k, m))
+        .collect();
+    top_groups.sort_by_key(|((epoch, root), _)| (*epoch, *root));
+    // Lower median resists a single forged `epoch = u64::MAX` outlier when votes tie.
+    let chosen_idx = (top_groups.len().saturating_sub(1)) / 2;
+    let rep = top_groups
+        .get(chosen_idx)
+        .and_then(|(_, m)| m.iter().copied().max_by_key(|s| s.finalized_tx_count));
+    (rep, false)
 }
 
 /// Builds the network-only explorer JSON snapshot (`xcr-explorer --snapshot`) for `TestnetBeta`.
@@ -252,16 +283,22 @@ pub fn explorer_snapshot_json_for_network(
     seeds: &[(String, SocketAddr)],
     network: NetworkProfile,
 ) -> String {
-    build_explorer_json(seeds, network)
+    build_explorer_json(seeds, network).0
 }
 
-fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) -> String {
+fn build_explorer_json(
+    seeds: &[(String, SocketAddr)],
+    network: NetworkProfile,
+) -> (String, Option<Hash32>) {
     let samples = sample_live_mesh(seeds);
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    explorer_json_from(&samples, network, now_unix)
+    let canonical_root = select_canonical_sample(&samples)
+        .0
+        .and_then(|s| s.state_root);
+    (explorer_json_from(&samples, network, now_unix), canonical_root)
 }
 
 /// The snapshot for what the probed nodes answered.
@@ -279,17 +316,11 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
             _ => 0,
         };
 
-    let online_samples: Vec<&NodeSample> = samples.iter().filter(|p| p.online).collect();
-    let network_online = !online_samples.is_empty();
-    let best = online_samples
-        .iter()
-        .copied()
-        .max_by_key(|p| (p.epoch, p.finalized_tx_count));
+    let (best, consensus_synced) = select_canonical_sample(samples);
+    let network_online = best.is_some();
 
-    let (highest_epoch, circulating_str, burned_str, tx_count, canonical_root, consensus_synced) =
+    let (highest_epoch, circulating_str, burned_str, tx_count, canonical_root) =
         if let Some(top) = best {
-            let min_ep = online_samples.iter().map(|p| p.epoch).min().unwrap_or(0);
-            let synced = top.epoch.saturating_sub(min_ep) <= 1;
             (
                 top.epoch,
                 top.circulating_supply.format_symbolic(),
@@ -297,7 +328,6 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
                 top.finalized_tx_count,
                 top.state_root
                     .map_or_else(|| String::from("offline"), |root| root.to_string()),
-                synced,
             )
         } else {
             (
@@ -306,7 +336,6 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
                 Amount::ZERO.format_symbolic(),
                 0,
                 String::from("offline"),
-                false,
             )
         };
 
@@ -326,12 +355,56 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
     )
 }
 
-fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
+fn verify_inspect_reply_against_canonical(
+    address: xcr_primitives::Address,
+    balance: Amount,
+    nonce: u64,
+    daily_limit: Amount,
+    daily_spent: Amount,
+    current_day: u64,
+    key_record_commitment: Hash32,
+    authenticated_root: Hash32,
+    inclusion_proof_bytes: &[u8],
+    canonical_state_root: Option<Hash32>,
+) -> bool {
+    let Some(canonical) = canonical_state_root else {
+        return false;
+    };
+    if authenticated_root != canonical {
+        return false;
+    }
+    verify_account_inclusion_proof(
+        inclusion_proof_bytes,
+        &StateLeaf {
+            address,
+            balance,
+            nonce,
+            daily_limit,
+            daily_spent,
+            current_day,
+            key_record_commitment,
+        },
+        &canonical,
+    )
+}
+
+fn build_inspect_json(
+    seeds: &[(String, SocketAddr)],
+    raw_q: &str,
+    cached_canonical_root: Option<Hash32>,
+) -> String {
     let q = raw_q.trim();
     if q.len() < 6 || q.len() > 140 || !is_plain_id(q) {
         return r#"{"found":false,"error":"enter at least 6 hex chars (`address:…` or `tx_id`)"}"#
             .to_owned();
     }
+
+    let canonical_root = cached_canonical_root.or_else(|| {
+        let samples = sample_trusted_seeds(seeds);
+        select_canonical_sample(&samples)
+            .0
+            .and_then(|s| s.state_root)
+    });
 
     let mut replies: Vec<NodeRpcResponse> = Vec::new();
     thread::scope(|s| {
@@ -355,13 +428,23 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
         }
     });
 
+    // Prefer a hit whose `authenticated_root` matches the trusted-seed quorum `canonical_root`.
     let mut best_hit: Option<NodeRpcResponse> = None;
     for resp in replies {
-        if let NodeRpcResponse::InspectResult { kind, .. } = &resp
+        if let NodeRpcResponse::InspectResult {
+            kind,
+            authenticated_root,
+            ..
+        } = &resp
             && *kind != 0
         {
-            best_hit = Some(resp);
-            break;
+            if canonical_root == Some(*authenticated_root) {
+                best_hit = Some(resp);
+                break;
+            }
+            if best_hit.is_none() {
+                best_hit = Some(resp);
+            }
         }
     }
 
@@ -390,21 +473,18 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
     }
 
     if kind == 1 {
-        let merkle_verified =
-            StateInclusionProof::from_bytes(&inclusion_proof_bytes).is_some_and(|branch| {
-                branch.verify(
-                    &StateLeaf {
-                        address,
-                        balance,
-                        nonce,
-                        daily_limit,
-                        daily_spent,
-                        current_day,
-                        key_record_commitment,
-                    },
-                    &authenticated_root,
-                )
-            });
+        let merkle_verified = verify_inspect_reply_against_canonical(
+            address,
+            balance,
+            nonce,
+            daily_limit,
+            daily_spent,
+            current_day,
+            key_record_commitment,
+            authenticated_root,
+            &inclusion_proof_bytes,
+            canonical_root,
+        );
         format!(
             r#"{{"found":true,"type":"account","target":"{}","balance":"{}","nonce":{},"epoch":{},"merkle_verified":{},"proof_bytes":{},"authenticated_root":"{}"}}"#,
             json_escape(&target_hex),
@@ -416,10 +496,12 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
             authenticated_root,
         )
     } else {
+        let root_verified = canonical_root.is_some_and(|cr| authenticated_root == cr);
         format!(
-            r#"{{"found":true,"type":"transaction","target":"{}","epoch":{},"state_root":"{}"}}"#,
+            r#"{{"found":true,"type":"transaction","target":"{}","epoch":{},"root_verified":{},"state_root":"{}"}}"#,
             json_escape(&target_hex),
             epoch.0,
+            root_verified,
             authenticated_root,
         )
     }
@@ -451,7 +533,7 @@ pub fn serve_explorer_for_network(
     seeds: Vec<(String, SocketAddr)>,
     network: NetworkProfile,
 ) -> io::Result<()> {
-    let mut cached_snapshot: Option<(Instant, String)> = None;
+    let mut cached_snapshot: Option<(Instant, String, Option<Hash32>)> = None;
 
     let intake = Intake::start(listener, 32_768)?;
     loop {
@@ -473,13 +555,13 @@ pub fn serve_explorer_for_network(
                 Cow::Borrowed(EXPLORER_HTML),
             ),
             ("GET", "/api/explorer") => {
-                let fresh = if let Some((ts, ref json)) = cached_snapshot
+                let fresh = if let Some((ts, ref json, _)) = cached_snapshot
                     && ts.elapsed() < Duration::from_millis(2_000)
                 {
                     json.clone()
                 } else {
-                    let built = build_explorer_json(&seeds, network);
-                    cached_snapshot = Some((Instant::now(), built.clone()));
+                    let (built, root) = build_explorer_json(&seeds, network);
+                    cached_snapshot = Some((Instant::now(), built.clone(), root));
                     built
                 };
                 (
@@ -492,17 +574,16 @@ pub fn serve_explorer_for_network(
                 let q = query_param(query, "q")
                     .map(percent_decode)
                     .unwrap_or_default();
+                let cached_root = cached_snapshot
+                    .as_ref()
+                    .filter(|(ts, _, _)| ts.elapsed() < Duration::from_millis(2_000))
+                    .and_then(|(_, _, root)| *root);
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
-                    Cow::Owned(build_inspect_json(&seeds, &q)),
+                    Cow::Owned(build_inspect_json(&seeds, &q, cached_root)),
                 )
             }
-            ("GET", "/embed/xcr-checkout.js") => (
-                "200 OK",
-                "application/javascript; charset=utf-8",
-                Cow::Borrowed(EMBED_CHECKOUT_JS),
-            ),
             ("GET", "/api/qr.svg") => {
                 let data = query_param(query, "data")
                     .map(percent_decode)
@@ -525,10 +606,19 @@ pub fn serve_explorer_for_network(
                     .or_else(|| query_param(query, "inv"))
                     .map(percent_decode)
                     .unwrap_or_default();
-                let min_chips = query_param(query, "min_chips")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(1);
-                let min_amt = Amount::from_chips(min_chips).unwrap_or(Amount::ZERO);
+                let min_amt_res = match query_param(query, "min_chips") {
+                    Some(v) => v.parse::<u64>().ok().and_then(Amount::from_chips),
+                    None => Amount::from_chips(1),
+                };
+                let Some(min_amt) = min_amt_res else {
+                    conn.respond(
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        EXPLORER_SECURITY_HEADERS,
+                        br#"{"paid":false,"error":"invalid or out-of-range min_chips"}"#,
+                    );
+                    continue;
+                };
                 let mut paid_json: Cow<'static, str> = Cow::Borrowed(r#"{"paid":false}"#);
                 if addr_str.trim().len() >= 6 {
                     for (_, ep) in &seeds {
@@ -559,29 +649,6 @@ pub fn serve_explorer_for_network(
                 }
                 ("200 OK", "application/json; charset=utf-8", paid_json)
             }
-            ("GET", "/api/pay-button") => {
-                if query_param(query, "to").is_some() {
-                    (
-                        "403 Forbidden",
-                        "application/json; charset=utf-8",
-                        Cow::Borrowed(
-                            r#"{"accepted":false,"error":"destination override (?to=) is not permitted on public pay-button"}"#,
-                        ),
-                    )
-                } else {
-                    let amount = query_param(query, "amount")
-                        .map(percent_decode)
-                        .unwrap_or_else(|| "5.00".to_owned());
-                    let label = query_param(query, "label")
-                        .map(percent_decode)
-                        .unwrap_or_else(|| "Payment".to_owned());
-                    (
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        Cow::Owned(format_pay_button_json("@treasury.xcr", &amount, &label)),
-                    )
-                }
-            }
             ("OPTIONS", "/rpc") => ("200 OK", "application/json", Cow::Borrowed("")),
             ("POST", "/rpc") => {
                 let http_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
@@ -592,7 +659,7 @@ pub fn serve_explorer_for_network(
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
-                    Cow::Owned(handle_jsonrpc_post(http_body, primary_ep)),
+                    Cow::Owned(handle_jsonrpc_post_readonly(http_body, primary_ep)),
                 )
             }
             ("GET", "/healthz") => (
@@ -610,11 +677,13 @@ pub fn serve_explorer_for_network(
         conn.respond(
             status,
             content_type,
-            "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n",
+            EXPLORER_SECURITY_HEADERS,
             body.as_bytes(),
         );
     }
 }
+
+const EXPLORER_SECURITY_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n";
 
 const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -741,8 +810,8 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 
   <div class="section">
     <h2>Run a Node</h2>
-    <p style="color:var(--muted);font-size:0.88rem">Join the practice network as a sovereign node in one command:</p>
-    <pre class="mono">xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
+    <p id="run-node-desc" style="color:var(--muted);font-size:0.88rem">Join this network as a sovereign node in one command:</p>
+    <pre id="run-node-cmd" class="mono">xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
   </div>
 </div>
 
@@ -750,11 +819,19 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function fmtCountdown(sec) {
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  return `Mainnet Genesis Standby: ${d}d ${h}h ${m}m (2027-01-01 00:00 UTC)`;
+function fmtCountdown(sec, genesisUtc) {
+  const n = Number(sec || 0);
+  const utc = genesisUtc || 'live';
+  if (n <= 0) return `Mainnet Genesis Active (${utc})`;
+  const d = Math.floor(n / 86400);
+  const h = Math.floor((n % 86400) / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  return `Mainnet Genesis Standby: ${d}d ${h}h ${m}m (${utc})`;
+}
+function runNodeCommandFor(net) {
+  if (net === 'xcr-mainnet-2027') return 'xcr-node peer --mainnet --bind 0.0.0.0:9500 --data-dir ./my-mainnet-node';
+  if (net === 'xcr-devnet-local') return 'xcr-node daemon --bind 127.0.0.1:9500 --data-dir ./my-devnet-node';
+  return 'xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node';
 }
 async function runInspect() {
   const q = document.getElementById('qInput').value.trim();
@@ -766,8 +843,12 @@ async function runInspect() {
   if (!r.found) {
     box.innerHTML = `<span class="bad">Not Found:</span> <span style="color:var(--muted)">${escapeHtml(r.error)}</span>`;
   } else if (r.type === 'account') {
+    const ok = r.merkle_verified === true;
+    const banner = ok
+      ? '<div class="ok" style="margin-bottom:6px">✓ Account Verified in Canonical Ledger State Root</div>'
+      : '<div class="bad" style="margin-bottom:6px">✗ Merkle Proof Verification Failed (Root Mismatch or Invalid Proof)</div>';
     box.innerHTML = `
-      <div class="ok" style="margin-bottom:6px">✓ Account Verified in Ledger State Root</div>
+      ${banner}
       <div>Pocket Address: <strong class="mono">${escapeHtml(r.target)}</strong> · Balance: <strong>${escapeHtml(r.balance)}</strong> · Nonce: <strong>${escapeHtml(r.nonce)}</strong></div>
       <div class="mono" style="color:var(--muted);margin-top:4px">Merkle Inclusion Verified: ${escapeHtml(r.merkle_verified)} (${escapeHtml(r.proof_bytes)} bytes · Root ${escapeHtml(r.authenticated_root)})</div>
     `;
@@ -788,7 +869,8 @@ async function refresh() {
     document.getElementById('m-burned').textContent = d.network_online ? d.total_burned : '—';
     document.getElementById('m-txs').textContent = d.network_online ? Number(d.finalized_tx_count || 0).toLocaleString() : '—';
     document.getElementById('m-root').textContent = d.canonical_state_root || '—';
-    document.getElementById('m-genesis').textContent = fmtCountdown(d.seconds_to_mainnet_genesis);
+    document.getElementById('m-genesis').textContent = fmtCountdown(d.seconds_to_mainnet_genesis, d.mainnet_genesis_utc);
+    document.getElementById('run-node-cmd').textContent = runNodeCommandFor(d.network);
 
     const pill = document.getElementById('health-pill');
     const htxt = document.getElementById('health-text');
@@ -838,16 +920,43 @@ mod tests {
         let (code_api, json) = http_request(addr, "GET", "/api/explorer").unwrap();
         assert_eq!(code_api, 200);
         assert!(json.contains(r#""network":"xcr-testnet-beta-2027""#));
-        assert!(json.contains(r#""mainnet_genesis_utc":"2027-01-01T00:00:00Z""#));
+        assert!(json.contains(&format!(
+            r#""mainnet_genesis_utc":"{MAINNET_GENESIS_ISO8601}""#
+        )));
         assert!(json.contains(r#""network_online":false"#));
         assert!(!json.contains(r#""validators""#));
         assert!(!json.contains(r#""nodes_online_now""#));
 
-        // GW-04 regression: ?to= destination override on /api/pay-button must be rejected.
-        let (code_redir, body_redir) =
-            http_request(addr, "GET", "/api/pay-button?to=%40attacker.xcr&amount=500").unwrap();
-        assert_eq!(code_redir, 403, "{body_redir}");
-        assert!(!body_redir.contains("attacker"), "{body_redir}");
+        // Dead checkout embed and hardcoded @treasury.xcr pay-button routes are removed (C-3).
+        let (code_btn, _) = http_request(addr, "GET", "/api/pay-button?amount=500").unwrap();
+        assert_eq!(code_btn, 404);
+        let (code_js, _) = http_request(addr, "GET", "/embed/xcr-checkout.js").unwrap();
+        assert_eq!(code_js, 404);
+
+        // Overflowing min_chips returns 400 Bad Request instead of Amount::ZERO (C-3).
+        let (code_ovf, body_ovf) = http_request(
+            addr,
+            "GET",
+            "/api/checkout-status?address=abcdef123456&min_chips=18446744073709551615",
+        )
+        .unwrap();
+        assert_eq!(code_ovf, 400, "{body_ovf}");
+
+        // Public POST /rpc blocks xcr_sendRawTransaction in read-only mode (H-8).
+        let (rpc_code, rpc_hdrs, rpc_body) = xcr_http_kit::http_exchange(
+            addr,
+            "POST",
+            "/rpc",
+            "Content-Type: application/json\r\n",
+            br#"{"jsonrpc":"2.0","id":1,"method":"xcr_sendRawTransaction","params":{"raw_tx_hex":"00"}}"#,
+        )
+        .unwrap();
+        assert_eq!(rpc_code, 200, "{rpc_body}");
+        assert!(rpc_body.contains("disabled on read-only"), "{rpc_body}");
+        let hdrs_lower = rpc_hdrs.to_ascii_lowercase();
+        assert!(hdrs_lower.contains("x-content-type-options: nosniff"), "{rpc_hdrs}");
+        assert!(hdrs_lower.contains("x-frame-options: deny"), "{rpc_hdrs}");
+        assert!(hdrs_lower.contains("content-security-policy:"), "{rpc_hdrs}");
     }
 
     #[test]
@@ -869,6 +978,7 @@ mod tests {
     fn the_snapshot_holds_only_numbers_amounts_and_hashes() {
         let sample = |online, epoch, root: Option<[u8; 32]>| NodeSample {
             endpoint: "203.0.113.7:9501".parse().unwrap(),
+            trusted_seed: true,
             online,
             epoch,
             circulating_supply: Amount::from_bits(u64::MAX),
@@ -941,5 +1051,52 @@ mod tests {
         ] {
             assert!(!is_plain_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn canonical_state_root_uses_trusted_seed_quorum_and_inspect_verifies_canonical_root() {
+        let good_root = Hash32([0x11; 32]);
+        let evil_root = Hash32([0xee; 32]);
+        let mk = |trusted_seed, epoch, root: Hash32| NodeSample {
+            endpoint: "127.0.0.1:9501".parse().unwrap(),
+            trusted_seed,
+            online: true,
+            epoch,
+            circulating_supply: Amount::from_bits(1_000),
+            total_burned: Amount::from_bits(10),
+            finalized_tx_count: 50,
+            state_root: Some(root),
+        };
+        // 2 honest trusted seeds vs 1 rogue trusted seed + 5 untrusted GetPeers peers claiming
+        // a forged higher epoch and state root -> quorum selects the 2 honest trusted seeds!
+        let samples = vec![
+            mk(true, 100, good_root),
+            mk(true, 100, good_root),
+            mk(true, u64::MAX, evil_root),
+            mk(false, u64::MAX, evil_root),
+            mk(false, u64::MAX, evil_root),
+            mk(false, u64::MAX, evil_root),
+            mk(false, u64::MAX, evil_root),
+            mk(false, u64::MAX, evil_root),
+        ];
+        let (chosen, synced) = select_canonical_sample(&samples);
+        assert!(synced);
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.epoch, 100);
+        assert_eq!(chosen.state_root, Some(good_root));
+
+        // Proof verified against a forged non-canonical root MUST return false (C-4).
+        assert!(!verify_inspect_reply_against_canonical(
+            xcr_primitives::Address::default(),
+            Amount::from_bits(10),
+            1,
+            Amount::ZERO,
+            Amount::ZERO,
+            0,
+            Hash32::ZERO,
+            evil_root,
+            &[],
+            Some(good_root),
+        ));
     }
 }
