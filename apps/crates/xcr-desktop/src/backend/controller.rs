@@ -46,7 +46,6 @@ use xcr_sdk::{
     ZeroizingSeed, encode_mnemonic_24, format_backup_card_24, is_encrypted_wallet_bytes,
     open_wallet_bytes,
 };
-use xcr_wallet::atomic_swaps::load_swap_secrets;
 use xcr_wallet::fiat_escrow::load_fiat_escrows;
 
 use crate::gpu_wgpu::WgpuZkProver;
@@ -101,7 +100,7 @@ impl DesktopController {
     pub fn start(egui_ctx: eframe::egui::Context) -> Self {
         cleanup_old_binary_on_startup();
         let app_dir = default_app_data_dir();
-        let _ = fs::create_dir_all(&app_dir);
+        let _ = xcr_secrets::ensure_owner_only_dir(&app_dir);
         // After an update, the command line tool beside the app becomes this release's too.
         crate::bundled_cli::refresh_in_background(app_dir.clone());
 
@@ -307,6 +306,26 @@ impl DesktopController {
             guard.as_ref()?.master(),
         ))
     }
+
+    /// Confirms that `password` opens `wallet.dat` to the currently unlocked wallet's master seed
+    /// (works for both the main wallet and a duress PIN decoy session without modifying disk).
+    pub fn verify_passphrase_if_unlocked(&self, password: &str) -> bool {
+        let current_master = {
+            let guard = self.unlocked_seed.lock().unwrap();
+            let Some(seed) = guard.as_ref() else {
+                return false;
+            };
+            ZeroizingSeed::new(*seed.master())
+        };
+        let wallet_file = self.app_dir.join("wallet.dat");
+        let Ok(raw) = fs::read(&wallet_file) else {
+            return false;
+        };
+        if let Ok(opened) = xcr_sdk::open_any_wallet(&raw, Some(password)) {
+            return opened.seed.as_bytes() == current_master.as_bytes();
+        }
+        false
+    }
 }
 
 fn bootstrap_wallet(
@@ -327,8 +346,6 @@ fn bootstrap_wallet(
     // The app's own lists of nodes, for when its node can't take wallet requests.
     wallet_route::open_peer_books(app_dir);
     load_vault_state_for_mode(app_dir, init_st.active_mode, &mut init_st.vault);
-    init_st.atomic_swaps.local_secrets = load_swap_secrets(app_dir);
-    init_st.p2p_fiat.escrows = load_fiat_escrows(app_dir);
     // Core keeps one network per process, mainnet unless told: tell it the saved one first.
     xcr_wallet::set_cli_network(init_st.active_mode.network());
     set_ponc_miner_threads(init_st.cpu_power_mode.thread_count());
@@ -349,6 +366,7 @@ fn bootstrap_wallet(
                     derived.mainnet_pubkey.to_address(),
                 );
                 let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
+                let acct_addr = derived.account_address;
                 apply_derived_identity(&mut init_st, derived);
                 crate::safety_tab::begin_session(
                     app_dir,
@@ -356,6 +374,11 @@ fn bootstrap_wallet(
                     keys.as_bytes(),
                     xcr_sdk::SlotRole::Alone,
                 );
+                // Load swap secrets and fiat escrows only after the wallet is unlocked.
+                let data_dir = crate::safety_tab::data_dir(app_dir);
+                init_st.atomic_swaps.local_secrets =
+                    super::swap_ops::load_scoped_swap_state(&data_dir, acct_addr, mode);
+                init_st.p2p_fiat.escrows = load_fiat_escrows(&data_dir);
                 *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
             }
             Err(_) => {

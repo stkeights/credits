@@ -424,16 +424,42 @@ pub(super) fn legacy_split_card(
                 .clicked()
                 && let (Some(inact), Some(grace)) = (inact_days, grace_days)
             {
-                let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::SaveLegacyPlan {
-                    rows: st.legacy_rows.clone(),
-                    raw_batch_spec: st.legacy_batch_spec.trim().to_owned(),
-                    inactivity_days: inact,
-                    grace_days: grace,
-                    deeds_recipient_index: st.legacy_deeds_index,
-                }));
+                let people = compile_legacy_recipient_specs(&st.legacy_rows, &st.legacy_batch_spec)
+                    .map(|specs| specs.len())
+                    .unwrap_or(st.legacy_rows.len());
+                crate::review::request(
+                    ui.ctx(),
+                    crate::review::Review::new(
+                        "You're saving your Legacy plan",
+                        "Save plan",
+                        UserCommand::Safety(SafetyCommand::SaveLegacyPlan {
+                            rows: st.legacy_rows.clone(),
+                            raw_batch_spec: st.legacy_batch_spec.trim().to_owned(),
+                            inactivity_days: inact,
+                            grace_days: grace,
+                            deeds_recipient_index: st.legacy_deeds_index,
+                        }),
+                    )
+                    .summary(format!(
+                        "If this wallet is quiet for {inact} days, your heirs can start claiming after a {grace}-day stop window."
+                    ))
+                    .line("Recipients", people.to_string())
+                    .line("Quiet period", format!("{inact} days"))
+                    .line("Stop window", format!("{grace} days"))
+                    .warn("Check each recipient address and share carefully before saving. You can change or clear the plan while your wallet is active."),
+                );
             }
             if ui.button("Clear plan").clicked() {
-                let _ = cmd_tx.send(UserCommand::Safety(SafetyCommand::ClearLegacyPlan));
+                crate::review::request(
+                    ui.ctx(),
+                    crate::review::Review::new(
+                        "You're clearing your Legacy plan",
+                        "Clear plan",
+                        UserCommand::Safety(SafetyCommand::ClearLegacyPlan),
+                    )
+                    .summary("Removes your saved Legacy plan from the network.")
+                    .warn("Heirs will not be able to claim under the old plan unless you save a new one."),
+                );
             }
         });
     });

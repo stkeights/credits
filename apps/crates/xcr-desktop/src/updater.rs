@@ -175,12 +175,12 @@ pub fn pinned_release_authority() -> ReleaseAuthority {
     ReleaseAuthority::official()
 }
 
-/// `true` when `authority` is one this app installs updates under: a real key (not the all-zero
-/// placeholder that stands in until the key ceremony) and a `k`-of-`n` release policy, not a
-/// single key. Credits Desktop is one build for every network, Mainnet included, so it always
-/// takes the Mainnet rule (`docs/KEY_CEREMONY.md` in xcr-core).
+/// `true` when `authority` is one this app installs updates under: a real pinned quantum-safe key
+/// (either a single pinned launch key starting `04` or a `k`-of-`n` release policy starting `05`,
+/// never the all-zero placeholder that stands in until the key ceremony). Credits Desktop is one
+/// build for every network, Mainnet included, so it takes `xcr-core`'s Mainnet readiness rule.
 pub fn release_authority_is_ready(authority: &ReleaseAuthority) -> bool {
-    authority.commitment() != &[0u8; 32] && authority.is_threshold()
+    authority.is_mainnet_ready()
 }
 
 /// What the updater says when this build has no such authority: it checks nothing and installs
@@ -387,6 +387,7 @@ pub fn cleanup_old_binary_on_startup() {
     if let Some(dir) = cur.parent() {
         install::cleanup_executable_leftovers(dir, &cur);
     }
+    install::cleanup_executable_leftovers(&staged_update_dir(&crate::backend::default_app_data_dir()), &cur);
     if let Some(bundle) = install::enclosing_app_bundle(&cur) {
         install::cleanup_bundle_leftovers(&bundle);
     }
@@ -711,8 +712,8 @@ mod tests {
             "pin xcr_sdk::OFFICIAL_RELEASE_AUTHORITY_KEY_HEX before shipping: no update verifies against the placeholder"
         );
         assert!(
-            authority.is_threshold(),
-            "the app takes updates only under a k-of-n release policy (a key starting 05): pin the one the key ceremony made"
+            authority.is_mainnet_ready(),
+            "the app takes updates under a pinned launch key (04\u{2026}) or k-of-n release policy (05\u{2026}): pin the key before shipping"
         );
         assert!(update_release_authority().is_ok());
         // The installers pin the verifier that checks a release for them.
@@ -769,16 +770,16 @@ mod tests {
         }
     }
 
-    /// The app installs updates only under a pinned k-of-n release policy (CLAIM-REL-05 in
-    /// xcr-core's docs/CLAIMS.md), and refuses before it downloads anything otherwise.
+    /// The app installs updates only under a pinned launch key (`04...`) or `k`-of-`n` release
+    /// policy (`05...`), never the all-zero placeholder, and refuses before downloading otherwise.
     #[test]
     fn without_a_pinned_threshold_authority_the_app_checks_and_installs_no_update() {
         use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme};
         let r = multi_platform_release(301);
-        // A release that verifies under a single key is not enough.
+        // A real pinned single launch key (04...) is mainnet-ready.
         assert!(r.manifest.verify(&r.authority));
-        assert!(!release_authority_is_ready(&r.authority));
-        // Nor is the all-zero placeholder.
+        assert!(release_authority_is_ready(&r.authority));
+        // The all-zero placeholder is NOT ready.
         let placeholder = ReleaseAuthority::new(*r.authority.classical_pubkey(), {
             let mut key = *r.authority.quantum_safe_key();
             key.merkle_root = xcr_primitives::Hash32([0; 32]);
@@ -786,7 +787,7 @@ mod tests {
         })
         .unwrap();
         assert!(!release_authority_is_ready(&placeholder));
-        // A k-of-n policy is.
+        // A k-of-n policy (05...) is ready too.
         let member =
             |seed: u8| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [seed; 32]);
         let policy = MultisigPolicy::new(

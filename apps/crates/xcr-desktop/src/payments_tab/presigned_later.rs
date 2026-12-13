@@ -129,21 +129,21 @@ pub(super) fn read_signed(
     })
 }
 
-fn sign_review(snap: &UiSnapshot, code: String, t: &PresignedTransferV2) -> Review {
+fn sign_review(_snap: &UiSnapshot, code: String, t: &PresignedTransferV2) -> Review {
     Review::new(
         "You're signing a transfer to send later",
         "Sign transfer",
         UserCommand::PresignedLater(LaterCommand::Sign { unsigned: code }),
     )
-    .hero(snap.display_amount(t.amount))
+    .hero(t.amount.format_display())
     .address("To", Hash32(t.recipient.0).to_hex())
     .line("From", "This wallet")
     .line(
         "Can be sent from",
         format_utc_minute(t.not_before_unix),
     )
-    .line("Network fee", snap.display_amount(t.fee))
-    .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))
+    .line("Network fee", t.fee.format_display())
+    .line("Total", t.amount.saturating_add(t.fee).format_display())
     .line("Payment lane", format!("{} (slot {})", t.lane_id, t.lane_seq))
     .warn("From that date, anyone holding the signed transfer can send it, once. To stop it, use Cancel in step 3.")
     .warn("Check the address. Payments can't be undone.")
@@ -235,12 +235,12 @@ pub(super) fn send_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: 
             format!("Send {}", t.amount.format_display()),
             UserCommand::PresignedLater(LaterCommand::Send { signed: code }),
         )
-        .hero(snap.display_amount(t.amount))
+        .hero(t.amount.format_display())
         .address("To", Hash32(t.recipient.0).to_hex())
         .line("From", t.sender.short_hex())
         .line("Could be sent from", from)
-        .line("Network fee", snap.display_amount(t.fee))
-        .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))
+        .line("Network fee", t.fee.format_display())
+        .line("Total", t.amount.saturating_add(t.fee).format_display())
         .line("Network", network_label(snap.active_mode))
         .warn("Check the address. Payments can't be undone."),
     );
@@ -250,7 +250,7 @@ pub(super) fn send_step(ui: &mut egui::Ui, th: &Theme, snap: &UiSnapshot, code: 
 /// it. Says plainly that it also stops any earlier unsent one on the lane, and that it can't be
 /// undone (loss aversion: the irreversible part is named before the confirm button).
 pub(super) fn cancel_review(
-    snap: &UiSnapshot,
+    _snap: &UiSnapshot,
     code: String,
     amount: Amount,
     recipient: Address,
@@ -262,10 +262,10 @@ pub(super) fn cancel_review(
         "Cancel transfer",
         UserCommand::PresignedLater(LaterCommand::CancelUpTo { code }),
     )
-    .hero(format!("Cancel {}", snap.display_amount(amount)))
+    .hero(format!("Cancel {}", amount.format_display()))
     .address("It would have paid", Hash32(recipient.0).to_hex())
     .line("Payment lane", format!("{lane_id}, up to slot {lane_seq}"))
-    .line("Network fee", snap.display_amount(fee()))
+    .line("Network fee", fee().format_display())
     .warn("This transfer, and any unsent transfer signed before it on the same lane, can never be sent. A lane numbers one set of payments; transfers this app prepares each get their own, so usually that is just this one.")
     .warn("This can't be undone. It fails if the transfer was already sent.")
 }

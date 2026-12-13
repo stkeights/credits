@@ -90,6 +90,15 @@ pub(super) fn handle_start_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let Some(seed) = w.seed_quiet().map(ZeroizingSeed::new) else {
         return mutate_state(state, |st| set_toast(st, UNLOCK_FIRST, false));
     };
+    let Some(max_budget) = parse_decimal_xcr(max_xcr_str.trim()).filter(|a| !a.is_zero()) else {
+        return mutate_state(state, |st| {
+            set_toast(
+                st,
+                "Enter a valid XCR budget above zero before starting the spread bot.",
+                false,
+            );
+        });
+    };
     let proxy = bot_key(seed.as_bytes());
     let pk = trade_key_pubkey(proxy.as_bytes());
     let step = if read_state(state).exchange.spread_bot.enabled {
@@ -104,8 +113,6 @@ pub(super) fn handle_start_spread_bot(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         return;
     }
     *ctx.bot_proxy_seed.lock().unwrap() = Some(proxy);
-    let max_budget =
-        parse_decimal_xcr(&max_xcr_str).unwrap_or_else(|| Amount::from_credits(20).unwrap());
     mutate_state(state, |st| {
         let bot = &mut st.exchange.spread_bot;
         bot.enabled = true;

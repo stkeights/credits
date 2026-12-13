@@ -207,7 +207,7 @@ pub(super) fn form(ui: &mut egui::Ui, cx: &Cx, f: &mut Form, tab: &TabCard) {
 }
 
 pub(super) fn review(
-    snap: &UiSnapshot,
+    _snap: &UiSnapshot,
     tab: &TabCard,
     amount: Amount,
     split: SplitChoice,
@@ -242,18 +242,18 @@ pub(super) fn review(
             memo: memo.to_owned(),
         }),
     )
-    .hero(snap.display_amount(amount))
+    .hero(amount.format_display())
     .summary(if memo.is_empty() {
-        format!("You paid {} for the group.", snap.display_amount(amount))
+        format!("You paid {} for the group.", amount.format_display())
     } else {
-        format!("You paid {} for {memo}.", snap.display_amount(amount))
+        format!("You paid {} for {memo}.", amount.format_display())
     })
     .detail("Nothing is paid now. Each person who shares it agrees on their own device, and then it counts in the balances.")
     .line("Group", tab.name.clone())
     .line("Split", how);
     if let SplitChoice::Exact(shares) = &split {
         for (a, share) in shares {
-            r = r.line(name(a), snap.display_amount(*share));
+            r = r.line(name(a), share.format_display());
         }
     }
     r.line("Network fee", "None").warn(

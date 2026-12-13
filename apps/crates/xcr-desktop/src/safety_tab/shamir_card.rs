@@ -117,24 +117,14 @@ pub(super) fn shamir_backup_card(
                         ui.label(RichText::new(format!("Share {idx}")).strong());
                         ui.label(RichText::new(uri).monospace().small().color(pal.text_muted));
                         if ui.small_button("Copy code").clicked() {
-                            ui.ctx().copy_text(uri.clone());
+                            kit::copy_secret(ui.ctx(), uri.clone());
                         }
                         if ui.small_button("Copy card").clicked() {
-                            ui.ctx().copy_text(card_text.clone());
+                            kit::copy_secret(ui.ctx(), card_text.clone());
                         }
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy all codes").clicked() {
-                        let all = snap
-                            .shamir
-                            .generated_shares
-                            .iter()
-                            .map(|(_, uri, _)| uri.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        ui.ctx().copy_text(all);
-                    }
                     if ui.button("Hide shares").clicked() {
                         let _ =
                             cmd_tx.send(UserCommand::Safety(SafetyCommand::ClearShamirShares));

@@ -345,15 +345,15 @@ fn make_review(
         "Make link",
         UserCommand::CashLinks(CashLinkCommand::Create { amount, pin, days }),
     )
-    .hero(format!("−{}", snap.display_amount(total)))
+    .hero(format!("−{}", total.format_display()))
     .summary(format!(
         "Whoever claims the link receives {}.",
-        snap.display_amount(amount)
+        amount.format_display()
     ))
-    .line("They receive", snap.display_amount(amount))
-    .line("Their fee to collect it", snap.display_amount(fee()))
-    .line("Network fee", snap.display_amount(fee()))
-    .line("Total", snap.display_amount(total))
+    .line("They receive", amount.format_display())
+    .line("Their fee to collect it", fee().format_display())
+    .line("Network fee", fee().format_display())
+    .line("Total", total.format_display())
     .line("PIN", pin_line)
     .line(
         "Claimable for",
@@ -446,7 +446,7 @@ fn mine(ui: &mut egui::Ui, cx: &Cx) {
 }
 
 pub(super) fn take_back_review(
-    snap: &UiSnapshot,
+    _snap: &UiSnapshot,
     claim_id: Hash32,
     amount: Amount,
     expiry_unix: u64,
@@ -457,7 +457,7 @@ pub(super) fn take_back_review(
         "Take back",
         UserCommand::CashLinks(CashLinkCommand::TakeBack(claim_id)),
     )
-    .hero(format!("+{}", snap.display_amount(amount)))
+    .hero(format!("+{}", amount.format_display()))
     .line("It expired", when(expiry_unix, now))
     .line("Network fee", "None")
     .warn(

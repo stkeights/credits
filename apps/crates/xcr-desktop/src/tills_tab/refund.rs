@@ -142,9 +142,9 @@ pub(crate) fn route_note(route: RefundRoute, lane: Option<u32>) -> String {
 }
 
 /// The review dialog for a refund.
-pub(crate) fn refund_review(snap: &UiSnapshot, paid: Option<&PaidIn>, plan: RefundPlan) -> Review {
+pub(crate) fn refund_review(_snap: &UiSnapshot, paid: Option<&PaidIn>, plan: RefundPlan) -> Review {
     let amount = plan.amount;
-    let shown = snap.display_amount(amount);
+    let shown = amount.format_display();
     let mut r = Review::new(
         "You're refunding",
         format!("Refund {shown}"),
@@ -157,17 +157,17 @@ pub(crate) fn refund_review(snap: &UiSnapshot, paid: Option<&PaidIn>, plan: Refu
         to => r.address("To", to.as_str()),
     };
     if let Some(p) = paid {
-        r = r.line("They paid", snap.display_amount(p.amount));
+        r = r.line("They paid", p.amount.format_display());
         if !p.label.is_empty() {
             r = r.line("For", p.label.clone());
         }
     }
     r = r
         .line("Goes", route_words(plan.route, &plan.to))
-        .line("Network fee", snap.display_amount(fee()));
+        .line("Network fee", fee().format_display());
     if let RefundRoute::Lane(n) = plan.route {
         r = r.line("Payment lane", format!("Till {n}"));
     }
-    r.line("Total", snap.display_amount(amount.saturating_add(fee())))
+    r.line("Total", amount.saturating_add(fee()).format_display())
         .warn("Check the address. Refunds can't be undone.")
 }

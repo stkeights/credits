@@ -207,12 +207,21 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
             ui.add_space(space::SM);
             let units = w_ui.send_units_str.trim().parse::<u64>().unwrap_or(0);
             let to = w_ui.send_recipient.trim().to_owned();
+            let required_units = if w_ui.fee_in_token {
+                units.checked_add(1)
+            } else {
+                Some(units)
+            };
             let blocked = if to.is_empty() {
                 Some("Enter a recipient")
             } else if units == 0 {
                 Some("Enter how many")
-            } else if units > active.owner_balance {
-                Some("You don't have that many")
+            } else if required_units.is_none_or(|need| need > active.owner_balance) {
+                if w_ui.fee_in_token && units <= active.owner_balance {
+                    Some("You need 1 extra unit to pay the network fee in this token")
+                } else {
+                    Some("You don't have that many")
+                }
             } else {
                 None
             };
@@ -229,6 +238,12 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
                     xcr_primitives::group_thousands(units),
                     active.ticker
                 );
+                let fee_text = if w_ui.fee_in_token {
+                    format!("1 {}", active.ticker)
+                } else {
+                    xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
+                        .format_display()
+                };
                 let cmd = UserCommand::SendNativeCurrency {
                     asset_id: active.asset_id,
                     ticker: active.ticker.clone(),
@@ -243,14 +258,7 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
                         .detail(format!("They receive {amount}."))
                         .hero(amount)
                         .address("To", to)
-                        .line(
-                            "Network fee paid in",
-                            if w_ui.fee_in_token {
-                                active.ticker.clone()
-                            } else {
-                                String::from("XCR")
-                            },
-                        )
+                        .line("Network fee", fee_text)
                         .warn("Transfers can't be undone."),
                 );
             }

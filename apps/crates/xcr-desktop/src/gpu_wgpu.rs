@@ -185,13 +185,9 @@ fn zk_fold_search(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let z = select(32u + countLeadingZeros(st.lo.y), countLeadingZeros(st.lo.x), st.lo.x != 0u);
     if (z >= params.min_zeros) {
-        let score = (z << 24u) | ((~st.lo.x >> 8u) & 0x00ffffffu);
-        let prev = atomicMax(&out_best[0], score);
-        if (score > prev) {
-            atomicStore(&out_best[1], nonce_lo);
-            atomicStore(&out_best[2], nonce_hi);
-            atomicStore(&out_best[3], z);
-        }
+        let z_tag = min(z, 64u) + 1u;
+        let packed = (z_tag << 24u) | (tid & 0x00ffffffu);
+        atomicMax(&out_best[0], packed);
     }
 }
 "#;
@@ -373,8 +369,13 @@ impl GpuZkBatchProver for WgpuZkProver {
         param_bytes[36..40].copy_from_slice(&((base_nonce >> 32) as u32).to_le_bytes());
         param_bytes[40..44].copy_from_slice(&min_zero_bits.to_le_bytes());
 
-        let workgroups = batch_threads.max(256).div_ceil(256);
         let guard = self.inner.lock().ok()?;
+        let max_wg = guard
+            .device
+            .limits()
+            .max_compute_workgroups_per_dimension
+            .min(65_535);
+        let workgroups = batch_threads.max(256).div_ceil(256).min(max_wg);
         guard.queue.write_buffer(&guard.params_buf, 0, &param_bytes);
         guard.queue.write_buffer(&guard.out_buf, 0, &[0u8; 16]);
 
@@ -404,18 +405,21 @@ impl GpuZkBatchProver for WgpuZkProver {
         rx.recv().ok()?.ok()?;
 
         let mapped = slice.get_mapped_range();
-        let score = u32::from_le_bytes(mapped[0..4].try_into().ok()?);
-        let n_lo = u32::from_le_bytes(mapped[4..8].try_into().ok()?);
-        let n_hi = u32::from_le_bytes(mapped[8..12].try_into().ok()?);
-        let zeros = u32::from_le_bytes(mapped[12..16].try_into().ok()?);
+        let packed = u32::from_le_bytes(mapped[0..4].try_into().ok()?);
         drop(mapped);
         guard.staging_buf.unmap();
 
-        if score == 0 {
+        if packed == 0 {
             return None;
         }
-        let winning_nonce = ((n_hi as u64) << 32) | (n_lo as u64);
-        Some((winning_nonce, zeros))
+        let winning_tid = packed & 0x00ff_ffff;
+        let winning_nonce = base_nonce.wrapping_add(u64::from(winning_tid));
+        let digest = xcr_ponc::execute_zk_fold_from_context(
+            &xcr_primitives::Hash32::from_bytes(*context_hash),
+            winning_nonce,
+        );
+        let zeros = digest.leading_zeros();
+        (zeros >= min_zero_bits).then_some((winning_nonce, zeros))
     }
 }
 

@@ -244,7 +244,7 @@ fn write_review(
             valid_secs: secs,
         }),
     )
-    .hero(format!("Up to {}", snap.display_amount(ceiling)));
+    .hero(format!("Up to {}", ceiling.format_display()));
     let r = if payee.starts_with('@') {
         r.recipient(payee)
     } else {
@@ -257,7 +257,7 @@ fn write_review(
         )
         .line(
             "Network fee",
-            format!("{} when it is cashed", snap.display_amount(fee())),
+            format!("{} when it is cashed", fee().format_display()),
         )
         .line("Network", network_label(snap.active_mode))
         .warn("Nothing is locked or sent now. The payee can cash at most the latest total you sign, once, before the cheque expires.")
@@ -362,19 +362,19 @@ fn cheque_row(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState, c: &WrittenCheque,
 
 /// The review for cancelling a cheque this wallet wrote: from the cheque, and from the toast's
 /// Undo right after writing it.
-pub(crate) fn cancel_review(snap: &UiSnapshot, c: &WrittenCheque) -> Review {
+pub(crate) fn cancel_review(_snap: &UiSnapshot, c: &WrittenCheque) -> Review {
     Review::new(
         "You're cancelling a metered cheque",
         "Cancel cheque",
         UserCommand::Metered(MeteredCommand::Cancel(c.check_id)),
     )
-    .hero(format!("Up to {}", snap.display_amount(c.max_amount)))
+    .hero(format!("Up to {}", c.max_amount.format_display()))
     .line("Payee", c.payee.short_hex())
     .line("Network fee", "None")
     .warn("The payee can no longer cash it, not even for totals you already signed. Cancelling fails if they cashed it first.")
 }
 
-fn reading_review(snap: &UiSnapshot, c: &WrittenCheque, total: Amount) -> Review {
+fn reading_review(_snap: &UiSnapshot, c: &WrittenCheque, total: Amount) -> Review {
     let r = Review::new(
         "You're signing a meter reading",
         "Sign reading",
@@ -383,15 +383,15 @@ fn reading_review(snap: &UiSnapshot, c: &WrittenCheque, total: Amount) -> Review
             total,
         }),
     )
-    .hero(snap.display_amount(total))
+    .hero(total.format_display())
     .summary(format!(
         "The payee can cash up to {} in all.",
-        snap.display_amount(total)
+        total.format_display()
     ))
     .line("Payee", c.payee.short_hex())
-    .line("Cheque limit", snap.display_amount(c.max_amount));
+    .line("Cheque limit", c.max_amount.format_display());
     let r = match c.last_reading {
-        Some(last) => r.line("Signed before", snap.display_amount(last)),
+        Some(last) => r.line("Signed before", last.format_display()),
         None => r,
     };
     r.line("Network fee", "None")

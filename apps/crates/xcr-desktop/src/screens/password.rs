@@ -66,9 +66,9 @@ pub struct PasswordForm {
 impl PasswordForm {
     pub fn scrub(&mut self) {
         self.open = false;
-        self.current.clear();
-        self.new.clear();
-        self.again.clear();
+        crate::recovery::scrub(&mut self.current);
+        crate::recovery::scrub(&mut self.new);
+        crate::recovery::scrub(&mut self.again);
     }
 
     /// Why the request can't be sent yet, in the words the button shows.

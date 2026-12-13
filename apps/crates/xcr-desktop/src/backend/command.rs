@@ -183,6 +183,7 @@ pub enum UserCommand {
     },
     ProbeBitcoinP2wshAddress {
         address: String,
+        expected_sats: Option<u64>,
     },
     PostP2pFiatOffer {
         fiat_rail_code: String,

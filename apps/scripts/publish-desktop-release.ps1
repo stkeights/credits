@@ -1,4 +1,4 @@
-## ============================================================================================== ##
+﻿## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -288,10 +288,10 @@ if ($CurrentKeys.Classical -ne $PinnedKeys.Classical) {
 if ($PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
     throw "xcr-core still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
 }
-# Installed apps and the installers take an update only under a k-of-n policy (xcr-core
-# docs/KEY_CEREMONY.md), so a release is signed by one.
-if (-not $PinnedKeys.QuantumSafe.StartsWith("05")) {
-    throw "xcr-core pins a single quantum-safe key ($($PinnedKeys.QuantumSafe)). Credits Desktop takes updates only under a k-of-n release policy: pin the one the key ceremony made, tag xcr-core, and build the release from that tag."
+# Installed apps and installers take an update under a pinned launch key (04...) or a k-of-n
+# release policy (05...), never an all-zero placeholder or malformed key.
+if ($PinnedKeys.QuantumSafe -notmatch '^0[45][0-9a-f]{64}$' -or $PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
+    throw "xcr-core pins an invalid quantum-safe release key ($($PinnedKeys.QuantumSafe)). Pin a valid launch (04...) or k-of-n (05...) release key, tag xcr-core, and build the release from that tag."
 }
 if ($AuthorisationKeys -ne "") {
     if ($Policy -eq "" -or $Signed -ne "") {

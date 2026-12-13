@@ -149,6 +149,9 @@ impl eframe::App for CreditsDesktopApp {
         if let Some(link) = self.links.take() {
             self.ui.accept_link(link);
         }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            kit::clear_secret_clipboard_if_needed(ctx);
+        }
         self.ui.show(ctx, &snap, &host);
     }
 

@@ -511,6 +511,23 @@ fn step(ui: &mut Ui, th: &Theme, icon: Icon, name: &str, can: bool, limit: &str)
     }
 }
 
+static SECRET_CLIPBOARD_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Copies a secret to the clipboard and marks it so lock/exit clears the clipboard automatically.
+pub fn copy_secret(ctx: &egui::Context, value: String) {
+    SECRET_CLIPBOARD_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    ctx.copy_text(value);
+}
+
+/// Clears the clipboard if this session copied a secret, preventing stale secrets from lingering
+/// after locking or closing the wallet.
+pub fn clear_secret_clipboard_if_needed(ctx: &egui::Context) {
+    if SECRET_CLIPBOARD_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        ctx.copy_text(String::new());
+    }
+}
+
 /// "Copy": copies `value` and says so in the tooltip.
 pub fn copy_button(ui: &mut Ui, th: &Theme, value: &str) -> Response {
     let r = Button::tertiary("Copy")
@@ -521,6 +538,44 @@ pub fn copy_button(ui: &mut Ui, th: &Theme, value: &str) -> Response {
         ui.ctx().copy_text(value.to_owned());
     }
     r.on_hover_text("Copy to the clipboard")
+}
+
+/// "Copy" for sensitive values: marks the clipboard dirty so lock/exit clears it.
+pub fn copy_secret_button(ui: &mut Ui, th: &Theme, value: &str) -> Response {
+    let r = Button::tertiary("Copy")
+        .icon(Icon::Copy)
+        .compact()
+        .show(ui, th);
+    if r.clicked() {
+        copy_secret(ui.ctx(), value.to_owned());
+    }
+    r.on_hover_text("Copy to the clipboard (cleared on lock or exit)")
+}
+
+/// A read-only secret value with its label above and a tracked Copy button.
+pub fn copy_secret_field(ui: &mut Ui, th: &Theme, label: &str, value: &str, mono: bool) {
+    let pal = &th.pal;
+    ui.label(TextRole::Caption.text(label).color(pal.text_muted));
+    pal.well().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let text = if mono {
+                RichText::new(value)
+                    .font(xcr_ui::mono(13.0))
+                    .color(pal.text)
+            } else {
+                TextRole::Subhead.text(value).color(pal.text)
+            };
+            let w = ui.available_width() - 112.0;
+            ui.scope(|ui| {
+                ui.set_max_width(w.max(80.0));
+                ui.add(egui::Label::new(text).wrap());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                copy_secret_button(ui, th, value);
+            });
+        });
+    });
 }
 
 /// A read-only value with its label above and a Copy button. Addresses and keys are mono.
@@ -995,7 +1050,8 @@ pub fn area_chart(
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter_at(rect.expand(2.0));
-    if points.len() < 2 {
+    let finite: Vec<f64> = points.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.len() < 2 {
         p.rect_filled(
             rect,
             CornerRadius::same(radius::CONTROL),
@@ -1010,7 +1066,7 @@ pub fn area_chart(
         );
         return;
     }
-    let (lo, hi) = points
+    let (lo, hi) = finite
         .iter()
         .fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
     let span = (hi - lo).max(1e-9);
@@ -1039,8 +1095,8 @@ pub fn area_chart(
             pal.text_faint,
         );
     }
-    let n = points.len();
-    let pts: Vec<Pos2> = points
+    let n = finite.len();
+    let pts: Vec<Pos2> = finite
         .iter()
         .enumerate()
         .map(|(i, v)| {

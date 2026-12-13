@@ -136,11 +136,10 @@ pub(crate) fn begin_session(app_dir: &Path, st: &mut UiSnapshot, seed: &[u8; 32]
         });
     }
     let path = notebook_path(&data_dir(app_dir), st.account_address);
-    st.safety = SafetyView {
-        notebook: WalletNotebook::load(&path, seed),
-        duress_on: role == SlotRole::Guarded,
-        ..SafetyView::default()
-    };
+    let mut safety = SafetyView::default();
+    safety.notebook = WalletNotebook::load(&path, seed);
+    safety.duress_on = role == SlotRole::Guarded;
+    st.safety = safety;
 }
 
 /// After switching network: the notebook of the wallet's address there (keys and addresses are

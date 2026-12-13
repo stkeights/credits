@@ -258,9 +258,14 @@ pub fn cleanup_executable_leftovers(dir: &Path, current_exe: &Path) {
             .strip_prefix("xcr-cli.exe.")
             .and_then(|n| n.strip_suffix(".tmp"))
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        let stale_verified = name
+            .strip_prefix("verified-")
+            .and_then(|n| n.strip_suffix(".exe"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
         let unfinished = unfinished_unix(exe_name.as_str())
             || unfinished_unix(crate::bundled_cli::CLI_FILE_NAME)
-            || unfinished_cli_exe;
+            || unfinished_cli_exe
+            || stale_verified;
         if (old_exe || unfinished)
             && p != current_exe
             && entry.file_type().is_ok_and(|t| t.is_file())
@@ -478,28 +483,51 @@ mod windows {
             .map_err(|e| format!("couldn't write verified update image: {e}"))?;
 
         let expected_sha256 = xcr_sdk::hex_encode(&xcr_crypto::sha256(bytes));
-        let verified_esc = verified_stage.to_string_lossy().replace('\'', "''");
-        let staged_esc = staged_path.to_string_lossy().replace('\'', "''");
-        let target_esc = target_exe.to_string_lossy().replace('\'', "''");
-        let old_esc = old_exe.to_string_lossy().replace('\'', "''");
-        let command = format!(
-            "$ErrorActionPreference = 'Stop'; \
-             Wait-Process -Id {pid} -Timeout 12 -ErrorAction SilentlyContinue; \
-             Start-Sleep -Milliseconds 350; \
-             $h = (Get-FileHash -LiteralPath '{verified_esc}' -Algorithm SHA256).Hash.ToLowerInvariant(); \
-             if ($h -ne '{expected_sha256}') {{ Remove-Item -Force -LiteralPath '{verified_esc}' -ErrorAction SilentlyContinue; exit 1 }}; \
-             if (Test-Path -LiteralPath '{target_esc}') {{ \
-                 Move-Item -Force -LiteralPath '{target_esc}' -Destination '{old_esc}' -ErrorAction SilentlyContinue \
-             }}; \
-             Move-Item -Force -LiteralPath '{verified_esc}' -Destination '{target_esc}'; \
-             Remove-Item -Force -LiteralPath '{staged_esc}' -ErrorAction SilentlyContinue; \
-             $h2 = (Get-FileHash -LiteralPath '{target_esc}' -Algorithm SHA256).Hash.ToLowerInvariant(); \
-             if ($h2 -ne '{expected_sha256}') {{ exit 1 }}; \
-             Start-Process -FilePath '{target_esc}'"
-        );
-
         let ps_exe = windows_powershell_binary(std::env::var_os("SystemRoot").as_deref())
             .map_err(|e| format!("couldn't locate System32 PowerShell: {e}"))?;
+        let mut cmd = build_post_exit_swap_command(
+            &ps_exe,
+            pid,
+            &verified_stage,
+            staged_path,
+            &target_exe,
+            &old_exe,
+            &expected_sha256,
+        );
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        cmd.spawn()
+            .map_err(|e| format!("failed to launch post-exit updater: {e}"))?;
+        std::process::exit(0);
+    }
+
+    /// Static PowerShell post-exit swapper. Every path, hash, and PID is passed strictly via
+    /// process environment variables (`$env:XCR_*`) so no character — including ASCII or Unicode
+    /// curly quotes (`'`, `‘`, `’`) — is ever interpolated into script code.
+    const WINDOWS_POST_EXIT_SWAP_SCRIPT: &str = "\
+        $ErrorActionPreference = 'Stop'; \
+        Wait-Process -Id ([int]$env:XCR_PARENT_PID) -Timeout 12 -ErrorAction SilentlyContinue; \
+        Start-Sleep -Milliseconds 350; \
+        $h = (Get-FileHash -LiteralPath $env:XCR_VERIFIED_STAGE -Algorithm SHA256).Hash.ToLowerInvariant(); \
+        if ($h -ne $env:XCR_EXPECTED_SHA256) { Remove-Item -Force -LiteralPath $env:XCR_VERIFIED_STAGE -ErrorAction SilentlyContinue; exit 1 }; \
+        if (Test-Path -LiteralPath $env:XCR_TARGET_EXE) { \
+            Move-Item -Force -LiteralPath $env:XCR_TARGET_EXE -Destination $env:XCR_OLD_EXE -ErrorAction SilentlyContinue \
+        }; \
+        Move-Item -Force -LiteralPath $env:XCR_VERIFIED_STAGE -Destination $env:XCR_TARGET_EXE; \
+        Remove-Item -Force -LiteralPath $env:XCR_STAGED_PATH -ErrorAction SilentlyContinue; \
+        $h2 = (Get-FileHash -LiteralPath $env:XCR_TARGET_EXE -Algorithm SHA256).Hash.ToLowerInvariant(); \
+        if ($h2 -ne $env:XCR_EXPECTED_SHA256) { exit 1 }; \
+        Start-Process -FilePath $env:XCR_TARGET_EXE";
+
+    pub(super) fn build_post_exit_swap_command(
+        ps_exe: &Path,
+        pid: u32,
+        verified_stage: &Path,
+        staged_path: &Path,
+        target_exe: &Path,
+        old_exe: &Path,
+        expected_sha256: &str,
+    ) -> Command {
         let mut cmd = Command::new(ps_exe);
         cmd.args([
             "-NoProfile",
@@ -507,13 +535,15 @@ mod windows {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &command,
+            WINDOWS_POST_EXIT_SWAP_SCRIPT,
         ])
-        .creation_flags(CREATE_NO_WINDOW);
-
-        cmd.spawn()
-            .map_err(|e| format!("failed to launch post-exit updater: {e}"))?;
-        std::process::exit(0);
+        .env("XCR_PARENT_PID", pid.to_string())
+        .env("XCR_VERIFIED_STAGE", verified_stage)
+        .env("XCR_STAGED_PATH", staged_path)
+        .env("XCR_TARGET_EXE", target_exe)
+        .env("XCR_OLD_EXE", old_exe)
+        .env("XCR_EXPECTED_SHA256", expected_sha256);
+        cmd
     }
 }
 
@@ -712,5 +742,54 @@ mod tests {
             "{}",
             ps.display()
         );
+    }
+
+    #[test]
+    fn windows_post_exit_swap_passes_unicode_quote_paths_only_via_env_and_cleans_verified_stage() {
+        let dir = temp_dir("win-h1");
+        let stale_verified = dir.join("verified-12345.exe");
+        let keep_other = dir.join("verified-notes.txt");
+        fs::write(&stale_verified, b"stale").unwrap();
+        fs::write(&keep_other, b"keep").unwrap();
+        cleanup_executable_leftovers(&dir, &dir.join("xcr-desktop.exe"));
+        assert!(!stale_verified.exists(), "stale verified-<pid>.exe must be removed");
+        assert!(keep_other.exists(), "unrelated files must stay");
+        let _ = fs::remove_dir_all(&dir);
+
+        #[cfg(target_os = "windows")]
+        {
+            let evil_path = PathBuf::from("C:\\Users\\O\u{2019}Connor; calc.exe\\xcr-desktop.exe");
+            let cmd = windows::build_post_exit_swap_command(
+                Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                42,
+                &evil_path,
+                &evil_path,
+                &evil_path,
+                &evil_path,
+                "abcd",
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let joined = args.join(" ");
+            assert!(
+                !joined.contains("calc.exe") && !joined.contains('\u{2019}'),
+                "paths must never be interpolated into PowerShell -Command: {joined}"
+            );
+            assert!(joined.contains("$env:XCR_TARGET_EXE"));
+            assert!(joined.contains("$env:XCR_VERIFIED_STAGE"));
+            let envs: Vec<(String, Option<String>)> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|vv| vv.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert!(envs.iter().any(|(k, v)| k == "XCR_TARGET_EXE"
+                && v.as_deref() == Some(evil_path.to_str().unwrap())));
+        }
     }
 }

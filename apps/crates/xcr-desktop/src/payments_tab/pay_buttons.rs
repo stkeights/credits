@@ -227,12 +227,12 @@ fn pay_button_review(
         format!("Pay {}", amount.format_display()),
         command,
     )
-    .hero(snap.display_amount(amount))
+    .hero(amount.format_display())
     .address("To", c.recipient.as_str())
     .line("Pay button", source)
     .line("Choice", c.label.clone())
     .line("Network fee", fee_line)
-    .line("Total (at most)", snap.display_amount(total))
+    .line("Total (at most)", total.format_display())
     .line("Network", network_label(snap.active_mode));
     if let Some(m) = &c.memo {
         r = r.line("Note", m.clone());

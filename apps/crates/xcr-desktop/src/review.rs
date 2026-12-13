@@ -381,8 +381,9 @@ fn body(ui: &mut egui::Ui, th: &Theme, review: &Review, window: Option<&mut Canc
         }
     }
     if let Some(w) = window {
+        let has_note = review.lines.iter().any(|(k, _)| k == "Note");
         ui.add_space(space::SM);
-        show_cancel_window(ui, th, w);
+        show_cancel_window(ui, th, w, has_note);
     }
     for w in &review.warnings {
         ui.add_space(space::XS);
@@ -391,7 +392,7 @@ fn body(ui: &mut egui::Ui, th: &Theme, review: &Review, window: Option<&mut Canc
 }
 
 /// The cancel-window choice: a switch, the window length, and what it means in plain words.
-fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow) {
+fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow, has_note: bool) {
     let pal = &th.pal;
     pal.well().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -438,6 +439,13 @@ fn show_cancel_window(ui: &mut egui::Ui, th: &Theme, w: &mut CancelWindow) {
                     xcr_wallet::cancellable::window_label(w.window_secs)
                 ),
             );
+            if has_note {
+                kit::note(
+                    ui,
+                    th,
+                    "Payments sent with a cancel window do not carry the note above.",
+                );
+            }
         } else {
             kit::para(
                 ui,

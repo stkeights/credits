@@ -126,12 +126,12 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-# Only a k-of-n release policy (a key starting 05, not the all-zero placeholder) and a pinned
-# verifier can check a release. Without them nothing is installed.
-case "${RELEASE_AUTHORITY_KEY}" in
-  05*[!0]*) ;;
-  *) fail "this installer doesn't pin the release key yet, so it can't check a signed updated version; nothing was installed. Use install-desktop.sh from an updated version (https://github.com/${REPO}/releases)." ;;
-esac
+# Only a pinned launch key (04...) or k-of-n release policy (05...), never the all-zero
+# placeholder, and a pinned verifier can check a release. Without them nothing is installed.
+if ! printf '%s' "${RELEASE_AUTHORITY_KEY}" | grep -Eq '^0[45][0-9a-f]{64}$' \
+   || printf '%s' "${RELEASE_AUTHORITY_KEY}" | grep -Eq '^0[45]0{64}$'; then
+  fail "this installer doesn't pin the release key yet, so it can't check a signed updated version; nothing was installed. Use install-desktop.sh from an updated version (https://github.com/${REPO}/releases)."
+fi
 if [ -z "${VERIFIER_TAG}" ] || [ -z "${VERIFIER_SHA256}" ]; then
   fail "this installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version; nothing was installed. Use install-desktop.sh from a later tag (https://github.com/${REPO}/releases)."
 fi

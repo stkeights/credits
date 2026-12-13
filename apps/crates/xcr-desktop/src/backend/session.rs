@@ -42,8 +42,6 @@ use std::sync::{Arc, Mutex};
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::{ZeroizingSeed, hex_decode_array};
-use xcr_wallet::atomic_swaps::load_swap_secrets;
-use xcr_wallet::fiat_escrow::load_fiat_escrows;
 
 use crate::exchange::ExchangeSnapshot;
 
@@ -207,6 +205,8 @@ pub(crate) fn switch_network(
         );
         st.atomic_swaps.offers.clear();
         st.atomic_swaps.htlcs.clear();
+        st.atomic_swaps.local_secrets.clear();
+        super::swap_ops::clear_swap_session_state();
         st.p2p_fiat.fiat_offers.clear();
         st.p2p_fiat.my_completed_trades = 0;
         st.p2p_fiat.network_trade_endorsements.clear();
@@ -214,8 +214,11 @@ pub(crate) fn switch_network(
         match derived {
             Some(d) => {
                 let keys = ZeroizingSeed::new(*d.keys_seed.as_bytes());
+                let acct_addr = d.account_address;
                 apply_derived_identity(st, d);
                 crate::safety_tab::reload_notebook(app_dir, st, keys.as_bytes());
+                st.atomic_swaps.local_secrets =
+                    super::swap_ops::load_scoped_swap_state(&scoped_dir, acct_addr, mode);
             }
             None => {
                 if let (Some(p), Some(m)) = (st.practice_pubkey, st.mainnet_pubkey) {
@@ -302,8 +305,8 @@ pub(super) fn restore_real_wallet_view(
     // The real wallet's network is back: core follows it.
     xcr_wallet::set_cli_network(st.active_mode.network());
     load_vault_state_for_mode(app_dir, st.active_mode, &mut st.vault);
-    st.atomic_swaps.local_secrets = load_swap_secrets(app_dir);
-    st.p2p_fiat.escrows = load_fiat_escrows(app_dir);
+    // Do not load atomic swap secrets or fiat escrows while locked.
+    super::swap_ops::clear_swap_session_state();
     if let Some((practice, mainnet)) = read_identity_cache(pubkey_cache_file) {
         apply_cached_identity(st, practice, mainnet);
     }

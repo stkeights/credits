@@ -205,9 +205,9 @@ fn watched_row(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, w: &WatchedRow)
     });
 }
 
-fn cancel_review(snap: &UiSnapshot, w: &WatchedRow, secs_left: u64) -> Review {
+fn cancel_review(_snap: &UiSnapshot, w: &WatchedRow, secs_left: u64) -> Review {
     let name = who(w);
-    let shown = snap.display_amount(w.amount);
+    let shown = w.amount.format_display();
     Review::new(
         format!("You're cancelling {name}'s payment"),
         "Cancel payment",
@@ -226,7 +226,7 @@ fn cancel_review(snap: &UiSnapshot, w: &WatchedRow, secs_left: u64) -> Review {
     ))
 }
 
-fn ask_review(snap: &UiSnapshot, w: &WatchedRow) -> Review {
+fn ask_review(_snap: &UiSnapshot, w: &WatchedRow) -> Review {
     let name = who(w);
     let carrier = Amount::from_bits(NOTE_CARRIER_BITS);
     Review::new(
@@ -238,10 +238,10 @@ fn ask_review(snap: &UiSnapshot, w: &WatchedRow) -> Review {
         "{name}'s app shows your request, and they cancel with one click."
     ))
     .detail("The request rides on a tiny private payment to them.")
-    .line("Payment", snap.display_amount(w.amount))
-    .line("Sent with the request", snap.display_amount(carrier))
-    .line("Network fee", snap.display_amount(fee()))
-    .line("Total", snap.display_amount(carrier.saturating_add(fee())))
+    .line("Payment", w.amount.format_display())
+    .line("Sent with the request", carrier.format_display())
+    .line("Network fee", fee().format_display())
+    .line("Total", carrier.saturating_add(fee()).format_display())
     .warn(format!(
         "Call {name} as well. A request can wait unread while the window closes."
     ))

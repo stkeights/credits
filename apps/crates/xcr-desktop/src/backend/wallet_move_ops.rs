@@ -61,6 +61,11 @@ const PENDING_MOVE_FILE: &str = "wallet-move-pending.dat";
 /// The replacement wallet's seed while a move is in progress.
 static PENDING_MOVE: Mutex<Option<ZeroizingSeed>> = Mutex::new(None);
 
+/// Clears any staged wallet-move seed held in memory (called on wallet lock).
+pub(super) fn clear_pending_move() {
+    *PENDING_MOVE.lock().unwrap() = None;
+}
+
 /// Writes down whether `seed` (the wallet at `addr`) is current, and returns `true` if it was
 /// made by an earlier build and can be guessed.
 pub(super) fn note_seed_check(app_dir: &Path, seed: &[u8; 32], addr: Address) -> bool {
@@ -99,6 +104,12 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         ..
     } = *ctx;
     let app_dir = &ctx.data_dir();
+    if app_dir != ctx.real_app_dir {
+        mutate_state(state, |st| {
+            set_toast(st, "Wallet move is not available in this session.", false);
+        });
+        return;
+    }
     let UserCommand::PrepareWalletMove { password } = cmd else {
         unreachable!("dispatched by command")
     };
@@ -139,7 +150,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             s
         } else {
             let s = xcr_sdk::new_master_seed();
-            let bytes = match pw {
+            let mut bytes = match pw {
                 Some(pw) => match xcr_sdk::seal_paired_wallet(&s, pw) {
                     Ok(b) => b.to_vec(),
                     Err(e) => {
@@ -151,7 +162,10 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
                 },
                 None => [PLAIN_WALLET_MAGIC.as_slice(), s.as_slice()].concat(),
             };
-            if let Err(e) = fs::write(&pending_file, bytes) {
+            let write_res = xcr_secrets::write_owner_only_file(&pending_file, &bytes);
+            bytes.fill(0);
+            std::hint::black_box(&mut bytes);
+            if let Err(e) = write_res {
                 mutate_state(state, |st| {
                     set_toast(st, format!("Couldn't save the new wallet: {e}"), false);
                 });
@@ -184,6 +198,12 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         ..
     } = *ctx;
     let app_dir = &ctx.data_dir();
+    if app_dir != ctx.real_app_dir {
+        mutate_state(state, |st| {
+            set_toast(st, "Wallet move is not available in this session.", false);
+        });
+        return;
+    }
     let UserCommand::ConfirmWalletMove = cmd else {
         unreachable!("dispatched by command")
     };

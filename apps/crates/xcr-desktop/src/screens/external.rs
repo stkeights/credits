@@ -93,12 +93,18 @@ pub struct ExternalUi {
     exported: Option<(Instant, usize)>,
     export_chain: Option<ChainId>,
     export: Option<KeyExport>,
+    ask_export_password: bool,
+    export_password: String,
+    export_password_wrong: bool,
 }
 
 impl ExternalUi {
-    /// Forgets anything secret on screen (an exported key) when the wallet locks.
+    /// Forgets anything secret on screen (an exported key) when the wallet locks or leaves screen.
     pub fn scrub_secrets(&mut self) {
         self.export = None;
+        self.ask_export_password = false;
+        self.export_password_wrong = false;
+        crate::recovery::scrub(&mut self.export_password);
     }
 
     /// Shows the engine's newest message once, where every other message shows.
@@ -966,26 +972,67 @@ fn export(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
             "Your recovery phrase restores everything in this app. Other apps can't read it, so Bitcoin has a key in the form other Bitcoin wallets import. You are never locked in.",
         );
         if chain_picker(ui, "ext_export", view, &mut st.export_chain) {
-            st.export = None;
+            st.scrub_secrets();
         }
         let Some(chain) = st.export_chain else { return };
         match &st.export {
             None => {
-                if kit::secondary(ui, &th, Icon::Key, "Show the key").clicked() {
-                    st.export = engine().export_keys(chain);
+                if st.ask_export_password {
+                    let err = st
+                        .export_password_wrong
+                        .then_some("That password didn't match this wallet.");
+                    let resp = TextField::new("Wallet password", &mut st.export_password)
+                        .id_salt("reveal_external_key_password")
+                        .password()
+                        .error(err)
+                        .show(ui, &th);
+                    let enter =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(space::XS);
+                    kit::button_row(ui, |ui| {
+                        let can = !st.export_password.is_empty();
+                        if Button::primary("Confirm")
+                            .compact()
+                            .blocked((!can).then_some("Enter your password"))
+                            .show(ui, &th)
+                            .clicked()
+                            || (enter && can)
+                        {
+                            if cx.host.secrets.verify_passphrase(&st.export_password) {
+                                st.export = engine().export_keys(chain);
+                                st.ask_export_password = false;
+                                st.export_password_wrong = false;
+                            } else {
+                                st.export_password_wrong = true;
+                            }
+                            crate::recovery::scrub(&mut st.export_password);
+                        }
+                        if Button::tertiary("Cancel").compact().show(ui, &th).clicked() {
+                            st.ask_export_password = false;
+                            st.export_password_wrong = false;
+                            crate::recovery::scrub(&mut st.export_password);
+                        }
+                    });
+                } else if kit::secondary(ui, &th, Icon::Key, "Show the key").clicked() {
+                    if cx.snap.encrypted_on_disk {
+                        st.ask_export_password = true;
+                        st.export_password_wrong = false;
+                    } else {
+                        st.export = engine().export_keys(chain);
+                    }
                 }
             }
             Some(key) => {
                 let _ = Banner::danger("Anyone with this key can take these funds.")
                     .message("Make sure nobody can see your screen. Never type it into a website.")
                     .show(ui, &th);
-                kit::copy_field(ui, &th, key.format, &key.secret, true);
+                kit::copy_secret_field(ui, &th, key.format, &key.secret, true);
                 if let Some(extra) = &key.extra {
-                    kit::copy_field(ui, &th, key.extra_label, extra, true);
+                    kit::copy_secret_field(ui, &th, key.extra_label, extra, true);
                 }
                 kit::note(ui, &th, key.note);
                 if kit::secondary(ui, &th, Icon::Hide, "Hide").clicked() {
-                    st.export = None;
+                    st.scrub_secrets();
                 }
             }
         }

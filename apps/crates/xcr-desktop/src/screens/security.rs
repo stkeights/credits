@@ -65,6 +65,9 @@ use super::phrase_check::{HeldPhrase, PhraseCheck};
 #[derive(Default)]
 pub struct SecurityUi {
     show_words: bool,
+    ask_words_password: bool,
+    words_password: String,
+    words_password_wrong: bool,
     /// The words, fetched once when shown or checked, and forgotten when hidden, when the
     /// check ends, on leaving Checkup and on lock.
     phrase: HeldPhrase,
@@ -91,12 +94,19 @@ impl SecurityUi {
 
     /// True while the recovery phrase is on screen or held for a check.
     pub fn holds_phrase(&self) -> bool {
-        self.show_words || self.check.active() || self.phrase.held()
+        self.show_words
+            || self.ask_words_password
+            || !self.words_password.is_empty()
+            || self.check.active()
+            || self.phrase.held()
     }
 
     /// Hides the phrase, stops a check and overwrites the words held for either.
     pub fn forget_phrase(&mut self) {
         self.show_words = false;
+        self.ask_words_password = false;
+        self.words_password_wrong = false;
+        crate::recovery::scrub(&mut self.words_password);
         self.check.scrub();
         self.phrase.forget();
     }
@@ -336,13 +346,55 @@ fn phrase_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SecurityUi) {
         );
         ui.add_space(space::SM);
         if !st.show_words {
+            if st.ask_words_password {
+                let err = st
+                    .words_password_wrong
+                    .then_some("That password didn't match this wallet.");
+                let resp = xcr_ui::TextField::new("Wallet password", &mut st.words_password)
+                    .id_salt("reveal_words_password")
+                    .password()
+                    .error(err)
+                    .show(ui, &th);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(space::XS);
+                kit::button_row(ui, |ui| {
+                    let can = !st.words_password.is_empty();
+                    if Button::primary("Confirm")
+                        .compact()
+                        .blocked((!can).then_some("Enter your password"))
+                        .show(ui, &th)
+                        .clicked()
+                        || (enter && can)
+                    {
+                        if cx.host.secrets.verify_passphrase(&st.words_password) {
+                            st.show_words = true;
+                            st.ask_words_password = false;
+                            st.words_password_wrong = false;
+                        } else {
+                            st.words_password_wrong = true;
+                        }
+                        crate::recovery::scrub(&mut st.words_password);
+                    }
+                    if Button::tertiary("Cancel").compact().show(ui, &th).clicked() {
+                        st.ask_words_password = false;
+                        st.words_password_wrong = false;
+                        crate::recovery::scrub(&mut st.words_password);
+                    }
+                });
+                return;
+            }
             if !st.check.active()
                 && Button::secondary("Show recovery phrase")
                     .icon(Icon::Show)
                     .show(ui, &th)
                     .clicked()
             {
-                st.show_words = true;
+                if cx.snap.encrypted_on_disk {
+                    st.ask_words_password = true;
+                    st.words_password_wrong = false;
+                } else {
+                    st.show_words = true;
+                }
             }
             ui.add_space(space::XS);
             super::phrase_check::show(ui, cx, &mut st.check, &mut st.phrase);
@@ -405,6 +457,10 @@ mod tests {
 
         fn prove_ownership(&self, _challenge: &str) -> Option<Result<String, String>> {
             None
+        }
+
+        fn verify_passphrase(&self, password: &str) -> bool {
+            password == "correct horse battery staple"
         }
     }
 
@@ -481,5 +537,34 @@ mod tests {
         assert!(h.state().ui.holds_phrase());
         h.state_mut().ui.scrub_secrets();
         assert!(!h.state().ui.holds_phrase(), "a lock forgets them");
+    }
+
+    #[test]
+    fn encrypted_wallet_requires_password_confirmation_before_revealing_phrase() {
+        let (mut h, asked) = card();
+        h.state_mut().snap.encrypted_on_disk = true;
+        h.run();
+        h.get_by_label("Show recovery phrase").click();
+        h.run();
+        assert_eq!(asked.get(), 0, "phrase must not be fetched before password check");
+        assert!(h.query_by_label("word23").is_none());
+
+        h.state_mut().ui.words_password = String::from("wrong");
+        h.run();
+        h.get_by_label("Confirm").click();
+        h.run();
+        assert_eq!(asked.get(), 0);
+        assert!(h.state().ui.words_password.is_empty());
+        assert!(h.state().ui.words_password_wrong);
+
+        h.state_mut().ui.words_password = String::from("correct horse battery staple");
+        h.run();
+        h.get_by_label("Confirm").click();
+        for _ in 0..3 {
+            h.run();
+        }
+        assert_eq!(asked.get(), 1);
+        assert!(h.query_by_label("word23").is_some());
+        assert!(h.state().ui.words_password.is_empty());
     }
 }

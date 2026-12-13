@@ -203,27 +203,27 @@ fn settle(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard) {
     }
     let cmd = UserCommand::GroupTabs(GroupTabCommand::Settle { group: tab.id });
     let mut r = Review::new(format!("You're settling up in {}", tab.name), "Pay", cmd)
-        .hero(format!("−{}", snap.display_amount(total)))
+        .hero(format!("−{}", total.format_display()))
         .summary(match tab.my_payments.as_slice() {
-            [one] => format!("You pay {} {}.", one.name, snap.display_amount(one.amount)),
+            [one] => format!("You pay {} {}.", one.name, one.amount.format_display()),
             many => format!(
                 "You pay {} people {} in one payment: either all of it goes through or none of it does.",
                 many.len(),
-                snap.display_amount(total)
+                total.format_display()
             ),
         })
         .detail("Your balance in the group clears when each person you pay confirms it on their device.");
     r = match tab.my_payments.as_slice() {
         [one] => r.recipient(one.name.clone()).address("To", full(&one.to)),
         many => many.iter().fold(r, |r, p| {
-            r.line(format!("To {}", p.name), snap.display_amount(p.amount))
+            r.line(format!("To {}", p.name), p.amount.format_display())
                 .line(format!("{}'s address", p.name), full(&p.to))
         }),
     };
     r = r
         .line("Group", tab.name.clone())
-        .line("Network fee", snap.display_amount(fees))
-        .line("Total", snap.display_amount(total.saturating_add(fees)));
+        .line("Network fee", fees.format_display())
+        .line("Total", total.saturating_add(fees).format_display());
     if paid_before {
         r = r.warn("You sent a payment for this already. If the network has it, nothing more is paid. If it never arrived, it is paid now.");
     }
@@ -286,7 +286,6 @@ fn waiting(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard) {
 
 /// Agreeing to a share, or confirming a payment made to this wallet: both sign.
 fn agree(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard, p: &PendingRow) {
-    let snap = cx.snap;
     let pal = &cx.th.pal;
     let cmd = || {
         UserCommand::GroupTabs(GroupTabCommand::Agree {
@@ -322,8 +321,8 @@ fn agree(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard, p: &PendingRow) {
         review::request(
             ui.ctx(),
             Review::new("You're confirming a payment to you", "Confirm", cmd())
-                .hero(snap.display_amount(p.amount))
-                .summary(format!("{} paid you {}.", p.payer, snap.display_amount(p.amount)))
+                .hero(p.amount.format_display())
+                .summary(format!("{} paid you {}.", p.payer, p.amount.format_display()))
                 .line("Group", tab.name.clone())
                 .line("What", p.summary.clone())
                 .line("Network fee", "None")
@@ -336,7 +335,7 @@ fn agree(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard, p: &PendingRow) {
     }
     let share = p
         .my_share
-        .map_or_else(String::new, |s| snap.display_amount(s));
+        .map_or_else(String::new, |s| s.format_display());
     review::request(
         ui.ctx(),
         Review::new("You're agreeing to your share", "Agree", cmd())

@@ -61,6 +61,9 @@ const CHOICES: usize = 4;
 #[derive(Default)]
 pub struct PlateUi {
     show: bool,
+    ask_password: bool,
+    password: String,
+    password_wrong: bool,
     plate: Option<String>,
     /// A check in progress: `(group from 0, choices)`.
     asked: Vec<(usize, Vec<String>)>,
@@ -71,6 +74,7 @@ pub struct PlateUi {
 impl PlateUi {
     /// Forgets the plate and any check of it.
     pub fn scrub(&mut self) {
+        scrub(&mut self.password);
         if let Some(mut p) = self.plate.take() {
             scrub(&mut p);
         }
@@ -84,7 +88,11 @@ impl PlateUi {
 
     /// True while the plate or a check of it is held.
     pub fn holds_secrets(&self) -> bool {
-        self.plate.is_some() || !self.asked.is_empty() || self.show
+        self.plate.is_some()
+            || !self.asked.is_empty()
+            || self.show
+            || self.ask_password
+            || !self.password.is_empty()
     }
 
     /// Starts a check: [`ASKED`] groups, each with the right one and other groups of the
@@ -172,6 +180,43 @@ pub fn card(ui: &mut egui::Ui, cx: &Cx, st: &mut PlateUi) {
 
 fn buttons(ui: &mut egui::Ui, cx: &Cx, st: &mut PlateUi, plate: Option<&str>) {
     let th = cx.th;
+    if st.ask_password {
+        let err = st
+            .password_wrong
+            .then_some("That password didn't match this wallet.");
+        let resp = xcr_ui::TextField::new("Wallet password", &mut st.password)
+            .id_salt("reveal_plate_password")
+            .password()
+            .error(err)
+            .show(ui, &th);
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(space::XS);
+        kit::button_row(ui, |ui| {
+            let can = !st.password.is_empty();
+            if Button::primary("Confirm")
+                .compact()
+                .blocked((!can).then_some("Enter your password"))
+                .show(ui, &th)
+                .clicked()
+                || (enter && can)
+            {
+                if cx.host.secrets.verify_passphrase(&st.password) {
+                    st.show = true;
+                    st.ask_password = false;
+                    st.password_wrong = false;
+                } else {
+                    st.password_wrong = true;
+                }
+                scrub(&mut st.password);
+            }
+            if Button::tertiary("Cancel").compact().show(ui, &th).clicked() {
+                st.ask_password = false;
+                st.password_wrong = false;
+                scrub(&mut st.password);
+            }
+        });
+        return;
+    }
     kit::button_row(ui, |ui| {
         if Button::secondary("Show my plate")
             .icon(Icon::Show)
@@ -180,7 +225,12 @@ fn buttons(ui: &mut egui::Ui, cx: &Cx, st: &mut PlateUi, plate: Option<&str>) {
             .on_hover_text("Make sure nobody can see your screen.")
             .clicked()
         {
-            st.show = true;
+            if cx.snap.encrypted_on_disk {
+                st.ask_password = true;
+                st.password_wrong = false;
+            } else {
+                st.show = true;
+            }
         }
         if Button::secondary("Check my plate")
             .icon(Icon::Check)

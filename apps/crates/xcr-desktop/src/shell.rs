@@ -136,6 +136,10 @@ pub trait Secrets {
     fn recovery_plate(&self) -> Option<String>;
     /// A proof that this wallet owns its address, for an exchange's `challenge`.
     fn prove_ownership(&self, challenge: &str) -> Option<Result<String, String>>;
+    /// Re-verifies the wallet password before revealing sensitive secrets on screen.
+    fn verify_passphrase(&self, _password: &str) -> bool {
+        true
+    }
 }
 
 impl Secrets for crate::backend::DesktopController {
@@ -150,6 +154,10 @@ impl Secrets for crate::backend::DesktopController {
     fn prove_ownership(&self, challenge: &str) -> Option<Result<String, String>> {
         self.prove_ownership_if_unlocked(challenge)
             .map(|r| r.map_err(|e| e.to_string()))
+    }
+
+    fn verify_passphrase(&self, password: &str) -> bool {
+        self.verify_passphrase_if_unlocked(password)
     }
 }
 
@@ -308,6 +316,10 @@ impl DesktopUi {
 
         self.external.forward_notice(&cx);
         if !ready {
+            review::dismiss(ctx);
+            self.palette.open = false;
+            self.palette.query.clear();
+            kit::clear_secret_clipboard_if_needed(ctx);
             self.external.scrub_secrets();
             self.pay.payments.scrub_secrets();
             self.pay.lightning.scrub_secrets();
@@ -383,6 +395,9 @@ impl DesktopUi {
 
         if let Some(t) = cx.go.take() {
             self.go(t);
+        }
+        if self.screen != Screen::OtherAssets {
+            self.external.scrub_secrets();
         }
         // The metal plate is shown only while its card is on screen.
         if (self.screen != Screen::Security || self.security.segment != nav::security::CHECKUP)

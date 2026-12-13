@@ -131,7 +131,7 @@ pub(super) fn register_card(
                         ))
                         .line("Their code", short_code(code))
                         .line("Takes effect after", wait.clone())
-                        .line("Network fee", snap.display_amount(fee()))
+                        .line("Network fee", fee().format_display())
                         .warn("Payments you make before it takes effect keep this co-pilot. If someone is telling you to do this, stop and talk to someone you trust."),
                     );
                 }
@@ -174,7 +174,7 @@ pub(super) fn register_card(
             .summary("They can cancel a payment you make with a cancel window, while its window is open.")
             .detail("A cancelled payment comes back to your own wallet. They can never send your money anywhere.")
             .line("Their code", short_code(&code))
-            .line("Network fee", snap.display_amount(fee()))
+            .line("Network fee", fee().format_display())
             .warn("Check the code with them over a call you started. Whoever holds this code's key can cancel your payments.");
             r = if replacing {
                 r.line("Takes effect after", wait.clone()).warn(

@@ -129,16 +129,21 @@ pub(super) fn render_spread_bot(
             kit::status_line(ui, &th, Tone::Warning, Icon::Warning, &bot.last_status);
         }
         ui.add_space(10.0);
+        let max_budget =
+            xcr_sdk::parse_decimal_xcr(ex_ui.bot_max_xcr_str.trim()).filter(|a| !a.is_zero());
         ui.horizontal_wrapped(|ui| {
-            let (label, can) = match &band {
-                Err(why) => (why.clone(), false),
-                Ok(_) if !bot.enabled => (format!("Start the bot for {}", asset.ticker), true),
-                Ok(_) => (String::from("Change limits"), true),
+            let (label, can) = match (&band, max_budget) {
+                (Err(why), _) => (why.clone(), false),
+                (Ok(_), None) => (String::from("Enter a valid XCR budget"), false),
+                (Ok(_), Some(_)) if !bot.enabled => {
+                    (format!("Start the bot for {}", asset.ticker), true)
+                }
+                (Ok(_), Some(_)) => (String::from("Change limits"), true),
             };
             if secondary_button(ui, pal, &label, can).clicked()
-                && let Ok(band) = band
+                && let (Ok(band), Some(budget)) = (band, max_budget)
             {
-                review::request(ui.ctx(), start_review(snap, ex_ui, asset, band, mid));
+                review::request(ui.ctx(), start_review(snap, ex_ui, asset, band, mid, budget));
             }
             if bot.enabled
                 && xcr_ui::Button::destructive("Stop the bot")
@@ -149,7 +154,7 @@ pub(super) fn render_spread_bot(
                     ui.ctx(),
                     Review::new("You're stopping the spread bot", "Stop bot", UserCommand::StopSpreadBot)
                         .summary("You stop the bot and take away its trading key.")
-                        .line("Network fee", snap.display_amount(xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)))
+                        .line("Network fee", xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS).format_display())
                         .detail("Orders it already placed stay on the book until they fill or you cancel them."),
                 );
             }
@@ -275,6 +280,7 @@ fn start_review(
     asset: &MarketAssetInfo,
     band: TradeKeyBand,
     mid: Option<u64>,
+    max_budget: xcr_primitives::Amount,
 ) -> Review {
     let per = asset.ticker.as_str();
     let changing = snap.exchange.spread_bot.enabled;
@@ -289,7 +295,7 @@ fn start_review(
         UserCommand::StartSpreadBot {
             half_spread_bps: bps,
             units_per_side: ex_ui.bot_units_per_side,
-            max_xcr_str: ex_ui.bot_max_xcr_str.clone(),
+            max_xcr_str: max_budget.to_decimal_string(),
             band,
         },
     )
@@ -302,10 +308,7 @@ fn start_review(
             xcr_primitives::group_thousands(ex_ui.bot_units_per_side)
         ),
     )
-    .line(
-        "Most XCR it can use",
-        kit::typed_xcr(&ex_ui.bot_max_xcr_str),
-    );
+    .line("Most XCR it can use", max_budget.format_display());
     r = band_lines(r, snap, &band, per, mid);
     if let Some((low, high)) = working_range(&band, bps) {
         r = r.line(

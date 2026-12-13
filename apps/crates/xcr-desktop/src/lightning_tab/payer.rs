@@ -80,7 +80,7 @@ pub(super) fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut LightningUi) {
             let inv = match ln::decode_invoice(&st.invoice, snap.active_mode) {
                 Ok(i) => i,
                 Err(e) => {
-                    refusal(ui, &th, e.words());
+                    refusal(ui, &th, &e.words());
                     another_invoice(ui, cx, st);
                     return;
                 }
@@ -89,7 +89,7 @@ pub(super) fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut LightningUi) {
             let expiry = match ln::lock_expiry(&inv, kit::now_unix()) {
                 Ok(x) => x,
                 Err(e) => {
-                    refusal(ui, &th, e.words());
+                    refusal(ui, &th, &e.words());
                     another_invoice(ui, cx, st);
                     return;
                 }
@@ -181,10 +181,10 @@ pub(super) fn review_lock(
         xcr,
     });
     let mut r = Review::new("You're locking XCR for an invoice", "Lock", cmd)
-        .hero(snap.display_amount(xcr))
+        .hero(xcr.format_display())
         .summary(format!(
             "You lock {} for a Lightning invoice of {}. The person with Lightning gets it only by paying that invoice.",
-            snap.display_amount(xcr),
+            xcr.format_display(),
             inv.sats_words()
         ))
         .detail(format!(
@@ -203,8 +203,8 @@ pub(super) fn review_lock(
         }
     }
     r.line("Time limit", ln::date_words(expiry))
-        .line("Network fee", snap.display_amount(fee()))
-        .line("Total", snap.display_amount(xcr.saturating_add(fee())))
+        .line("Network fee", fee().format_display())
+        .line("Total", xcr.saturating_add(fee()).format_display())
         .warn(PUBLIC_WORDS)
 }
 

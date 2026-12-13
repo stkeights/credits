@@ -125,10 +125,10 @@ fn pay_covered_link(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st
                 amount,
             }),
         )
-        .hero(snap.display_amount(amount))
+        .hero(amount.format_display())
         .address("To", i.recipient.clone())
         .line("Network fee", format!("Covered by {}", i.cover_host))
-        .line("Total", snap.display_amount(amount))
+        .line("Total", amount.format_display())
         .line("Network", network_label(snap.active_mode));
         if let Some(m) = i.memo {
             r = r.line("Note", m);
@@ -226,7 +226,7 @@ fn ask_for_cover(
                     amount,
                 }),
             )
-            .hero(snap.display_amount(amount))
+            .hero(amount.format_display())
             .address("To", to)
             .line("Network fee", "Paid by whoever covers it")
             .line("Works for", "1 hour")
@@ -274,8 +274,8 @@ fn cover_someones_fee(
                 format!("Pay fee of {}", fee.format_display()),
                 UserCommand::Payments(PaymentsAction::CoverFee { code: code.clone() }),
             )
-            .hero(snap.display_amount(fee))
-            .line("Their payment", snap.display_amount(r.amount))
+            .hero(fee.format_display())
+            .line("Their payment", r.amount.format_display())
             .line("From", short(&r.payer()))
             .address("To", xcr_primitives::Hash32(r.recipient.0).to_hex())
             .line("Expires", format_utc_minute(r.grant.expiry_unix))

@@ -95,12 +95,24 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
             xcr_sdk::new_master_seed()
         };
 
+        // Tighten an existing app folder when OS ACL policy permits; `write_owner_only_file`
+        // below still strictly creates missing folders owner-only and writes `wallet.dat`
+        // with an owner-only mode/ACL, failing closed if the file cannot be written safely.
+        let _ = xcr_secrets::ensure_owner_only_dir(app_dir);
         let encrypted = if let Some(pw) = password.filter(|p| !p.is_empty()) {
             // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
             // Two slots, the other one random, like every wallet file (`xcr_sdk::keystore_v6`).
             match xcr_sdk::seal_paired_wallet(&seed_bytes, &pw) {
-                Ok(bytes) => {
-                    let _ = fs::write(wallet_file, bytes);
+                Ok(mut bytes) => {
+                    let write_res = xcr_secrets::write_owner_only_file(wallet_file, &bytes);
+                    bytes.fill(0);
+                    std::hint::black_box(&mut bytes);
+                    if let Err(e) = write_res {
+                        mutate_state(state, |st| {
+                            set_toast(st, format!("Couldn't save wallet file: {e}"), false);
+                        });
+                        return;
+                    }
                     true
                 }
                 Err(e) => {
@@ -114,9 +126,15 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
             let mut plain = Vec::with_capacity(40);
             plain.extend_from_slice(&PLAIN_WALLET_MAGIC);
             plain.extend_from_slice(&seed_bytes);
-            let _ = fs::write(wallet_file, &plain);
+            let write_res = xcr_secrets::write_owner_only_file(wallet_file, &plain);
             plain.fill(0);
             std::hint::black_box(&mut plain);
+            if let Err(e) = write_res {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("Couldn't save wallet file: {e}"), false);
+                });
+                return;
+            }
             false
         };
 
@@ -187,6 +205,7 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                 let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
                 // The session (and so where this wallet's data goes) is set before its seed is,
                 // so the background poller never pairs this seed with another folder.
+                let acct_addr = derived.account_address;
                 mutate_state(state, |st| {
                     if role.is_decoy() {
                         clear_wallet_view(st);
@@ -194,7 +213,11 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     apply_derived_identity(st, derived);
                     st.seed_outdated = outdated;
                     crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
-                    super::phrase_check::load(&crate::safety_tab::data_dir(app_dir), st);
+                    let scoped_dir = crate::safety_tab::data_dir(app_dir);
+                    st.atomic_swaps.local_secrets =
+                        super::swap_ops::load_scoped_swap_state(&scoped_dir, acct_addr, mode);
+                    st.p2p_fiat.escrows = xcr_wallet::fiat_escrow::load_fiat_escrows(&scoped_dir);
+                    super::phrase_check::load(&scoped_dir, st);
                     set_toast(st, "Wallet unlocked.", true);
                 });
                 *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
@@ -342,8 +365,19 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
     } = *ctx;
     *unlocked_seed.lock().unwrap() = None;
     *bot_proxy_seed.lock().unwrap() = None;
+    super::wallet_move_ops::clear_pending_move();
+    super::swap_ops::clear_swap_session_state();
     let ended = mutate_state(state, |st| {
         st.shamir = Default::default();
+        st.wallet_move = Default::default();
+        st.latest_drop.clear();
+        st.atomic_swaps = Default::default();
+        st.p2p_fiat.escrows.clear();
+        st.recent_events.clear();
+        st.safety = Default::default();
+        st.payments.new_limited_key = None;
+        st.payments.presigned_signed.clear();
+        st.payments.presigned_unsigned.clear();
         st.legacy.executor_card = None;
         st.exchange.spread_bot.enabled = false;
         st.exchange.spread_bot.stopped_at_price = None;

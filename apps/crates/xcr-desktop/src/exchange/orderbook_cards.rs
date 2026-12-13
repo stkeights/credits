@@ -77,7 +77,11 @@ pub(super) fn render_orderbook_book_card(
             let my_orders: Vec<&OrderbookRow> = ex
                 .orders
                 .iter()
-                .filter(|o| o.maker == snap.account_address && o.remaining_units > 0)
+                .filter(|o| {
+                    o.asset_id == asset.asset_id
+                        && o.maker == snap.account_address
+                        && o.remaining_units > 0
+                })
                 .collect();
             if my_orders.is_empty() {
                 ui.label(
@@ -172,43 +176,60 @@ pub(super) fn render_orderbook_entry_card(
                  Also called immediate-or-cancel.",
             );
 
-        let units = ex_ui.order_units_str.trim().parse::<u64>().unwrap_or(0);
-        let price_bits = parse_decimal_xcr(&ex_ui.order_price_xcr_str)
-            .map(|a| a.bits())
-            .unwrap_or(0);
-        let total_quote_bits = units.saturating_mul(price_bits);
+        let units = ex_ui.order_units_str.trim().parse::<u64>().ok().filter(|&u| u > 0);
+        let price_bits = parse_decimal_xcr(ex_ui.order_price_xcr_str.trim())
+            .filter(|a| !a.is_zero())
+            .map(|a| a.bits());
+        let total_quote_bits = units.zip(price_bits).and_then(|(u, p)| u.checked_mul(p));
 
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!(
                 "Total: {}",
-                snap.display_amount(Amount::from_bits(total_quote_bits))
+                total_quote_bits.map_or_else(
+                    || String::from("—"),
+                    |bits| snap.display_amount(Amount::from_bits(bits))
+                )
             ))
             .strong()
             .color(pal.warning),
         );
 
         ui.add_space(8.0);
+        let units_val = units.unwrap_or(0);
         let btn_txt = if ex_ui.order_is_sell {
             format!(
                 "Review order: sell {} {}",
-                xcr_primitives::group_thousands(units),
+                xcr_primitives::group_thousands(units_val),
                 asset.ticker
             )
         } else {
             format!(
                 "Review order: buy {} {}",
-                xcr_primitives::group_thousands(units),
+                xcr_primitives::group_thousands(units_val),
                 asset.ticker
             )
         };
+        let blocked = if units.is_none() {
+            Some("Enter a whole number of units above zero")
+        } else if price_bits.is_none() {
+            Some("Enter a valid XCR price above zero")
+        } else if total_quote_bits.is_none() {
+            Some("Order total is too large")
+        } else {
+            None
+        };
         if xcr_ui::Button::primary(btn_txt)
             .full_width()
+            .blocked(blocked)
             .show(ui, &kit::theme(pal))
             .clicked()
+            && let (Some(units), Some(price_bits), Some(total_bits)) =
+                (units, price_bits, total_quote_bits)
         {
             let sell = ex_ui.order_is_sell;
-            let total = Amount::from_bits(units.saturating_mul(price_bits)).format_display();
+            let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
+            let total = Amount::from_bits(total_bits).format_display();
             review::request(
                 ui.ctx(),
                 Review::new(
@@ -234,6 +255,7 @@ pub(super) fn render_orderbook_entry_card(
                     format!("{} each", Amount::from_bits(price_bits).format_display()),
                 )
                 .line(if sell { "You receive" } else { "Total cost" }, total)
+                .line("Network fee", fee.format_display())
                 .line(
                     "Order type",
                     if ex_ui.order_ioc {

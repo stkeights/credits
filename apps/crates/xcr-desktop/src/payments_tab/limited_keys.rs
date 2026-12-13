@@ -234,7 +234,7 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
                 valid_for_secs: secs,
             }),
         )
-        .hero(format!("Up to {}", snap.display_amount(limit)))
+        .hero(format!("Up to {}", limit.format_display()))
         .line("Name", name)
         .line("Lasts", dur_label)
         .line("Ends", format_utc_minute(now_unix().saturating_add(secs)))
@@ -259,7 +259,7 @@ fn issue_key_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
     }
 }
 
-fn revoke_review(snap: &UiSnapshot, k: &xcr_wallet::payments::IssuedKey) -> Review {
+fn revoke_review(_snap: &UiSnapshot, k: &xcr_wallet::payments::IssuedKey) -> Review {
     Review::new(
         "You're revoking a limited key",
         "Revoke key",
@@ -268,7 +268,7 @@ fn revoke_review(snap: &UiSnapshot, k: &xcr_wallet::payments::IssuedKey) -> Revi
         }),
     )
     .hero(k.label.clone())
-    .line("Still allowed", snap.display_amount(k.remaining()))
+    .line("Still allowed", k.remaining().format_display())
     .line("Network fee", "None")
     .warn("The app holding this key can't spend anything more. This can't be undone.")
 }

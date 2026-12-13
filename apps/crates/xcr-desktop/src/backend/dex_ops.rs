@@ -404,29 +404,49 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
             }) => {
                 let supply = xcr_primitives::group_thousands(total_supply);
                 let mut final_msg = format!("Made {supply} {ticker}. They're all in your wallet.");
+                let mut toast_ok = true;
                 if !pool_xcr.is_zero() && pool_units > 0 && pool_units <= total_supply {
                     let lp_salt = random_salt16("XCR.DESKTOP.INIT_POOL.V1");
-                    if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
-                        cli_pool_liquidity_with_seed(
-                            &seed,
-                            false,
-                            &minted_asset_id.to_hex(),
-                            pool_xcr,
-                            pool_units,
-                            lp_salt,
-                            ep,
-                        )
-                    {
-                        final_msg = format!(
-                            "Made {supply} {ticker} and opened its pool with {} and {} {ticker}.",
-                            pool_xcr.format_display(),
-                            xcr_primitives::group_thousands(pool_units)
-                        );
+                    match cli_pool_liquidity_with_seed(
+                        &seed,
+                        false,
+                        &minted_asset_id.to_hex(),
+                        pool_xcr,
+                        pool_units,
+                        lp_salt,
+                        ep,
+                    ) {
+                        Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                            final_msg = format!(
+                                "Made {supply} {ticker} and opened its pool with {} and {} {ticker}.",
+                                pool_xcr.format_display(),
+                                xcr_primitives::group_thousands(pool_units)
+                            );
+                        }
+                        Ok(NodeRpcResponse::ContractReceipt { message, .. })
+                        | Ok(NodeRpcResponse::Error(message)) => {
+                            toast_ok = false;
+                            final_msg = format!(
+                                "Made {supply} {ticker}, but opening its pool failed: {message}"
+                            );
+                        }
+                        Ok(other) => {
+                            toast_ok = false;
+                            final_msg = format!(
+                                "Made {supply} {ticker}, but opening its pool returned an unexpected reply: {other:?}"
+                            );
+                        }
+                        Err(e) => {
+                            toast_ok = false;
+                            final_msg = format!(
+                                "Made {supply} {ticker}, but opening its pool failed: {e}"
+                            );
+                        }
                     }
                 }
                 mutate_state(state, |st| {
                     st.exchange.selected_asset = Some(minted_asset_id);
-                    set_toast(st, final_msg, true);
+                    set_toast(st, final_msg, toast_ok);
                 });
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }

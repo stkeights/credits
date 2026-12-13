@@ -32,7 +32,7 @@
 ##                            :::::::::::                                                         ##
 ## ============================================================================================== ##
 
-# 1-Click Installer for Credits Desktop (Wallet & Automatic Background Miner)
+# 1-Click Installer for Credits Desktop (Wallet & Automatic Background Earner)
 # Puts `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits` and creates Desktop & Start Menu
 # shortcuts (with optional Start-on-Login).
 #
@@ -106,7 +106,8 @@ if ($ReleaseTag -ne "" -and $ReleaseTag -notmatch '^desktop-\d+\.\d+\.\d+$') {
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Credits"
 $TargetExe = Join-Path $InstallDir "xcr-desktop.exe"
-$ShortcutName = "Credits Wallet & Miner.lnk"
+$ShortcutName = "Credits.lnk"
+$LegacyShortcutName = "Credits Wallet & Miner.lnk"
 
 # The `xcr` URL protocol, for this user only. Windows runs the command with the link as %1.
 $LinkKeyPath = "Software\Classes\xcr"
@@ -149,7 +150,9 @@ if ($Uninstall) {
     $null = Unregister-CreditsLinks $TargetExe
     foreach ($Lnk in @(
         (Join-Path ([Environment]::GetFolderPath("Desktop")) $ShortcutName),
-        (Join-Path ([Environment]::GetFolderPath("Startup")) $ShortcutName)
+        (Join-Path ([Environment]::GetFolderPath("Startup")) $ShortcutName),
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) $LegacyShortcutName),
+        (Join-Path ([Environment]::GetFolderPath("Startup")) $LegacyShortcutName)
     )) {
         Remove-Item -LiteralPath $Lnk -Force -ErrorAction SilentlyContinue
     }
@@ -194,9 +197,9 @@ if ($ReleaseTag -ne "") {
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
         throw "Release binaries are built for 64-bit x86 Windows. Build from source instead: cargo build --release --locked -p xcr-desktop"
     }
-    # Only a k-of-n release policy (a key starting 05, not the all-zero placeholder) and a pinned
-    # verifier can check a release. Without them nothing is installed.
-    if ($ReleaseAuthorityKey -notmatch '^05[0-9a-f]{64}$' -or $ReleaseAuthorityKey -match '^050{64}$') {
+    # Only a pinned launch key (04...) or k-of-n release policy (05...), never the all-zero
+    # placeholder, and a pinned verifier can check a release. Without them nothing is installed.
+    if ($ReleaseAuthorityKey -notmatch '^0[45][0-9a-f]{64}$' -or $ReleaseAuthorityKey -match '^0[45]0{64}$') {
         throw "This installer doesn't pin the release key yet, so it can't check a signed updated version; nothing was installed. Use install-desktop.ps1 from an updated version (https://github.com/$Repo/releases)."
     }
     if ($VerifierTag -eq "" -or $VerifierSha256 -eq "") {
@@ -374,5 +377,5 @@ Write-Host "  xcr-cli    : $CliNote"
 Write-Host "  PATH       : $PathNote"
 Write-Host "  Pay links  : $LinkNote"
 if ($ReleaseTag -ne "") { Write-Host "  Release    : $ReleaseTag" }
-Write-Host "  Shortcut   : Desktop -> 'Credits Wallet & Miner'"
+Write-Host "  Shortcut   : Desktop -> 'Credits'"
 Write-Host "================================================================" -ForegroundColor Green

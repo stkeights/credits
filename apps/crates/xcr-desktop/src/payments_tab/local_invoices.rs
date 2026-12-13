@@ -187,8 +187,8 @@ fn local_invoice_review(
     )
     .hero(q.invoice.price_text())
     .address("To", q.invoice.recipient.clone())
-    .line("In XCR, about", snap.display_amount(q.xcr_due))
-    .line("At most", snap.display_amount(q.max_xcr))
+    .line("In XCR, about", q.xcr_due.format_display())
+    .line("At most", q.max_xcr.format_display())
     .line("Reference price", q.price_text())
     .line(
         "Price from",
@@ -198,7 +198,7 @@ fn local_invoice_review(
             format_utc_minute(q.updated_unix)
         ),
     )
-    .line("Network fee", snap.display_amount(fee))
+    .line("Network fee", fee.format_display())
     .line("Network", network_label(snap.active_mode));
     if let Some(i) = &q.invoice.invoice {
         r = r.line("Invoice", i.clone());
@@ -211,7 +211,7 @@ fn local_invoice_review(
     }
     r.warn(format!(
         "The network converts at its reference price when the payment settles. If that comes to more than {}, nothing is paid.",
-        snap.display_amount(q.max_xcr)
+        q.max_xcr.format_display()
     ))
     .warn("Check the address. Payments can't be undone.")
 }

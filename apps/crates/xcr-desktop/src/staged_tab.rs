@@ -366,24 +366,24 @@ fn veto_meter(ui: &mut egui::Ui, cx: &Cx, p: &MilestonePledgeView) {
 }
 
 /// The review for a veto or for withdrawing one.
-pub(crate) fn veto_review(snap: &UiSnapshot, p: &MilestonePledgeView, withdraw: bool) -> Review {
+pub(crate) fn veto_review(_snap: &UiSnapshot, p: &MilestonePledgeView, withdraw: bool) -> Review {
     let cmd = UserCommand::Milestones(MilestoneCommand::Veto { id: p.id, withdraw });
     let common = |r: Review| {
         r.line("Pledge", p.title.clone())
-            .line("You pledged", snap.display_amount(p.my_pledge))
+            .line("You pledged", p.my_pledge.format_display())
             .line(
                 "Against it so far",
                 format!(
                     "{} of {}",
-                    snap.display_amount(p.veto_weight),
-                    snap.display_amount(p.pledged)
+                    p.veto_weight.format_display(),
+                    p.pledged.format_display()
                 ),
             )
             .line(
                 "Stops at more than",
-                snap.display_amount(p.veto_needs_more_than()),
+                p.veto_needs_more_than().format_display(),
             )
-            .line("Network fee", snap.display_amount(fee()))
+            .line("Network fee", fee().format_display())
     };
     if withdraw {
         return common(
@@ -399,8 +399,8 @@ pub(crate) fn veto_review(snap: &UiSnapshot, p: &MilestonePledgeView, withdraw: 
             .summary("Your pledge counts towards stopping the stages not yet paid.")
             .detail(format!(
                 "If it's stopped, {} goes back to the backers, {} of it to you.",
-                snap.display_amount(p.veto_refund),
-                snap.display_amount(p.my_veto_refund)
+                p.veto_refund.format_display(),
+                p.my_veto_refund.format_display()
             )),
     )
     .warn("Stages already paid stay paid.");
@@ -425,7 +425,7 @@ pub fn followed<'a>(snap: &'a UiSnapshot, join_id: &str) -> Option<&'a Milestone
 
 /// The review for backing a pledge paid in stages: the ordinary join, with the stages and the
 /// veto said plainly.
-pub fn back_review(snap: &UiSnapshot, p: &MilestonePledgeView, amount: Amount, now: u64) -> Review {
+pub fn back_review(_snap: &UiSnapshot, p: &MilestonePledgeView, amount: Amount, now: u64) -> Review {
     let cmd = UserCommand::Milestones(MilestoneCommand::Back { id: p.id, amount });
     let stages = p
         .tranches
@@ -444,7 +444,7 @@ pub fn back_review(snap: &UiSnapshot, p: &MilestonePledgeView, amount: Amount, n
         "So far",
         format!(
             "{} of {}",
-            snap.display_amount(p.pledged),
+            p.pledged.format_display(),
             p.goal.format_display()
         ),
     )

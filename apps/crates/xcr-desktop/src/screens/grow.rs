@@ -205,7 +205,8 @@ fn vault_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut GrowUi) {
                         ))
                         .detail("It reaches your available balance in 24 hours. Until then you can cancel it.")
                         .hero(a.format_display())
-                        .line("Arrives", "In 24 hours"),
+                        .line("Arrives", "In 24 hours")
+                        .line("Network fee", fee.format_display()),
                     );
                 }
             });
@@ -276,26 +277,25 @@ fn vault_details(ui: &mut egui::Ui, cx: &Cx, st: &mut GrowUi, amount: Option<Amo
         .clicked()
         && let Some(a) = amount
     {
-        let shown = crate::untrusted::shown_or(&to, 64, "the address you typed");
-        review::request(
-            ui.ctx(),
-            Review::new(
-                "You're taking XCR out of the Safety Vault",
-                format!("Withdraw {}", a.format_display()),
-                UserCommand::Safety(crate::safety_tab::SafetyCommand::VaultQueueWithdrawTo {
-                    destination: to,
-                    amount_str: a.to_decimal_string(),
-                }),
-            )
-            .summary(format!(
-                "You start sending {} from your Safety Vault to another address.",
-                a.format_display()
-            ))
-            .detail("It leaves in 24 hours. Until then you can cancel it.")
-            .hero(a.format_display())
-            .line("To", shown)
-            .line("Leaves", "In 24 hours"),
-        );
+        let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
+        let r = Review::new(
+            "You're taking XCR out of the Safety Vault",
+            format!("Withdraw {}", a.format_display()),
+            UserCommand::Safety(crate::safety_tab::SafetyCommand::VaultQueueWithdrawTo {
+                destination: to.clone(),
+                amount_str: a.to_decimal_string(),
+            }),
+        )
+        .summary(format!(
+            "You start sending {} from your Safety Vault to another address.",
+            a.format_display()
+        ))
+        .detail("It leaves in 24 hours. Until then you can cancel it.")
+        .hero(a.format_display())
+        .address("To", to.clone())
+        .line("Leaves", "In 24 hours")
+        .line("Network fee", fee.format_display());
+        review::request(ui.ctx(), crate::safety_tab::annotate_review(r, snap, &to, a));
         st.elsewhere.clear();
     }
 }
@@ -337,7 +337,7 @@ fn withdrawals_card(ui: &mut egui::Ui, cx: &mut Cx) {
                             )
                             .summary(format!(
                                 "You cancel taking {} out of the vault.",
-                                snap.display_amount(w.amount)
+                                w.amount.format_display()
                             ))
                             .detail("It stays safe in your Safety Vault.")
                             .line("Withdrawal", format!("#{}", w.id)),

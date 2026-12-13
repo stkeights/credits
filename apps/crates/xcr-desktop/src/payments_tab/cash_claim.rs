@@ -179,11 +179,11 @@ pub(super) fn claim(ui: &mut egui::Ui, cx: &Cx, st: &mut CashState) {
                 pin: if l.pin_required { pin } else { String::new() },
             }),
         )
-        .hero(format!("+{}", snap.display_amount(net)))
+        .hero(format!("+{}", net.format_display()))
         .line("From", l.sender.short_hex())
         .line("Into", "This wallet")
-        .line("The link holds", snap.display_amount(l.amount))
-        .line("Fee to move it to your wallet", snap.display_amount(fee()))
+        .line("The link holds", l.amount.format_display())
+        .line("Fee to move it to your wallet", fee().format_display())
         .line("Network", network_label(snap.active_mode))
         .warn("The sender and the amount are what the link says. A wrong PIN takes nothing: you can try again."),
     );

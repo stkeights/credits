@@ -234,18 +234,18 @@ pub(super) fn get_paid(ui: &mut egui::Ui, cx: &Cx, m: &mut MeterState) {
         ui.ctx(),
         Review::new(
             "You're cashing a metered cheque",
-            format!("Cash {}", snap.display_amount(amount)),
+            format!("Cash {}", amount.format_display()),
             UserCommand::Metered(MeteredCommand::Cash {
                 cheque: cheque_text.to_owned(),
                 reading: reading_text.to_owned(),
                 amount,
             }),
         )
-        .hero(format!("+{}", snap.display_amount(amount)))
+        .hero(format!("+{}", amount.format_display()))
         .line("From", cheque.drawer.short_hex())
         .line("Into", "This wallet")
-        .line("Meter reading", snap.display_amount(amount))
-        .line("Cheque limit", snap.display_amount(cheque.max_amount))
+        .line("Meter reading", amount.format_display())
+        .line("Cheque limit", cheque.max_amount.format_display())
         .line("Network fee", "Paid by the payer")
         .line("Network", network_label(snap.active_mode))
         .warn("A cheque is cashed once. Cash it when the service is over: a later reading can't be cashed afterwards."),

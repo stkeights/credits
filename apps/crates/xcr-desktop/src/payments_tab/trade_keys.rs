@@ -320,7 +320,7 @@ pub(super) fn bind_review(
 /// limits with these same lines, so a band reads the same wherever it is signed.
 pub(crate) fn band_lines(
     mut r: Review,
-    snap: &UiSnapshot,
+    _snap: &UiSnapshot,
     band: &TradeKeyBand,
     per: &str,
     mid: Option<u64>,
@@ -342,7 +342,7 @@ pub(crate) fn band_lines(
     }
     r = r
         .line("Fees it may spend a day", price(band.max_fee_bits_per_day))
-        .line("Network fee now", snap.display_amount(fee()))
+        .line("Network fee now", fee().format_display())
         .warn(format!(
             "If {per} is worth more than {}, this key can still sell up to {} a day at that \
              price. Move the band or revoke the key when the market moves.",
@@ -410,7 +410,7 @@ fn key_row(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme, k: &BoundTradeKey) 
                 )
                 .hero(name.clone())
                 .line("Token", per.clone())
-                .line("Network fee", snap.display_amount(fee()))
+                .line("Network fee", fee().format_display())
                 .address("Key", k.delegate.clone())
                 .warn("That key can't place any more orders for you. Orders it already placed stay on the book until they fill or you cancel them.")
                 .warn("This can't be undone. To trade with that app again, set up a new key."),

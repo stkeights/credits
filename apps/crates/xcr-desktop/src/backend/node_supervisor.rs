@@ -175,7 +175,19 @@ pub(super) fn stop_node_if_running(port_slot: &Arc<Mutex<Option<u16>>>) {
         wallet_route::forget_port(port);
         let local_ep = SocketAddr::from(([127, 0, 0, 1], port));
         let _ = xcr_wallet::cli_shutdown_daemon(local_ep);
-        *port_slot.lock().unwrap() = None;
+        // Wait for the node thread itself to exit and clear its slot before returning,
+        // avoiding port/DB-lock races if another node starts immediately afterwards.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if *port_slot.lock().unwrap() != Some(port) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut slot = port_slot.lock().unwrap();
+        if *slot == Some(port) {
+            *slot = None;
+        }
     }
 }
 

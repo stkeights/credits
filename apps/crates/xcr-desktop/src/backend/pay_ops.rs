@@ -140,7 +140,7 @@ pub(super) fn handle_send_simple_payment(cmd: UserCommand, ctx: &CommandCtx<'_>)
             ep,
         ) {
             Ok(GuardedSend::Shielded(o)) => {
-                return super::worker::Worker::new(ctx).shield_sent(&seed, to.trim(), &o);
+                return super::worker::Worker::new(ctx).shield_sent(&seed, &named, &o);
             }
             // What happened, in plain words: no timing figures, no exclamation marks.
             Ok(GuardedSend::Sent(SafeSendOutcome::FreeTransfer { .. })) => Ok(format!(

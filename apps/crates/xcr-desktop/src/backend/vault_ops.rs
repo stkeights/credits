@@ -38,9 +38,12 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use xcr_p2p::{NodeRpcResponse, VaultInfoWire};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, VaultDepositWire, VaultInfoWire, VaultQueueWire};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS, PendingWithdrawal};
-use xcr_sdk::{AccountBook, parse_decimal_xcr};
+use xcr_sdk::{
+    AccountBook, account_keypair, parse_decimal_xcr, sign_vault_owner, vault_deposit_digest,
+    vault_queue_withdrawal_digest,
+};
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;
@@ -340,22 +343,25 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let owner = snap.account_address;
     let primary = ctx.wallet_rpc_endpoint(mode);
     let fallback = fallback_rpc_endpoint(mode);
-    let res = xcr_wallet::vault::vault_deposit_with_seed(
-        &seed,
-        amt,
-        xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
+    // Build and sign ONCE with a single salt so a UDP timeout fallback never double-deposits.
+    let mut kp = account_keypair(&seed);
+    let timelock_ms = xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS;
+    let salt = xcr_crypto::os_random_16();
+    let tx_id = vault_deposit_digest(&mode.chain_domain(), &owner, amt, timelock_ms, fee, &salt);
+    let sig = sign_vault_owner(&mut kp, &tx_id);
+    let req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id,
+        owner,
+        owner_pubkey: kp.public_key(),
+        amount: amt,
+        timelock_ms,
         fee,
-        primary,
-    )
-    .or_else(|_| {
-        xcr_wallet::vault::vault_deposit_with_seed(
-            &seed,
-            amt,
-            xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
-            fee,
-            fallback,
-        )
+        salt,
+        sig,
     });
+    let timeout = std::time::Duration::from_secs(5);
+    let res = xcr_p2p::rpc_call(primary, &req, timeout)
+        .or_else(|_| xcr_p2p::rpc_call(fallback, &req, timeout));
     match res {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted: true,
@@ -458,10 +464,24 @@ pub(crate) fn submit_vault_queue_withdraw(
         None => owner,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let res = xcr_wallet::vault::vault_queue_withdrawal_with_seed(&seed, dest, amt, fee, primary)
-        .or_else(|_| {
-            xcr_wallet::vault::vault_queue_withdrawal_with_seed(&seed, dest, amt, fee, fallback)
-        });
+    // Build and sign ONCE with a single salt so a UDP timeout fallback never double-queues.
+    let mut kp = account_keypair(&seed);
+    let salt = xcr_crypto::os_random_16();
+    let tx_id = vault_queue_withdrawal_digest(&mode.chain_domain(), &owner, &dest, amt, fee, &salt);
+    let sig = sign_vault_owner(&mut kp, &tx_id);
+    let req = NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
+        tx_id,
+        owner,
+        owner_pubkey: kp.public_key(),
+        destination: dest,
+        amount: amt,
+        fee,
+        salt,
+        sig,
+    });
+    let timeout = std::time::Duration::from_secs(5);
+    let res = xcr_p2p::rpc_call(primary, &req, timeout)
+        .or_else(|_| xcr_p2p::rpc_call(fallback, &req, timeout));
     match res {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted: true,

@@ -147,7 +147,7 @@ fn the_card_draws_both_sides_in_light_and_dark() {
 
 #[test]
 fn a_pasted_invoice_shows_with_its_text_made_safe() {
-    let (text, _, _) = invoice(0x51, 42_000, "Cake\u{202e}EVIL\n\nshop", 60, 3_600);
+    let (text, _, _) = invoice(0x51, 42_000, "Cake\u{202e}EVIL\n\nshop", 60, 10_800);
     let h = harness(sample(), false, |l| {
         l.open_invoice(&format!("lightning:{text}"))
     });
@@ -160,7 +160,7 @@ fn a_pasted_invoice_shows_with_its_text_made_safe() {
 
 #[test]
 fn the_button_says_whats_missing_then_the_review_says_what_happens() {
-    let (text, _, _) = invoice(0x52, 42_000, "Coffee", 60, 3_600);
+    let (text, _, _) = invoice(0x52, 42_000, "Coffee", 60, 10_800);
     let mut h = harness(sample(), false, |l| {
         l.open_invoice(&text);
         l.maker = String::from("address:short");
@@ -201,7 +201,7 @@ fn a_rate_far_from_the_reference_price_is_warned_about() {
         reporter_count: 5,
         updated_unix: crate::kit::now_unix(),
     }];
-    let (text, _, _) = invoice(0x53, 42_000, "Coffee", 60, 3_600);
+    let (text, _, _) = invoice(0x53, 42_000, "Coffee", 60, 10_800);
     let h = harness(snap, false, |l| {
         l.open_invoice(&text);
         l.maker = "4c".repeat(32);
@@ -216,7 +216,7 @@ fn a_rate_far_from_the_reference_price_is_warned_about() {
 fn an_invoice_that_runs_out_too_soon_or_for_another_network_is_refused() {
     let (soon, _, _) = invoice(0x54, 1_000, "Soon", 3_000, 3_600);
     let h = harness(sample(), false, |l| l.open_invoice(&soon));
-    assert!(has(&h, "less than 16 minutes"));
+    assert!(has(&h, "less than 75 minutes"));
     assert!(!has(&h, "Their Credits address"));
     let (_, _, real) =
         xcr_wallet::cli_generate_bolt11_swap_invoice("lnbc", 1_000, "x", 3_600, 1, [1; 32])
@@ -271,7 +271,7 @@ fn a_kept_lock_asks_for_the_proof_and_refuses_a_wrong_one() {
     assert!(has(&h, "isn't the proof for this invoice"));
     assert!(h.query_by_label("Claim").is_none());
     // The right proof (the sample invoice's own).
-    let (_, pre, _) = invoice(0x83, 120_000, "Train ticket", 600, 7_200);
+    let (_, pre, _) = invoice(0x83, 120_000, "Train ticket", 600, 14_400);
     lightning(&mut h).proof = xcr_sdk::hex_encode(&pre);
     h.run();
     assert!(has(&h, "This proof fits the invoice"));

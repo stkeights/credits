@@ -425,7 +425,7 @@ fn end_review(snap: &UiSnapshot, p: &AccountView) -> Review {
     .line(
         "Spent so far",
         p.spent
-            .map_or_else(|| String::from("unknown"), |s| snap.display_amount(s)),
+            .map_or_else(|| String::from("unknown"), |s| s.format_display()),
     )
     .line("Network", network_label(snap.active_mode))
     .warn("Their key stops working at once. To give them a pocket again, set up a new one.")
@@ -476,13 +476,13 @@ fn change_form(
                 expiry_unix: expiry,
             }),
         )
-        .hero(format!("Up to {}", snap.display_amount(cap)))
+        .hero(format!("Up to {}", cap.format_display()))
         .line("For", p.name.clone())
-        .line("Cap now", snap.display_amount(p.cap))
+        .line("Cap now", p.cap.format_display())
         .line("Ends", format!("in {dur} ({})", format_utc_minute(expiry)))
         .line("Network", network_label(snap.active_mode));
         if let Some(spent) = p.spent {
-            r = r.line("Already spent", snap.display_amount(spent));
+            r = r.line("Already spent", spent.format_display());
             if cap <= spent {
                 r = r.warn("That's no more than they've already spent, so they can't spend anything more until you raise it.");
             }
@@ -568,7 +568,7 @@ fn set_up_form(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: &mu
                 valid_for_secs: secs,
             }),
         )
-        .hero(format!("Up to {}", snap.display_amount(cap)))
+        .hero(format!("Up to {}", cap.format_display()))
         .line("For", name)
         .line("Their key", key_fingerprint(&j.child_key))
         .line("Lasts", dur)
@@ -792,11 +792,10 @@ fn my_account(
             .line("Network fee", fee().format_display())
             .line(
                 "Left after",
-                snap.display_amount(
-                    p.left()
-                        .checked_sub(amount.saturating_add(fee()))
-                        .unwrap_or(Amount::ZERO),
-                ),
+                p.left()
+                    .checked_sub(amount.saturating_add(fee()))
+                    .unwrap_or(Amount::ZERO)
+                    .format_display(),
             )
             .warn("Payments can't be undone. Your parent can see this payment.");
             review::request(ui.ctx(), r);

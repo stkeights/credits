@@ -464,7 +464,14 @@ pub(super) fn poll_network_and_wallet(
 
     // Refresh Cross-Chain Atomic Swaps, auto-claim matching HTLCs, & refresh P2P Fiat Reputation every ~6s:
     if tick == 1 || tick.is_multiple_of(4) {
-        refresh_swaps_and_fiat_snapshot(addr, primary, fallback, state, Some(rpc_pool));
+        refresh_swaps_and_fiat_snapshot(
+            addr,
+            active_mode,
+            primary,
+            fallback,
+            state,
+            Some(rpc_pool),
+        );
     }
 
     // Run non-withdrawal `TradeOnly` Spread Bot cycle every ~12 seconds if armed:

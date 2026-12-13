@@ -87,11 +87,15 @@ pub const MIN_LOCK_SECS: u64 = xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS;
 /// The longest: an invoice that lasts a week would otherwise hold the XCR for a week when
 /// nobody pays it.
 pub const MAX_LOCK_SECS: u64 = 86_400;
-/// The person with Lightning is refused with less than this left: paying, waiting for the
-/// proof and claiming can take that long on a slow connection.
-pub const MAKER_MIN_SECS: u64 = 10 * 60;
+/// Worst-case Lightning HTLC CLTV / inclusion delta (`SwapChain::Lightning::min_timeout_gap_secs`).
+pub const MAKER_CLTV_DELTA_SECS: u64 =
+    xcr_wallet::swap_schedule::SwapChain::Lightning.min_timeout_gap_secs();
+/// The person with Lightning is refused with less than this left on the XCR lock: paying a
+/// Lightning invoice can keep an HTLC in-flight across the Lightning CLTV delta plus Credits
+/// claim inclusion, so a short window is unsafe against slow or held routes.
+pub const MAKER_MIN_SECS: u64 = MAKER_CLTV_DELTA_SECS + MIN_LOCK_SECS;
 /// And warned with less than this.
-pub const MAKER_WARN_SECS: u64 = 30 * 60;
+pub const MAKER_WARN_SECS: u64 = 2 * MAKER_CLTV_DELTA_SECS;
 /// The longest invoice description shown.
 pub const DESCRIPTION_CHARS: usize = 120;
 /// A rate further than this from the network's reference price is called far off.
@@ -141,22 +145,23 @@ pub enum InvoiceError {
 }
 
 impl InvoiceError {
-    pub fn words(self) -> &'static str {
+    pub fn words(self) -> String {
         match self {
-            Self::NotInvoice => "That isn't a Lightning invoice.",
-            Self::Damaged => {
-                "That invoice is incomplete or damaged. Scan it again, or copy all of it."
-            }
-            Self::NoAmount => {
-                "This invoice has no amount in it. Ask the shop for one with the amount filled in."
-            }
-            Self::WrongNetwork => {
-                "This invoice is for another network than the one this wallet is on: real Bitcoin goes with Mainnet, test Bitcoin with the practice network."
-            }
-            Self::Expired => "This invoice has run out. Ask the shop for a new one.",
-            Self::TooSoon => {
-                "This invoice runs out in less than 16 minutes, too soon for someone to pay it safely. Ask the shop for a new one."
-            }
+            Self::NotInvoice => String::from("That isn't a Lightning invoice."),
+            Self::Damaged => String::from(
+                "That invoice is incomplete or damaged. Scan it again, or copy all of it.",
+            ),
+            Self::NoAmount => String::from(
+                "This invoice has no amount in it. Ask the shop for one with the amount filled in.",
+            ),
+            Self::WrongNetwork => String::from(
+                "This invoice is for another network than the one this wallet is on: real Bitcoin goes with Mainnet, test Bitcoin with the practice network.",
+            ),
+            Self::Expired => String::from("This invoice has run out. Ask the shop for a new one."),
+            Self::TooSoon => format!(
+                "This invoice runs out in less than {} minutes, too soon for someone to pay it safely. Ask the shop for a new one.",
+                (INVOICE_MARGIN_SECS + MIN_LOCK_SECS) / 60
+            ),
         }
     }
 }
@@ -196,9 +201,9 @@ pub fn decode_invoice(text: &str, network: Network) -> Result<Invoice, InvoiceEr
     })
 }
 
-/// When the XCR time limit ends for a lock made at `now`: a minute before the invoice runs
-/// out and at most a day away, as core's `cli_lock_xcr_to_bolt11` sets it. Refused when
-/// that leaves less than [`MIN_LOCK_SECS`].
+/// When the XCR time limit ends for a lock made at `now`: [`INVOICE_MARGIN_SECS`] before the
+/// invoice runs out and at most a day away, as core's `cli_lock_xcr_to_bolt11` sets it. Refused
+/// when that leaves less than [`MIN_LOCK_SECS`].
 pub fn lock_expiry(inv: &Invoice, now: u64) -> Result<u64, InvoiceError> {
     if inv.expires_unix <= now {
         return Err(InvoiceError::Expired);

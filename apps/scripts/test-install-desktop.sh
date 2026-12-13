@@ -151,8 +151,14 @@ cp -r "$REL" "$WORK/no-manifest"
 rm "$WORK/no-manifest/desktop-update.manifest"
 refused "a release with no signed manifest" "desktop-update.manifest" "$WORK/install-pinned.sh" "$WORK/no-manifest"
 
+pinned_script "04$(printf '%064d' 0)" "$VERIFIER_SHA" "$WORK/install-zero.sh"
+refused "an all-zero launch placeholder key" "doesn't pin the release key yet" "$WORK/install-zero.sh" "$REL"
+
+pinned_script "05short" "$VERIFIER_SHA" "$WORK/install-short.sh"
+refused "a truncated release authority key" "doesn't pin the release key yet" "$WORK/install-short.sh" "$REL"
+
 pinned_script "$(cat "$WORK/wallets/signer1.wallet.authority")" "$VERIFIER_SHA" "$WORK/install-single.sh"
-refused "a single release key instead of a k-of-n policy" "doesn't pin the release key yet" "$WORK/install-single.sh" "$REL"
+refused "a single release key against a k-of-n manifest" "isn't the build the release authority signed" "$WORK/install-single.sh" "$REL"
 
 pinned_script "$AUTHORITY" "$(printf '%064d' 0)" "$WORK/install-wrong-verifier.sh"
 refused "a verifier that isn't the pinned one" "SHA-256 pinned in this installer" "$WORK/install-wrong-verifier.sh" "$REL"

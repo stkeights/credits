@@ -318,7 +318,7 @@ fn pay_form(
             st.travel_rule = true;
         }
         if st.exchange_name.is_empty() && !i.vasp.is_empty() {
-            st.exchange_name = i.vasp.clone();
+            st.exchange_name = crate::untrusted::shown(&i.vasp, 80);
         }
     }
     let fixed = info.as_ref().and_then(|i| i.amount);
@@ -387,14 +387,14 @@ fn pay_form(
                 return_address: with_return,
             }),
         )
-        .hero(snap.display_amount(amount))
+        .hero(amount.format_display())
         .address("To", i.recipient.clone())
         .line(
             "Network fee",
             if fee.is_zero() {
                 String::from("Free (daily public transfer)")
             } else {
-                snap.display_amount(fee)
+                fee.format_display()
             },
         )
         .line("Network", network_label(snap.active_mode))
@@ -424,11 +424,12 @@ fn pay_form(
                     if d.beneficiary_vasp.is_empty() {
                         String::from("(not named)")
                     } else {
-                        d.beneficiary_vasp.clone()
+                        crate::untrusted::shown(&d.beneficiary_vasp, 80)
                     },
                 )
                 .warn("Your name and details go only to this exchange, inside the encrypted receipt. They're never put on the network.");
         }
+        let r = crate::safety_tab::annotate_review(r, snap, &i.recipient, amount);
         review::request(
             ui.ctx(),
             r.warn("Check the address. Payments can't be undone."),
@@ -436,13 +437,20 @@ fn pay_form(
     }
 }
 
+fn plain_xcr(amount: Amount) -> String {
+    amount.to_decimal_string()
+}
+
 fn host_of(url: &str) -> String {
-    url.trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_owned()
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Strip URL userinfo (`trusted.com@evil.com`) so a phishing link cannot disguise the real host.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    crate::untrusted::shown(host, 120)
 }
 
 fn travel_rule_form(
@@ -649,7 +657,7 @@ fn receipt_row(
         RichText::new(format!(
             "{} · from {} · {}",
             format_utc_minute(r.received_unix),
-            r.payer,
+            crate::untrusted::shown(&r.payer, 80),
             if r.confirmed {
                 "confirmed on the network"
             } else {
@@ -661,7 +669,13 @@ fn receipt_row(
     );
     if !r.travel_rule.is_empty() {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Sender: {}", r.travel_rule)).small());
+            ui.label(
+                RichText::new(format!(
+                    "Sender: {}",
+                    crate::untrusted::shown(&r.travel_rule, 160)
+                ))
+                .small(),
+            );
             if ui
                 .small_button("Copy IVMS101")
                 .on_hover_text(
@@ -684,8 +698,7 @@ fn receipt_row(
         let idx = match st.refund_amounts.iter().position(|(id, _)| *id == r.id) {
             Some(i) => i,
             None => {
-                st.refund_amounts
-                    .push((r.id, r.amount.format_display().replace(" XCR", "")));
+                st.refund_amounts.push((r.id, plain_xcr(r.amount)));
                 st.refund_amounts.len() - 1
             }
         };
@@ -699,29 +712,30 @@ fn receipt_row(
                 .clicked()
                 && let Some(amount) = amt
             {
+                let rev = Review::new(
+                    "You're refunding",
+                    format!("Refund {}", amount.format_display()),
+                    UserCommand::Merchant(MerchantAction::Refund {
+                        receipt: r.id,
+                        amount,
+                    }),
+                )
+                .hero(amount.format_display())
+                .line(
+                    "For",
+                    crate::tills::label_of(Some(&r.invoice))
+                        .unwrap_or_else(|| String::from("-")),
+                )
+                .line("Paid", r.amount.format_display())
+                .line("To", "The customer's one-time return address")
+                .line(
+                    "Network fee",
+                    Amount::from_bits(MIN_BASE_FEE_BITS).format_display(),
+                )
+                .warn("A return address takes one refund. Refunds can't be undone.");
                 review::request(
                     ui.ctx(),
-                    Review::new(
-                        "You're refunding",
-                        format!("Refund {}", amount.format_display()),
-                        UserCommand::Merchant(MerchantAction::Refund {
-                            receipt: r.id,
-                            amount,
-                        }),
-                    )
-                    .hero(snap.display_amount(amount))
-                    .line(
-                        "For",
-                        crate::tills::label_of(Some(&r.invoice))
-                            .unwrap_or_else(|| String::from("-")),
-                    )
-                    .line("Paid", snap.display_amount(r.amount))
-                    .line("To", "The customer's one-time return address")
-                    .line(
-                        "Network fee",
-                        snap.display_amount(Amount::from_bits(MIN_BASE_FEE_BITS)),
-                    )
-                    .warn("A return address takes one refund. Refunds can't be undone."),
+                    crate::safety_tab::annotate_review(rev, snap, &r.payer, amount),
                 );
             }
         });
@@ -866,16 +880,21 @@ fn reserves_card(
                             pal.danger
                         }),
                     );
-                    ui.label(RichText::new(&c.message).small());
+                    ui.label(RichText::new(crate::untrusted::shown(&c.message, 240)).small());
+                    let safe_addrs: Vec<String> = c
+                        .addresses
+                        .iter()
+                        .map(|a| crate::untrusted::shown(a, 80))
+                        .collect();
                     ui.label(
                         RichText::new(format!(
                             "{} · made {} · {} entries · held {} then, {} now · pockets {}",
-                            c.label,
+                            crate::untrusted::shown(&c.label, 80),
                             format_utc_minute(c.as_of_unix),
                             c.entries,
                             snap.display_amount(c.asset_total),
                             snap.display_amount(c.asset_total_now),
-                            c.addresses.join(", ")
+                            safe_addrs.join(", ")
                         ))
                         .small()
                         .color(pal.text_muted),
@@ -1000,5 +1019,18 @@ mod reserves_tests {
             reserves_balance_problem("0"),
             Some("Enter a balance above zero")
         );
+    }
+
+    #[test]
+    fn host_of_strips_userinfo_and_plain_xcr_has_no_commas() {
+        assert_eq!(host_of("https://trusted.com@evil.com/receipt?x=1"), "evil.com");
+        assert_eq!(
+            host_of("http://shop.example:8080/api#frag"),
+            "shop.example:8080"
+        );
+        let big = Amount::from_credits(1_234).unwrap();
+        let text = plain_xcr(big);
+        assert!(!text.contains(','));
+        assert_eq!(parse_decimal_xcr(&text), Some(big));
     }
 }

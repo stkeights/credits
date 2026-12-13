@@ -42,17 +42,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, RichText};
 use xcr_crypto::sha256;
 use xcr_primitives::Hash32;
-use xcr_sdk::{Bolt11Invoice, build_bitcoin_p2wsh_htlc, hex_decode_array, hex_encode};
+use xcr_sdk::{build_bitcoin_p2wsh_htlc, hex_decode_array, hex_encode};
+use xcr_wallet::swap_schedule::{CounterLock, SwapChain, refuse_unsafe_counter_lock};
 
 pub use xcr_wallet::atomic_swaps::{EXTERNAL_RAILS, HtlcView};
 
-use crate::backend::{UiSnapshot, UserCommand};
+use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};
 use crate::kit;
+use crate::lightning as ln;
 use crate::review::{self, Review};
 use crate::shell::Cx;
 use crate::theme_qr::ThemePalette;
 
-pub type Bolt11ParseCache = Option<(String, Result<(Bolt11Invoice, String), String>)>;
+/// Hard upper bound (48 hours) on a cross-chain counter-lock we sign when taking an offer.
+pub const MAX_TAKER_TIMELOCK_SECS: u64 = 48 * 3_600;
+
+pub type Bolt11ParseCache = Option<(String, ActiveNetworkMode, Result<ln::Invoice, ln::InvoiceError>)>;
 
 pub struct AtomicSwapUiState {
     pub rail_idx: usize,
@@ -314,9 +319,135 @@ pub(crate) fn bitcoin_p2wsh_utxo_urls(
     }
 }
 
+/// Parses a positive decimal BTC string (up to 8 decimal places) into exact satoshis.
+pub(crate) fn parse_btc_amount_sats(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return None;
+    }
+    let mut parts = s.split('.');
+    let whole_str = parts.next()?;
+    let frac_str = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
+        return None;
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse().ok()?
+    };
+    let frac_sats: u64 = match frac_str {
+        None | Some("") => 0,
+        Some(f) => {
+            if f.len() > 8 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let scale = 10u64.pow((8 - f.len()) as u32);
+            f.parse::<u64>().ok()?.checked_mul(scale)?
+        }
+    };
+    let total = whole.checked_mul(100_000_000)?.checked_add(frac_sats)?;
+    (total > 0).then_some(total)
+}
+
+/// Computes the Bitcoin P2WSH refund locktime with a mandatory Bitcoin safety stagger
+/// (`SwapChain::Bitcoin::min_timeout_gap_secs()`) strictly beyond the posted XCR offer timelock.
+pub(crate) fn btc_p2wsh_locktime_unix(now_unix: u64, post_timelock_mins: u64) -> u32 {
+    let offer_secs = post_timelock_mins
+        .saturating_mul(60)
+        .max(xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS);
+    let btc_secs = offer_secs.saturating_add(SwapChain::Bitcoin.min_timeout_gap_secs());
+    now_unix.saturating_add(btc_secs).min(u32::MAX as u64) as u32
+}
+
+/// Computes a safe XCR counter-lock duration when taking another party's cross-chain offer,
+/// enforcing the chain's mandatory stagger gap, a 48-hour upper bound, and
+/// [`refuse_unsafe_counter_lock`].
+pub(crate) fn safe_taker_timelock_secs(
+    counter_asset: &str,
+    offer_timelock_secs: u64,
+    now_unix: u64,
+) -> Result<u64, &'static str> {
+    let chain = SwapChain::from_asset(counter_asset);
+    let gap = chain.min_timeout_gap_secs();
+    if offer_timelock_secs > MAX_TAKER_TIMELOCK_SECS.saturating_add(gap) {
+        return Err("Offer time limit is longer than the 48-hour safety cap");
+    }
+    let Some(our_secs) = offer_timelock_secs.checked_sub(gap) else {
+        return Err("Offer time limit is shorter than the chain's safe inclusion gap");
+    };
+    let our_secs = our_secs.min(MAX_TAKER_TIMELOCK_SECS);
+    if our_secs < xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS {
+        return Err("Offer leaves too little time after the safety margin");
+    }
+    let our_expiry = now_unix.saturating_add(our_secs);
+    let their_expiry = now_unix.saturating_add(offer_timelock_secs);
+    refuse_unsafe_counter_lock(
+        chain,
+        CounterLock {
+            our_expiry_unix: our_expiry,
+            their_expiry_unix: their_expiry,
+            their_confirmations: chain.min_funding_confirmations(),
+        },
+    )?;
+    Ok(our_secs)
+}
+
+/// Parses an Esplora `/address/{addr}/utxo` JSON reply strictly, separating confirmed from
+/// unconfirmed outputs and checking confirmed satoshis against `expected_sats`.
+pub(crate) fn summarize_esplora_utxos(
+    network_label: Option<&str>,
+    clean: &str,
+    body: &[u8],
+    expected_sats: Option<u64>,
+) -> Result<Option<String>, String> {
+    let utxos = xcr_multichain::net::esplora::parse_unspent_json(body)
+        .map_err(|e| format!("Invalid Esplora UTXO reply: {e}"))?;
+    if utxos.is_empty() {
+        return Ok(None);
+    }
+    let mut confirmed_sats = 0u64;
+    let mut confirmed_count = 0usize;
+    let mut unconfirmed_sats = 0u64;
+    let mut unconfirmed_count = 0usize;
+    for u in utxos {
+        if u.confirmed {
+            confirmed_sats = confirmed_sats.saturating_add(u.value);
+            confirmed_count += 1;
+        } else {
+            unconfirmed_sats = unconfirmed_sats.saturating_add(u.value);
+            unconfirmed_count += 1;
+        }
+    }
+    let net_tag = network_label
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+    if confirmed_count == 0 {
+        return Ok(Some(format!(
+            "Unconfirmed bitcoin{net_tag} seen at {clean} ({unconfirmed_sats} sats in {unconfirmed_count} unconfirmed output(s)) — wait for confirmation before continuing."
+        )));
+    }
+    if let Some(req) = expected_sats
+        && confirmed_sats < req
+    {
+        return Ok(Some(format!(
+            "Confirmed bitcoin{net_tag} at {clean} is {confirmed_sats} sats — short of the expected {req} sats ({unconfirmed_sats} sats unconfirmed). Do not treat as funded."
+        )));
+    }
+    Ok(Some(format!(
+        "Confirmed bitcoin{net_tag} at {clean}: {confirmed_sats} sats ({confirmed_count} confirmed output(s))."
+    )))
+}
+
 /// Stateless HTTPS Esplora UTXO check (`mempool.space`) for a generated Bitcoin `bc1q…` / `tb1q…`
 /// SegWit `P2WSH` HTLC address (`CREATE_NO_WINDOW` — zero background daemon bloat).
-pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
+pub fn probe_bitcoin_p2wsh_utxo(address: &str, expected_sats: Option<u64>) -> Result<String, String> {
     let clean = address.trim();
     let urls = bitcoin_p2wsh_utxo_urls(clean)?;
     let curl = crate::updater::system_curl_binary()
@@ -348,14 +479,9 @@ pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
             continue;
         }
         any_ok = true;
-        let body = String::from_utf8_lossy(&out.stdout);
-        if body.trim() != "[]" {
-            let count = body.matches("\"txid\"").count();
-            return Ok(if urls.len() > 1 {
-                format!("Bitcoin ({network_label}) has arrived at {clean} ({count} payments).")
-            } else {
-                format!("Bitcoin has arrived at {clean} ({count} payments).")
-            });
+        let label = (urls.len() > 1).then_some(*network_label);
+        if let Some(summary) = summarize_esplora_utxos(label, clean, &out.stdout, expected_sats)? {
+            return Ok(summary);
         }
     }
     if !any_ok {
@@ -363,7 +489,7 @@ pub fn probe_bitcoin_p2wsh_utxo(address: &str) -> Result<String, String> {
             "Couldn't reach mempool.space to check. Try again in a moment.",
         ));
     }
-    Ok(format!("No bitcoin at {clean} yet."))
+    Ok(format!("No confirmed bitcoin at {clean} yet."))
 }
 
 pub fn render_atomic_swap_subtab(ui: &mut egui::Ui, cx: &Cx, sw_ui: &mut AtomicSwapUiState) {
@@ -501,18 +627,12 @@ fn render_atomic_post_card(
             );
             let trimmed_bolt11 = sw_ui.bolt11_input.trim();
             if !trimmed_bolt11.is_empty() {
-                if sw_ui
-                    .bolt11_cache
-                    .as_ref()
-                    .is_none_or(|(cached_in, _)| cached_in != trimmed_bolt11)
-                {
-                    let parsed = Bolt11Invoice::parse(trimmed_bolt11)
-                        .map(|inv| {
-                            let short_hl = inv.payment_hash.to_hex()[..18].to_owned();
-                            (inv, short_hl)
-                        })
-                        .map_err(|e| e.to_string());
-                    sw_ui.bolt11_cache = Some((trimmed_bolt11.to_owned(), parsed));
+                if sw_ui.bolt11_cache.as_ref().is_none_or(|(cached_in, mode, _)| {
+                    cached_in != trimmed_bolt11 || *mode != snap.active_mode
+                }) {
+                    let parsed = ln::decode_invoice(trimmed_bolt11, snap.active_mode);
+                    sw_ui.bolt11_cache =
+                        Some((trimmed_bolt11.to_owned(), snap.active_mode, parsed));
                 }
                 let AtomicSwapUiState {
                     bolt11_cache,
@@ -520,66 +640,90 @@ fn render_atomic_post_card(
                     bolt11_xcr_str,
                     ..
                 } = sw_ui;
-                if let Some((_, res)) = bolt11_cache.as_ref() {
+                if let Some((_, _, res)) = bolt11_cache.as_ref() {
                     match res {
-                        Ok((inv, short_hl)) => {
-                            let sats_txt = inv
-                                .amount_msat
-                                .map(|m| format!("{} sats", m / 1_000))
-                                .unwrap_or_else(|| String::from("any amount"));
-                            ui.label(
-                                RichText::new(format!(
-                                    "A valid {} invoice for {sats_txt}",
-                                    inv.network,
-                                ))
-                                .small()
-                                .color(pal.success),
-                            )
-                            .on_hover_text(format!("Payment hash {short_hl}…"));
-                            ui.columns(2, |cols| {
-                                cols[0].label("Who gets the XCR");
-                                cols[0].add(
-                                    kit::input(bolt11_recipient_str)
-                                        .hint_text("@peer.xcr or address:…")
-                                        .desired_width(f32::INFINITY),
-                                );
-                                cols[1].label("XCR to lock");
-                                cols[1].add(
-                                    kit::input(bolt11_xcr_str)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            if xcr_ui::Button::secondary("Lock XCR to this invoice")
-                                .full_width()
-                                .show(ui, &kit::theme(pal))
-                                .clicked()
-                            {
-                                let cmd = UserCommand::LockCrossChainHtlc {
-                                    recipient: bolt11_recipient_str.clone(),
-                                    xcr_amount_str: bolt11_xcr_str.clone(),
-                                    hashlock: inv.payment_hash,
-                                    timelock_secs: inv.expiry_secs.max(1_800),
+                        Ok(inv) => match ln::lock_expiry(inv, now_unix) {
+                            Ok(expiry_unix) => {
+                                let short_hl = inv.payment_hash.to_hex()[..18].to_owned();
+                                let timelock_secs = expiry_unix.saturating_sub(now_unix);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Valid invoice for {} — {}",
+                                        inv.sats_words(),
+                                        inv.description_shown(),
+                                    ))
+                                    .small()
+                                    .color(pal.success),
+                                )
+                                .on_hover_text(format!("Payment hash {short_hl}…"));
+                                ui.columns(2, |cols| {
+                                    cols[0].label("Who gets the XCR");
+                                    cols[0].add(
+                                        kit::input(bolt11_recipient_str)
+                                            .hint_text("@peer.xcr or address:…")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    cols[1].label("XCR to lock");
+                                    cols[1].add(
+                                        kit::input(bolt11_xcr_str)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                let parsed_amt = xcr_sdk::parse_decimal_xcr(bolt11_xcr_str.trim())
+                                    .filter(|a| !a.is_zero());
+                                let blocked = if bolt11_recipient_str.trim().is_empty() {
+                                    Some("Enter who gets the XCR")
+                                } else if parsed_amt.is_none() {
+                                    Some("Enter a valid XCR amount")
+                                } else {
+                                    None
                                 };
-                                match xcr_sdk::parse_decimal_xcr(&bolt11_xcr_str.clone()).filter(|a| !a.is_zero()) {
-                                Some(amt) => review::request(
-                                    ui.ctx(),
-                                    Review::new("You're locking XCR for a swap", format!("Lock {}", amt.format_display()), cmd)
+                                if xcr_ui::Button::secondary("Lock XCR to this invoice")
+                                    .full_width()
+                                    .blocked(blocked)
+                                    .show(ui, &kit::theme(pal))
+                                    .clicked()
+                                    && let Some(amt) = parsed_amt
+                                {
+                                    let cmd = UserCommand::LockCrossChainHtlc {
+                                        recipient: bolt11_recipient_str.trim().to_owned(),
+                                        xcr_amount_str: amt.to_decimal_string(),
+                                        hashlock: inv.payment_hash,
+                                        timelock_secs,
+                                    };
+                                    review::request(
+                                        ui.ctx(),
+                                        Review::new(
+                                            "You're locking XCR for a swap",
+                                            format!("Lock {}", amt.format_display()),
+                                            cmd,
+                                        )
                                         .hero(amt.format_display())
-                                        .address("Paid to, once they reveal the secret", bolt11_recipient_str.clone())
-                                        .line("If the swap doesn't finish", format!("Refund after {} min", inv.expiry_secs.max(1_800) / 60))
+                                        .address(
+                                            "Paid to, once they reveal the secret",
+                                            bolt11_recipient_str.trim().to_owned(),
+                                        )
+                                        .line("Invoice", inv.sats_words())
+                                        .line(
+                                            "If the swap doesn't finish",
+                                            format!("Refund after {}", ln::date_words(expiry_unix)),
+                                        )
                                         .warn("Only lock after checking the other side of the trade. Locked XCR can't be spent until the swap completes or the refund time passes."),
-                                ),
-                                // Nothing can be locked; the backend reports the problem.
-                                None => {
-                                    let _ = cmd_tx.send(cmd);
+                                    );
                                 }
                             }
+                            Err(e) => {
+                                ui.label(
+                                    RichText::new(e.words())
+                                        .small()
+                                        .color(pal.danger),
+                                );
                             }
-                        }
+                        },
                         Err(e) => {
                             ui.label(
-                                RichText::new(format!("This invoice can't be read: {e}"))
+                                RichText::new(e.words())
                                     .small()
                                     .color(pal.danger),
                             );
@@ -648,7 +792,8 @@ fn render_atomic_post_card(
                             snap.active_mode,
                             crate::backend::ActiveNetworkMode::MainnetLiveOrStandby
                         );
-                        let lock_u32 = (now_unix.saturating_add(7_200)).min(u32::MAX as u64) as u32;
+                        let lock_u32 =
+                            btc_p2wsh_locktime_unix(now_unix, sw_ui.post_timelock_mins);
                         if let Ok((script, addr)) = build_bitcoin_p2wsh_htlc(
                             is_main,
                             &latest_sec.hashlock,
@@ -673,11 +818,15 @@ fn render_atomic_post_card(
                         }
                         if ui
                             .button("Check if it's funded")
-                            .on_hover_text("Asks mempool.space whether bitcoin has arrived at this address.")
+                            .on_hover_text("Asks mempool.space whether confirmed bitcoin has arrived at this address.")
                             .clicked()
                         {
+                            let expected_sats = (cur_rail.0 == "BTC")
+                                .then(|| parse_btc_amount_sats(&sw_ui.post_ext_amount_str))
+                                .flatten();
                             let _ = cmd_tx.send(UserCommand::ProbeBitcoinP2wshAddress {
                                 address: sw_ui.generated_btc_p2wsh_addr.clone(),
+                                expected_sats,
                             });
                         }
                     }
@@ -767,29 +916,52 @@ fn render_atomic_board_card(
                         {
                             ui.ctx().copy_text(off.to_uri());
                         }
-                        if off.maker_address != snap.account_address
-                            && xcr_ui::Button::secondary("Take this offer")
+                        if off.maker_address != snap.account_address {
+                            let safe_lock = safe_taker_timelock_secs(
+                                &off.counter_asset,
+                                off.timelock_secs,
+                                now_unix,
+                            );
+                            let blocked = safe_lock.err();
+                            if xcr_ui::Button::secondary("Take this offer")
                                 .compact()
+                                .blocked(blocked)
                                 .show(ui, &kit::theme(pal))
                                 .clicked()
-                        {
-                            let cmd = UserCommand::LockCrossChainHtlc {
-                                recipient: Hash32(off.maker_address.0).to_hex(),
-                                xcr_amount_str: off.xcr_amount.to_decimal_string(),
-                                hashlock: off.hashlock,
-                                timelock_secs: off.timelock_secs.max(1_800),
-                            };
-                            match xcr_sdk::parse_decimal_xcr(&off.xcr_amount.to_decimal_string()).filter(|a| !a.is_zero()) {
-                                Some(amt) => review::request(
-                                    ui.ctx(),
-                                    Review::new("You're locking XCR for a swap", format!("Lock {}", amt.format_display()), cmd)
+                                && let Ok(safe_secs) = safe_lock
+                            {
+                                let chain = SwapChain::from_asset(&off.counter_asset);
+                                let min_confs = chain.min_funding_confirmations();
+                                let cmd = UserCommand::LockCrossChainHtlc {
+                                    recipient: Hash32(off.maker_address.0).to_hex(),
+                                    xcr_amount_str: off.xcr_amount.to_decimal_string(),
+                                    hashlock: off.hashlock,
+                                    timelock_secs: safe_secs,
+                                };
+                                if !off.xcr_amount.is_zero() {
+                                    let amt = off.xcr_amount;
+                                    review::request(
+                                        ui.ctx(),
+                                        Review::new(
+                                            "You're locking XCR for a swap",
+                                            format!("Lock {}", amt.format_display()),
+                                            cmd,
+                                        )
                                         .hero(amt.format_display())
-                                        .address("Paid to, once they reveal the secret", Hash32(off.maker_address.0).to_hex())
-                                        .line("If the swap doesn't finish", format!("Refund after {} min", off.timelock_secs.max(1_800) / 60))
-                                        .warn("Only lock after checking the other side of the trade. Locked XCR can't be spent until the swap completes or the refund time passes."),
-                                ),
-                                // Nothing can be locked; the backend reports the problem.
-                                None => {
+                                        .address(
+                                            "Paid to, once they reveal the secret",
+                                            Hash32(off.maker_address.0).to_hex(),
+                                        )
+                                        .line(
+                                            "If the swap doesn't finish",
+                                            format!("Refund after {} min", safe_secs / 60),
+                                        )
+                                        .warn(format!(
+                                            "Only lock after verifying the other side's funding lock has at least {min_confs} confirmation(s) on {}. Locked XCR can't be spent until the swap completes or the refund time passes.",
+                                            off.counter_asset
+                                        )),
+                                    );
+                                } else {
                                     let _ = cmd_tx.send(cmd);
                                 }
                             }
@@ -848,7 +1020,7 @@ fn render_atomic_board_card(
                             .on_hover_text("Use it to claim the other coin on its own chain.")
                             .clicked()
                     {
-                        ui.ctx().copy_text(hex_encode_bytes(&pre));
+                        kit::copy_secret(ui.ctx(), hex_encode_bytes(&pre));
                     }
                     if h.status == 0
                         && now_unix >= h.expiry_unix
@@ -1090,7 +1262,7 @@ mod tests {
         assert!(addr.starts_with("bc1q"));
         assert!(script.len() > 100);
 
-        let inv_str = Bolt11Invoice::encode_with_sig(
+        let inv_str = xcr_sdk::Bolt11Invoice::encode_with_sig(
             "lnbc",
             Some(250_000),
             1_798_761_600,
@@ -1100,8 +1272,68 @@ mod tests {
             &[0x11; 65],
         )
         .unwrap();
-        let parsed = Bolt11Invoice::parse(&inv_str).unwrap();
+        let parsed = xcr_sdk::Bolt11Invoice::parse(&inv_str).unwrap();
         assert_eq!(parsed.payment_hash, hashlock);
         assert!(parsed.verify_preimage(&preimage));
+    }
+
+    #[test]
+    fn esplora_probe_rejects_unconfirmed_dust_and_verifies_confirmed_value() {
+        let txid = "11".repeat(32);
+        let unconf = format!(
+            r#"[{{"txid":"{txid}","vout":0,"value":546,"status":{{"confirmed":false}}}}]"#
+        );
+        let msg = summarize_esplora_utxos(None, "bc1qtest", unconf.as_bytes(), Some(250_000))
+            .unwrap()
+            .unwrap();
+        assert!(msg.contains("Unconfirmed"), "got: {msg}");
+        assert!(!msg.contains("Confirmed bitcoin"));
+
+        let short_conf = format!(
+            r#"[{{"txid":"{txid}","vout":0,"value":546,"status":{{"confirmed":true}}}}]"#
+        );
+        let msg = summarize_esplora_utxos(None, "bc1qtest", short_conf.as_bytes(), Some(250_000))
+            .unwrap()
+            .unwrap();
+        assert!(msg.contains("short of the expected 250000 sats"), "got: {msg}");
+
+        let ok_conf = format!(
+            r#"[{{"txid":"{txid}","vout":0,"value":250000,"status":{{"confirmed":true}}}}]"#
+        );
+        let msg = summarize_esplora_utxos(None, "bc1qtest", ok_conf.as_bytes(), Some(250_000))
+            .unwrap()
+            .unwrap();
+        assert!(msg.contains("Confirmed bitcoin at bc1qtest: 250000 sats"), "got: {msg}");
+
+        assert!(summarize_esplora_utxos(None, "bc1qtest", b"not json", None).is_err());
+        assert_eq!(parse_btc_amount_sats("0.0025"), Some(250_000));
+        assert_eq!(parse_btc_amount_sats("0"), None);
+        assert_eq!(parse_btc_amount_sats("-1"), None);
+    }
+
+    #[test]
+    fn cross_chain_timelocks_enforce_stagger_and_upper_bound() {
+        let now = 1_800_000_000u64;
+        // Bitcoin P2WSH locktime must stagger beyond post_timelock_mins by at least 1 hour.
+        let btc_lock = btc_p2wsh_locktime_unix(now, 180) as u64;
+        assert_eq!(btc_lock, now + 180 * 60 + SwapChain::Bitcoin.min_timeout_gap_secs());
+        assert!(
+            refuse_unsafe_counter_lock(
+                SwapChain::Bitcoin,
+                CounterLock {
+                    our_expiry_unix: now + 180 * 60,
+                    their_expiry_unix: btc_lock,
+                    their_confirmations: SwapChain::Bitcoin.min_funding_confirmations(),
+                }
+            )
+            .is_ok()
+        );
+
+        // Taker lock refuses zero-gap / too-short offers and overly long offers.
+        assert!(safe_taker_timelock_secs("BTC", 3_600, now).is_err());
+        assert!(safe_taker_timelock_secs("BTC", 4_000, now).is_err());
+        assert!(safe_taker_timelock_secs("BTC", 100 * 3_600, now).is_err());
+        // Valid 2-hour BTC offer produces a 1-hour XCR counter-lock.
+        assert_eq!(safe_taker_timelock_secs("BTC", 7_200, now), Ok(3_600));
     }
 }

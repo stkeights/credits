@@ -196,10 +196,10 @@ fn ready(ui: &mut egui::Ui, cx: &mut Cx, mv: &mut MoveUi, words: &str, new_short
             )
             .summary(format!(
                 "You move {} to your new wallet {new_short}.",
-                snap.display_amount(moving)
+                moving.format_display()
             ))
             .detail("It arrives as a private payment and shows up in a few seconds.")
-            .hero(snap.display_amount(moving))
+            .hero(moving.format_display())
             .line("Network fee", fee().format_display())
         };
         review::request(ui.ctx(), r);

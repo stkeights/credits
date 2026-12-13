@@ -35,8 +35,11 @@
 //! The cash trade panel (peer-to-peer, for a bank transfer). The escrow logic (2-of-3 vaults, tickets, co-signatures, reputation)
 //! is shared with the mobile app in [`xcr_wallet::fiat_escrow`]; this file only draws it.
 
+use std::collections::BTreeMap;
+
 use eframe::egui::{self, RichText};
-use xcr_primitives::Hash32;
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_wallet::fiat_escrow::{fiat_lock_total, seller_bond};
 
 pub use xcr_wallet::atomic_swaps::FIAT_OFFER_PREFIX;
 pub use xcr_wallet::fiat_escrow::{FIAT_RAILS, encode_fiat_escrow_ticket, encode_pubkey_hex66};
@@ -56,7 +59,9 @@ pub struct P2pFiatUiState {
     pub lock_bond_pct: u64,
     pub lock_fiat_memo: String,
     pub import_escrow_ticket: String,
-    pub paste_buyer_cosig: String,
+    /// Per-escrow pasted buyer co-signature keyed by `vault_id` so one trade's input cannot
+    /// accidentally bleed into another open trade.
+    pub paste_buyer_cosig: BTreeMap<Hash32, String>,
 }
 
 impl Default for P2pFiatUiState {
@@ -70,7 +75,7 @@ impl Default for P2pFiatUiState {
             lock_bond_pct: 15, // 15% Bisq-style anti-fraud security deposit
             lock_fiat_memo: String::from("AUD PayID, ref XCR"),
             import_escrow_ticket: String::new(),
-            paste_buyer_cosig: String::new(),
+            paste_buyer_cosig: BTreeMap::new(),
         }
     }
 }
@@ -229,29 +234,49 @@ fn render_p2p_fiat_left_card(
             );
         });
         ui.add_space(4.0);
+        let trade_amt =
+            xcr_sdk::parse_decimal_xcr(f_ui.lock_trade_xcr_str.trim()).filter(|a| !a.is_zero());
+        let lock_blocked = if f_ui.lock_buyer_pubkey_hex66.trim().is_empty() {
+            Some("Enter the buyer's key")
+        } else if trade_amt.is_none() {
+            Some("Enter a valid XCR amount")
+        } else {
+            None
+        };
         if xcr_ui::Button::secondary("Lock the XCR")
             .full_width()
+            .blocked(lock_blocked)
             .show(ui, &kit::theme(pal))
             .clicked()
+            && let Some(trade_xcr) = trade_amt
         {
+            let bond_xcr = seller_bond(trade_xcr, f_ui.lock_bond_pct);
+            let total_xcr = fiat_lock_total(trade_xcr, bond_xcr);
+            let fee_xcr = Amount::from_bits(MIN_BASE_FEE_BITS);
             review::request(
                 ui.ctx(),
                 Review::new(
                     "You're locking XCR for a cash trade",
-                    "Lock the XCR",
+                    format!("Lock {}", total_xcr.format_display()),
                     UserCommand::LockP2pFiatEscrow {
                         buyer_pubkey_hex66: f_ui.lock_buyer_pubkey_hex66.clone(),
-                        trade_xcr_str: f_ui.lock_trade_xcr_str.clone(),
+                        trade_xcr_str: trade_xcr.to_decimal_string(),
                         bond_pct: f_ui.lock_bond_pct,
                         fiat_label: f_ui.lock_fiat_memo.clone(),
                     },
                 )
-                .hero(kit::typed_xcr(&f_ui.lock_trade_xcr_str))
+                .hero(total_xcr.format_display())
                 .address(
                     "Buyer's key",
                     f_ui.lock_buyer_pubkey_hex66.trim().to_owned(),
                 )
-                .line("Your bond", format!("{}% of the trade", f_ui.lock_bond_pct))
+                .line("Trade amount", trade_xcr.format_display())
+                .line(
+                    "Your bond",
+                    format!("{} ({}%)", bond_xcr.format_display(), f_ui.lock_bond_pct),
+                )
+                .line("Network fee", fee_xcr.format_display())
+                .line("Total leaving wallet", total_xcr.format_display())
                 .line("For", f_ui.lock_fiat_memo.trim().to_owned())
                 .warn("Only release the XCR once the payment has really arrived in your account."),
             );
@@ -423,11 +448,14 @@ fn render_p2p_fiat_right_card(
 
                         if esc.seller_address == snap.account_address {
                             ui.add_space(4.0);
-                            ui.add(
-                                kit::input(&mut f_ui.paste_buyer_cosig)
-                                    .hint_text("The buyer's signature, only if it hasn't arrived by itself")
-                                    .desired_width(ui.available_width() - 16.0),
-                            );
+                            let pasted = f_ui.paste_buyer_cosig.entry(esc.vault_id).or_default();
+                            ui.push_id(esc.vault_id, |ui| {
+                                ui.add(
+                                    kit::input(pasted)
+                                        .hint_text("The buyer's signature, only if it hasn't arrived by itself")
+                                        .desired_width(ui.available_width() - 16.0),
+                                );
+                            });
                             ui.add_space(4.0);
                             if xcr_ui::Button::secondary("Release the XCR and get your bond back")
                                 .compact()
@@ -435,8 +463,8 @@ fn render_p2p_fiat_right_card(
                                 .show(ui, &kit::theme(pal))
                                 .clicked()
                             {
-                                let sig_in = if !f_ui.paste_buyer_cosig.trim().is_empty() {
-                                    f_ui.paste_buyer_cosig.clone()
+                                let sig_in = if !pasted.trim().is_empty() {
+                                    pasted.clone()
                                 } else {
                                     esc.buyer_cosig_hex.clone()
                                 };

@@ -59,7 +59,8 @@ fn save_text(app_hint: &str, text: &str) -> Result<std::path::PathBuf, String> {
         .filter(|d| d.is_dir())
         .ok_or_else(|| String::from("Couldn't find your Downloads folder."))?;
     let path = dir.join(app_hint);
-    std::fs::write(&path, text).map_err(|e| format!("Couldn't save: {e}"))?;
+    xcr_secrets::write_owner_only_file(&path, text.as_bytes())
+        .map_err(|e| format!("Couldn't save: {e}"))?;
     Ok(path)
 }
 
@@ -297,11 +298,11 @@ fn presigned_sign(
                 "Sign transfer",
                 UserCommand::Payments(PaymentsAction::SignPresigned { unsigned: code }),
             )
-            .hero(snap.display_amount(t.amount))
+            .hero(t.amount.format_display())
             .address("To", xcr_primitives::Hash32(t.recipient.0).to_hex())
             .line("From", "This wallet")
-            .line("Network fee", snap.display_amount(t.fee))
-            .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))
+            .line("Network fee", t.fee.format_display())
+            .line("Total", t.amount.saturating_add(t.fee).format_display())
             .line("Payment lane", format!("{} (slot {})", t.lane_id, t.lane_seq))
             .warn("Anyone holding the signed transfer can send it, once, at any time. It doesn't expire: to stop it, use Cancel in step 3.")
             .warn("Check the address. Payments can't be undone."),
@@ -353,11 +354,11 @@ fn presigned_send(ui: &mut egui::Ui, snap: &UiSnapshot, pal: &ThemePalette, st: 
                         signed: code.clone(),
                     }),
                 )
-                .hero(snap.display_amount(t.amount))
+                .hero(t.amount.format_display())
                 .address("To", xcr_primitives::Hash32(t.recipient.0).to_hex())
                 .line("From", t.sender.short_hex())
-                .line("Network fee", snap.display_amount(t.fee))
-                .line("Total", snap.display_amount(t.amount.saturating_add(t.fee)))
+                .line("Network fee", t.fee.format_display())
+                .line("Total", t.amount.saturating_add(t.fee).format_display())
                 .line("Network", network_label(snap.active_mode))
                 .warn("Check the address. Payments can't be undone."),
             );

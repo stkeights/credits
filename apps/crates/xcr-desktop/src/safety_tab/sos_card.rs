@@ -368,8 +368,8 @@ fn courier(ui: &mut egui::Ui, snap: &UiSnapshot, th: &Theme) {
     ui.add_space(space::SM);
 }
 
-fn fund_review(snap: &UiSnapshot) -> Review {
-    let shown = snap.display_amount(SOS_COURIER_FLOAT);
+fn fund_review(_snap: &UiSnapshot) -> Review {
+    let shown = SOS_COURIER_FLOAT.format_display();
     Review::new(
         "You're filling the SOS courier",
         format!("Send {shown}"),
@@ -380,10 +380,10 @@ fn fund_review(snap: &UiSnapshot) -> Review {
         "{shown} goes from this wallet to the courier that pays for alarms."
     ))
     .detail("Nothing on the network connects the courier to your decoy.")
-    .line("Network fee", snap.display_amount(fee()))
+    .line("Network fee", fee().format_display())
     .line(
         "Total",
-        snap.display_amount(SOS_COURIER_FLOAT.saturating_add(fee())),
+        SOS_COURIER_FLOAT.saturating_add(fee()).format_display(),
     )
     .warn("You can bring what is left back to this wallet at any time.")
 }
@@ -397,18 +397,18 @@ fn drill_review(snap: &UiSnapshot) -> Review {
     )
     .summary("Each guardian's app reports a test and cancels nothing.")
     .line("Guardians", v.guardians.len().to_string())
-    .line("Paid by the courier", snap.display_amount(v.alarm_cost))
+    .line("Paid by the courier", v.alarm_cost.format_display())
     .warn("Tell them first that it's only a test.")
 }
 
-fn sweep_review(snap: &UiSnapshot) -> Review {
+fn sweep_review(_snap: &UiSnapshot) -> Review {
     Review::new(
         "You're bringing the courier's money back",
         "Bring back",
         cmd(SosCommand::Sweep),
     )
     .summary("What the courier holds comes back to this wallet, less two network fees.")
-    .line("Network fees", snap.display_amount(fee().saturating_add(fee())))
+    .line("Network fees", fee().saturating_add(fee()).format_display())
     .warn("Until you fill it again, an alarm is paid from the decoy's own balance, where someone could notice.")
 }
 

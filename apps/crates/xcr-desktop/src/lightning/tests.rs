@@ -156,6 +156,7 @@ fn the_time_limit_ends_inside_the_invoice_and_within_a_day() {
         lock_expiry(&inv, their - INVOICE_MARGIN_SECS - MIN_LOCK_SECS + 1),
         Err(InvoiceError::TooSoon)
     );
+    assert!(InvoiceError::TooSoon.words().contains("less than 75 minutes"));
     assert_eq!(
         lock_expiry(&inv, their - INVOICE_MARGIN_SECS - MIN_LOCK_SECS),
         Ok(their - INVOICE_MARGIN_SECS)
@@ -228,15 +229,17 @@ fn lock(id: u8, sender: Address, recipient: Address, amount: Amount, expiry: u64
 fn the_person_with_lightning_sees_what_the_network_says_before_paying() {
     let me = Address::from_bytes([0xaa; 32]);
     let payer = Address::from_bytes([0xbb; 32]);
-    let inv = decode_invoice(INVOICE, Network::PracticeTestnet).unwrap();
-    let now = MADE + 60;
-    let expiry = MADE + 3_540;
+    let (long_inv, _, long_hash) = fresh(21_000, "Coffee", 0, 14_400);
+    let inv = decode_invoice(&long_inv, Network::PracticeTestnet).unwrap();
+    let now = inv.created_unix + 60;
+    let expiry = inv.expires_unix - INVOICE_MARGIN_SECS;
     let code = LockCode {
         escrow_id: Hash32([1; 32]),
         xcr: xcr(25),
-        invoice: INVOICE.into(),
+        invoice: long_inv,
     };
-    let good = lock(1, payer, me, xcr(25), expiry);
+    let mut good = lock(1, payer, me, xcr(25), expiry);
+    good.hashlock = long_hash;
     let check = |h: HtlcView, at: u64| check_lock(&code, &inv, &[h], &me, at);
 
     assert_eq!(
@@ -266,7 +269,11 @@ fn the_person_with_lightning_sees_what_the_network_says_before_paying() {
     h.status = HtlcView::REFUNDED;
     assert_eq!(check(h, now), MakerCheck::TooLate);
     assert_eq!(check(good.clone(), expiry), MakerCheck::TooLate);
-    // Too little time to pay safely is refused; a little more is a warning.
+    // Too little time to pay safely (including old bare 600s) is refused; a little more is a warning.
+    assert_eq!(
+        check(good.clone(), expiry - 600),
+        MakerCheck::TooLittleTime { left_secs: 600 }
+    );
     assert_eq!(
         check(good.clone(), expiry - MAKER_MIN_SECS + 1),
         MakerCheck::TooLittleTime {
@@ -279,8 +286,8 @@ fn the_person_with_lightning_sees_what_the_network_says_before_paying() {
     ));
     // An invoice that ran out while the lock is still open.
     let mut h = good;
-    h.expiry_unix = MADE + 7_200;
-    assert_eq!(check(h, MADE + 3_600), MakerCheck::InvoiceExpired);
+    h.expiry_unix = inv.expires_unix + 3_600;
+    assert_eq!(check(h, inv.expires_unix), MakerCheck::InvoiceExpired);
     // Every refusal says not to pay, in words.
     for c in [
         MakerCheck::NotFound,

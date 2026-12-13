@@ -251,9 +251,10 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::RefundCrossChainHtlc { escrow_id } => {
             swap_ops::handle_refund_cross_chain_htlc(escrow_id, ctx)
         }
-        C::ProbeBitcoinP2wshAddress { address } => {
-            swap_ops::handle_probe_bitcoin_p2wsh_address(address, ctx)
-        }
+        C::ProbeBitcoinP2wshAddress {
+            address,
+            expected_sats,
+        } => swap_ops::handle_probe_bitcoin_p2wsh_address(address, expected_sats, ctx),
 
         // Peer-to-peer fiat.
         cmd @ C::PostP2pFiatOffer { .. } => fiat_ops::handle_post_p2p_fiat_offer(cmd, ctx),

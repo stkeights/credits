@@ -108,7 +108,14 @@ pub(super) fn handle_post_p2p_fiat_offer(cmd: UserCommand, ctx: &CommandCtx<'_>)
                         true,
                     );
                 });
-                refresh_swaps_and_fiat_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+                refresh_swaps_and_fiat_snapshot(
+                    addr,
+                    mode,
+                    ep,
+                    fallback_rpc_endpoint(mode),
+                    state,
+                    None,
+                );
             }
             Ok(other) => {
                 mutate_state(state, |st| {
@@ -361,7 +368,14 @@ pub(super) fn handle_seller_release_fiat_escrow(cmd: UserCommand, ctx: &CommandC
                     copy
                 });
                 save_fiat_escrows(app_dir, &escrows_snapshot);
-                refresh_swaps_and_fiat_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
+                refresh_swaps_and_fiat_snapshot(
+                    addr,
+                    mode,
+                    ep,
+                    fallback_rpc_endpoint(mode),
+                    state,
+                    None,
+                );
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
                 mutate_state(state, |st| set_toast(st, message, false));

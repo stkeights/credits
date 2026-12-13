@@ -58,6 +58,9 @@ pub struct PayUi {
     send_to: String,
     send_amount: String,
     send_memo: String,
+    /// Tracks the last `xcr:` payment URI whose embedded memo was copied into `send_memo`, so
+    /// pasting a URI populates the memo box once while still letting the user edit it.
+    last_uri_memo_source: Option<String>,
     handle_input: String,
     gift_amount: String,
     gift_claims: u16,
@@ -89,6 +92,7 @@ impl Default for PayUi {
             send_to: String::new(),
             send_amount: String::new(),
             send_memo: String::new(),
+            last_uri_memo_source: None,
             handle_input: String::from("@"),
             gift_amount: String::from("1.00"),
             gift_claims: 1,
@@ -225,10 +229,23 @@ fn send_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
 
             let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
             let avail = snap.available_wallet_balance();
-            // A payment request's amount wins, as the send itself does.
+            // A payment request's amount and note win on paste, matching the backend.
             let requested = parsed.as_ref().ok().and_then(|p| p.amount);
             if let Some(a) = requested {
                 st.send_amount = kit::input_amount(a);
+            }
+            if let Ok(p) = &parsed {
+                if let Some(uri_memo) = &p.memo {
+                    let trimmed = st.send_to.trim();
+                    if st.last_uri_memo_source.as_deref() != Some(trimmed) {
+                        st.send_memo = uri_memo.clone();
+                        st.last_uri_memo_source = Some(trimmed.to_owned());
+                    }
+                } else {
+                    st.last_uri_memo_source = None;
+                }
+            } else {
+                st.last_uri_memo_source = None;
             }
             let amount = requested
                 .or_else(|| xcr_sdk::parse_decimal_xcr(st.send_amount.trim()))

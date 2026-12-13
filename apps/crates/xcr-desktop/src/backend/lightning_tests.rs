@@ -163,7 +163,7 @@ fn a_lock_is_refused_before_anything_is_signed_when_it_cant_work() {
     let said = run(&app, lock(old, maker));
     assert!(said.contains("has run out"), "{said}");
     // Its own address, and more than the wallet holds.
-    let (now_inv, _, _) = crate::lightning_tab::sample::invoice(0x21, 1_000, "Lunch", 0, 3_600);
+    let (now_inv, _, _) = crate::lightning_tab::sample::invoice(0x21, 1_000, "Lunch", 0, 7_200);
     assert!(run(&app, lock(&now_inv, me)).contains("own address"));
     assert!(run(&app, lock(&now_inv, maker)).contains("Not enough available XCR"));
     // Nothing was kept for any of them.

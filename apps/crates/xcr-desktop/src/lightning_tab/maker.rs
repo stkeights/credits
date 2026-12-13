@@ -70,7 +70,7 @@ pub(super) fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut LightningUi) {
         };
         let inv = match ln::decode_invoice(&code.invoice, snap.active_mode) {
             Ok(i) => i,
-            Err(e) => return refusal(ui, &th, e.words()),
+            Err(e) => return refusal(ui, &th, &e.words()),
         };
         invoice_lines(ui, &th, &inv);
         kit::kv(ui, &th, "You get", &snap.display_amount(code.xcr));
@@ -263,10 +263,10 @@ pub(super) fn item(
         review::request(
             ui.ctx(),
             Review::new("You're claiming XCR", "Claim", cmd)
-                .hero(snap.display_amount(item.xcr))
+                .hero(item.xcr.format_display())
                 .summary(format!(
                     "You claim {} with the proof that you paid the invoice of {}.",
-                    snap.display_amount(item.xcr),
+                    item.xcr.format_display(),
                     inv.sats_words()
                 ))
                 .detail("The proof becomes public on the Credits chain: that's how the payer sees the invoice was paid.")
