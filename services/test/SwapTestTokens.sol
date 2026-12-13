@@ -62,6 +62,7 @@ contract TestToken {
     mapping(address => address) public hookOf;
     mapping(address => bool) public blockedRevert;
     mapping(address => bool) public blockedFalse;
+    mapping(address => uint256) public bombTransferWords;
 
     error AccountBlacklisted();
 
@@ -90,6 +91,10 @@ contract TestToken {
         blockedFalse[who] = isBlocked;
     }
 
+    function setBombTransferWords(address who, uint256 words) external {
+        bombTransferWords[who] = words;
+    }
+
     function transfer(address to, uint256 value) external {
         _move(msg.sender, to, value);
     }
@@ -101,6 +106,13 @@ contract TestToken {
 
     function _move(address from, address to, uint256 value) private {
         if (blockedRevert[from] || blockedRevert[to]) revert AccountBlacklisted();
+        uint256 bombWords = bombTransferWords[to];
+        if (bombWords > 0) {
+            assembly {
+                mstore(0, 1)
+                return(0, mul(bombWords, 32))
+            }
+        }
         if (mode == 2 || blockedFalse[from] || blockedFalse[to]) {
             assembly {
                 mstore(0, 0)
@@ -218,6 +230,16 @@ contract RejectEth {
             while (true) {}
         }
         revert("no eth");
+    }
+
+    function lockEth(
+        ISwap swap,
+        address recipient,
+        bytes32 hashlock,
+        uint64 expiry,
+        bytes32 salt
+    ) external payable returns (bytes32) {
+        return swap.lockEth{value: msg.value}(recipient, hashlock, expiry, salt, "");
     }
 
     function pullEth(address swapAddr, address to) external returns (uint256 amount) {

@@ -136,8 +136,10 @@ contract CreditAtomicSwap {
     uint64 public constant MIN_SWAP_DURATION = 1 hours;
     uint64 public constant MAX_SWAP_DURATION = 30 days;
     uint256 public constant MAX_TARGET_HANDLE_BYTES = 128;
-    uint256 private constant PUSH_GAS_RESERVE = 45_000;
+    uint256 private constant PUSH_GAS_RESERVE = 120_000;
     uint256 private constant MAX_PUSH_GAS = 500_000;
+    uint256 private constant BALANCE_OF_GAS = 50_000;
+    uint256 private constant MIN_PUSH_GAS_LEFT = MAX_PUSH_GAS + PUSH_GAS_RESERVE + 10_000;
 
     /// @dev Five storage slots: `token`, `expiry` and `status` share one (20 + 8 + 1 bytes).
     struct Escrow {
@@ -191,6 +193,7 @@ contract CreditAtomicSwap {
     error EscrowExpired();
     error EscrowNotYetExpired();
     error TransferFailed();
+    error InsufficientGas();
 
     modifier nonReentrant() {
         if (_reentrancyLock != 1) revert ReentrancyBlocked();
@@ -235,7 +238,12 @@ contract CreditAtomicSwap {
         bytes32 salt,
         string calldata xcrTargetHandleOrPocket
     ) external nonReentrant returns (bytes32 escrowId) {
-        if (token == address(0) || token.code.length == 0 || amount == 0) {
+        if (
+            token == address(0) ||
+            token == address(this) ||
+            token.code.length == 0 ||
+            amount == 0
+        ) {
             revert InvalidParameters();
         }
         _checkLock(recipient, sha256Hashlock, expiry, xcrTargetHandleOrPocket);
@@ -301,7 +309,7 @@ contract CreditAtomicSwap {
     /// @notice Withdraws any fallback `claimableTokens[token][msg.sender]` balance to an
     ///         unblocked destination `to`.
     /// @param token Token contract address, or `address(0)` for native ETH.
-    /// @param to Non-zero destination address to receive the funds.
+    /// @param to Non-zero destination address (not this contract) to receive the funds.
     /// @return amount Exact amount withdrawn.
     function withdrawClaimable(
         address token,
@@ -318,6 +326,7 @@ contract CreditAtomicSwap {
     ) private view {
         if (
             recipient == address(0) ||
+            recipient == address(this) ||
             sha256Hashlock == bytes32(0) ||
             expiry < block.timestamp + MIN_SWAP_DURATION ||
             expiry > block.timestamp + MAX_SWAP_DURATION ||
@@ -385,7 +394,7 @@ contract CreditAtomicSwap {
 
     function _withdrawClaimable(address token, address to) private returns (uint256 amount) {
         amount = claimableTokens[token][msg.sender];
-        if (to == address(0) || amount == 0) revert InvalidParameters();
+        if (to == address(0) || to == address(this) || amount == 0) revert InvalidParameters();
         claimableTokens[token][msg.sender] = 0;
         emit ClaimableWithdrawn(token, msg.sender, to, amount);
         _pay(token, to, amount);
@@ -403,29 +412,33 @@ contract CreditAtomicSwap {
         }
     }
 
-    function _pushGasCap() private view returns (uint256) {
-        uint256 rem = gasleft();
-        if (rem <= PUSH_GAS_RESERVE) return 0;
-        uint256 cap = rem - PUSH_GAS_RESERVE;
-        return cap > MAX_PUSH_GAS ? MAX_PUSH_GAS : cap;
-    }
-
     function _tryPay(address token, address to, uint256 value) private returns (bool) {
-        uint256 gasCap = _pushGasCap();
-        if (gasCap == 0) return false;
+        if (gasleft() < MIN_PUSH_GAS_LEFT) revert InsufficientGas();
         if (token == address(0)) {
-            (bool ethOk, ) = to.call{gas: gasCap, value: value}("");
+            (bool ethOk, ) = to.call{gas: MAX_PUSH_GAS, value: value}("");
             return ethOk;
         }
         if (token.code.length == 0) return false;
         (bool beforeOk, uint256 balBefore) = _tryBalanceOf(token, address(this));
         if (!beforeOk) return false;
-        (bool ok, bytes memory ret) = token.call{gas: gasCap}(
-            abi.encodeWithSelector(0xa9059cbb, to, value)
-        );
+        if (gasleft() < MIN_PUSH_GAS_LEFT) revert InsufficientGas();
+
+        bool ok;
+        bool returnedTrueOrNothing;
+        uint256 pushGas = MAX_PUSH_GAS;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0xa9059cbb))
+            mstore(add(ptr, 4), and(to, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 36), value)
+            mstore(0x00, 0)
+            ok := call(pushGas, token, 0, ptr, 68, 0x00, 32)
+            let rsize := returndatasize()
+            returnedTrueOrNothing := or(iszero(rsize), and(eq(rsize, 32), eq(mload(0x00), 1)))
+        }
         if (!ok) return false;
         (bool afterOk, uint256 balAfter) = _tryBalanceOf(token, address(this));
-        if (!_returnedTrueOrNothing(ret)) {
+        if (!returnedTrueOrNothing) {
             if (!afterOk || balAfter != balBefore) revert TransferFailed();
             return false;
         }
@@ -448,12 +461,18 @@ contract CreditAtomicSwap {
         address token,
         address account
     ) private view returns (bool ok, uint256 bal) {
-        bytes memory ret;
-        (ok, ret) = token.staticcall{gas: 50_000}(
-            abi.encodeWithSelector(0x70a08231, account)
-        );
-        if (!ok || ret.length < 32) return (false, 0);
-        return (true, abi.decode(ret, (uint256)));
+        uint256 balGas = BALANCE_OF_GAS;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0x70a08231))
+            mstore(add(ptr, 4), and(account, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(0x00, 0)
+            let callOk := staticcall(balGas, token, ptr, 36, 0x00, 32)
+            if and(callOk, iszero(lt(returndatasize(), 32))) {
+                ok := 1
+                bal := mload(0x00)
+            }
+        }
     }
 
     function _balanceOf(address token, address account) private view returns (uint256) {
@@ -484,7 +503,7 @@ contract CreditAtomicSwap {
 
     function _returnedTrueOrNothing(bytes memory ret) private pure returns (bool) {
         if (ret.length == 0) return true;
-        if (ret.length < 32) return false;
+        if (ret.length != 32) return false;
         return abi.decode(ret, (uint256)) == 1;
     }
 }

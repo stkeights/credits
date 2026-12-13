@@ -114,13 +114,13 @@ async function chain() {
   let now = START;
   const block = () => createBlock({ header: { timestamp: now, number: 1n, gasLimit: 30_000_000n } }, { common });
   const eoa = (n) => createAddressFromString('0x' + n.toString(16).padStart(40, '0'));
-  async function send(from, to, data, value = 0n) {
+  async function send(from, to, data, value = 0n, gasLimit = 10_000_000n) {
     const r = await vm.evm.runCall({
       caller: from,
       to,
       data,
       value,
-      gasLimit: 10_000_000n,
+      gasLimit,
       block: block(),
       skipBalance: true,
     });
@@ -461,5 +461,201 @@ test('a blacklisted ERC-20 recipient or reverting ETH receiver cannot grief Flow
     const before = await c.balance(bob);
     assert.ok((await c.send(alice, rejecter, call('pullEth(address,address)', ['address', 'address'], [swap, bob]))).ok);
     assert.equal((await c.balance(bob)) - before, 1500n);
+  }
+});
+
+test('low-gas claim and refund revert with InsufficientGas instead of forcing funds into claimableTokens', async () => {
+  const { c, swap, alice, bob } = await setup();
+  const lowGasErr = errorId('InsufficientGas');
+  const attacker = c.eoa(0xbad1);
+
+  // ETH claim: attacker cannot grief with low gasLimit to divert bob into claimableTokens.
+  const pEth = secret(0x91);
+  const ethExpiry = START + 3600n;
+  const ethId = b32((await lockEth(c, swap, alice, bob, pEth, ethExpiry, 1200n, 31)).ret);
+  for (const gasLimit of [250_000n, 620_000n]) {
+    const res = await c.send(attacker, swap, call(CLAIM, ['bytes32', 'bytes32'], [ethId, pEth]), 0n, gasLimit);
+    assert.equal(res.revertId, lowGasErr, `ETH claim reverts InsufficientGas at ${gasLimit}`);
+    assert.equal(await escrowStatus(c, swap, ethId), OPEN);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [c.eoa(0), bob])),
+      0n,
+    );
+  }
+  const bobBefore = await c.balance(bob);
+  assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [ethId, pEth]))).ok);
+  assert.equal((await c.balance(bob)) - bobBefore, 1200n);
+
+  // ETH refund: low gasLimit also reverts InsufficientGas.
+  const ethRefId = b32((await lockEth(c, swap, alice, bob, secret(0x92), ethExpiry, 1300n, 32)).ret);
+  c.setTime(ethExpiry);
+  for (const gasLimit of [250_000n, 620_000n]) {
+    const res = await c.send(attacker, swap, call(REFUND, ['bytes32'], [ethRefId]), 0n, gasLimit);
+    assert.equal(res.revertId, lowGasErr, `ETH refund reverts InsufficientGas at ${gasLimit}`);
+    assert.equal(await escrowStatus(c, swap, ethRefId), OPEN);
+  }
+  const aliceBefore = await c.balance(alice);
+  assert.ok((await c.send(alice, swap, call(REFUND, ['bytes32'], [ethRefId]))).ok);
+  assert.equal((await c.balance(alice)) - aliceBefore, 1300n);
+
+  // ERC-20 claim & refund: low gasLimit reverts InsufficientGas.
+  const tok = await token(c, 0);
+  await fundAndApprove(c, tok, alice, swap, 4000n);
+  const pTok = secret(0x93);
+  const tokExpiry = c.now() + 3600n;
+  const tokId = b32((await lockToken(c, swap, tok, alice, bob, pTok, tokExpiry, 2000n)).ret);
+  for (const gasLimit of [250_000n, 620_000n]) {
+    const res = await c.send(attacker, swap, call(CLAIM, ['bytes32', 'bytes32'], [tokId, pTok]), 0n, gasLimit);
+    assert.equal(res.revertId, lowGasErr, `ERC-20 claim reverts InsufficientGas at ${gasLimit}`);
+    assert.equal(await escrowStatus(c, swap, tokId), OPEN);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      0n,
+    );
+  }
+  assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [tokId, pTok]))).ok);
+  assert.equal(await tokenBalance(c, tok, bob), 2000n);
+
+  const tokRefId = b32((await lockToken(c, swap, tok, alice, bob, secret(0x94), tokExpiry, 2000n)).ret);
+  c.setTime(tokExpiry);
+  for (const gasLimit of [250_000n, 620_000n]) {
+    const res = await c.send(attacker, swap, call(REFUND, ['bytes32'], [tokRefId]), 0n, gasLimit);
+    assert.equal(res.revertId, lowGasErr, `ERC-20 refund reverts InsufficientGas at ${gasLimit}`);
+    assert.equal(await escrowStatus(c, swap, tokRefId), OPEN);
+  }
+  assert.ok((await c.send(alice, swap, call(REFUND, ['bytes32'], [tokRefId]))).ok);
+  assert.equal(await tokenBalance(c, tok, alice), 2000n);
+});
+
+test('address(this) is rejected as lock recipient and as withdrawClaimable destination', async () => {
+  const { c, swap, alice, bob } = await setup();
+  const bad = errorId('InvalidParameters');
+  const p = secret(0xa1);
+  const expiry = START + 3600n;
+
+  assert.equal((await lockEth(c, swap, alice, swap, p, expiry, 1000n, 41)).revertId, bad);
+
+  const tok = await token(c, 0);
+  await fundAndApprove(c, tok, alice, swap, 2000n);
+  assert.equal((await lockToken(c, swap, tok, alice, swap, p, expiry, 1000n)).revertId, bad);
+
+  // Credit ERC-20 claimableTokens via blacklist, then reject withdrawClaimable(..., swap).
+  const id = b32((await lockToken(c, swap, tok, alice, bob, p, expiry, 2000n)).ret);
+  assert.ok((await c.send(alice, tok, call('setBlockedRevert(address,bool)', ['address', 'bool'], [bob, true]))).ok);
+  assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [id, p]))).ok);
+  assert.equal(
+    (await c.send(bob, swap, call('withdrawClaimable(address,address)', ['address', 'address'], [tok, swap]))).revertId,
+    bad,
+  );
+  assert.equal(
+    u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+    2000n,
+  );
+  const bobSafe = c.eoa(0xb0b3);
+  assert.ok((await c.send(bob, swap, call('withdrawClaimable(address,address)', ['address', 'address'], [tok, bobSafe]))).ok);
+  assert.equal(await tokenBalance(c, tok, bobSafe), 2000n);
+
+  // Also reject withdrawClaimable(address(0), swap) for ETH fallback balances.
+  const rejecter = await c.deploy('test/SwapTestTokens.sol', 'RejectEth', ['bool'], [false]);
+  const p2 = secret(0xa2);
+  const ethId = b32((await lockEth(c, swap, alice, rejecter, p2, expiry, 1500n, 42)).ret);
+  assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [ethId, p2]))).ok);
+  assert.equal(
+    (await c.send(alice, rejecter, call('pullEth(address,address)', ['address', 'address'], [swap, swap]))).revertId,
+    bad,
+  );
+  assert.equal(
+    u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [c.eoa(0), rejecter])),
+    1500n,
+  );
+  const before = await c.balance(bobSafe);
+  assert.ok((await c.send(alice, rejecter, call('pullEth(address,address)', ['address', 'address'], [swap, bobSafe]))).ok);
+  assert.equal((await c.balance(bobSafe)) - before, 1500n);
+});
+
+test('refund falls back to claimableTokens when an ETH depositor refuses ETH', async () => {
+  for (const burnAll of [false, true]) {
+    const { c, swap, alice, bob } = await setup();
+    const rejecter = await c.deploy('test/SwapTestTokens.sol', 'RejectEth', ['bool'], [burnAll]);
+    const p = secret(burnAll ? 0xb1 : 0xb2);
+    const expiry = START + 3600n;
+    const locked = await c.send(
+      alice,
+      rejecter,
+      call('lockEth(address,address,bytes32,uint64,bytes32)', ['address', 'address', 'bytes32', 'uint64', 'bytes32'], [swap, bob, hashlockOf(p), expiry, salt(50)]),
+      1800n,
+    );
+    assert.ok(locked.ok);
+    const id = b32(locked.ret);
+
+    c.setTime(expiry);
+    assert.ok((await c.send(bob, swap, call(REFUND, ['bytes32'], [id]))).ok, `refund succeeds (burnAll=${burnAll})`);
+    assert.equal(await escrowStatus(c, swap, id), REFUNDED);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [c.eoa(0), rejecter])),
+      1800n,
+    );
+    const before = await c.balance(alice);
+    assert.ok((await c.send(alice, rejecter, call('pullEth(address,address)', ['address', 'address'], [swap, alice]))).ok);
+    assert.equal((await c.balance(alice)) - before, 1800n);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [c.eoa(0), rejecter])),
+      0n,
+    );
+  }
+});
+
+test('lockErc20 enforces zero-param, self-address, duration, and handle bounds', async () => {
+  const { c, swap, alice, bob } = await setup();
+  const tok = await token(c, 0);
+  await fundAndApprove(c, tok, alice, swap, 5000n);
+  const p = secret(0xc1);
+  const bad = errorId('InvalidParameters');
+  const validExpiry = START + 3600n;
+
+  assert.equal((await lockToken(c, swap, c.eoa(0), alice, bob, p, validExpiry, 100n)).revertId, bad);
+  assert.equal((await lockToken(c, swap, swap, alice, bob, p, validExpiry, 100n)).revertId, bad);
+  assert.equal((await lockToken(c, swap, tok, alice, bob, p, validExpiry, 0n)).revertId, bad);
+  assert.equal((await lockToken(c, swap, tok, alice, c.eoa(0), p, validExpiry, 100n)).revertId, bad);
+  assert.equal((await lockToken(c, swap, tok, alice, swap, p, validExpiry, 100n)).revertId, bad);
+  assert.equal((await lockToken(c, swap, tok, alice, bob, p, START + MIN - 1n, 100n)).revertId, bad);
+  assert.equal((await lockToken(c, swap, tok, alice, bob, p, START + MAX + 1n, 100n)).revertId, bad);
+  const zeroHash = await c.send(
+    alice,
+    swap,
+    call(LOCK_ERC20, ['address', 'uint256', 'address', 'bytes32', 'uint64', 'bytes32', 'string'], [tok, 100n, bob, new Uint8Array(32), validExpiry, salt(61), '']),
+  );
+  assert.equal(zeroHash.revertId, bad);
+  const longHandle = await c.send(
+    alice,
+    swap,
+    call(LOCK_ERC20, ['address', 'uint256', 'address', 'bytes32', 'uint64', 'bytes32', 'string'], [tok, 100n, bob, hashlockOf(p), validExpiry, salt(62), 'x'.repeat(129)]),
+  );
+  assert.equal(longHandle.revertId, bad);
+});
+
+test('oversized or return-data-bomb ERC-20 transfer payloads settle into claimableTokens without OOG', async () => {
+  for (const words of [2n, 4000n]) {
+    const { c, swap, alice, bob } = await setup();
+    const bobSafe = c.eoa(0xb0b4);
+    const tok = await token(c, 0);
+    await fundAndApprove(c, tok, alice, swap, 2000n);
+    const p = secret(words === 2n ? 0xd1 : 0xd2);
+    const id = b32((await lockToken(c, swap, tok, alice, bob, p, START + 3600n, 2000n)).ret);
+
+    assert.ok((await c.send(alice, tok, call('setBombTransferWords(address,uint256)', ['address', 'uint256'], [bob, words]))).ok);
+    const claimRes = await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [id, p]));
+    assert.ok(claimRes.ok, `claim settles under ${words}-word return payload`);
+    assert.equal(await escrowStatus(c, swap, id), CLAIMED);
+    assert.equal(await tokenBalance(c, tok, bob), 0n);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      2000n,
+    );
+
+    assert.ok(
+      (await c.send(bob, swap, call('withdrawClaimable(address,address)', ['address', 'address'], [tok, bobSafe]))).ok,
+    );
+    assert.equal(await tokenBalance(c, tok, bobSafe), 2000n);
   }
 });
