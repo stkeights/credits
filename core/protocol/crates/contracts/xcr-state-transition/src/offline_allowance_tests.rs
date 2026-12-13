@@ -513,3 +513,62 @@ fn opening_charges_the_fee_through_the_supply_floor_split() {
         vec![crate::charge_split(ctx.legacy_supply_floor_bps, FEE)]
     );
 }
+
+#[test]
+fn close_refuses_to_burn_owed_payout_when_recipient_missing_and_onboard_sets_current_day_h2() {
+    let mut l = ledger();
+    let terms = open_allowance(&mut l, xcr(20));
+
+    // Conflict forces DAVE's claim to be held until close, onboarding DAVE with 0 balance.
+    let to_bob = pay(&terms, 1, 0, 10, &BOB);
+    let to_carol = pay(&terms, 1, 0, 10, &CAROL);
+    let to_dave = pay(&terms, 2, 10, 5, &DAVE);
+    assert!(accepted(&run(&mut l, &claim_req(&to_bob, None), NOW + 100).0));
+    assert!(accepted(
+        &run(&mut l, &claim_req(&to_carol, None), NOW + 100).0
+    ));
+    assert!(accepted(
+        &run(&mut l, &claim_req(&to_dave, Some(&DAVE)), NOW + 100).0
+    ));
+
+    // H-2: auto-onboarded account starts with current_day = now_unix / 86_400 and is spared
+    // from empty-account archival while the offline allowance is open.
+    let dave_addr = addr(&DAVE);
+    assert_eq!(
+        l.accounts[&dave_addr].state.current_day,
+        (NOW + 100) / 86_400
+    );
+    let far_future_unix = NOW + 100 + 100 * 86_400;
+    let empty_excluded = std::collections::BTreeSet::new();
+    assert!(
+        !l.dormant_archivable_accounts_with_empty_window(
+            1_000_000,
+            far_future_unix,
+            25 * 365 * 1_440,
+            30 * 1_440,
+            64,
+            &empty_excluded,
+        )
+        .contains(&dave_addr),
+        "held offline recipient must not be archived while allowance is open"
+    );
+
+    // Even if a held recipient's account were somehow missing from hot state, CloseOfflineAllowance
+    // MUST reject rather than silently burning their owed pro-rata payout.
+    let saved_dave = l.state.accounts.remove(&dave_addr).unwrap();
+    let close = NodeRpcRequest::CloseOfflineAllowance {
+        allowance_id: terms.id(&chain()),
+    };
+    let (resp, mutated) = run(&mut l, &close, terms.closes_from_unix());
+    assert!(!accepted(&resp) && !mutated, "must refuse: {}", message(&resp));
+    assert!(
+        !l.offline_allowances[&terms.id(&chain())].closed,
+        "allowance must remain open until missing recipient is revived"
+    );
+
+    // Once the account is revived / present, close succeeds and pays out DAVE's exact share.
+    l.state.accounts.insert(dave_addr, saved_dave);
+    let (resp, mutated) = run(&mut l, &close, terms.closes_from_unix());
+    assert!(accepted(&resp) && mutated, "{}", message(&resp));
+    assert_eq!(balance(&l, &DAVE).bits(), 3_333_333);
+}

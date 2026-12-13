@@ -167,6 +167,15 @@ fn one_author_above_the_blocking_share_holds_the_keys() {
     let mut s = ReleaseHandoverState::default();
     assert_eq!(feed(&mut s, 0, 48, &authors, 1), None);
     assert_eq!(s.summary.qualifying_days, 0);
+
+    // Exact cross-multiplication boundary: 15,000 / 100,000 (exact 15.00%) passes, while
+    // 15,001 / 100,000 (15.001%) must NOT truncate down to 1,500 bps and pass.
+    let exact_15 = DayMeasurement::of([15_000, 15_000, 15_000, 15_000, 15_000, 15_000, 10_000]).unwrap();
+    assert_eq!(exact_15.largest_share_bps, 1_500);
+    assert!(exact_15.meets(&SMALL));
+    let over_15 = DayMeasurement::of([15_001, 15_000, 15_000, 15_000, 15_000, 15_000, 9_999]).unwrap();
+    assert_eq!(over_15.largest_share_bps, 1_501);
+    assert!(!over_15.meets(&SMALL));
 }
 
 /// Proves CLAIM-REL-02.

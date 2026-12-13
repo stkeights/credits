@@ -65,13 +65,14 @@ pub const fn holder_snapshot_epoch(window_start: EpochId) -> EpochId {
     EpochId(window_start.0.saturating_sub(HOLDER_SNAPSHOT_EPOCHS))
 }
 
-/// The holder signals counted for one proposal: weight for and against, and the signal
-/// nullifiers already counted.
+/// The holder signals counted for one proposal: weight for and against, the signal
+/// nullifiers already counted, and the frozen snapshot pool value once initialized (`M-2`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HolderTally {
     pub yes_weight: u128,
     pub no_weight: u128,
     counted: BTreeSet<[u8; 32]>,
+    snapshot_pool_value: Option<u128>,
 }
 
 impl HolderTally {
@@ -84,11 +85,43 @@ impl HolderTally {
         }
         let w = u128::from(value);
         if yes {
-            self.yes_weight += w;
+            self.yes_weight = self.yes_weight.saturating_add(w);
         } else {
-            self.no_weight += w;
+            self.no_weight = self.no_weight.saturating_add(w);
         }
         true
+    }
+
+    /// Counts a verified signal bound to `pool_value_at_snapshot`, refusing empty snapshots (`0`)
+    /// and freezing `snapshot_pool_value` on first initialization so later signals with a
+    /// mismatched snapshot pool value are rejected (`M-2`).
+    pub fn count_with_snapshot(
+        &mut self,
+        nullifier: [u8; 32],
+        value: u64,
+        yes: bool,
+        pool_value_at_snapshot: u128,
+    ) -> bool {
+        if pool_value_at_snapshot == 0 {
+            return false;
+        }
+        if let Some(frozen) = self.snapshot_pool_value
+            && frozen != pool_value_at_snapshot
+        {
+            return false;
+        }
+        if !self.count(nullifier, value, yes) {
+            return false;
+        }
+        self.snapshot_pool_value = Some(pool_value_at_snapshot);
+        true
+    }
+
+    /// The frozen snapshot pool value once initialized via [`Self::count_with_snapshot`] or
+    /// [`Self::from_row`].
+    #[inline]
+    pub const fn snapshot_pool_value(&self) -> Option<u128> {
+        self.snapshot_pool_value
     }
 
     /// Whether these signals refuse the proposal, given the pool's value at the snapshot.
@@ -97,11 +130,12 @@ impl HolderTally {
     }
 }
 
-/// Holders refuse a change when, over its window, the weight signalling no is more than the
-/// weight signalling yes **and** at least [`HOLDER_REFUSAL_BPS`] of the value the pool held at
-/// the snapshot. With an empty pool nobody can refuse.
+/// Holders refuse a change when, over its window, the snapshot pool is non-empty, the weight
+/// signalling no is more than the weight signalling yes, **and** at least [`HOLDER_REFUSAL_BPS`]
+/// of the value the pool held at the snapshot. With an empty pool nobody can refuse.
 pub fn holders_refuse(yes_weight: u128, no_weight: u128, pool_value_at_snapshot: u128) -> bool {
-    no_weight > yes_weight
+    pool_value_at_snapshot > 0
+        && no_weight > yes_weight
         && no_weight > 0
         && no_weight.saturating_mul(10_000)
             >= pool_value_at_snapshot.saturating_mul(HOLDER_REFUSAL_BPS)
@@ -215,12 +249,13 @@ pub fn holder_signal_op_id(encoded: &[u8]) -> Hash32 {
 }
 
 /// Counts a decoded sealed signal into `tally`. Does not verify the STARK (callers verify first
-/// when the pool is open); enforces nullifier-once via [`HolderTally::count`].
+/// when the pool is open); enforces nullifier-once and frozen `pool_value_at_snapshot` (`M-2`).
 pub fn count_sealed_holder_signal(tally: &mut HolderTally, signal: &SealedHolderSignal) -> bool {
-    tally.count(
+    tally.count_with_snapshot(
         signal.signal_nullifier,
         signal.value,
         signal.choice.is_yes(),
+        signal.pool_value_at_snapshot,
     )
 }
 
@@ -258,6 +293,8 @@ impl HolderTally {
             yes_weight: row.yes_weight,
             no_weight: row.no_weight,
             counted,
+            snapshot_pool_value: (row.pool_value_at_snapshot > 0)
+                .then_some(row.pool_value_at_snapshot),
         }
     }
 }
@@ -281,11 +318,9 @@ mod tests {
         assert!(!holders_refuse(600_000, 400_000, pool));
         assert!(!holders_refuse(400_000, 400_000, pool));
         assert!(holders_refuse(399_999, 400_000, pool));
-        // An empty pool can't refuse anything.
+        // An empty pool can never refuse anything (M-2).
         assert!(!holders_refuse(0, 0, 0));
-        // Empty pool + any no-weight: refuse bar is vacuously met on the bps side, but still
-        // requires no > yes (pinned: 1 no vs 0 yes refuses an empty pool).
-        assert!(holders_refuse(0, 1, 0));
+        assert!(!holders_refuse(0, 1, 0));
 
         let mut t = HolderTally::default();
         assert!(t.count([1; 32], 60_000, false));
@@ -334,6 +369,14 @@ mod tests {
         let mut tally = HolderTally::default();
         assert!(count_sealed_holder_signal(&mut tally, &signal));
         assert!(!count_sealed_holder_signal(&mut tally, &signal));
+        // M-2: A second signal naming a different `pool_value_at_snapshot` is rejected without
+        // mutating the frozen snapshot value or weights.
+        let mut mismatched = signal.clone();
+        mismatched.signal_nullifier = [0x55; 32];
+        mismatched.pool_value_at_snapshot = 1;
+        assert!(!count_sealed_holder_signal(&mut tally, &mismatched));
+        assert_eq!(tally.snapshot_pool_value(), Some(signal.pool_value_at_snapshot));
+        assert_eq!(tally.no_weight, u128::from(signal.value));
         assert!(tally.refuses(signal.pool_value_at_snapshot));
 
         let row = tally.to_row(signal.version, signal.pool_value_at_snapshot);

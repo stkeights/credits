@@ -90,7 +90,7 @@ wire_table! {
         accepted: Flag, claimed_amount: Amt, fee_burned: Amt, new_account_balance: Amt,
         new_state_root: Hash, message: Str(65_535),
     },
-    12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(80), Kem)) },
+    12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(92), Kem)) },
     13 => InspectResult {
         kind: U8, target_hex: Str(160), address: Addr, balance: Amt, nonce: U64,
         daily_limit: Amt, daily_spent: Amt, current_day: U64, key_record_commitment: Hash,

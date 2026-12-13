@@ -112,7 +112,6 @@ pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) ->
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
 

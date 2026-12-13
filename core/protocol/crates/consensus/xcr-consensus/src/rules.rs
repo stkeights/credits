@@ -527,7 +527,7 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     reward_bound_shares: true,
     legacy_window: LegacyWindowRules::PUBLIC,
     demo_fiat_mediator_enabled: true,
-    recursive_zk_fold_enabled: true,
+    recursive_zk_fold_enabled: false,
     dynamic_ponc_difficulty: false,
     max_zk_work_share_bps: 10_000,
     legacy_supply_floor_bps: 0,
@@ -878,7 +878,9 @@ impl RuleSchedule {
     }
 
     /// Records a verified private coin-holder consent signal (`docs/UPGRADES.md` §12 item 3) for
-    /// signalled deployment `version` against `pool_value_at_snapshot` (`CONS-13`).
+    /// signalled deployment `version` against `pool_value_at_snapshot` (`CONS-13`, `M-2`).
+    /// Rejects an empty snapshot pool (`0`) and freezes `pool_value_at_snapshot` once initialized
+    /// so later signals cannot mutate the refusal bar.
     pub fn record_holder_signal(
         &mut self,
         version: u16,
@@ -887,14 +889,23 @@ impl RuleSchedule {
         yes: bool,
         pool_value_at_snapshot: u128,
     ) -> bool {
-        let entry = self.holder_tallies.entry(version).or_insert_with(|| {
-            (
-                crate::holder_consent::HolderTally::default(),
-                pool_value_at_snapshot,
-            )
-        });
-        entry.1 = pool_value_at_snapshot;
-        entry.0.count(nullifier, value, yes)
+        if pool_value_at_snapshot == 0 {
+            return false;
+        }
+        if let Some((tally, frozen_pool)) = self.holder_tallies.get_mut(&version) {
+            if *frozen_pool != pool_value_at_snapshot {
+                return false;
+            }
+            return tally.count_with_snapshot(nullifier, value, yes, pool_value_at_snapshot);
+        }
+        let mut tally = crate::holder_consent::HolderTally::default();
+        if tally.count_with_snapshot(nullifier, value, yes, pool_value_at_snapshot) {
+            self.holder_tallies
+                .insert(version, (tally, pool_value_at_snapshot));
+            true
+        } else {
+            false
+        }
     }
 
     /// Records a sealed holder signal whose STARK was already verified (or skipped while the
@@ -1387,7 +1398,7 @@ mod tests {
                     cancel_window,
                     legacy_window,
                     demo_fiat_mediator_enabled: true,
-                    recursive_zk_fold_enabled: true,
+                    recursive_zk_fold_enabled: false,
                     dynamic_ponc_difficulty: false,
                     max_zk_work_share_bps: 10_000,
                     legacy_supply_floor_bps: 0,

@@ -136,7 +136,7 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 }
 
 /// `ClosePayChannel`: pays the channel out to the payer's whole-bit voucher.
-pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
+pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, _ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::ClosePayChannel {
         channel_id,
         cumulative_amount,
@@ -156,7 +156,6 @@ pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             "PayChan already closed",
         );
     }
-    let expired = ctx.now_unix >= ch.expiry_unix;
     let proof = ChannelCloseProof::WholeBit(PayChanVoucher {
         channel_id: *channel_id,
         cumulative_amount: *cumulative_amount,
@@ -172,7 +171,7 @@ pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         Ok(bits) => bits,
         Err(e) => return reject(state, *channel_id, &e.to_string()),
     };
-    settle_channel(state, ch, target_settled, expired, *cumulative_amount)
+    settle_channel(state, ch, target_settled, false, *cumulative_amount)
 }
 
 /// `ReclaimPayChannel`: the payer takes back what a channel still holds, only with the
@@ -226,7 +225,7 @@ pub fn close_sub_bit(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     state: &LedgerState,
-    ctx: &Ctx,
+    _ctx: &Ctx,
 ) -> Outcome {
     let NodeRpcRequest::ClosePayChannelSubBit {
         channel_id,
@@ -247,7 +246,6 @@ pub fn close_sub_bit(
             "PayChan already closed",
         );
     }
-    let expired = ctx.now_unix >= ch.expiry_unix;
     let proof = ChannelCloseProof::SubBit(SubBitPayChanVoucher {
         channel_id: *channel_id,
         cumulative_pico_xcr: u128::from_le_bytes(*cumulative_pico_xcr_le),
@@ -263,21 +261,23 @@ pub fn close_sub_bit(
         Ok(bits) => bits,
         Err(e) => return reject(state, *channel_id, &e.to_string()),
     };
-    settle_channel(state, ch, target_settled, expired, target_settled)
+    settle_channel(state, ch, target_settled, false, target_settled)
 }
 
 /// Pays a channel out up to `target_settled`, the new total the payee has been paid over the
 /// channel's life, and records it. The caller has checked the voucher: `target_settled` is at
 /// least what the channel has paid already and at most everything it ever held.
 ///
-/// The payee gets the difference. If the channel has expired, is now empty, or pays its own
-/// payer, it closes and whatever is left goes back to the payer; otherwise it stays open with
-/// the rest. `reported` is the amount the receipt names.
+/// The payee gets the difference. A voucher close never forces closure or refunds remaining
+/// escrow merely because `expiry_unix` passed (protecting the 3-day grace window); the channel
+/// closes only on an explicit post-grace [`reclaim`] (`is_reclaim == true`), when the escrow is
+/// exhausted (`remaining_escrow.is_zero()`), or when `payer == payee`. `reported` is the amount
+/// the receipt names.
 fn settle_channel(
     state: &LedgerState,
     ch: &StoredPayChannel,
     target_settled: Amount,
-    expired: bool,
+    is_reclaim: bool,
     reported: Amount,
 ) -> Outcome {
     let channel_id = ch.channel_id;
@@ -285,7 +285,7 @@ fn settle_channel(
         .checked_sub(ch.settled_amount)
         .unwrap_or(Amount::ZERO);
     let remaining_escrow = ch.deposit.checked_sub(payee_delta).unwrap_or(Amount::ZERO);
-    let finalize_close = expired || remaining_escrow.is_zero() || ch.payer == ch.payee;
+    let finalize_close = is_reclaim || remaining_escrow.is_zero() || ch.payer == ch.payee;
     let refund = if finalize_close {
         remaining_escrow
     } else {
@@ -305,18 +305,27 @@ fn settle_channel(
     let mut updates = Vec::new();
     if ch.payer == ch.payee {
         if finalize_close && let Some(sp) = state.accounts.get(&ch.payer) {
-            updates.push((ch.payer, sp.state.balance.saturating_add(ch.deposit)));
+            let Some(new_bal) = sp.state.balance.checked_add(ch.deposit) else {
+                return reject(state, channel_id, "PayChan settlement balance overflow");
+            };
+            updates.push((ch.payer, new_bal));
         }
     } else {
         if !payee_delta.is_zero()
             && let Some(sp) = state.accounts.get(&ch.payee)
         {
-            updates.push((ch.payee, sp.state.balance.saturating_add(payee_delta)));
+            let Some(new_bal) = sp.state.balance.checked_add(payee_delta) else {
+                return reject(state, channel_id, "PayChan payee balance overflow");
+            };
+            updates.push((ch.payee, new_bal));
         }
         if !refund.is_zero()
             && let Some(sp) = state.accounts.get(&ch.payer)
         {
-            updates.push((ch.payer, sp.state.balance.saturating_add(refund)));
+            let Some(new_bal) = sp.state.balance.checked_add(refund) else {
+                return reject(state, channel_id, "PayChan payer refund balance overflow");
+            };
+            updates.push((ch.payer, new_bal));
         }
     }
     let mut updated_ch = ch.clone();

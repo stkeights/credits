@@ -156,7 +156,9 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             rem_units * (*price_bits_per_unit)
         };
         let refund_bits = max_quote_bits - spent_bits - rem_escrow_bits;
-        let _ = stage.credit_xcr(maker, Amount::from_bits(refund_bits));
+        if let Err(e) = stage.credit_xcr(maker, Amount::from_bits(refund_bits)) {
+            return reject(state, *order_id, e);
+        }
         if rem_units > 0 && !*immediate_or_cancel {
             let bond_bits = ctx.state_hygiene.order_storage_bond_bits;
             let Some(total_escrow_bits) = rem_escrow_bits.checked_add(bond_bits) else {

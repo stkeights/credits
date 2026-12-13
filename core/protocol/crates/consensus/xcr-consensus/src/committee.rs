@@ -659,8 +659,8 @@ impl QuorumCommittee {
     /// Prolonged-silence quorum threshold (`SR-20`): keeps strict `floor(2 * W / 3) + 1` across
     /// all normal rounds and partitions shorter than 72 continuous hours (`4,320` unsealed
     /// intervals) or lacking `64` verified PoNC CPU shares, then steps down every 6 hours (`360`
-    /// intervals) by `max(W / 24, 1)` while staying strictly above one third of total committee
-    /// weight (`floor(W / 3) + 1`) so two disjoint `< 1/3` minorities can never both seal.
+    /// intervals) by `max(W / 24, 1)` while staying strictly above half of total committee
+    /// weight (`floor(W / 2) + 1`) so two disjoint groups cannot both certify.
     pub fn quorum_threshold_after_silence(
         &self,
         silent_intervals: u64,
@@ -679,9 +679,16 @@ impl QuorumCommittee {
         ) + 1;
         let step_reduction = u128::from((self.total_weight() / 24).max(1));
         let reduction = steps.saturating_mul(step_reduction);
-        let floor = (self.total_weight() / 3).saturating_add(1);
+        // Strictly above half, using the same weight the strict quorum uses, so two disjoint
+        // groups cannot both reach it.
+        let floor = self.total_weight_u128 / 2 + 1;
         let reduced = u128::from(strict).saturating_sub(reduction);
-        reduced.max(u128::from(floor)).min(u128::from(strict)) as u64
+        let q = reduced.max(floor).min(u128::from(strict));
+        if q > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            q as u64
+        }
     }
 }
 
@@ -740,12 +747,12 @@ mod prolonged_silence_tests {
     }
 
     #[test]
-    fn prolonged_silence_at_or_past_72h_with_64_shares_steps_down_and_floors_above_one_third() {
+    fn quorum_threshold_after_silence_steps_down_and_floors_above_half() {
         let committee = sample_committee(&[120, 120, 120, 120, 120, 120]); // W = 720, W/24 = 30
         let strict = committee.quorum_threshold(); // 481
-        let floor = (committee.total_weight() / 3) + 1; // 241 (> 240 = W/3)
+        let floor = (committee.total_weight() / 2) + 1; // 361 (> 360 = W/2)
         assert_eq!(strict, 481);
-        assert_eq!(floor, 241);
+        assert_eq!(floor, 361);
 
         // Step 1 at 72h (4,320 intervals): 481 - 30 = 451.
         let t0 = committee.quorum_threshold_after_silence(
@@ -762,7 +769,7 @@ mod prolonged_silence_tests {
         assert_eq!(t1, 421);
         assert!(t1 < t0);
 
-        // Smooth monotonic descent across 6-hour steps, strictly bounded below by `W/3 + 1`.
+        // Smooth monotonic descent across 6-hour steps, strictly above half the weight.
         let mut prev = strict;
         for step in 0..20u64 {
             let intervals =
@@ -771,7 +778,7 @@ mod prolonged_silence_tests {
                 .quorum_threshold_after_silence(intervals, MIN_PROLONGED_SILENCE_CPU_SHARES);
             assert!(cur <= prev);
             assert!(cur >= floor);
-            assert!(u128::from(cur) * 3 > u128::from(committee.total_weight()));
+            assert!(u128::from(cur) * 2 > u128::from(committee.total_weight()));
             prev = cur;
         }
         assert_eq!(

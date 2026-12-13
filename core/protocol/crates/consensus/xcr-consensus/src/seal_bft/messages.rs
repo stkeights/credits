@@ -224,9 +224,11 @@ impl SealCertificate {
             return false;
         }
         let mut seen = BTreeSet::new();
-        let mut weight = 0u64;
+        let mut weight: u128 = 0;
         for precommit in &self.precommits {
-            if !seen.insert(precommit.validator) {
+            // M-3: Reject unsigned `reported_unix` clock samples until a versioned vote domain
+            // commits to them cryptographically.
+            if precommit.reported_unix.is_some() || !seen.insert(precommit.validator) {
                 return false;
             }
             let message = seal_vote_message(
@@ -243,11 +245,11 @@ impl SealCertificate {
                 &message,
                 &precommit.signature,
             ) {
-                Some(w) => weight = weight.saturating_add(w),
+                Some(w) => weight += u128::from(w),
                 None => return false,
             }
         }
-        weight >= committee.quorum_threshold()
+        weight >= u128::from(committee.quorum_threshold())
     }
 
     /// Whether precommits in this certificate holding more than a third of `committee`'s
@@ -282,7 +284,7 @@ impl SealCertificate {
     ) -> BTreeMap<Address, u64> {
         let mut signers = BTreeMap::new();
         for precommit in &self.precommits {
-            if signers.contains_key(&precommit.validator) {
+            if precommit.reported_unix.is_some() || signers.contains_key(&precommit.validator) {
                 continue;
             }
             let message = seal_vote_message(
@@ -352,7 +354,7 @@ impl SealCertificate {
         let round = take_u32(bytes, pos)?;
         let seal_id = Hash32::from_bytes(take_array::<32>(bytes, pos)?);
         let count = take_u16(bytes, pos)? as usize;
-        if count == 0 || count > crate::MAX_COMMITTEE_MEMBERS {
+        if count == 0 || count > crate::COMMITTEE_DECODE_BOUND {
             return None;
         }
         let mut precommits = Vec::with_capacity(count);
@@ -414,7 +416,7 @@ impl SealEquivocation {
                     && first.round == second.round
                     && first.kind == second.kind
                     && first.validator == second.validator
-                    && first.seal_id != second.seal_id;
+                    && (first.seal_id != second.seal_id || first.state_root != second.state_root);
                 (conflicting
                     && first.verify(chain, committee).is_some()
                     && second.verify(chain, committee).is_some())

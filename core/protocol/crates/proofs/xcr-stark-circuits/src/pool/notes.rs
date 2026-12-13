@@ -133,6 +133,17 @@ pub fn create_note(
     memo: &[u8],
     entropy: &[u8; 32],
 ) -> Option<(Note, EncryptedNote)> {
+    // Reserved: cheap KEX (not ML-KEM decap) will populate this for mobile scan.
+    create_note_with_view_tag(to, value, memo, entropy, 0)
+}
+
+fn create_note_with_view_tag(
+    to: &ShieldedAddress,
+    value: u64,
+    memo: &[u8],
+    entropy: &[u8; 32],
+    view_tag: u8,
+) -> Option<(Note, EncryptedNote)> {
     if value > MAX_NOTE_VALUE || memo.len() > MAX_MEMO_BYTES {
         return None;
     }
@@ -155,15 +166,14 @@ pub fn create_note(
     plain.extend_from_slice(memo);
     let cm = note.commitment();
     let payload = xor_keystream(&ss, &plain);
-    zeroize_bytes(&mut plain);
-    let mac = mac(&ss, &cm, &payload);
+    xcr_crypto::zeroize_vec(&mut plain);
+    let mac = mac(&ss, &cm, view_tag, &payload);
     zeroize_bytes(&mut ss);
     Some((
         note,
         EncryptedNote {
             cm,
-            // Reserved: cheap KEX (not ML-KEM decap) will populate this for mobile scan.
-            view_tag: 0,
+            view_tag,
             kem_ciphertext,
             payload,
             mac,
@@ -176,30 +186,41 @@ pub fn create_note(
 pub const RECIPIENT_VIEW_TAG_DOMAIN: &str = "XCR.POOL.NOTE.CHEAPKEX.V1";
 
 /// 1-byte scan tag from the recipient's public key bytes. Does not use the ML-KEM shared secret.
+#[deprecated(
+    note = "static per-recipient public-key tag leaks 8 bits of recipient linkability across notes; use create_note (view_tag = 0) until an ephemeral cheap-KEX view tag is activated"
+)]
 pub fn recipient_view_tag(recipient_public_key: &[u8]) -> u8 {
     domain_hash(RECIPIENT_VIEW_TAG_DOMAIN, &[recipient_public_key]).0[0]
 }
 
-/// Same note as [`create_note`], with [`recipient_view_tag`] written into the reserved byte.
-/// [`create_note`] itself still writes `0`.
+/// Same note as [`create_note`], with [`recipient_view_tag`] written into the reserved byte and
+/// authenticated under the note MAC. [`create_note`] itself still writes `0`.
+#[deprecated(
+    note = "static per-recipient public-key tag leaks 8 bits of recipient linkability across notes; use create_note (view_tag = 0) until an ephemeral cheap-KEX view tag is activated"
+)]
 pub fn create_note_with_recipient_view_tag(
     to: &ShieldedAddress,
     value: u64,
     memo: &[u8],
     entropy: &[u8; 32],
 ) -> Option<(Note, EncryptedNote)> {
-    let (note, mut encrypted) = create_note(to, value, memo, entropy)?;
-    encrypted.view_tag = recipient_view_tag(&to.kem_ek);
-    Some((note, encrypted))
+    #[allow(deprecated)]
+    let tag = recipient_view_tag(&to.kem_ek);
+    create_note_with_view_tag(to, value, memo, entropy, tag)
 }
 
 /// `true` when `note`'s tag is not the recipient's public-key tag, so a scanner can skip it
 /// before ML-KEM decapsulation.
+#[deprecated(
+    note = "static per-recipient public-key tag leaks 8 bits of recipient linkability across notes; use create_note (view_tag = 0) until an ephemeral cheap-KEX view tag is activated"
+)]
 pub fn scanner_rejects_recipient_view_tag(
     note: &EncryptedNote,
     recipient_public_key: &[u8],
 ) -> bool {
-    note.view_tag != recipient_view_tag(recipient_public_key)
+    #[allow(deprecated)]
+    let expected = recipient_view_tag(recipient_public_key);
+    note.view_tag != expected
 }
 
 pub(super) fn xor_keystream(ss: &[u8; 32], data: &[u8]) -> Vec<u8> {
@@ -207,11 +228,17 @@ pub(super) fn xor_keystream(ss: &[u8; 32], data: &[u8]) -> Vec<u8> {
     x.update(b"XCR.POOL.NOTE.ENC.V1").update(ss);
     let mut ks = vec![0u8; data.len()];
     x.finalize_xof().squeeze(&mut ks);
-    data.iter().zip(ks).map(|(a, b)| a ^ b).collect()
+    let out: Vec<u8> = data.iter().zip(&ks).map(|(&a, &b)| a ^ b).collect();
+    xcr_crypto::zeroize_vec(&mut ks);
+    out
 }
 
-pub(super) fn mac(ss: &[u8; 32], cm: &Digest, payload: &[u8]) -> [u8; 32] {
-    domain_hash("XCR.POOL.NOTE.MAC.V1", &[ss, &digest_bytes(cm), payload]).0
+pub(super) fn mac(ss: &[u8; 32], cm: &Digest, view_tag: u8, payload: &[u8]) -> [u8; 32] {
+    domain_hash(
+        "XCR.POOL.NOTE.MAC.V1",
+        &[ss, &digest_bytes(cm), &[view_tag], payload],
+    )
+    .0
 }
 
 pub fn digest_bytes(d: &[Fp; 4]) -> [u8; 32] {
@@ -247,6 +274,7 @@ mod tests {
     use crate::pool::keys::SpendingKey;
 
     #[test]
+    #[allow(deprecated)]
     fn scanner_rejects_a_note_whose_view_tag_does_not_match_its_public_key_without_ml_kem() {
         let bob = SpendingKey::from_seed(&[0x17; 32]);
         let address = bob.address();
@@ -261,14 +289,22 @@ mod tests {
         assert_eq!(genesis.view_tag, 0);
         assert_eq!(genesis.cm, tagged.cm);
         assert_eq!(genesis.payload, tagged.payload);
-        assert_eq!(genesis.mac, tagged.mac);
         assert_eq!(genesis.kem_ciphertext, tagged.kem_ciphertext);
         assert_eq!(tagged.view_tag, recipient_view_tag(&public_key));
+        // MAC covers `view_tag`, so both decrypt cleanly and tampering with `view_tag` is rejected.
+        let ivk = bob.incoming_viewing_key();
+        assert_eq!(ivk.decrypt(&genesis), Some(plain));
+        assert_eq!(ivk.decrypt(&tagged), Some(plain_tagged));
         assert!(!scanner_rejects_recipient_view_tag(&tagged, &public_key));
 
         let mut mismatched = tagged.clone();
         mismatched.view_tag = tagged.view_tag.wrapping_add(1);
         assert!(scanner_rejects_recipient_view_tag(&mismatched, &public_key));
+        assert_eq!(ivk.decrypt(&mismatched), None);
+
+        let mut genesis_tampered = genesis.clone();
+        genesis_tampered.view_tag = 1;
+        assert_eq!(ivk.decrypt(&genesis_tampered), None);
 
         let carol = SpendingKey::from_seed(&[0x18; 32]);
         let carol_key = carol.address().kem_ek;

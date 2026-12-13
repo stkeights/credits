@@ -108,9 +108,25 @@ fn reserved_successor_domains_are_not_used_for_hashing_in_production_src() {
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
+        let is_freeze_pin = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_freeze.rs"));
         for reserved in RESERVED_SUCCESSORS {
-            if text.contains(reserved) {
-                hits.push(format!("{reserved} in {}", path.display()));
+            for line in text.lines() {
+                if !line.contains(reserved) {
+                    continue;
+                }
+                // Freeze-pin modules may name a reserved successor in a `pub const ..._NEXT`
+                // declaration so freeze tests can assert membership in `RESERVED_SUCCESSORS`.
+                let trimmed = line.trim();
+                let is_reserved_const_decl = is_freeze_pin
+                    && trimmed.starts_with("pub const ")
+                    && trimmed.contains("_NEXT: &str =");
+                if !is_reserved_const_decl {
+                    hits.push(format!("{reserved} in {}", path.display()));
+                    break;
+                }
             }
         }
     }

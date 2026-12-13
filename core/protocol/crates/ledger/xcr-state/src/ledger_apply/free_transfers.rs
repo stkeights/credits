@@ -57,15 +57,20 @@ impl LedgerState {
         }
     }
 
-    /// Prunes free-transfer counters from days strictly before `min_day`, keeping `state_tree`
-    /// synchronized (`STATE-01`).
+    /// Prunes free-transfer counters strictly older than `min_day - 1`, keeping `state_tree`
+    /// synchronized (`STATE-01`) and preserving the `±1` day safety margin.
     pub fn prune_free_transfers_before_day(&mut self, min_day: u64) -> usize {
+        let cutoff_day = min_day.saturating_sub(1);
         let stale: Vec<((Address, u64), u8)> = self
             .free_transfers_used_today
             .iter()
-            .filter(|&(&(_, day), _)| day < min_day)
+            .filter(|&(&(_, day), _)| day < cutoff_day)
             .map(|(&k, &u)| (k, u))
             .collect();
+        if stale.is_empty() {
+            return 0;
+        }
+        self.mark_state_dirty();
         for ((snd, day), used) in &stale {
             self.free_transfers_used_today.remove(&(*snd, *day));
             if *used > 0 {

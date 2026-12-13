@@ -127,7 +127,7 @@ impl MlKemDecapsulationKey {
 
 impl Drop for MlKemDecapsulationKey {
     fn drop(&mut self) {
-        crate::zeroize_bytes(&mut self.0);
+        crate::zeroize_vec(&mut self.0);
     }
 }
 
@@ -469,11 +469,12 @@ fn g(parts: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
     for p in parts {
         h.update(p);
     }
-    let out = h.finalize();
+    let mut out = h.finalize();
     let mut a = [0u8; 32];
     let mut b = [0u8; 32];
     a.copy_from_slice(&out[..32]);
     b.copy_from_slice(&out[32..]);
+    crate::zeroize_bytes(&mut out);
     (a, b)
 }
 
@@ -517,6 +518,7 @@ impl MlKemParams {
             nonce += 1;
             ntt(&mut s);
             s_hat.0.push(s);
+            crate::zeroize_slice(&mut s);
         }
         let mut e_hat = SecretPolys(Vec::with_capacity(self.k));
         for _ in 0..self.k {
@@ -524,6 +526,7 @@ impl MlKemParams {
             nonce += 1;
             ntt(&mut e);
             e_hat.0.push(e);
+            crate::zeroize_slice(&mut e);
         }
         crate::zeroize_slice(&mut sigma[..]);
 
@@ -559,6 +562,7 @@ impl MlKemParams {
             nonce += 1;
             ntt(&mut y);
             y_hat.0.push(y);
+            crate::zeroize_slice(&mut y);
         }
         let mut e1 = SecretPolys(Vec::with_capacity(self.k));
         for _ in 0..self.k {
@@ -573,16 +577,22 @@ impl MlKemParams {
             let column: Vec<Poly> = (0..self.k).map(|jj| a_hat[jj][i]).collect();
             let mut u = dot_ntt(&column, &y_hat.0);
             ntt_inverse(&mut u);
-            let u = poly_add(&u, &e1.0[i]);
-            let compressed: Poly = core::array::from_fn(|n| compress(u[n], self.du));
+            let mut u_sum = poly_add(&u, &e1.0[i]);
+            let compressed: Poly = core::array::from_fn(|n| compress(u_sum[n], self.du));
+            crate::zeroize_slice(&mut u);
+            crate::zeroize_slice(&mut u_sum);
             byte_encode(&compressed, self.du, &mut c);
         }
-        let mu_bits = byte_decode(m, 1);
-        let mu: Poly = core::array::from_fn(|n| decompress(mu_bits[n], 1));
+        let mut mu_bits = byte_decode(m, 1);
+        let mut mu: Poly = core::array::from_fn(|n| decompress(mu_bits[n], 1));
         let mut v = dot_ntt(&t_hat, &y_hat.0);
         ntt_inverse(&mut v);
-        let v = poly_add(&poly_add(&v, &e2.0[0]), &mu);
-        let compressed: Poly = core::array::from_fn(|n| compress(v[n], self.dv));
+        let mut v_sum = poly_add(&poly_add(&v, &e2.0[0]), &mu);
+        let compressed: Poly = core::array::from_fn(|n| compress(v_sum[n], self.dv));
+        crate::zeroize_slice(&mut mu_bits);
+        crate::zeroize_slice(&mut mu);
+        crate::zeroize_slice(&mut v);
+        crate::zeroize_slice(&mut v_sum);
         byte_encode(&compressed, self.dv, &mut c);
         c
     }
@@ -611,12 +621,13 @@ impl MlKemParams {
         ntt_inverse(&mut su);
         let w = SecretPolys(vec![poly_sub(&v, &su)]);
         crate::zeroize_slice(&mut su[..]);
-        let bits: Poly = core::array::from_fn(|n| compress(w.0[0][n], 1));
+        let mut bits: Poly = core::array::from_fn(|n| compress(w.0[0][n], 1));
         let mut m = Vec::with_capacity(32);
         byte_encode(&bits, 1, &mut m);
         let mut out = [0u8; 32];
         out.copy_from_slice(&m);
-        crate::zeroize_slice(&mut m[..]);
+        crate::zeroize_slice(&mut bits);
+        crate::zeroize_vec(&mut m);
         out
     }
 
@@ -686,6 +697,8 @@ impl MlKemParams {
         h_ek.copy_from_slice(&dk[768 * k + 32..768 * k + 64]);
         let mut z = [0u8; 32];
         z.copy_from_slice(&dk[768 * k + 64..]);
+        let z_secret = SecretSeed32(z);
+        crate::zeroize_bytes(&mut z);
 
         let s_hat = SecretPolys(
             dk_pke
@@ -717,7 +730,7 @@ impl MlKemParams {
             t_hat: t_hat.into_boxed_slice(),
             a_hat_t: a_hat_t.into_boxed_slice(),
             h_ek,
-            z: SecretSeed32(z),
+            z: z_secret,
         })
     }
 
@@ -736,12 +749,13 @@ impl MlKemParams {
         ntt_inverse(&mut su);
         let w = SecretPolys(vec![poly_sub(&v, &su)]);
         crate::zeroize_slice(&mut su[..]);
-        let bits: Poly = core::array::from_fn(|n| compress(w.0[0][n], 1));
+        let mut bits: Poly = core::array::from_fn(|n| compress(w.0[0][n], 1));
         let mut m = Vec::with_capacity(32);
         byte_encode(&bits, 1, &mut m);
         let mut out = [0u8; 32];
         out.copy_from_slice(&m);
-        crate::zeroize_bytes(&mut m);
+        crate::zeroize_slice(&mut bits);
+        crate::zeroize_vec(&mut m);
         out
     }
 
@@ -760,6 +774,7 @@ impl MlKemParams {
             nonce += 1;
             ntt(&mut y);
             y_hat.0.push(y);
+            crate::zeroize_slice(&mut y);
         }
         let mut e1 = SecretPolys(Vec::with_capacity(k));
         for _ in 0..k {
@@ -772,16 +787,22 @@ impl MlKemParams {
         for i in 0..k {
             let mut u = dot_ntt(&a_hat_t[i * k..(i + 1) * k], &y_hat.0);
             ntt_inverse(&mut u);
-            let u = poly_add(&u, &e1.0[i]);
-            let compressed: Poly = core::array::from_fn(|n| compress(u[n], self.du));
+            let mut u_sum = poly_add(&u, &e1.0[i]);
+            let compressed: Poly = core::array::from_fn(|n| compress(u_sum[n], self.du));
+            crate::zeroize_slice(&mut u);
+            crate::zeroize_slice(&mut u_sum);
             byte_encode(&compressed, self.du, &mut c);
         }
-        let mu_bits = byte_decode(m, 1);
-        let mu: Poly = core::array::from_fn(|n| decompress(mu_bits[n], 1));
+        let mut mu_bits = byte_decode(m, 1);
+        let mut mu: Poly = core::array::from_fn(|n| decompress(mu_bits[n], 1));
         let mut v = dot_ntt(t_hat, &y_hat.0);
         ntt_inverse(&mut v);
-        let v = poly_add(&poly_add(&v, &e2.0[0]), &mu);
-        let compressed: Poly = core::array::from_fn(|n| compress(v[n], self.dv));
+        let mut v_sum = poly_add(&poly_add(&v, &e2.0[0]), &mu);
+        let compressed: Poly = core::array::from_fn(|n| compress(v_sum[n], self.dv));
+        crate::zeroize_slice(&mut mu_bits);
+        crate::zeroize_slice(&mut mu);
+        crate::zeroize_slice(&mut v);
+        crate::zeroize_slice(&mut v_sum);
         byte_encode(&compressed, self.dv, &mut c);
         c
     }
@@ -797,7 +818,7 @@ impl MlKemParams {
         }
         let mut m_prime = self.pke_decrypt_prepared(&prepared.s_hat.0, c);
         let (mut k_prime, mut r_prime) = g(&[&m_prime, &prepared.h_ek]);
-        let k_bar = j(&prepared.z.0, c);
+        let mut k_bar = j(&prepared.z.0, c);
         let c_prime =
             self.pke_encrypt_prepared(&prepared.t_hat, &prepared.a_hat_t, &m_prime, &r_prime);
         let equal = core::hint::black_box(0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8));
@@ -808,6 +829,7 @@ impl MlKemParams {
         crate::zeroize_bytes(&mut m_prime);
         crate::zeroize_bytes(&mut k_prime);
         crate::zeroize_bytes(&mut r_prime);
+        crate::zeroize_bytes(&mut k_bar);
         Ok(out)
     }
 
@@ -860,16 +882,17 @@ impl MlKemParams {
 
         let mut m_prime = self.pke_decrypt(dk_pke, c);
         let (mut k_prime, mut r_prime) = g(&[&m_prime, h_ek]);
-        let k_bar = j(z, c);
+        let mut k_bar = j(z, c);
         let c_prime = self.pke_encrypt(ek, &m_prime, &r_prime);
         let equal = core::hint::black_box(0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8)); // 0xff if equal
         let mut out = [0u8; 32];
         for i in 0..32 {
             out[i] = (k_prime[i] & equal) | (k_bar[i] & !equal);
         }
-        crate::zeroize_slice(&mut m_prime[..]);
-        crate::zeroize_slice(&mut k_prime[..]);
-        crate::zeroize_slice(&mut r_prime[..]);
+        crate::zeroize_bytes(&mut m_prime);
+        crate::zeroize_bytes(&mut k_prime);
+        crate::zeroize_bytes(&mut r_prime);
+        crate::zeroize_bytes(&mut k_bar);
         Ok(out)
     }
 }

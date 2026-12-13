@@ -41,8 +41,8 @@ use super::*;
 pub(super) struct VoteSet {
     /// Each validator's vote: the seal (or nil), the state root it signed with, its signature.
     pub(super) votes: BTreeMap<Address, (Option<Hash32>, Hash32, Vec<u8>)>,
-    pub(super) weight_for: BTreeMap<Option<Hash32>, u64>,
-    pub(super) total: u64,
+    pub(super) weight_for: BTreeMap<Option<Hash32>, u128>,
+    pub(super) total: u128,
 }
 
 impl VoteSet {
@@ -59,25 +59,27 @@ impl VoteSet {
             .insert(validator, (seal_id, state_root, sig))
             .is_none()
         {
+            let w = u128::from(weight);
             let entry = self.weight_for.entry(seal_id).or_insert(0);
-            *entry = entry.saturating_add(weight);
-            self.total = self.total.saturating_add(weight);
+            *entry = entry.saturating_add(w);
+            self.total = self.total.saturating_add(w);
         }
     }
 
     pub(super) fn remove(&mut self, validator: &Address, weight: u64) {
         if let Some((seal_id, _, _)) = self.votes.remove(validator) {
+            let w = u128::from(weight);
             if let Some(entry) = self.weight_for.get_mut(&seal_id) {
-                *entry = entry.saturating_sub(weight);
+                *entry = entry.saturating_sub(w);
                 if *entry == 0 {
                     self.weight_for.remove(&seal_id);
                 }
             }
-            self.total = self.total.saturating_sub(weight);
+            self.total = self.total.saturating_sub(w);
         }
     }
 
-    pub(super) fn weight_for(&self, seal_id: &Option<Hash32>) -> u64 {
+    pub(super) fn weight_for(&self, seal_id: &Option<Hash32>) -> u128 {
         self.weight_for.get(seal_id).copied().unwrap_or(0)
     }
 }
@@ -245,7 +247,9 @@ impl SealEngine {
         self.votes
             .get(&(vote.round, vote.kind))
             .and_then(|set| set.votes.get(&vote.validator))
-            .is_some_and(|(seal_id, _, _)| *seal_id == vote.seal_id)
+            .is_some_and(|(seal_id, state_root, _)| {
+                *seal_id == vote.seal_id && *state_root == vote.state_root
+            })
     }
 
     /// The proposal held for `round`, if one from that round's proposer has arrived.
@@ -318,10 +322,17 @@ impl SealEngine {
         self.started = true;
         self.locked = state.locked;
         self.valid = state.valid.or(state.locked);
-        self.signed = state.signed.clone();
-        let round = self.signed.keys().map(|(r, _)| *r).max().unwrap_or(0);
+        let round = state.signed.keys().map(|(r, _)| *r).max().unwrap_or(0);
+        // H-3: Retain only the latest signed round (`<= 2` entries) and keep `self.round`
+        // monotonic so `signed.len()` stays bounded across restarts.
+        self.signed = state
+            .signed
+            .iter()
+            .filter(|&(&(r, _), _)| r >= round)
+            .map(|(&k, &v)| (k, v))
+            .collect();
         let mut actions = Vec::new();
-        self.round = round;
+        self.round = self.round.max(round);
         let prevote = self.signed.get(&(round, SealVoteKind::Prevote)).copied();
         let precommit = self.signed.get(&(round, SealVoteKind::Precommit)).copied();
         self.step = if precommit.is_some() {
@@ -418,7 +429,7 @@ impl SealEngine {
             .get(&key)
             .and_then(|set| set.votes.get(&vote.validator))
         {
-            if *existing_id == vote.seal_id {
+            if *existing_id == vote.seal_id && *existing_root == vote.state_root {
                 return actions;
             }
             if vote.verify(&self.chain, &self.committee).is_some() {

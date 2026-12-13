@@ -52,8 +52,8 @@ use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, ChainDomain, Hash32};
 
 use crate::pool::{
-    EncryptedNote, MAX_MEMO_BYTES, Note, compute_legacy_pool_commitment, digest_bytes,
-    digest_from_bytes,
+    EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_ERA, Note, compute_legacy_pool_commitment,
+    digest_bytes, digest_from_bytes,
 };
 use crate::pool_air::{
     LegacySweepInput, LegacySweepStatement, SpendInput, SpendStatement, prove_legacy_sweep_in_era,
@@ -282,6 +282,15 @@ impl PoolTx {
         }
     }
 
+    /// Fallible wire encoder: returns `None` if both `withdrawal` and `legacy_sweep` are set
+    /// (mutually exclusive on the wire), preventing silent field truncation.
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        if self.withdrawal.is_some() && self.legacy_sweep.is_some() {
+            return None;
+        }
+        Some(self.to_bytes())
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&digest_bytes(&self.root));
@@ -305,6 +314,7 @@ impl PoolTx {
             None => out.push(0),
         }
         match (&self.withdrawal, &self.legacy_sweep) {
+            (None, None) => out.push(0),
             (Some(w), None) => {
                 out.push(1);
                 out.extend_from_slice(w.to.as_bytes());
@@ -317,7 +327,9 @@ impl PoolTx {
                 out.extend_from_slice(&digest_bytes(&ls.lk));
                 out.extend_from_slice(&ls.amount.to_le_bytes());
             }
-            _ => out.push(0),
+            (Some(_), Some(_)) => {
+                panic!("PoolTx cannot encode both withdrawal and legacy_sweep simultaneously");
+            }
         }
         let proof = self.proof.to_bytes();
         out.extend_from_slice(&(proof.len() as u32).to_le_bytes());
@@ -399,12 +411,12 @@ impl PoolTx {
         };
         let plen = r.u32()?;
         let proof = StarkProof::from_bytes(r.take(plen)?)?;
-        // The era trailer: absent for era 0, and never an encoded 0 (one encoding per tx).
+        // The era trailer: absent for era 0, and never an encoded 0 or > MAX_NOTE_ERA.
         let era = if r.1 == bytes.len() {
             0
         } else {
             let e = u32::try_from(r.u32()?).ok()?;
-            if e == 0 {
+            if e == 0 || e > MAX_NOTE_ERA {
                 return None;
             }
             e
@@ -620,4 +632,85 @@ pub fn address_from_uri(uri: &str) -> Option<crate::pool::ShieldedAddress> {
     xcr_crypto::ML_KEM_768
         .check_encapsulation_key(&kem_ek)
         .then_some(crate::pool::ShieldedAddress { owner, kem_ek })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::{SpendingKey, create_note};
+    use xcr_stark::field::Fp;
+    use xcr_stark::proof::Opening;
+
+    fn sample_tx() -> PoolTx {
+        let bob = SpendingKey::from_seed(&[0x21; 32]);
+        let (_, enc) = create_note(&bob.address(), 10, b"", &[0x22; 32]).unwrap();
+        PoolTx {
+            root: [Fp::ZERO; 4],
+            era: 0,
+            nullifiers: Vec::new(),
+            outputs: vec![enc],
+            fee: 1,
+            deposit: None,
+            withdrawal: None,
+            legacy_sweep: None,
+            proof: StarkProof {
+                trace_root: Hash32::ZERO,
+                composition_root: Hash32::ZERO,
+                ood_trace: Vec::new(),
+                ood_trace_next: Vec::new(),
+                ood_composition: Vec::new(),
+                fri_roots: Vec::new(),
+                fri_remainder: Vec::new(),
+                pow_nonce: 0,
+                trace: Opening::default(),
+                composition: Opening::default(),
+                fri: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_era_above_max_note_era() {
+        let mut tx = sample_tx();
+        tx.era = MAX_NOTE_ERA;
+        let ok_bytes = tx.to_bytes();
+        assert_eq!(PoolTx::from_bytes(&ok_bytes).unwrap().era, MAX_NOTE_ERA);
+
+        tx.era = MAX_NOTE_ERA + 1;
+        let bad_bytes = tx.to_bytes();
+        assert!(PoolTx::from_bytes(&bad_bytes).is_none());
+    }
+
+    #[test]
+    fn try_to_bytes_rejects_dual_withdrawal_and_legacy_sweep() {
+        let mut tx = sample_tx();
+        tx.withdrawal = Some(Withdrawal {
+            to: Address::from_bytes([1; 32]),
+            amount: 5,
+        });
+        tx.legacy_sweep = Some(LegacyPoolSweep {
+            account: Address::from_bytes([2; 32]),
+            owner: [Fp::ONE; 4],
+            lk: [Fp::ONE; 4],
+            amount: 5,
+        });
+        assert!(tx.try_to_bytes().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "both withdrawal and legacy_sweep")]
+    fn to_bytes_panics_instead_of_silently_truncating_dual_optional() {
+        let mut tx = sample_tx();
+        tx.withdrawal = Some(Withdrawal {
+            to: Address::from_bytes([1; 32]),
+            amount: 5,
+        });
+        tx.legacy_sweep = Some(LegacyPoolSweep {
+            account: Address::from_bytes([2; 32]),
+            owner: [Fp::ONE; 4],
+            lk: [Fp::ONE; 4],
+            amount: 5,
+        });
+        let _ = tx.to_bytes();
+    }
 }

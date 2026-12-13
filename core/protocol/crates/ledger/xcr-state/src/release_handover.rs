@@ -182,7 +182,10 @@ impl DayMeasurement {
         }
         Some(Self {
             counted_authors: counted,
-            largest_share_bps: u64::try_from(largest * 10_000 / total).unwrap_or(u64::MAX),
+            // Ceiling division makes `largest_share_bps <= cap_bps` exact against
+            // `largest * 10_000 <= total * cap_bps`, preventing 15.00x% from truncating to 15.00%.
+            largest_share_bps: u64::try_from((largest * 10_000).div_ceil(total))
+                .unwrap_or(u64::MAX),
         })
     }
 

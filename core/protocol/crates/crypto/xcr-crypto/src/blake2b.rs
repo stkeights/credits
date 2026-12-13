@@ -134,6 +134,8 @@ impl Blake2b {
         for i in 0..8 {
             self.h[i] ^= v[i] ^ v[i + 8];
         }
+        crate::zeroize_slice(&mut m);
+        crate::zeroize_slice(&mut v);
     }
 
     /// Absorbs `data`.
@@ -143,8 +145,9 @@ impl Blake2b {
             // compressed once more input arrives.
             if self.buf_len == 128 {
                 self.t += 128;
-                let block = self.buf;
+                let mut block = self.buf;
                 self.compress(&block, false);
+                crate::zeroize_bytes(&mut block);
                 self.buf_len = 0;
             }
             let take = (128 - self.buf_len).min(data.len());
@@ -159,15 +162,24 @@ impl Blake2b {
         assert_eq!(out.len(), self.out_len, "BLAKE2b output length mismatch");
         self.t += self.buf_len as u128;
         self.buf[self.buf_len..].fill(0);
-        let block = self.buf;
+        let mut block = self.buf;
         self.compress(&block, true);
+        crate::zeroize_bytes(&mut block);
         let mut full = [0u8; 64];
         for (i, w) in self.h.iter().enumerate() {
             full[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
         out.copy_from_slice(&full[..self.out_len]);
         crate::zeroize_bytes(&mut full);
+    }
+}
+
+impl Drop for Blake2b {
+    fn drop(&mut self) {
+        crate::zeroize_slice(&mut self.h);
         crate::zeroize_bytes(&mut self.buf);
+        self.buf_len = 0;
+        self.t = 0;
     }
 }
 

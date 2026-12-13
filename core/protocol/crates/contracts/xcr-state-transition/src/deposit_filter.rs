@@ -80,6 +80,17 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Ou
             "invalid deposit filter signature or unfunded owner",
         );
     }
+    let is_noop = match state.deposit_filters.get(owner) {
+        Some(existing) => {
+            existing.min_deposit == *min_deposit
+                && existing.strict_allowlist_only == *strict_allowlist_only
+                && existing.allowlist == *allowlist
+        }
+        None => min_deposit.is_zero() && !*strict_allowlist_only && allowlist.is_empty(),
+    };
+    if is_noop {
+        return unchanged(state, *tx_id, *min_deposit, "deposit filter unchanged");
+    }
     Change::receipt(
         vec![WalRecord::UpsertGovOrShield {
             tx_id: *tx_id,

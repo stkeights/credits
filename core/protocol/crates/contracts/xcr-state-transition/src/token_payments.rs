@@ -126,7 +126,9 @@ pub fn converting_payment(
             );
         }
         stage.credit_asset(recipient, target_aid, bought);
-        let _ = stage.credit_xcr(payer, Amount::from_bits(bridge_xcr_bits - spent_bits));
+        if let Err(e) = stage.credit_xcr(payer, Amount::from_bits(bridge_xcr_bits - spent_bits)) {
+            return reject(state, *tx_id, e);
+        }
         settled_amt = Amount::ZERO;
         msg = format!("converting payment settled ({sold} in -> XCR -> {bought} out)");
     } else {
@@ -141,11 +143,15 @@ pub fn converting_payment(
         if let Err(e) = state.check_deposit_filter_allowed(payer, recipient, deliver) {
             return reject(state, *tx_id, e);
         }
-        let _ = stage.credit_xcr(recipient, deliver);
-        let _ = stage.credit_xcr(
+        if let Err(e) = stage.credit_xcr(recipient, deliver) {
+            return reject(state, *tx_id, e);
+        }
+        if let Err(e) = stage.credit_xcr(
             payer,
             Amount::from_bits(bridge_xcr_bits - *min_out_amount_or_units),
-        );
+        ) {
+            return reject(state, *tx_id, e);
+        }
         settled_amt = deliver;
         msg = format!(
             "auto-bridged token->XCR payment delivered {} to recipient",
@@ -241,7 +247,9 @@ pub fn token_fee_transfer(
     }
     stage.credit_asset(recipient, asset_id, *units);
     let surplus_xcr = Amount::from_bits(fee_xcr_bits - min_fee.bits());
-    let _ = stage.credit_xcr(sender, surplus_xcr);
+    if let Err(e) = stage.credit_xcr(sender, surplus_xcr) {
+        return reject(state, *xfer_id, e);
+    }
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, min_fee);
     let ((order_updates, asset_updates, account_updates), archive_rec) =

@@ -111,7 +111,8 @@ pub(crate) fn decode_request(tag: u8, bytes: &[u8]) -> Option<NodeRpcRequest> {
         ADMIN_TOKEN_TAG => {
             let token = Raw.take(bytes, pos)?;
             let inner_bytes = ADMIN_INNER.take(bytes, pos)?;
-            // An admin request cannot wrap another admin request or a genesis unlock.
+            // An admin request cannot wrap another admin request or a UDP cookie wrapper.
+            // Loopback admin requests legitimately wrap genesis unlocks (`7` / `190`).
             if matches!(inner_bytes.first(), Some(&ADMIN_TOKEN_TAG | &175)) {
                 return None;
             }

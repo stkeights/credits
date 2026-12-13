@@ -227,7 +227,8 @@ pub fn claim_or_reclaim(
                 };
                 (None, vec![(*actor, nb)], "swept into existing Pocket")
             } else {
-                let st = AccountState::new(amt, xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
+                let mut st = AccountState::new(amt, xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
+                st.current_day = now_unix / 86_400;
                 (
                     Some((*actor, *actor_pubkey, st)),
                     Vec::new(),
@@ -243,9 +244,12 @@ pub fn claim_or_reclaim(
                     "the sender has no Pocket to be refunded into",
                 );
             };
+            let Some(nb) = s_cur.checked_add(amt) else {
+                return reject(state, *claim_id, "sender refund balance overflow");
+            };
             (
                 None,
-                vec![(*actor, s_cur.saturating_add(amt))],
+                vec![(*actor, nb)],
                 "expired unclaimed balance refunded to sender",
             )
         } else {

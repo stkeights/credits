@@ -322,16 +322,28 @@ fn a_legacy_policy_request_clears_or_sets_and_its_shares_are_checked() {
 }
 
 #[test]
-fn a_cookie_wraps_any_request_but_another_cookie() {
+fn a_cookie_refuses_nested_wrappers_and_genesis_unlocks() {
     let cookie = |inner: NodeRpcRequest| NodeRpcRequest::WithCookie {
         cookie: [1, 2, 3, 4, 5, 6, 7, 8],
         inner: Box::new(inner),
     };
+    let status = cookie(NodeRpcRequest::GetStatus);
+    assert_eq!(NodeRpcRequest::decode(&sent(&status)), Some(status));
+    // A cookie cannot wrap WithAdminToken, another WithCookie, or genesis unlock requests.
     let admin = cookie(NodeRpcRequest::WithAdminToken {
         token: [5; 32],
         inner: Box::new(NodeRpcRequest::GetStatus),
     });
-    assert_eq!(NodeRpcRequest::decode(&sent(&admin)), Some(admin));
+    assert_eq!(NodeRpcRequest::decode(&sent(&admin)), None);
+    let unlock_legacy = cookie(NodeRpcRequest::UnlockMainnetGenesis {
+        btc_block_hash_hex: "00".repeat(32),
+        public_headline: "headline".to_owned(),
+    });
+    assert_eq!(NodeRpcRequest::decode(&sent(&unlock_legacy)), None);
+    let unlock_headers = cookie(NodeRpcRequest::UnlockGenesisWithHeaders {
+        headers: vec![[0xaa; 80]; xcr_consensus::MIN_GENESIS_CHAIN_HEADERS],
+    });
+    assert_eq!(NodeRpcRequest::decode(&sent(&unlock_headers)), None);
     let nested = cookie(cookie(NodeRpcRequest::GetStatus));
     assert_eq!(NodeRpcRequest::decode(&sent(&nested)), None);
     // An admin request cannot carry a cookie either.

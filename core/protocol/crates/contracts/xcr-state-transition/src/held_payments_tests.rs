@@ -151,10 +151,9 @@ fn a_claim_opens_the_recipients_account_with_the_default_limit() {
         panic!("the recipient's claim writes");
     };
     assert!(change.fees.is_empty());
-    assert_eq!(
-        state.accounts[&actor].state,
-        AccountState::new(xcr(2), DEFAULT_ACCOUNT_DAILY_LIMIT)
-    );
+    let mut expected_state = AccountState::new(xcr(2), DEFAULT_ACCOUNT_DAILY_LIMIT);
+    expected_state.current_day = NOW / 86_400;
+    assert_eq!(state.accounts[&actor].state, expected_state);
     // Again: already claimed, nothing written.
     assert!(matches!(
         run(&chain, &claim, &mut state, &ctx),

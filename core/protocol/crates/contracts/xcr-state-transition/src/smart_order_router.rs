@@ -376,11 +376,16 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             let (ob_units, ob_spent_bits, ob_orders, ob_maker_credits) =
                 quote_orderbook_buy(state, asset_id, dx_bits);
 
-            if amm_out >= ob_units
+            let prefer_amm = amm_out > ob_units
+                || (amm_out == ob_units && (ob_units == 0 || dx_bits <= ob_spent_bits));
+            if prefer_amm
                 && amm_out > 0
                 && amm_out >= *min_out_units_or_bits
                 && !amm_legs.is_empty()
             {
+                if let Err(err) = state.contract_debit_preview(trader, tot_xcr_needed) {
+                    return reject(state, *tx_id, &err.to_string());
+                }
                 for leg_idx in 1..amm_legs.len() {
                     if state
                         .spent_nullifiers
@@ -501,6 +506,13 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 && amm_out_bits >= *min_out_units_or_bits
                 && !amm_legs.is_empty()
             {
+                if let Some(leg0_net_debit) = fee
+                    .checked_sub(Amount::from_bits(amm_legs[0].dy))
+                    .filter(|d| !d.is_zero())
+                    && let Err(err) = state.contract_debit_preview(trader, leg0_net_debit)
+                {
+                    return reject(state, *tx_id, &err.to_string());
+                }
                 for leg_idx in 1..amm_legs.len() {
                     if state
                         .spent_nullifiers
@@ -520,8 +532,8 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                     };
                     let next_xcr = if leg_idx == 0 {
                         running_xcr
-                            .checked_add(Amount::from_bits(leg.dy))
-                            .and_then(|v| v.checked_sub(*fee))
+                            .checked_sub(*fee)
+                            .and_then(|v| v.checked_add(Amount::from_bits(leg.dy)))
                     } else {
                         running_xcr.checked_add(Amount::from_bits(leg.dy))
                     };
@@ -647,7 +659,11 @@ fn quote_orderbook_buy(
         })
         .map(|o| (o.price_bits_per_unit, o.seq_priority, o.order_id))
         .collect();
-    ask_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ask_keys.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     let mut bought = 0u64;
     let mut spent = 0u64;
     let mut touched = Vec::new();
@@ -662,17 +678,23 @@ fn quote_orderbook_buy(
         let Some(cost) = LimitOrder::checked_quote_bits(fill, price) else {
             break;
         };
+        let Some(next_bought) = bought.checked_add(fill) else {
+            break;
+        };
         let mut ask = base_ask.clone();
         ask.remaining_units -= fill;
         let mut credit_bits = cost;
         if ask.remaining_units == 0 {
+            let Some(total_credit) = credit_bits.checked_add(ask.escrowed_xcr.bits()) else {
+                break;
+            };
             ask.closed = true;
-            credit_bits = credit_bits.saturating_add(ask.escrowed_xcr.bits());
+            credit_bits = total_credit;
             ask.escrowed_xcr = Amount::ZERO;
         }
         maker_credits.push((ask.maker, credit_bits));
         touched.push(ask);
-        bought += fill;
+        bought = next_bought;
         spent += cost;
         rem_budget_bits -= cost;
     }
@@ -692,7 +714,11 @@ fn quote_orderbook_sell(
         })
         .map(|o| (o.price_bits_per_unit, o.seq_priority, o.order_id))
         .collect();
-    bid_keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    bid_keys.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     let mut sold = 0u64;
     let mut out_bits = 0u64;
     let mut touched = Vec::new();
@@ -705,6 +731,9 @@ fn quote_orderbook_sell(
         let base_bid = &state.book_orders[&oid];
         let fill = rem_units.min(base_bid.remaining_units);
         let Some(proceeds) = LimitOrder::checked_quote_bits(fill, price) else {
+            break;
+        };
+        let Some(next_out_bits) = out_bits.checked_add(proceeds) else {
             break;
         };
         let Some(new_esc) = base_bid
@@ -727,7 +756,7 @@ fn quote_orderbook_sell(
         touched.push(bid);
         rem_units -= fill;
         sold += fill;
-        out_bits += proceeds;
+        out_bits = next_out_bits;
     }
     (sold, out_bits, touched, maker_assets, maker_refunds)
 }

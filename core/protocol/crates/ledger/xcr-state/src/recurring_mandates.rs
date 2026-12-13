@@ -93,18 +93,24 @@ struct_codec! {
 }
 
 impl StoredRecurringMandate {
+    /// Exact locked XCR bits (`0` when closed, otherwise `deposit_bond + escrowed_pull.amount`
+    /// summed in `u128` without `u64` saturation).
+    pub fn locked_bits(&self) -> u128 {
+        if self.closed {
+            0
+        } else {
+            u128::from(self.deposit_bond.bits())
+                + self
+                    .escrowed_pull
+                    .as_ref()
+                    .map_or(0u128, |p| u128::from(p.amount.bits()))
+        }
+    }
+
     /// Total XCR currently locked on-chain by this mandate: `0` when closed, otherwise
     /// `deposit_bond + escrowed_pull.amount`.
     pub fn locked(&self) -> Amount {
-        if self.closed {
-            Amount::ZERO
-        } else {
-            self.deposit_bond.saturating_add(
-                self.escrowed_pull
-                    .as_ref()
-                    .map_or(Amount::ZERO, |p| p.amount),
-            )
-        }
+        Amount::from_bits(self.locked_bits().min(u128::from(u64::MAX)) as u64)
     }
 
     /// Deterministic state-root leaf commitment for an open mandate (`None` when `closed`).
@@ -125,7 +131,7 @@ impl LedgerState {
         mandate: StoredRecurringMandate,
         update_acc: bool,
     ) {
-        let new_locked = mandate.locked().bits() as u128;
+        let new_locked = mandate.locked_bits();
         let new_leaf = if update_acc {
             mandate.leaf_hash()
         } else {
@@ -133,7 +139,7 @@ impl LedgerState {
         };
         let id = mandate.mandate_id;
         let old = self.recurring_mandates.insert(id, mandate);
-        let old_locked = old.as_ref().map_or(0, |o| o.locked().bits() as u128);
+        let old_locked = old.as_ref().map_or(0, StoredRecurringMandate::locked_bits);
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_locked + new_locked;
         if update_acc {
@@ -147,7 +153,7 @@ impl LedgerState {
     pub fn recurring_mandates_into_tree(&self, tree: &mut RadixMerkleSet) -> u128 {
         let mut locked = 0u128;
         for m in self.recurring_mandates.values() {
-            locked += m.locked().bits() as u128;
+            locked += m.locked_bits();
             if let Some(h) = m.leaf_hash() {
                 tree.insert(h);
             }

@@ -305,7 +305,7 @@ impl MlDsaSecretKey {
 
 impl Drop for MlDsaSecretKey {
     fn drop(&mut self) {
-        crate::zeroize_bytes(&mut self.0);
+        crate::zeroize_vec(&mut self.0);
     }
 }
 
@@ -624,10 +624,11 @@ impl MlDsaParams {
         for r in 0..self.l {
             let nonce = kappa + r as u16;
             shake256_into(&[rho_pp, &nonce.to_le_bytes()], &mut buf);
-            let v = unpack_poly(&buf, bits);
+            let mut v = unpack_poly(&buf, bits);
             for i in 0..N {
                 y[r][i] = canonical(self.gamma1 - v[i] as i32);
             }
+            crate::zeroize_slice(&mut v);
         }
         crate::zeroize_bytes(&mut buf);
         y
@@ -779,10 +780,11 @@ impl MlDsaParams {
         let mut offset = 128 + (self.l + self.k) * eta_chunk;
         let mut t0 = PolyVec::zero(self.k);
         for p in t0.iter_mut() {
-            let v = unpack_poly(&sk[offset..offset + t0_chunk], D);
+            let mut v = unpack_poly(&sk[offset..offset + t0_chunk], D);
             for i in 0..N {
                 p[i] = canonical((1 << (D - 1)) - v[i] as i32);
             }
+            crate::zeroize_slice(&mut v);
             offset += t0_chunk;
         }
         (s1, s2, t0)
@@ -958,6 +960,7 @@ impl MlDsaParams {
                 for i in 0..N {
                     z[s][i] = add_q(y[s][i], cs1[i]);
                 }
+                crate::zeroize_slice(&mut cs1);
             }
             if exceeds(&z, gamma1_bound) {
                 continue;
@@ -978,6 +981,7 @@ impl MlDsaParams {
                     let abs_r0 = (r0 ^ mask) - mask;
                     low_bad |= (((low_limit - abs_r0) >> 31) as u8) & 1;
                 }
+                crate::zeroize_slice(&mut cs2);
             }
             if black_box(low_bad) != 0 {
                 continue;

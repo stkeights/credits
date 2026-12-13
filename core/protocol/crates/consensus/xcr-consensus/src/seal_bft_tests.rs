@@ -1623,3 +1623,235 @@ fn locked_committee_recovers_liveness_after_restart_via_persisted_valid() {
         assert_eq!(eng.decided().map(|c| c.seal_id), Some(first));
     }
 }
+
+#[test]
+fn h3_safety_state_stays_bounded_across_five_thousand_rounds_and_resumes_monotonically() {
+    let sim = Sim::new(&[1, 1, 1, 1], &[]);
+    let mut engine = sim.engines[0].clone().expect("engine");
+    engine.start();
+
+    for r in 0..5_000u32 {
+        assert_eq!(engine.round(), r);
+        let _ = engine.on_timeout(r, SealStep::Propose);
+        let _ = engine.on_timeout(r, SealStep::Prevote);
+        assert!(
+            engine.safety_state().signed.len() <= 2,
+            "signed votes grew past 2 at round {r}"
+        );
+        let _ = engine.on_timeout(r, SealStep::Precommit);
+        // Even immediately after advancing rounds (before voting in r+1), signed stays <= 2
+        // and non-empty so a restart never drops back to round 0!
+        let st = engine.safety_state();
+        assert!(!st.signed.is_empty() && st.signed.len() <= 2);
+    }
+
+    let persisted = engine.safety_state();
+    let encoded = persisted.encode();
+    let decoded = SealSafetyState::decode(&encoded).expect("bounded safety state decodes");
+    assert_eq!(decoded, persisted);
+
+    let mut resumed = SealEngine::new(
+        CHAIN,
+        sim.committee.clone(),
+        &seal("proposer-seed"),
+        Some(sim.addr(0)),
+        SealTimeouts::default(),
+    )
+    .expect("engine");
+    let _ = resumed.resume(&decoded);
+    assert!(
+        resumed.round() >= 4_999,
+        "resumed round regressed to {}",
+        resumed.round()
+    );
+    assert!(resumed.safety_state().signed.len() <= 2);
+
+    // Even a manually overstuffed SealSafetyState (> MAX_SAFETY_STATE_VOTES) encodes to decodable
+    // bytes keeping the newest rounds.
+    let mut bloated = SealSafetyState {
+        epoch: EPOCH,
+        ..SealSafetyState::default()
+    };
+    for r in 0..3_000u32 {
+        bloated.signed.insert((r, SealVoteKind::Prevote), None);
+        bloated.signed.insert((r, SealVoteKind::Precommit), None);
+    }
+    assert!(bloated.signed.len() > 4_096);
+    let capped = SealSafetyState::decode(&bloated.encode())
+        .expect("encode must cap signed entries to MAX_SAFETY_STATE_VOTES");
+    assert_eq!(capped.signed.len(), 4_096);
+    assert!(capped.signed.contains_key(&(2_999, SealVoteKind::Precommit)));
+}
+
+#[test]
+fn h6_certificates_decode_up_to_committee_decode_bound_and_reject_above() {
+    let make_cert = |n: usize| -> SealCertificate {
+        SealCertificate {
+            epoch: EPOCH,
+            round: 0,
+            seal_id: seal("big-committee"),
+            precommits: (0..n)
+                .map(|i| SealPrecommit {
+                    validator: Address::from_bytes([i as u8; 32]),
+                    state_root: Hash32::ZERO,
+                    signature: vec![0xaa; 65],
+                    reported_unix: None,
+                })
+                .collect(),
+        }
+    };
+    let cert_32 = make_cert(32);
+    let mut bytes = Vec::new();
+    cert_32.encode_into(&mut bytes);
+    let mut pos = 0;
+    assert_eq!(SealCertificate::decode_from(&bytes, &mut pos), Some(cert_32));
+    assert_eq!(pos, bytes.len());
+
+    let cert_65 = make_cert(crate::COMMITTEE_DECODE_BOUND + 1);
+    let mut bad_bytes = Vec::new();
+    cert_65.encode_into(&mut bad_bytes);
+    assert!(SealCertificate::decode_from(&bad_bytes, &mut 0).is_none());
+
+    let make_handover = |n: usize| -> HandoverCertificate {
+        HandoverCertificate {
+            from_epoch: EpochId(0),
+            from_seal_id: seal("from"),
+            to_epoch: EpochId(8),
+            to_seal_id: seal("to"),
+            signatures: (0..n)
+                .map(|i| HandoverSignature {
+                    validator: Address::from_bytes([i as u8; 32]),
+                    signature: vec![0xbb; 65],
+                })
+                .collect(),
+        }
+    };
+    let h_32 = make_handover(32);
+    let mut h_bytes = Vec::new();
+    h_32.encode_into(&mut h_bytes);
+    let mut h_pos = 0;
+    assert_eq!(
+        HandoverCertificate::decode_from(&h_bytes, &mut h_pos),
+        Some(h_32)
+    );
+    assert_eq!(h_pos, h_bytes.len());
+
+    let h_65 = make_handover(crate::COMMITTEE_DECODE_BOUND + 1);
+    let mut bad_h_bytes = Vec::new();
+    h_65.encode_into(&mut bad_h_bytes);
+    assert!(HandoverCertificate::decode_from(&bad_h_bytes, &mut 0).is_none());
+}
+
+#[test]
+fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_equivocation() {
+    let mut kp = keypair(1);
+    let comm = QuorumCommittee::new(
+        EPOCH,
+        vec![QuorumMember {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            weight: 100,
+            wan_rtt_ms: 40,
+        }],
+    );
+    let s_id = seal("s1");
+    let root_a = seal("root-a");
+    let root_b = seal("root-b");
+
+    let msg_a = seal_vote_message(
+        &CHAIN,
+        EPOCH,
+        0,
+        SealVoteKind::Precommit,
+        Some(&s_id),
+        &root_a,
+    );
+    let sig_a = kp.sign(msg_a.as_bytes()).to_bytes();
+    let valid_cert = SealCertificate {
+        epoch: EPOCH,
+        round: 0,
+        seal_id: s_id,
+        precommits: vec![SealPrecommit {
+            validator: kp.address(),
+            state_root: root_a,
+            signature: sig_a.clone(),
+            reported_unix: None,
+        }],
+    };
+    assert!(valid_cert.verify(&CHAIN, &comm));
+    assert_eq!(valid_cert.signers_in(&CHAIN, &comm).len(), 1);
+
+    // M-3: Setting uncommitted `reported_unix: Some(...)` causes `verify` to reject and `signers_in` to skip!
+    let mut with_clock = valid_cert.clone();
+    with_clock.precommits[0].reported_unix = Some(1_800_000_000);
+    assert!(!with_clock.verify(&CHAIN, &comm));
+    assert!(with_clock.signers_in(&CHAIN, &comm).is_empty());
+
+    // M-9: Two valid votes for the SAME `seal_id` with DIFFERENT `state_root`s are equivocation!
+    let msg_b = seal_vote_message(
+        &CHAIN,
+        EPOCH,
+        0,
+        SealVoteKind::Precommit,
+        Some(&s_id),
+        &root_b,
+    );
+    let sig_b = kp.sign(msg_b.as_bytes()).to_bytes();
+    let v1 = SealVote {
+        epoch: EPOCH,
+        round: 0,
+        kind: SealVoteKind::Precommit,
+        seal_id: Some(s_id),
+        state_root: root_a,
+        validator: kp.address(),
+        signature: sig_a,
+    };
+    let v2 = SealVote {
+        epoch: EPOCH,
+        round: 0,
+        kind: SealVoteKind::Precommit,
+        seal_id: Some(s_id),
+        state_root: root_b,
+        validator: kp.address(),
+        signature: sig_b,
+    };
+    let equiv = SealEquivocation::Vote {
+        first: v1.clone(),
+        second: v2.clone(),
+    };
+    assert_eq!(equiv.verify(&CHAIN, &comm), Some(kp.address()));
+
+    // Verify `SealEngine::on_vote` emits `SealAction::Equivocation` on same seal_id + differing state_root!
+    let mut sim = Sim::new(&[100, 100, 100, 100], &[]);
+    let mut watcher = sim.engines[1].clone().expect("engine");
+    let kp0 = &mut sim.keys[0];
+    let p_a = seal_vote_message(&CHAIN, EPOCH, 0, SealVoteKind::Prevote, Some(&s_id), &root_a);
+    let p_b = seal_vote_message(&CHAIN, EPOCH, 0, SealVoteKind::Prevote, Some(&s_id), &root_b);
+    let pv1 = SealVote {
+        epoch: EPOCH,
+        round: 0,
+        kind: SealVoteKind::Prevote,
+        seal_id: Some(s_id),
+        state_root: root_a,
+        validator: kp0.address(),
+        signature: kp0.sign(p_a.as_bytes()).to_bytes(),
+    };
+    let pv2 = SealVote {
+        epoch: EPOCH,
+        round: 0,
+        kind: SealVoteKind::Prevote,
+        seal_id: Some(s_id),
+        state_root: root_b,
+        validator: kp0.address(),
+        signature: kp0.sign(p_b.as_bytes()).to_bytes(),
+    };
+    let _ = watcher.on_vote(pv1.clone());
+    assert!(watcher.holds_vote(&pv1));
+    assert!(!watcher.holds_vote(&pv2));
+    let actions = watcher.on_vote(pv2.clone());
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        SealAction::Equivocation(SealEquivocation::Vote { first, second })
+        if first.state_root == root_a && second.state_root == root_b
+    )));
+}

@@ -380,3 +380,103 @@ fn short_timelock_without_guardian_enforces_daily_limit_and_fee_cap_state_05_and
     };
     assert!(!accepted);
 }
+
+#[test]
+fn first_time_guardian_with_short_timelock_cannot_bypass_daily_limit_c1() {
+    use xcr_contracts::guardian_keys::sign_guardian_registration;
+    use xcr_primitives::Hash32;
+    use xcr_wire_protocol::rpc_guardian::GuardianRegistrationWire;
+
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let ctx = ctx(0);
+    let fee = ctx.min_fee;
+    let kp = account_keypair(&ALICE);
+    let alice = kp.address();
+    let mut state = LedgerState::new();
+    // Alice has 10 XCR balance but a strict 1 XCR daily_limit.
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: alice,
+            public_key: kp.public_key(),
+            state: AccountState::new(xcr(10), xcr(1)),
+        },
+        true,
+    );
+
+    // Register a first-time guardian key (active immediately at NOW).
+    let reg = sign_guardian_registration(&chain, &ALICE, 1, Hash32([0x55; 32]), NOW);
+    let reg_req = NodeRpcRequest::RegisterGuardianKey(GuardianRegistrationWire {
+        tx_id: reg.tx_id,
+        owner: reg.owner,
+        owner_pubkey: reg.owner_pubkey,
+        generation: reg.generation,
+        new_root: reg.new_root,
+        active_from_unix: reg.active_from_unix,
+        sig: reg.sig,
+    });
+    let Some(Outcome::Write(reg_change)) = crate::execute(&chain, &reg_req, &state, &ctx) else {
+        panic!("first-time guardian registration must succeed");
+    };
+    for rec in reg_change.records {
+        state.apply_in_memory(rec, true);
+    }
+
+    // Even with an active guardian registered, a 10-minute vault deposit of 5 XCR (> 1 XCR
+    // daily_limit) MUST be rejected by both vault::deposit AND LedgerState::refuse_over_daily_limit!
+    let short_dep = deposit(&chain, &ALICE, xcr(5), fee);
+    let Outcome::Answer(NodeRpcResponse::ContractReceipt {
+        accepted, message, ..
+    }) = run(&chain, &short_dep, &mut state, &ctx)
+    else {
+        panic!("expected rejected receipt");
+    };
+    assert!(!accepted, "short-timelock vault with guardian must not bypass daily_limit: {message}");
+    assert!(state.vaults.is_empty());
+
+    // Direct WAL-level daily_limit guard also refuses an UpsertVaultState with <24h timelock
+    // even when guardian_threshold == 1 and pq_guardian_root != 0.
+    let crafted_rec = WalRecord::UpsertVaultState {
+        tx_id: Some(Hash32([0x99; 32])),
+        owner: alice,
+        vault: xcr_primitives::VaultState::new(xcr(5), TIMELOCK_MS, 1, Hash32([0x55; 32])),
+        account_updates: vec![(alice, xcr(5))],
+        fee_burned: Amount::ZERO,
+    };
+    assert!(
+        state.refuse_over_daily_limit(&crafted_rec).is_err(),
+        "ledger daily_limit guard must not exempt <24h vaults with guardians"
+    );
+}
+
+#[test]
+fn settle_matured_keeps_withdrawal_pending_on_destination_overflow_c5() {
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let ctx = ctx(0);
+    let fee = ctx.min_fee;
+    let mut state = with_accounts(&[ALICE], xcr(10));
+    let carol_kp = account_keypair(&CAROL);
+    let carol = carol_kp.address();
+    let near_max = Amount::from_bits(u64::MAX - 10);
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: carol,
+            public_key: carol_kp.public_key(),
+            state: AccountState::new(near_max, Amount::from_bits(u64::MAX)),
+        },
+        true,
+    );
+    assert!(matches!(
+        run(&chain, &deposit(&chain, &ALICE, xcr(5), fee), &mut state, &ctx),
+        Outcome::Write(_)
+    ));
+    assert!(matches!(
+        run(&chain, &queue(&chain, &ALICE, xcr(2), fee), &mut state, &ctx),
+        Outcome::Write(_)
+    ));
+    let now_ms = NOW * 1_000;
+    let (records, released) = settle_matured(&state, now_ms + TIMELOCK_MS);
+    assert!(records.is_empty());
+    assert_eq!(released, 0);
+    assert_eq!(state.accounts[&carol].state.balance, near_max);
+    assert_eq!(state.vaults[&account_keypair(&ALICE).address()].pending.len(), 1);
+}

@@ -58,9 +58,14 @@ mod paychan;
 mod polls;
 mod pq_pool;
 mod prices;
+pub use prices::{
+    MAX_ACTIVE_PRICE_FEEDS, MAX_ORACLE_AGE_SECS, MAX_REPORTERS_PER_FEED,
+    ORACLE_MIN_REPORTER_BALANCE_BITS,
+};
 mod recurring_mandates;
 mod script_vaults;
 mod seal;
+pub use seal::EpochSettlementRefused;
 mod session_keys;
 mod tokens;
 mod vault;
@@ -85,33 +90,44 @@ impl LedgerState {
     pub fn apply_in_memory(&mut self, record: WalRecord, update_acc: bool) {
         self.mark_state_dirty();
         let debits = crate::account_spending::contract_debits(&self.accounts, &record);
-        self.apply_record_in_memory(record, update_acc);
-        if !debits.is_empty() {
+        let applied = self.apply_record_in_memory(record, update_acc);
+        if applied && !debits.is_empty() {
             self.charge_contract_debits(debits, update_acc);
         }
     }
 
-    fn apply_record_in_memory(&mut self, record: WalRecord, update_acc: bool) {
+    fn apply_record_in_memory(&mut self, record: WalRecord, update_acc: bool) -> bool {
         match record {
-            WalRecord::OpenSeal { epoch, time_unix } => self.apply_open_seal(epoch, time_unix),
+            WalRecord::OpenSeal { epoch, time_unix } => {
+                self.apply_open_seal(epoch, time_unix);
+                true
+            }
             WalRecord::RecordSealCompute {
                 epoch,
                 settled_fees,
                 authors,
-            } => self.apply_record_seal_compute(epoch, settled_fees, authors, update_acc),
+            } => {
+                self.apply_record_seal_compute(epoch, settled_fees, authors, update_acc);
+                true
+            }
             WalRecord::RestoreReleaseHandover {
                 summary,
                 day_compute,
             } => {
                 self.apply_restore_release_handover(summary, day_compute, update_acc);
+                true
             }
             WalRecord::UpsertAccount {
                 address,
                 public_key,
                 state,
-            } => self.apply_upsert_account(address, public_key, state, update_acc),
+            } => {
+                self.apply_upsert_account(address, public_key, state, update_acc);
+                true
+            }
             WalRecord::PublishKeyBundle { address, bundle } => {
                 self.apply_publish_key_bundle(address, bundle);
+                true
             }
             WalRecord::RecordFastFinality {
                 tx_id,
@@ -126,20 +142,23 @@ impl LedgerState {
                 fee_burned,
                 nullifier,
                 epoch,
-            } => self.apply_record_fast_finality(
-                tx_id,
-                sender,
-                new_nonce,
-                new_balance,
-                new_daily_spent,
-                day_index,
-                recipient_stealth,
-                stealth_amount,
-                fee_burned,
-                nullifier,
-                epoch,
-                update_acc,
-            ),
+            } => {
+                self.apply_record_fast_finality(
+                    tx_id,
+                    sender,
+                    new_nonce,
+                    new_balance,
+                    new_daily_spent,
+                    day_index,
+                    recipient_stealth,
+                    stealth_amount,
+                    fee_burned,
+                    nullifier,
+                    epoch,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::RecordEpochSettlement {
                 epoch,
                 minted_emission,
@@ -156,43 +175,55 @@ impl LedgerState {
             WalRecord::SetTrailingFeeEms {
                 trailing_fee_ems_bits,
                 unreplenished_archived_bits,
-            } => self.apply_set_fee_year(
-                trailing_fee_ems_bits,
-                unreplenished_archived_bits,
-                update_acc,
-            ),
+            } => {
+                self.apply_set_fee_year(
+                    trailing_fee_ems_bits,
+                    unreplenished_archived_bits,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertVault {
                 owner,
                 timelock_ms,
                 balance,
                 guardian_threshold,
                 pq_guardian_root,
-            } => self.apply_upsert_vault(
-                owner,
-                timelock_ms,
-                balance,
-                guardian_threshold,
-                pq_guardian_root,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_vault(
+                    owner,
+                    timelock_ms,
+                    balance,
+                    guardian_threshold,
+                    pq_guardian_root,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertVaultState {
                 tx_id,
                 owner,
                 vault,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_vault_state(
-                tx_id,
-                owner,
-                vault,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_vault_state(
+                    tx_id,
+                    owner,
+                    vault,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::KeepStealthRemainder {
                 one_time_address,
                 amount,
-            } => self.apply_keep_stealth_remainder(one_time_address, amount, update_acc),
+            } => {
+                self.apply_keep_stealth_remainder(one_time_address, amount, update_acc);
+                true
+            }
             WalRecord::ClaimStealthUtxo {
                 tx_id,
                 one_time_address,
@@ -200,15 +231,18 @@ impl LedgerState {
                 new_account_balance,
                 fee_burned,
                 claim_nullifier,
-            } => self.apply_claim_stealth_utxo(
-                tx_id,
-                one_time_address,
-                claimant_account,
-                new_account_balance,
-                fee_burned,
-                claim_nullifier,
-                update_acc,
-            ),
+            } => {
+                self.apply_claim_stealth_utxo(
+                    tx_id,
+                    one_time_address,
+                    claimant_account,
+                    new_account_balance,
+                    fee_burned,
+                    claim_nullifier,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertHtlc {
                 htlc,
                 account_updates,
@@ -218,88 +252,115 @@ impl LedgerState {
                 channel,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_pay_chan(channel, account_updates, fee_burned, update_acc),
+            } => {
+                self.apply_upsert_pay_chan(channel, account_updates, fee_burned, update_acc);
+                true
+            }
             WalRecord::SettleCheck {
                 check_id,
                 account_updates,
                 fee_burned,
                 auto_onboard_account,
-            } => self.apply_settle_check(
-                check_id,
-                account_updates,
-                fee_burned,
-                auto_onboard_account,
-                update_acc,
-            ),
+            } => {
+                self.apply_settle_check(
+                    check_id,
+                    account_updates,
+                    fee_burned,
+                    auto_onboard_account,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertScriptVault {
                 vault,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_script_vault(vault, account_updates, fee_burned, update_acc),
+            } => {
+                self.apply_upsert_script_vault(vault, account_updates, fee_burned, update_acc);
+                true
+            }
             WalRecord::UpsertSessionState {
                 tx_id,
                 state,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_session_state(
-                tx_id,
-                state,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_session_state(
+                    tx_id,
+                    state,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertToken {
                 tx_id,
                 asset,
                 balance_updates,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_token(
-                tx_id,
-                asset,
-                balance_updates,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_token(
+                    tx_id,
+                    asset,
+                    balance_updates,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertGroupPledge {
                 tx_id,
                 group_pledge,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_group_pledge(
-                tx_id,
-                group_pledge,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_group_pledge(
+                    tx_id,
+                    group_pledge,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertOrderBook {
                 tx_id,
                 order_updates,
                 asset_updates,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_order_book(
-                tx_id,
-                order_updates,
-                asset_updates,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_order_book(
+                    tx_id,
+                    order_updates,
+                    asset_updates,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertHandle {
                 tx_id,
                 handle,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_handle(tx_id, handle, account_updates, fee_burned, update_acc),
+            } => {
+                self.apply_upsert_handle(tx_id, handle, account_updates, fee_burned, update_acc);
+                true
+            }
             WalRecord::ReleaseHandle {
                 tx_id,
                 name,
                 account_updates,
                 fee_burned,
-            } => self.apply_release_handle(tx_id, name, account_updates, fee_burned, update_acc),
+            } => {
+                self.apply_release_handle(tx_id, name, account_updates, fee_burned, update_acc);
+                true
+            }
             WalRecord::UpsertLaneOrBundle {
                 tx_id,
                 lane_update,
@@ -307,15 +368,18 @@ impl LedgerState {
                 asset_updates,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_lane_or_bundle(
-                tx_id,
-                lane_update,
-                order_updates,
-                asset_updates,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_lane_or_bundle(
+                    tx_id,
+                    lane_update,
+                    order_updates,
+                    asset_updates,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertDeedOrEndorsement {
                 tx_id,
                 deed,
@@ -328,6 +392,7 @@ impl LedgerState {
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
+                true
             }
             WalRecord::UpsertGovOrShield {
                 tx_id,
@@ -342,6 +407,7 @@ impl LedgerState {
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
+                true
             }
             WalRecord::UpsertOfflineAllowance {
                 tx_id,
@@ -362,48 +428,62 @@ impl LedgerState {
                 send,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_cancellable_send(
-                tx_id,
-                send,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_cancellable_send(
+                    tx_id,
+                    send,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertCopilot {
                 tx_id,
                 copilot,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_copilot(tx_id, copilot, account_updates, fee_burned, update_acc),
+            } => {
+                self.apply_upsert_copilot(tx_id, copilot, account_updates, fee_burned, update_acc);
+                true
+            }
             WalRecord::UpsertMilestonePledge {
                 tx_id,
                 pledge,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_milestone_pledge(
-                tx_id,
-                pledge,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_milestone_pledge(
+                    tx_id,
+                    pledge,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertRecurringMandate {
                 tx_id,
                 mandate,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_recurring_mandate(
-                tx_id,
-                mandate,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_recurring_mandate(
+                    tx_id,
+                    mandate,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertLegacyState { owner, state } => {
                 self.apply_upsert_legacy_state(owner, state, update_acc);
+                true
             }
             WalRecord::UpsertEstateEscrow { owner, escrow } => {
                 self.apply_upsert_estate_escrow(owner, escrow, update_acc);
+                true
             }
             WalRecord::SetKeyRecord {
                 tx_id,
@@ -411,33 +491,45 @@ impl LedgerState {
                 record,
                 fee_burned,
                 account_updates,
-            } => self.apply_set_key_record(
-                tx_id,
-                address,
-                record,
-                fee_burned,
-                account_updates,
-                update_acc,
-            ),
-            WalRecord::Archive(rec) => self.apply_archive_mem(rec, update_acc),
+            } => {
+                self.apply_set_key_record(
+                    tx_id,
+                    address,
+                    record,
+                    fee_burned,
+                    account_updates,
+                    update_acc,
+                );
+                true
+            }
+            WalRecord::Archive(rec) => {
+                self.apply_archive_mem(rec, update_acc);
+                true
+            }
             WalRecord::SetPqPoolFastState { anchors, frozen } => {
                 self.apply_set_pq_pool_fast_state(anchors, frozen, update_acc);
+                true
             }
             WalRecord::SetSignalTally { last_epoch, rows } => {
                 self.apply_set_signal_tally(last_epoch, rows, update_acc);
+                true
             }
             WalRecord::SetHolderTally { rows, nullifiers } => {
                 self.apply_set_holder_tally(rows, nullifiers, update_acc);
+                true
             }
             WalRecord::RecordSpentNullifiers { nullifiers } => {
                 self.apply_record_spent_nullifiers(nullifiers, update_acc);
+                true
             }
             rec @ WalRecord::UpsertGuardianKey { .. } => {
                 self.apply_upsert_guardian_key(rec, update_acc);
+                true
             }
             rec
             @ (WalRecord::UpsertLimitedKeyLimits { .. } | WalRecord::LimitedKeySpendNote(_)) => {
                 self.apply_limited_key_records(rec, update_acc);
+                true
             }
             WalRecord::UpsertPqPool {
                 tx_id,
@@ -448,17 +540,20 @@ impl LedgerState {
                 new_pool_balance,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_pq_pool(
-                tx_id,
-                nullifiers,
-                notes,
-                roots,
-                frontier,
-                new_pool_balance,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_pq_pool(
+                    tx_id,
+                    nullifiers,
+                    notes,
+                    roots,
+                    frontier,
+                    new_pool_balance,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertLiquidityPool {
                 tx_id,
                 pool,
@@ -467,16 +562,19 @@ impl LedgerState {
                 asset_updates,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_liquidity_pool(
-                tx_id,
-                pool,
-                lp_updates,
-                order_updates,
-                asset_updates,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_liquidity_pool(
+                    tx_id,
+                    pool,
+                    lp_updates,
+                    order_updates,
+                    asset_updates,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertPriceOrFreeTransfer {
                 tx_id,
                 oracle_report,
@@ -489,6 +587,7 @@ impl LedgerState {
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
+                true
             }
             WalRecord::UpsertHeldFundsOrBurn {
                 tx_id,
@@ -512,6 +611,7 @@ impl LedgerState {
                 );
                 self.insert_nullifier_mem(tx_id, update_acc);
                 self.finalized_txs.insert(tx_id);
+                true
             }
             WalRecord::UpsertTradeKey {
                 tx_id,
@@ -520,15 +620,18 @@ impl LedgerState {
                 asset_updates,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_trade_key(
-                tx_id,
-                key,
-                order_updates,
-                asset_updates,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_trade_key(
+                    tx_id,
+                    key,
+                    order_updates,
+                    asset_updates,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
             WalRecord::UpsertRestrictedKey {
                 tx_id,
                 proxy_bind,
@@ -537,16 +640,19 @@ impl LedgerState {
                 asset_updates,
                 account_updates,
                 fee_burned,
-            } => self.apply_upsert_restricted_key(
-                tx_id,
-                proxy_bind,
-                poll,
-                order_updates,
-                asset_updates,
-                account_updates,
-                fee_burned,
-                update_acc,
-            ),
+            } => {
+                self.apply_upsert_restricted_key(
+                    tx_id,
+                    proxy_bind,
+                    poll,
+                    order_updates,
+                    asset_updates,
+                    account_updates,
+                    fee_burned,
+                    update_acc,
+                );
+                true
+            }
         }
     }
 

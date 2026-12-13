@@ -243,22 +243,24 @@ impl VoteBatch {
     }
 }
 
+type VoteCacheKey = (Hash32, Address, EpochId, Hash32, Hash32);
+
 /// Remembers batch signatures already verified, so one batch costs one signature check no
 /// matter how many of its transactions arrive. Bounded; oldest entries are forgotten first.
 #[derive(Debug, Default)]
 pub struct VerifiedVoteCache {
-    seen: BTreeSet<(Address, EpochId, Hash32)>,
-    order: VecDeque<(Address, EpochId, Hash32)>,
+    seen: BTreeSet<VoteCacheKey>,
+    order: VecDeque<VoteCacheKey>,
 }
 
 impl VerifiedVoteCache {
     pub const CAPACITY: usize = 8_192;
 
-    fn contains(&self, key: &(Address, EpochId, Hash32)) -> bool {
+    fn contains(&self, key: &VoteCacheKey) -> bool {
         self.seen.contains(key)
     }
 
-    fn insert(&mut self, key: (Address, EpochId, Hash32)) {
+    fn insert(&mut self, key: VoteCacheKey) {
         if self.seen.insert(key) {
             self.order.push_back(key);
             while self.order.len() > Self::CAPACITY {
@@ -296,14 +298,19 @@ impl BatchVote {
         tx_id: &Hash32,
         cache: Option<&mut VerifiedVoteCache>,
     ) -> Option<u64> {
+        // H-2: Bound signature size BEFORE hashing or consulting the verified cache, and bind the
+        // cache key to `(chain_domain, validator, epoch, root, sha256(&self.signature))` so a
+        // forged, empty, or cross-chain signature can never hit a warmed cache entry.
+        if self.signature.is_empty() || self.signature.len() > MAX_VOTE_SIGNATURE_BYTES {
+            return None;
+        }
         let member = committee.get_member(&self.validator)?;
         let root = self.proof.root_for(tx_id)?;
-        let key = (self.validator, committee.epoch, root);
+        let chain_key = chain_domain_hash("XCR.CONSENSUS.VOTE_CACHE.CHAIN.V1", chain, &[]);
+        let sig_hash = Hash32::from_bytes(xcr_crypto::sha256::sha256(&self.signature));
+        let key: VoteCacheKey = (chain_key, self.validator, committee.epoch, root, sig_hash);
         if cache.as_ref().is_some_and(|c| c.contains(&key)) {
             return Some(member.weight);
-        }
-        if self.signature.len() > MAX_VOTE_SIGNATURE_BYTES {
-            return None;
         }
         let sig = Signature::from_bytes(&self.signature)?;
         let msg = batch_vote_message(chain, committee.epoch, &root);
@@ -340,12 +347,13 @@ impl QuorumCertificate {
     pub fn minimal(epoch: EpochId, mut weighted: Vec<(BatchVote, u64)>, threshold: u64) -> Self {
         weighted.sort_by(|(a, wa), (b, wb)| wb.cmp(wa).then(a.validator.cmp(&b.validator)));
         let mut votes = Vec::new();
-        let mut weight = 0u64;
+        let mut weight: u128 = 0;
+        let threshold_u128 = u128::from(threshold);
         for (vote, w) in weighted {
-            if weight >= threshold {
+            if weight >= threshold_u128 {
                 break;
             }
-            weight = weight.saturating_add(w);
+            weight += u128::from(w);
             votes.push(vote);
         }
         Self { epoch, votes }
@@ -365,17 +373,17 @@ impl QuorumCertificate {
             return false;
         }
         let mut seen = BTreeSet::new();
-        let mut weight = 0u64;
+        let mut weight: u128 = 0;
         for vote in &self.votes {
             if !seen.insert(vote.validator) {
                 return false;
             }
             match vote.verify(chain, committee, tx_id, cache.as_deref_mut()) {
-                Some(w) => weight = weight.saturating_add(w),
+                Some(w) => weight += u128::from(w),
                 None => return false,
             }
         }
-        weight >= committee.quorum_threshold()
+        weight >= u128::from(committee.quorum_threshold())
     }
 
     /// `epoch (8) ‖ count (2) ‖ votes`, each `validator (32) ‖ leaf_count (4) ‖ index (4) ‖
@@ -414,8 +422,9 @@ impl QuorumCertificate {
             if sig_len > MAX_VOTE_SIGNATURE_BYTES {
                 return None;
             }
-            let signature = bytes.get(*pos..*pos + sig_len)?.to_vec();
-            *pos += sig_len;
+            let end = pos.checked_add(sig_len)?;
+            let signature = bytes.get(*pos..end)?.to_vec();
+            *pos = end;
             votes.push(BatchVote {
                 validator,
                 proof,
@@ -430,8 +439,9 @@ impl QuorumCertificate {
 pub const MAX_CERTIFICATE_VOTES: usize = 512;
 
 fn take_array<const N: usize>(bytes: &[u8], pos: &mut usize) -> Option<[u8; N]> {
-    let arr = bytes.get(*pos..*pos + N)?.try_into().ok()?;
-    *pos += N;
+    let end = pos.checked_add(N)?;
+    let arr = bytes.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
     Some(arr)
 }
 
@@ -703,5 +713,52 @@ mod tests {
         // A cached root still requires a valid proof for the transaction in question.
         let vote = batch.vote(0, kps[0].address(), &sig).unwrap();
         assert_eq!(vote.verify(CHAIN, &comm, &txs[1], Some(&mut cache)), None);
+    }
+
+    #[test]
+    fn h2_verified_vote_cache_rejects_forged_empty_oversized_and_cross_chain_signatures() {
+        let (comm, mut kps) = committee(1, 3);
+        let txs = ids(4);
+        let batch = VoteBatch::new(txs.clone()).unwrap();
+        let sig = batch.sign(&mut kps[0], CHAIN, EpochId(3));
+        let mut cache = VerifiedVoteCache::default();
+
+        // Warm up the cache with a genuine vote.
+        let genuine = batch.vote(0, kps[0].address(), &sig).unwrap();
+        assert_eq!(
+            genuine.verify(CHAIN, &comm, &txs[0], Some(&mut cache)),
+            Some(100)
+        );
+        assert_eq!(cache.len(), 1);
+
+        // Forged (1-bit flipped) signature MUST fail even after cache warm-up!
+        let mut forged = genuine.clone();
+        forged.signature[0] ^= 0x01;
+        assert_eq!(forged.verify(CHAIN, &comm, &txs[0], Some(&mut cache)), None);
+
+        // Empty signature MUST fail even after cache warm-up!
+        let mut empty = genuine.clone();
+        empty.signature.clear();
+        assert_eq!(empty.verify(CHAIN, &comm, &txs[0], Some(&mut cache)), None);
+
+        // Oversized signature MUST fail before cache lookup!
+        let mut oversized = genuine.clone();
+        oversized.signature = vec![0xaa; MAX_VOTE_SIGNATURE_BYTES + 1];
+        assert_eq!(
+            oversized.verify(CHAIN, &comm, &txs[0], Some(&mut cache)),
+            None
+        );
+
+        // Different genesis hash or chain id MUST fail even with the exact same signature bytes!
+        let other_genesis = ChainDomain::new(CHAIN.chain_id, Hash32([0x99; 32]));
+        assert_eq!(
+            genuine.verify(&other_genesis, &comm, &txs[0], Some(&mut cache)),
+            None
+        );
+        let other_id = ChainDomain::new("other-chain", CHAIN.genesis_hash);
+        assert_eq!(
+            genuine.verify(&other_id, &comm, &txs[0], Some(&mut cache)),
+            None
+        );
     }
 }

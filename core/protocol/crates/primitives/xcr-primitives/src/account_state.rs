@@ -77,7 +77,7 @@ impl fmt::Display for AccountError {
             } => {
                 write!(
                     f,
-                    "daily Pocket tap limit exceeded: remaining {remaining_today}, requested {requested}"
+                    "daily Account tap limit exceeded: remaining {remaining_today}, requested {requested}"
                 )
             }
             Self::InvalidNonce { expected, actual } => {
@@ -204,13 +204,14 @@ impl AccountState {
         total_debit: Amount,
         day_index: u64,
     ) -> Result<(), AccountError> {
-        if day_index > self.current_day {
-            self.current_day = day_index;
-            self.daily_spent = Amount::ZERO;
-        }
+        let (eff_day, eff_daily_spent) = if day_index > self.current_day {
+            (day_index, Amount::ZERO)
+        } else {
+            (self.current_day, self.daily_spent)
+        };
         let remaining_today = self
             .daily_limit
-            .checked_sub(self.daily_spent)
+            .checked_sub(eff_daily_spent)
             .unwrap_or(Amount::ZERO);
         if total_debit > remaining_today {
             return Err(AccountError::DailyAccountLimitExceeded {
@@ -225,10 +226,10 @@ impl AccountState {
                     available: self.balance,
                     requested: total_debit,
                 })?;
-        let next_daily = self
-            .daily_spent
+        let next_daily = eff_daily_spent
             .checked_add(total_debit)
             .ok_or(AccountError::AmountOverflow)?;
+        self.current_day = eff_day;
         self.balance = next_balance;
         self.daily_spent = next_daily;
         Ok(())

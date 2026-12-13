@@ -76,7 +76,8 @@ impl ChannelTag {
     }
 }
 
-/// Authenticated binary wire packet (`XCR1` + version + channel + length + payload + 8-byte checksum).
+/// Checksummed / integrity-checked binary wire packet (`XCR1` + version + channel + length +
+/// payload + 8-byte SHA-256 checksum; transport authentication is provided at the Noise/QUIC layer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireFrame {
     pub channel: ChannelTag,
@@ -92,8 +93,9 @@ impl WireFrame {
         out.push(channel as u8);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
-        let tag = sha256(&out[start..]);
-        out.extend_from_slice(&tag[..8]);
+        // 8-byte SHA-256 integrity checksum (not a cryptographic MAC).
+        let checksum = sha256(&out[start..]);
+        out.extend_from_slice(&checksum[..8]);
     }
 
     pub fn encode(&self) -> Vec<u8> {

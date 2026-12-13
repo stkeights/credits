@@ -345,3 +345,107 @@ fn presigned_cold_heartbeat_batch_enforces_schedule_7_day_window_and_monotonic_e
         "HeartbeatPing predates latest recorded account activity",
     );
 }
+
+#[test]
+fn heartbeat_is_rate_limited_to_once_per_epoch_and_cancel_requires_active_grace_h7() {
+    use xcr_contracts::inheritance::legacy_cancel_claim_digest;
+    use xcr_wire_protocol::rpc_inheritance::LegacyCancelClaimWire;
+
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+    let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+    let mut kp = account_keypair(&ALICE);
+    let owner = kp.address();
+    let mut state = LedgerState::new();
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: owner,
+            public_key: kp.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(10).unwrap(),
+                Amount::from_credits(10).unwrap(),
+            ),
+        },
+        true,
+    );
+    let policy = LegacySplitPolicy {
+        owner,
+        allocations: vec![
+            build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
+        ],
+        inactivity_epochs: ctx.legacy_window.min_inactivity_epochs,
+        grace_epochs: ctx.legacy_window.min_grace_epochs,
+        deeds_recipient_index: 0,
+        pool_owner_commitment: Hash32::ZERO,
+    };
+    let fee = ctx.min_fee;
+    let salt = [0x11; 16];
+    let tx_id = legacy_set_policy_digest(&chain, &owner, false, Some(&policy), fee, &salt);
+    let set = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
+        tx_id,
+        owner,
+        owner_pubkey: kp.public_key(),
+        clear: false,
+        policy: Some(policy),
+        fee,
+        salt,
+        sig: sign_legacy_owner(&mut kp, &tx_id),
+    });
+    let start = EpochId(10);
+    apply(
+        execute_at_epoch(&chain, &set, &state, &ctx, start).unwrap(),
+        &mut state,
+    );
+
+    // Second free heartbeat in the SAME epoch (`last_active_epoch == 10`) is rejected.
+    let same_epoch_salt = [0x22; 16];
+    let same_tx = heartbeat_ping_digest(&chain, &owner, start, &same_epoch_salt);
+    let same_req = NodeRpcRequest::ProofOfLife(ProofOfLifeWire {
+        tx_id: same_tx,
+        owner,
+        owner_pubkey: kp.public_key(),
+        epoch: start,
+        salt: same_epoch_salt,
+        sig: sign_legacy_owner(&mut kp, &same_tx),
+    });
+    assert_rejected_with(
+        execute_at_epoch(&chain, &same_req, &state, &ctx, start).unwrap(),
+        "heartbeat already recorded for this epoch",
+    );
+
+    // Free CancelLegacyClaim when NO claim is in grace is rejected.
+    let cancel_salt = [0x33; 16];
+    let cancel_tx = legacy_cancel_claim_digest(&chain, &owner, false, start, &cancel_salt);
+    let cancel_req = NodeRpcRequest::CancelLegacyClaim(LegacyCancelClaimWire {
+        tx_id: cancel_tx,
+        owner,
+        actor_pubkey: kp.public_key(),
+        is_guardian_wots: false,
+        epoch: start,
+        salt: cancel_salt,
+        sig: sign_legacy_owner(&mut kp, &cancel_tx),
+    });
+    assert_rejected_with(
+        execute_at_epoch(&chain, &cancel_req, &state, &ctx, start).unwrap(),
+        "no Legacy Split claim is currently in grace",
+    );
+
+    // Once a claim IS in grace, CancelLegacyClaim succeeds.
+    let due = EpochId(start.0 + ctx.legacy_window.min_inactivity_epochs);
+    apply(begin_claim(&owner, &state, due), &mut state);
+    let cancel_due_tx = legacy_cancel_claim_digest(&chain, &owner, false, due, &cancel_salt);
+    let cancel_due_req = NodeRpcRequest::CancelLegacyClaim(LegacyCancelClaimWire {
+        tx_id: cancel_due_tx,
+        owner,
+        actor_pubkey: kp.public_key(),
+        is_guardian_wots: false,
+        epoch: due,
+        salt: cancel_salt,
+        sig: sign_legacy_owner(&mut kp, &cancel_due_tx),
+    });
+    apply(
+        execute_at_epoch(&chain, &cancel_due_req, &state, &ctx, due).unwrap(),
+        &mut state,
+    );
+    assert!(!state.legacy_states[&owner].is_claim_in_grace());
+}

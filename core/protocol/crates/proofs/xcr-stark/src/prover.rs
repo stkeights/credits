@@ -71,10 +71,8 @@ impl ZkMaskPrf {
 
 impl Drop for ZkMaskPrf {
     fn drop(&mut self) {
-        self.seed.fill(0);
-        self.counter = 0;
-        std::hint::black_box(&mut self.seed);
-        std::hint::black_box(&mut self.counter);
+        xcr_crypto::zeroize_bytes(&mut self.seed);
+        xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.counter));
     }
 }
 

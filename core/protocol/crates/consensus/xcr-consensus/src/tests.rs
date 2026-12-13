@@ -698,16 +698,33 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
     assert!(!dag.insert_vertex(impersonated));
 
     let anchor = DagVertex::sign(chain, epoch, 0, &mut kps[0], vec![], vec![a]).unwrap();
+    let r0_v1 = DagVertex::sign(chain, epoch, 0, &mut kps[1], vec![], vec![b]).unwrap();
+    let r0_v2 = DagVertex::sign(chain, epoch, 0, &mut kps[2], vec![], vec![c]).unwrap();
     assert!(dag.insert_vertex(anchor.clone()));
+    assert!(dag.insert_vertex(r0_v1.clone()));
+    assert!(dag.insert_vertex(r0_v2.clone()));
+    let r0_quorum = vec![anchor.id, r0_v1.id, r0_v2.id]; // weight 300 >= 267
 
-    // CONS-04: Byzantine validator `kps[0]` attempts to equivocate with 3 distinct vertices in Round 1:
+    // H-1: A round-1 vertex with fewer than `2f + 1` round-0 parents (weight 100 < 267) is rejected!
+    let under_quorum_r1 = DagVertex::sign(
+        chain,
+        epoch,
+        1,
+        &mut kps[0],
+        vec![anchor.id],
+        vec![Hash32::from_bytes([9; 32])],
+    )
+    .unwrap();
+    assert!(!dag.insert_vertex(under_quorum_r1));
+
+    // CONS-04 + H-1: Byzantine validator `kps[0]` attempts to equivocate with 3 distinct vertices in Round 1:
     // the first is accepted, and conflicting vertices in the same `(round, author)` are rejected!
     let r1_v0 = DagVertex::sign(
         chain,
         epoch,
         1,
         &mut kps[0],
-        vec![anchor.id],
+        r0_quorum.clone(),
         vec![Hash32::from_bytes([10; 32])],
     )
     .unwrap();
@@ -720,7 +737,7 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
             epoch,
             1,
             &mut kps[0],
-            vec![anchor.id],
+            r0_quorum.clone(),
             vec![Hash32::from_bytes([tag; 32])],
         )
         .unwrap();
@@ -728,7 +745,8 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
     }
     assert!(dag.equivocators().contains(&(1, kps[0].address())));
 
-    let r2_v0 = DagVertex::sign(
+    // Single round-1 parent is below quorum threshold: rejected by `insert_vertex`!
+    let r2_under = DagVertex::sign(
         chain,
         epoch,
         2,
@@ -737,52 +755,57 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
         vec![Hash32::from_bytes([20; 32])],
     )
     .unwrap();
-    assert!(dag.insert_vertex(r2_v0));
+    assert!(!dag.insert_vertex(r2_under));
 
-    // Single validator weight (and equivocated round-1 author) is < 267 threshold: must NOT commit!
+    // Single validator round-1 weight (100 < 267 threshold): must NOT commit!
     assert!(!dag.has_2f_plus_1_round2_support(&anchor.id));
     assert!(!dag.is_committed_3round(&anchor.id));
 
-    // Add honest Round 1 and Round 2 support from `kps[1..=3]` (300 >= 267) -> commits!
-    let r1_v1 = DagVertex::sign(chain, epoch, 1, &mut kps[1], vec![anchor.id], vec![b]).unwrap();
-    let r1_v2 = DagVertex::sign(chain, epoch, 1, &mut kps[2], vec![anchor.id], vec![c]).unwrap();
-    let r1_v3 = DagVertex::sign(chain, epoch, 1, &mut kps[3], vec![anchor.id], vec![]).unwrap();
+    // Add honest Round 1 support from `kps[1..=2]` (3 total R1 authors = 300 >= 267) and Round 2
+    // support from `kps[1..=3]` referencing the round-1 quorum -> commits!
+    let r1_v1 = DagVertex::sign(chain, epoch, 1, &mut kps[1], r0_quorum.clone(), vec![b]).unwrap();
+    let r1_v2 = DagVertex::sign(chain, epoch, 1, &mut kps[2], r0_quorum.clone(), vec![c]).unwrap();
     assert!(dag.insert_vertex(r1_v1.clone()));
     assert!(dag.insert_vertex(r1_v2.clone()));
-    assert!(dag.insert_vertex(r1_v3.clone()));
+    let r1_quorum = vec![r1_v0.id, r1_v1.id, r1_v2.id]; // weight 300 >= 267
 
-    let r2_v1 = DagVertex::sign(
-        chain,
-        epoch,
-        2,
-        &mut kps[1],
-        vec![r1_v1.id, r1_v2.id],
-        vec![],
-    )
-    .unwrap();
-    let r2_v2 = DagVertex::sign(
-        chain,
-        epoch,
-        2,
-        &mut kps[2],
-        vec![r1_v1.id, r1_v2.id],
-        vec![],
-    )
-    .unwrap();
-    let r2_v3 = DagVertex::sign(
-        chain,
-        epoch,
-        2,
-        &mut kps[3],
-        vec![r1_v1.id, r1_v3.id],
-        vec![],
-    )
-    .unwrap();
+    let r2_v1 = DagVertex::sign(chain, epoch, 2, &mut kps[1], r1_quorum.clone(), vec![]).unwrap();
+    let r2_v2 = DagVertex::sign(chain, epoch, 2, &mut kps[2], r1_quorum.clone(), vec![]).unwrap();
+    let r2_v3 = DagVertex::sign(chain, epoch, 2, &mut kps[3], r1_quorum.clone(), vec![]).unwrap();
     assert!(dag.insert_vertex(r2_v1));
     assert!(dag.insert_vertex(r2_v2));
     assert!(dag.insert_vertex(r2_v3));
     assert!(dag.has_2f_plus_1_round2_support(&anchor.id));
     assert!(dag.is_committed_3round(&anchor.id));
+
+    // H-1: Late equivocation by `kps[1]` in Round 2 (or `kps[0]` in Round 0) is rejected and
+    // recorded, and MUST NOT retroactively un-commit the already-committed `anchor`!
+    let late_r2_equiv = DagVertex::sign(
+        chain,
+        epoch,
+        2,
+        &mut kps[1],
+        r1_quorum,
+        vec![Hash32::from_bytes([0xee; 32])],
+    )
+    .unwrap();
+    assert!(!dag.insert_vertex(late_r2_equiv));
+    assert!(dag.equivocators().contains(&(2, kps[1].address())));
+    let late_r0_equiv = DagVertex::sign(
+        chain,
+        epoch,
+        0,
+        &mut kps[0],
+        vec![],
+        vec![Hash32::from_bytes([0xef; 32])],
+    )
+    .unwrap();
+    assert!(!dag.insert_vertex(late_r0_equiv));
+    assert!(dag.equivocators().contains(&(0, kps[0].address())));
+    assert!(
+        dag.is_committed_3round(&anchor.id),
+        "committed anchor must remain monotonic despite late equivocations"
+    );
 }
 
 #[test]
@@ -989,7 +1012,11 @@ fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto()
     let mut vetoed = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
         .with_local_test_signalled_activation(5, EpochId(20), 2, 2, |r| r.min_base_fee_bits = 999)
         .unwrap();
+    // M-2: Empty snapshot pool (0) is rejected, and once initialized at 1_000_000 a later signal
+    // naming a different pool_value_at_snapshot (e.g. u128::MAX) cannot overwrite the frozen bar!
+    assert!(!vetoed.record_holder_signal(2, [0xa0; 32], 150_000, false, 0));
     assert!(vetoed.record_holder_signal(2, [0xaa; 32], 150_000, false, 1_000_000));
+    assert!(!vetoed.record_holder_signal(2, [0xbb; 32], 1, true, u128::MAX));
     vetoed.record_epoch_share_signals(
         EpochId(20),
         &[(1_000, (2 << SIGNAL_VERSION_SHIFT) | (1 << 5))],

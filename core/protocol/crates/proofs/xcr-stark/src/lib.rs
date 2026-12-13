@@ -112,7 +112,7 @@ impl StarkParams {
     /// checked with it. Chosen for at least 100 bits of proven soundness on every statement shape
     /// (tests in `xcr-stark-circuits`), with the largest pool transaction
     /// (two inputs, two outputs with full memos, a hybrid-signed deposit and a withdrawal) at
-    /// about 81 KB, inside `MAX_POOL_TX_BYTES` (100 KiB).
+    /// about 83 KB, inside `MAX_POOL_TX_BYTES` (100 KiB).
     pub const DEFAULT: Self = Self {
         blowup: 32,
         queries: 36,
@@ -127,15 +127,17 @@ impl StarkParams {
         self.queries as u32 * self.blowup.trailing_zeros() + self.grinding_bits
     }
 
-    /// Zero-knowledge randomizer count (`[CRY-03]`): `2 * queries` paired trace openings plus
-    /// `6` extra randomizer degrees of freedom covering out-of-domain and DEEP composition
-    /// evaluations (`0` when `queries == 0`).
+    /// Zero-knowledge randomizer count (`[CRY-03]` / H-01): `4 * queries` trace evaluations
+    /// (`2 * queries` paired trace openings `T_c(±x_q)` plus `2 * queries` shifted evaluations
+    /// `T_c(±g·x_q)` exposed via `H(±x_q)`) plus `6` extra randomizer degrees of freedom covering
+    /// out-of-domain (`T_c(z)`, `T_c(z·g)`) and DEEP composition evaluations (`0` when
+    /// `queries == 0`).
     #[inline]
     pub const fn zk(&self) -> usize {
         if self.queries == 0 {
             0
         } else {
-            2 * self.queries + 6
+            4 * self.queries + 6
         }
     }
 

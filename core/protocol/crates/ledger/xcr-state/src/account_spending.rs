@@ -54,7 +54,7 @@
 //! Instant payments are not contract records: each carries its own new daily spend, day and
 //! certified epoch ([`WalRecord::RecordFastFinality`]).
 
-use xcr_primitives::{AccountError, AccountState, Address, Amount, EpochId, Hash32};
+use xcr_primitives::{AccountError, AccountState, Address, Amount, EpochId};
 
 use crate::ledger_state::LedgerState;
 use crate::records::StoredAccount;
@@ -122,14 +122,18 @@ impl std::fmt::Display for FreeTransferOffSealDay {
 
 impl std::error::Error for FreeTransferOffSealDay {}
 
-/// Minimum cooling timelock (`24 hours` = `86,400,000 ms`) for a guardian-less Safety Vault
+/// Minimum cooling timelock (`24 hours` = `86,400,000 ms`) for a Safety Vault
 /// deposit to be exempt from the Account's `daily_limit` (`STATE-05`).
 pub const MIN_DAILY_LIMIT_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
 
 /// What `record` takes from each Account it spends from: every Account whose balance it lowers,
 /// with how much, except an Account moving money into its owner's own Safety Vault when that
-/// vault enforces either a `>= 24h` cooling timelock or an active guardian root (or when an
-/// estate distribution clears both Account and Vault to zero).
+/// vault enforces a `>= 24h` cooling timelock (or when an estate distribution clears both
+/// Account and Vault to zero).
+///
+/// Duplicate addresses in `record.account_updates()` are collapsed to each address's final
+/// balance (matching [`LedgerState::apply_account_and_burn_updates`]) so one record can never
+/// double-charge an Account's daily limit.
 pub fn contract_debits(
     accounts: &std::collections::BTreeMap<Address, StoredAccount>,
     record: &WalRecord,
@@ -137,23 +141,25 @@ pub fn contract_debits(
     let own_vault = match record {
         WalRecord::UpsertVaultState { owner, vault, .. }
             if vault.timelock_ms >= MIN_DAILY_LIMIT_EXEMPT_VAULT_TIMELOCK_MS
-                || vault.pq_guardian_root != Hash32::ZERO
-                || vault.guardian_threshold > 0
                 || (vault.balance.is_zero() && vault.pending.is_empty()) =>
         {
             Some(*owner)
         }
         _ => None,
     };
-    record
-        .account_updates()
-        .iter()
-        .filter(|(address, _)| own_vault != Some(*address))
+    let mut final_balances = std::collections::BTreeMap::new();
+    for &(address, new_balance) in record.account_updates() {
+        if own_vault != Some(address) {
+            final_balances.insert(address, new_balance);
+        }
+    }
+    final_balances
+        .into_iter()
         .filter_map(|(address, new_balance)| {
-            let held = accounts.get(address)?.state.balance;
-            held.checked_sub(*new_balance)
+            let held = accounts.get(&address)?.state.balance;
+            held.checked_sub(new_balance)
                 .filter(|taken| !taken.is_zero())
-                .map(|taken| (*address, taken))
+                .map(|taken| (address, taken))
         })
         .collect()
 }
@@ -263,5 +269,125 @@ impl LedgerState {
                 self.touch_legacy_activity_mem(&address, clock.epoch.0, update_acc);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod h3_tests {
+    use xcr_contracts::keys::account_keypair;
+    use xcr_primitives::{AccountState, Amount, EpochId, Hash32};
+
+    use super::contract_debits;
+    use crate::{
+        LedgerState, StoredHtlc, StoredLegacyState, StoredOfflineAllowance, WalRecord,
+    };
+
+    #[test]
+    fn refused_records_do_not_charge_daily_spent_or_touch_legacy_liveness_and_debits_deduplicate() {
+        let mut state = LedgerState::new();
+        let alice_kp = account_keypair(&[0x11; 32]);
+        let bob_kp = account_keypair(&[0x22; 32]);
+        let alice = alice_kp.address();
+        let bob = bob_kp.address();
+        for kp in [&alice_kp, &bob_kp] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(Amount::from_bits(1_000), Amount::from_bits(500)),
+                },
+                true,
+            );
+        }
+        state.apply_in_memory(
+            WalRecord::UpsertLegacyState {
+                owner: alice,
+                state: StoredLegacyState::new(None, 1),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::OpenSeal {
+                epoch: EpochId(50),
+                time_unix: 20_000 * 86_400 + 100,
+            },
+            true,
+        );
+
+        // 1. Duplicate addresses in `account_updates` collapse to the final balance only once.
+        let dup_record = WalRecord::UpsertPayChan {
+            channel: crate::StoredPayChannel {
+                channel_id: Hash32([0x01; 32]),
+                payer: alice,
+                payer_pubkey: alice_kp.public_key(),
+                payee: bob,
+                deposit: Amount::from_bits(100),
+                expiry_unix: 2_000_000_000,
+                closed: false,
+                settled_amount: Amount::ZERO,
+            },
+            account_updates: vec![
+                (alice, Amount::from_bits(900)),
+                (alice, Amount::from_bits(900)),
+            ],
+            fee_burned: Amount::ZERO,
+        };
+        assert_eq!(
+            contract_debits(&state.accounts, &dup_record),
+            vec![(alice, Amount::from_bits(100))]
+        );
+
+        // 2. Refused/replayed HTLC must NOT charge daily_spent or bump legacy liveness.
+        let eid = Hash32([0xAA; 32]);
+        let marker = crate::htlc_opened_marker(eid.as_bytes());
+        state.insert_nullifier_mem(marker, true);
+        state.apply_in_memory(
+            WalRecord::UpsertHtlc {
+                htlc: StoredHtlc {
+                    escrow_id: eid,
+                    sender: alice,
+                    recipient: bob,
+                    amount: Amount::from_bits(200),
+                    hashlock: Hash32([0x33; 32]),
+                    expiry_unix: 2_000_000_000,
+                    status: 0,
+                    revealed_preimage: None,
+                },
+                account_updates: vec![(alice, Amount::from_bits(800))],
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert_eq!(state.accounts[&alice].state.balance, Amount::from_bits(1_000));
+        assert_eq!(state.accounts[&alice].state.daily_spent, Amount::ZERO);
+        assert_eq!(state.legacy_states[&alice].last_active_epoch, 1);
+
+        // 3. Refused/replayed OfflineAllowance must NOT charge daily_spent or bump legacy liveness.
+        let aid = Hash32([0xBB; 32]);
+        state.finalized_txs.insert(aid);
+        state.apply_in_memory(
+            WalRecord::UpsertOfflineAllowance {
+                tx_id: aid,
+                allowance: StoredOfflineAllowance {
+                    allowance_id: aid,
+                    owner: alice,
+                    owner_pubkey: alice_kp.public_key(),
+                    amount: Amount::from_bits(200),
+                    pay_until_unix: 2_000_000_000,
+                    claims_until_unix: 2_000_000_000,
+                    paid_out: Amount::ZERO,
+                    double_spent: false,
+                    closed: false,
+                    claims: Vec::new(),
+                },
+                auto_onboard_account: None,
+                account_updates: vec![(alice, Amount::from_bits(800))],
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert_eq!(state.accounts[&alice].state.balance, Amount::from_bits(1_000));
+        assert_eq!(state.accounts[&alice].state.daily_spent, Amount::ZERO);
+        assert_eq!(state.legacy_states[&alice].last_active_epoch, 1);
     }
 }

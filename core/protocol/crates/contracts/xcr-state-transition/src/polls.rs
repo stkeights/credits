@@ -150,7 +150,7 @@ pub fn action(
             if expected != *tx_id
                 || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
             {
-                return reject(state, *tx_id, "invalid delegate delegate sig");
+                return reject(state, *tx_id, "invalid delegate sig");
             }
             // The record moves no XCR, so the actor's balance after it is the balance now.
             Change::receipt(

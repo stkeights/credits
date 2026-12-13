@@ -254,7 +254,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         block[56..64].copy_from_slice(&((data.len() as u64) * 8).to_be_bytes());
         let mut state = SHA256_IV;
         compress_state(&mut state, &block);
-        return state_to_bytes(&state);
+        let out = state_to_bytes(&state);
+        zeroize_bytes(&mut block);
+        zeroize_slice(&mut state);
+        return out;
     }
     let mut hasher = Sha256::new();
     hasher.update(data);

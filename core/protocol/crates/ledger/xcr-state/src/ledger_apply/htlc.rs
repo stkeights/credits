@@ -40,19 +40,74 @@ use crate::ledger_state::LedgerState;
 use crate::records::StoredHtlc;
 use crate::state_leaves::{htlc_leaf_hash, htlc_opened_marker};
 
+/// What a claim or refund may do to balances.
+enum SettlementEffect {
+    /// The stored escrow is open and the credit fits: apply the record.
+    Apply,
+    /// Nothing is stored yet (a closed snapshot or a pruned replay): keep the HTLC, pay nothing.
+    RecordOnly,
+    /// Already settled, or the credit would overflow: leave the ledger untouched.
+    Refuse,
+}
+
 impl LedgerState {
+    /// A claim (`status == 1`) or refund (`status == 2`) may move balances only while the stored
+    /// escrow is still open, and only for the exact checked credit of the locked amount.
+    fn htlc_settlement_effect(
+        &self,
+        htlc: &StoredHtlc,
+        account_updates: &[(Address, Amount)],
+    ) -> SettlementEffect {
+        let Some(stored) = self.htlcs.get(&htlc.escrow_id) else {
+            return SettlementEffect::RecordOnly;
+        };
+        if stored.status != 0 {
+            return SettlementEffect::Refuse;
+        }
+        let payee = match htlc.status {
+            1 => stored.recipient,
+            2 => stored.sender,
+            _ => return SettlementEffect::Refuse,
+        };
+        let Some(&(_, new_bal)) = account_updates.iter().find(|(addr, _)| *addr == payee) else {
+            return SettlementEffect::Apply;
+        };
+        let Some(current) = self.accounts.get(&payee).map(|pocket| pocket.state.balance) else {
+            return SettlementEffect::Refuse;
+        };
+        if current.checked_add(stored.amount) == Some(new_bal) {
+            SettlementEffect::Apply
+        } else {
+            SettlementEffect::Refuse
+        }
+    }
+
     pub(super) fn apply_upsert_htlc(
         &mut self,
         htlc: StoredHtlc,
-        account_updates: Vec<(Address, Amount)>,
-        fee_burned: Amount,
+        mut account_updates: Vec<(Address, Amount)>,
+        mut fee_burned: Amount,
         update_acc: bool,
-    ) {
+    ) -> bool {
         let eid = htlc.escrow_id;
         let is_open = htlc.status == 0;
         let marker = htlc_opened_marker(eid.as_bytes());
         if is_open && !self.htlcs.contains_key(&eid) && self.spent_nullifiers.contains(&marker) {
-            return;
+            return false;
+        }
+        let mut applied_balance_updates = true;
+        if !is_open {
+            // Pay a settlement only while the stored escrow is open. A later claim or refund
+            // must not pay again, and a credit that does not fit is refused whole.
+            match self.htlc_settlement_effect(&htlc, &account_updates) {
+                SettlementEffect::Refuse => return false,
+                SettlementEffect::RecordOnly => {
+                    account_updates.clear();
+                    fee_burned = Amount::ZERO;
+                    applied_balance_updates = false;
+                }
+                SettlementEffect::Apply => {}
+            }
         }
         let new_locked = if is_open {
             htlc.amount.bits() as u128
@@ -76,5 +131,173 @@ impl LedgerState {
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.finalized_txs.insert(eid);
+        applied_balance_updates
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xcr_contracts::keys::account_keypair;
+    use xcr_primitives::{AccountState, Address, Amount, Hash32};
+
+    use crate::{LedgerState, StoredHtlc, WalRecord};
+
+    fn pocket(state: &mut LedgerState, seed: &[u8; 32], balance: Amount) -> Address {
+        let kp = account_keypair(seed);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(balance, Amount::from_bits(u64::MAX)),
+            },
+            true,
+        );
+        kp.address()
+    }
+
+    fn balance(state: &LedgerState, addr: &Address) -> Amount {
+        state.accounts.get(addr).expect("pocket").state.balance
+    }
+
+    fn escrow(
+        id: Hash32,
+        sender: Address,
+        recipient: Address,
+        amount: Amount,
+        status: u8,
+    ) -> StoredHtlc {
+        StoredHtlc {
+            escrow_id: id,
+            sender,
+            recipient,
+            amount,
+            hashlock: Hash32::from_bytes([0x22; 32]),
+            expiry_unix: 1_900_000_000,
+            status,
+            revealed_preimage: (status == 1).then_some([0x55; 32]),
+        }
+    }
+
+    fn apply(
+        state: &mut LedgerState,
+        htlc: StoredHtlc,
+        updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+    ) {
+        state.apply_in_memory(
+            WalRecord::UpsertHtlc {
+                htlc,
+                account_updates: updates,
+                fee_burned,
+            },
+            true,
+        );
+    }
+
+    #[test]
+    fn htlc_settlement_pays_once_and_refuses_a_second_record() {
+        let amount = Amount::from_bits(100);
+        let mut state = LedgerState::new();
+        let alice = pocket(&mut state, &[0x11; 32], Amount::from_bits(1_000));
+        let bob = pocket(&mut state, &[0x22; 32], Amount::from_bits(1_000));
+        let id = Hash32::from_bytes([0xAB; 32]);
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 0),
+            vec![(alice, Amount::from_bits(900))],
+            Amount::ZERO,
+        );
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 1),
+            vec![(bob, Amount::from_bits(1_100))],
+            Amount::ZERO,
+        );
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 2),
+            vec![(alice, Amount::from_bits(1_000))],
+            Amount::from_bits(7),
+        );
+        assert_eq!(balance(&state, &alice), Amount::from_bits(900));
+        assert_eq!(balance(&state, &bob), Amount::from_bits(1_100));
+        assert_eq!(state.htlcs[&id].status, 1);
+        assert_eq!(state.total_burned, Amount::ZERO);
+        assert_eq!(state.locked_contracts_total_bits, 0);
+
+        let mut state = LedgerState::new();
+        let alice = pocket(&mut state, &[0x11; 32], Amount::from_bits(1_000));
+        let bob = pocket(&mut state, &[0x22; 32], Amount::from_bits(1_000));
+        let id = Hash32::from_bytes([0xAC; 32]);
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 0),
+            vec![(alice, Amount::from_bits(900))],
+            Amount::ZERO,
+        );
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 2),
+            vec![(alice, Amount::from_bits(1_000))],
+            Amount::ZERO,
+        );
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 1),
+            vec![(bob, Amount::from_bits(1_100))],
+            Amount::ZERO,
+        );
+        assert_eq!(balance(&state, &alice), Amount::from_bits(1_000));
+        assert_eq!(balance(&state, &bob), Amount::from_bits(1_000));
+        assert_eq!(state.htlcs[&id].status, 2);
+    }
+
+    #[test]
+    fn htlc_settlement_refuses_a_truncated_credit_and_does_not_burn_it() {
+        let amount = Amount::from_bits(100);
+        let bob_balance = Amount::from_bits(u64::MAX - 50);
+        let mut state = LedgerState::new();
+        let alice = pocket(&mut state, &[0x11; 32], Amount::from_bits(1_000));
+        let bob = pocket(&mut state, &[0x22; 32], bob_balance);
+        let id = Hash32::from_bytes([0xAD; 32]);
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 0),
+            vec![(alice, Amount::from_bits(900))],
+            Amount::ZERO,
+        );
+        let burned = state.total_burned;
+        let locked = state.locked_contracts_total_bits;
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 1),
+            vec![(bob, bob_balance.saturating_add(amount))],
+            Amount::from_bits(7),
+        );
+        assert_eq!(balance(&state, &bob), bob_balance);
+        assert_eq!(balance(&state, &alice), Amount::from_bits(900));
+        assert_eq!(state.htlcs[&id].status, 0);
+        assert_eq!(state.total_burned, burned);
+        assert_eq!(state.locked_contracts_total_bits, locked);
+    }
+
+    #[test]
+    fn htlc_settlement_without_an_open_escrow_moves_no_balances() {
+        let amount = Amount::from_bits(100);
+        let mut state = LedgerState::new();
+        let alice = pocket(&mut state, &[0x11; 32], Amount::from_bits(1_000));
+        let bob = pocket(&mut state, &[0x22; 32], Amount::from_bits(500));
+        let id = Hash32::from_bytes([0xAE; 32]);
+        apply(
+            &mut state,
+            escrow(id, alice, bob, amount, 1),
+            vec![(bob, Amount::from_bits(600))],
+            Amount::from_bits(7),
+        );
+        assert_eq!(balance(&state, &bob), Amount::from_bits(500));
+        assert_eq!(balance(&state, &alice), Amount::from_bits(1_000));
+        assert_eq!(state.htlcs[&id].status, 1);
+        assert_eq!(state.total_burned, Amount::ZERO);
+        assert_eq!(state.locked_contracts_total_bits, 0);
     }
 }

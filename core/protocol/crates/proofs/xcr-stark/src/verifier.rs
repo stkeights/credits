@@ -159,8 +159,27 @@ pub fn verify<A: Air>(
     }
     let leaves = query_leaves(&positions, &layer_leaves);
 
-    // Check every batched opening against its commitment.
+    // Check every batched opening shape BEFORE allocating/serializing opening bytes.
     let comp_width = lay.chunks + 1;
+    let expected_trace_vals = leaves[0]
+        .len()
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(w));
+    let expected_comp_vals = leaves[0]
+        .len()
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(comp_width));
+    if proof.fri.len() != lay.fri_layers
+        || expected_trace_vals != Some(proof.trace.values.len())
+        || expected_comp_vals != Some(proof.composition.values.len())
+        || proof.fri.iter().enumerate().any(|(k, opening)| {
+            leaves[k + 1].len().checked_mul(arity) != Some(opening.values.len())
+        })
+    {
+        return Err(VerifyError::BadOpening);
+    }
+
+    // Check every batched opening against its commitment.
     let check = |root, depth: usize, idx: &[usize], values: &[u8], per_leaf: usize, proof| {
         values.len() == idx.len() * per_leaf
             && verify_batch(
@@ -177,24 +196,21 @@ pub fn verify<A: Air>(
     let trace_bytes = row_bytes(&proof.trace.values, &[]);
     let comp_bytes = elem_bytes(&proof.composition.values);
     let depth0 = half.trailing_zeros() as usize;
-    if proof.fri.len() != lay.fri_layers
-        || !check(
-            &proof.trace_root,
-            depth0,
-            &leaves[0],
-            &trace_bytes,
-            2 * w * Fp::BYTES,
-            &proof.trace.proof,
-        )
-        || !check(
-            &proof.composition_root,
-            depth0,
-            &leaves[0],
-            &comp_bytes,
-            2 * comp_width * Fp3::BYTES,
-            &proof.composition.proof,
-        )
-    {
+    if !check(
+        &proof.trace_root,
+        depth0,
+        &leaves[0],
+        &trace_bytes,
+        2 * w * Fp::BYTES,
+        &proof.trace.proof,
+    ) || !check(
+        &proof.composition_root,
+        depth0,
+        &leaves[0],
+        &comp_bytes,
+        2 * comp_width * Fp3::BYTES,
+        &proof.composition.proof,
+    ) {
         return Err(VerifyError::BadOpening);
     }
     for (k, opening) in proof.fri.iter().enumerate() {

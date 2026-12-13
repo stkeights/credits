@@ -228,7 +228,10 @@ pub fn verify_pool_sig_in(
 
 pub fn pool_matching_units(pool: (u64, u64), xcr_bits: u64) -> Option<u64> {
     let (x, a) = pool;
-    (x > 0 && a > 0).then(|| ((xcr_bits as u128 * a as u128) / x as u128) as u64)
+    if x == 0 || a == 0 {
+        return None;
+    }
+    u64::try_from((xcr_bits as u128 * a as u128) / x as u128).ok()
 }
 
 #[cfg(test)]

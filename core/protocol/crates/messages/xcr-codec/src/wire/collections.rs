@@ -119,7 +119,7 @@ list_codec!(
 
 /// A list with a `u32` count in the given range in which no item may appear twice.
 pub struct Unique32<C>(pub std::ops::RangeInclusive<usize>, pub C);
-impl<T: PartialEq, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
+impl<T: Ord + Clone, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
         U32.put(&(value.len() as u32), out);
         for item in value {
@@ -132,9 +132,10 @@ impl<T: PartialEq, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
             return None;
         }
         let mut items = Vec::with_capacity(count);
+        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..count {
             let item = self.1.take(bytes, pos)?;
-            if items.contains(&item) {
+            if !seen.insert(item.clone()) {
                 return None;
             }
             items.push(item);
@@ -147,9 +148,10 @@ impl<T: PartialEq, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
     fn sample(&self, s: &mut Sampler) -> Vec<T> {
         let count = s.count(*self.0.start(), *self.0.end());
         let mut items = Vec::with_capacity(count);
+        let mut seen = std::collections::BTreeSet::new();
         while items.len() < count {
             let item = self.1.sample(s);
-            if !items.contains(&item) {
+            if seen.insert(item.clone()) {
                 items.push(item);
             }
         }

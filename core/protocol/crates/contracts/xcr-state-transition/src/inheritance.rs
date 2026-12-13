@@ -339,6 +339,15 @@ pub fn heartbeat(
             "HeartbeatPing predates latest recorded account activity".to_owned(),
         ));
     }
+    if !st.is_claim_in_grace() && epoch.0 <= st.last_active_epoch {
+        return Outcome::Answer(receipt(
+            state,
+            false,
+            p.tx_id,
+            Amount::ZERO,
+            "heartbeat already recorded for this epoch".to_owned(),
+        ));
+    }
     st.last_active_epoch = epoch.0.max(st.last_active_epoch);
     st.claim_started_epoch = None;
     records.push(WalRecord::RecordSpentNullifiers {
@@ -475,6 +484,15 @@ pub fn cancel_claim(
             c.tx_id,
             Amount::ZERO,
             "Legacy Split has already finalized".to_owned(),
+        ));
+    }
+    if !st.is_claim_in_grace() {
+        return Outcome::Answer(receipt(
+            state,
+            false,
+            c.tx_id,
+            Amount::ZERO,
+            "no Legacy Split claim is currently in grace".to_owned(),
         ));
     }
     let wots_nullifier = match crate::vault::check_wots_guardian_nullifier(

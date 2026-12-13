@@ -39,9 +39,11 @@
 //! system's cryptographically secure random number generator, never from the clock, process ID
 //! or file paths, all of which an attacker can guess.
 //!
-//! - **Windows:** `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` (the one `unsafe`
-//!   FFI call in this crate's RNG path).
-//! - **Linux, macOS, BSD and other Unix:** reads `/dev/urandom` with safe `std::fs` I/O.
+//! - **Windows:** `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+//! - **Linux, Android, FreeBSD, DragonFly, illumos, Solaris:** `getrandom(2)` (blocking only until
+//!   the kernel CSPRNG is initialized; no cached file descriptor).
+//! - **macOS, OpenBSD, NetBSD:** `getentropy(2)` in 256-byte chunks.
+//! - **Other Unix:** reads `/dev/urandom` per call via `std::fs` without caching a file descriptor.
 //!
 //! There is deliberately no fallback: if the OS generator fails, callers get an error instead
 //! of weak entropy.

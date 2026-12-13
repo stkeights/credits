@@ -74,6 +74,13 @@ pub struct LedgerState {
     pub latest_epoch: EpochId,
     pub circulating_supply: Amount,
     pub total_burned: Amount,
+    /// Supply floor in basis points of everything ever issued (`RuleSchedule::legacy_supply_floor_bps`).
+    /// `0` means the network has no floor, and settlement burns are applied as they always were.
+    /// Not part of the state root: the node copies it from the rule schedule before replay.
+    pub legacy_supply_floor_bps: u16,
+    /// First epoch at which `legacy_supply_floor_bps` is in force. Earlier settlements keep the
+    /// pre-floor rules, so a log from before the floor still replays.
+    pub legacy_supply_floor_from_epoch: u64,
     pub accounts: BTreeMap<Address, StoredAccount>,
     /// Published hybrid key bundles (D4), keyed by account. Each one hashes to the commitment in
     /// that account's `PublicKey`, so the state root already covers it.
@@ -181,6 +188,8 @@ impl LedgerState {
             latest_epoch: EpochId(0),
             circulating_supply: Amount::ZERO,
             total_burned: Amount::ZERO,
+            legacy_supply_floor_bps: 0,
+            legacy_supply_floor_from_epoch: 0,
             accounts: BTreeMap::new(),
             key_bundles: BTreeMap::new(),
             stealth_utxos: BTreeMap::new(),

@@ -182,7 +182,12 @@ pub fn partition_safe(
     validators: &[QuorumMember],
     requested_cfg: ShardConfig,
 ) -> (ShardConfig, Vec<QuorumCommittee>) {
-    let active_count = validators.iter().filter(|m| m.weight > 0).count();
+    let active_count = validators
+        .iter()
+        .filter(|m| m.weight > 0)
+        .map(|m| m.address)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     let mut safe_bits = requested_cfg.prefix_bits.min(8);
     while safe_bits > 0 && (active_count / (1usize << safe_bits)) < MIN_SAFE_VALIDATORS_PER_SHARD {
         safe_bits -= 1;
@@ -594,5 +599,18 @@ mod tests {
                 assert!(m.weight * 3 < comm.total_weight());
             }
         }
+
+        // M-9: Duplicate entries of only 10 unique validators must NOT inflate `active_count`
+        // past `2 * MIN_SAFE_VALIDATORS_PER_SHARD` and cause unsafe sharding.
+        let mut duplicated = Vec::new();
+        for _ in 0..20 {
+            duplicated.extend(small.iter().take(10).cloned());
+        }
+        assert_eq!(duplicated.len(), 200);
+        let (dup_cfg, dup_comms) =
+            partition_safe(EpochId(7), &epoch_seed, &duplicated, requested_16);
+        assert_eq!(dup_cfg.shard_count(), 1);
+        assert_eq!(dup_comms.len(), 1);
+        assert_eq!(dup_comms[0].members().len(), 10);
     }
 }

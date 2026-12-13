@@ -55,9 +55,7 @@
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::{domain_hash, verify_stealth_claim};
-use xcr_primitives::{
-    AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT, MIN_BASE_FEE_BITS,
-};
+use xcr_primitives::{AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
@@ -153,7 +151,8 @@ pub fn register(
             "empty Pocket registration is disabled on Mainnet; fund the address via a stealth claim, held payment, cheque, drop, or mining payout",
         );
     }
-    let account = AccountState::new(grant, *daily_limit);
+    let mut account = AccountState::new(grant, *daily_limit);
+    account.current_day = ctx.now_unix / 86_400;
     let nonce = match state.archived_stubs.get(&address) {
         Some(stub) if account.nonce < stub.nonce_floor => stub.nonce_floor,
         _ => account.nonce,
@@ -242,7 +241,7 @@ pub fn claim_stealth(
     ) {
         return claim_refused(state, "invalid hybrid stealth ownership proof");
     }
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = ctx.min_fee;
     let Some(held) = utxo_opt else {
         return claim_refused(state, "unspent stealth output not found");
     };
@@ -298,7 +297,8 @@ pub fn claim_stealth(
     let mut next_state = match state.accounts.get(&claimant_account) {
         Some(held) => held.state.clone(),
         None => {
-            let st = AccountState::new(Amount::ZERO, DEFAULT_ACCOUNT_DAILY_LIMIT);
+            let mut st = AccountState::new(Amount::ZERO, DEFAULT_ACCOUNT_DAILY_LIMIT);
+            st.current_day = ctx.now_unix / 86_400;
             records.push(WalRecord::UpsertAccount {
                 address: claimant_account,
                 public_key: *claimant_pubkey,
@@ -307,7 +307,9 @@ pub fn claim_stealth(
             st
         }
     };
-    let _ = next_state.credit(net_credit);
+    if next_state.credit(net_credit).is_err() {
+        return claim_refused(state, "claimant Pocket balance overflow");
+    }
     let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     records.push(WalRecord::ClaimStealthUtxo {
         tx_id,

@@ -70,7 +70,7 @@ pub const MIN_LOCAL_VAULT_TIMELOCK_MS: u64 = 1_000;
 pub const MAX_VAULT_TIMELOCK_MS: u64 = 30 * 86_400_000;
 /// Maximum fee allowed on a Safety Vault operation (`STATE-05`).
 pub const MAX_VAULT_OP_FEE_BITS: u64 = 1_000 * xcr_primitives::MIN_BASE_FEE_BITS;
-/// Minimum timelock (`24h`) required to exempt a guardian-less Safety Vault deposit from `daily_limit`.
+/// Minimum timelock (`24h`) required to exempt a Safety Vault deposit from `daily_limit`.
 pub const MIN_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
 
 /// Deterministic one-time nullifier for a WOTS+ Guardian Merkle leaf (`STATE-13`).
@@ -286,9 +286,7 @@ pub fn deposit(
         vault.pq_guardian_root = guardian_root;
         vault.guardian_threshold = 1;
     }
-    let exempt_from_daily_limit = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS
-        || vault.pq_guardian_root != Hash32::ZERO
-        || vault.guardian_threshold > 0;
+    let exempt_from_daily_limit = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS;
     if !exempt_from_daily_limit && let Err(e) = state.contract_debit_preview(&v.owner, total_debit)
     {
         return Outcome::Answer(receipt(
@@ -296,9 +294,7 @@ pub fn deposit(
             false,
             v.tx_id,
             Amount::ZERO,
-            format!(
-                "Safety Vault deposit without >=24h timelock or Guardian exceeds Pocket daily limit: {e}"
-            ),
+            format!("Safety Vault deposit without >=24h timelock exceeds Pocket daily limit: {e}"),
         ));
     }
 
@@ -400,9 +396,7 @@ pub fn queue_withdrawal(
 
     // Pay fee from Account if available (respecting daily_limit when vault is not exempt);
     // otherwise allow deducting fee from Vault balance so an account is never stranded.
-    let vault_exempt = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS
-        || vault.pq_guardian_root != Hash32::ZERO
-        || vault.guardian_threshold > 0;
+    let vault_exempt = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS;
     let account_bal = state.accounts.get(&v.owner).map(|p| p.state.balance);
     let account_after_fee = if vault_exempt {
         account_bal.and_then(|pbal| pbal.checked_sub(v.fee))
@@ -621,20 +615,37 @@ pub fn settle_matured(state: &LedgerState, now_ms: u64) -> (Vec<WalRecord>, usiz
         }
         let mut bal_map: BTreeMap<Address, Amount> = BTreeMap::new();
         let mut ids_bytes = Vec::with_capacity(matured.len() * 8);
-        for w in &matured {
-            ids_bytes.extend_from_slice(&w.id.to_le_bytes());
+        let mut deferred_pending = Vec::new();
+        for w in matured {
             if let Some(cur) = bal_map.get(&w.destination).copied().or_else(|| {
                 written
                     .get(&w.destination)
                     .copied()
                     .or_else(|| state.accounts.get(&w.destination).map(|p| p.state.balance))
             }) {
-                bal_map.insert(w.destination, cur.saturating_add(w.amount));
-                released_total += 1;
-            } else {
+                if let Some(next_bal) = cur.checked_add(w.amount) {
+                    ids_bytes.extend_from_slice(&w.id.to_le_bytes());
+                    bal_map.insert(w.destination, next_bal);
+                    released_total += 1;
+                } else {
+                    // Destination balance would overflow: keep withdrawal pending so zero XCR is lost.
+                    deferred_pending.push(w);
+                }
+            } else if let Some(next_vault_bal) = vault.balance.checked_add(w.amount) {
                 // Destination Account disappeared: return safely to Vault balance so zero XCR is lost.
-                vault.balance = vault.balance.saturating_add(w.amount);
+                ids_bytes.extend_from_slice(&w.id.to_le_bytes());
+                vault.balance = next_vault_bal;
+            } else {
+                // Vault balance would also overflow: keep withdrawal pending so zero XCR is lost.
+                deferred_pending.push(w);
             }
+        }
+        if !deferred_pending.is_empty() {
+            vault.pending.extend(deferred_pending);
+            vault.pending.sort_by_key(|w| w.id);
+        }
+        if ids_bytes.is_empty() {
+            continue;
         }
         let release_tx = domain_hash(
             "XCR.VAULT.RELEASE_MATURED.V1",

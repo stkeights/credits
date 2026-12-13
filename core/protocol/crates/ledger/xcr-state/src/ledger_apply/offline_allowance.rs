@@ -49,14 +49,14 @@ impl LedgerState {
         account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
-    ) {
-        self.apply_offline_allowance(
+    ) -> bool {
+        self.apply_offline_allowance_checked(
             tx_id,
             allowance,
             auto_onboard_account,
             account_updates,
             fee_burned,
             update_acc,
-        );
+        )
     }
 }

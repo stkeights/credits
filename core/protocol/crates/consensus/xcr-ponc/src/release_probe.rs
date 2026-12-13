@@ -464,7 +464,7 @@ fn share_line() -> Result<String, String> {
         return Err("ponc.dag the same nonce under new parents was accepted".into());
     }
 
-    let forged_id = compute_share_id(epoch, &author, &[], &Hash32::ZERO, 0);
+    let forged_id = compute_share_id(epoch, &other, &[], &Hash32::ZERO, 0);
     let forged_weight = canonical_cpu_share_weight_at_q8(&Hash32::ZERO, DIFFICULTY_Q8_ONE_BIT);
     let forged = ComputeShare {
         id: forged_id,
@@ -672,14 +672,14 @@ fn share_line() -> Result<String, String> {
     {
         return Err("ponc.share a zk share with zero transactions was built".into());
     }
-    let mut zk_dag = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(false);
+    let mut zk_dag = EpochShareDag::new(epoch, seed, 1, cfg);
     if zk_dag.precheck_share_header(&zk_share) != Err(ShareError::RecursiveZkDisabled)
         || zk_dag.submit_share(zk_share.clone()) != Err(ShareError::RecursiveZkDisabled)
         || zk_dag.upsert_best_zk_share(zk_share.clone()) != Err(ShareError::RecursiveZkDisabled)
     {
         return Err("ponc.dag a zk share was accepted while zk work is off".into());
     }
-    let mut zk_on = EpochShareDag::new(epoch, seed, 1, cfg);
+    let mut zk_on = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
     if zk_on.precheck_share_header(&zk_share).is_err()
         || zk_on.submit_share(zk_share.clone()).is_err()
     {
@@ -693,7 +693,7 @@ fn share_line() -> Result<String, String> {
     }
     let mut zk_bad_id = zk_share.clone();
     zk_bad_id.id.0[0] ^= 1;
-    let mut zk_fresh = EpochShareDag::new(epoch, seed, 1, cfg);
+    let mut zk_fresh = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
     if zk_fresh.precheck_share_header(&zk_bad_id) != Err(ShareError::IdMismatch) {
         return Err("ponc.dag a zk share with a flipped id was accepted".into());
     }
@@ -874,7 +874,9 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
     let Some(zk_share) = zk_share else {
         return Err("ponc.settle no second zk share met six bits".into());
     };
-    let mut both = EpochShareDag::new(epoch, seed, 1, *cfg).with_max_zk_share_bps(0);
+    let mut both = EpochShareDag::new(epoch, seed, 1, *cfg)
+        .with_recursive_zk(true)
+        .with_max_zk_share_bps(0);
     let cpu = ComputeShare::mine_cpu_share(epoch, &seed, author, None, vec![], 7, 1, cfg);
     both.submit_share(cpu)
         .map_err(|_| "ponc.settle the cpu share was refused".to_owned())?;
@@ -889,7 +891,9 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
         return Err("ponc.settle a zk cap above 10000 was not clamped".into());
     }
     wide.set_min_difficulty_q8(wide.min_difficulty_q8);
-    let full = EpochShareDag::new(epoch, seed, 1, *cfg).with_max_zk_share_bps(10_000);
+    let full = EpochShareDag::new(epoch, seed, 1, *cfg)
+        .with_recursive_zk(true)
+        .with_max_zk_share_bps(10_000);
     // Rebuild at the uncapped default and confirm both workers are paid.
     let mut uncapped = full;
     for share in both.shares() {

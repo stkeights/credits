@@ -171,3 +171,68 @@ fn a_drop_pays_each_account_once_and_the_rest_back_after_expiry() {
         funded.checked_add(xcr(2)).unwrap()
     );
 }
+
+#[test]
+fn creator_who_self_claims_one_share_can_still_reclaim_remaining_shares_after_expiry_h1() {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx = ctx(0);
+    let fee = ctx.min_fee;
+    let mut state = with_accounts(&[ALICE], xcr(10));
+    let expiry = NOW + 60;
+    let (creator, creator_pubkey, drop_id, claim_key_root, _, signature_bytes) =
+        sign_drop_create(&chain, &ALICE, xcr(1), 3, SECRET, expiry, fee).unwrap();
+    let create = NodeRpcRequest::CreateDrop {
+        drop_id,
+        creator,
+        creator_pubkey,
+        each_amount: xcr(1),
+        max_claims: 3,
+        claim_key_root,
+        expiry_unix: expiry,
+        fee,
+        signature_bytes,
+    };
+    assert!(matches!(
+        run(&chain, &create, &mut state, &ctx),
+        Outcome::Write(_)
+    ));
+    let funded = state.accounts[&creator].state.balance;
+
+    // Creator claims 1 share of their own drop before expiry.
+    assert!(matches!(
+        run(&chain, &claim(&chain, &drop_id, &ALICE), &mut state, &ctx),
+        Outcome::Write(_)
+    ));
+    assert_eq!(state.drops[&drop_id].remaining_claims, 2);
+    assert_eq!(
+        state.accounts[&creator].state.balance,
+        funded.checked_add(xcr(1)).unwrap()
+    );
+
+    // After expiry, creator MUST still be able to reclaim the remaining 2 shares.
+    let (reclaim_creator, reclaim_pk, reclaim_sig) = sign_drop_reclaim(&chain, &ALICE, &drop_id);
+    let reclaim = NodeRpcRequest::ReclaimDrop {
+        drop_id,
+        creator: reclaim_creator,
+        creator_pubkey: reclaim_pk,
+        signature_bytes: reclaim_sig,
+    };
+    let late = Ctx {
+        now_unix: expiry,
+        ..ctx
+    };
+    assert!(matches!(
+        run(&chain, &reclaim, &mut state, &late),
+        Outcome::Write(_)
+    ));
+    assert_eq!(state.drops[&drop_id].remaining_claims, 0);
+    assert_eq!(
+        state.accounts[&creator].state.balance,
+        funded.checked_add(xcr(3)).unwrap()
+    );
+    // Retrying reclaim is idempotently unchanged.
+    assert!(matches!(
+        run(&chain, &reclaim, &mut state, &late),
+        Outcome::Answer(_)
+    ));
+}

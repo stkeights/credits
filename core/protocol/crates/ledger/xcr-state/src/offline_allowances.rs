@@ -236,6 +236,18 @@ impl Codec<StoredOfflineAllowance> for Allowance {
 
 impl LedgerState {
     /// Applies an [`WalRecord::UpsertOfflineAllowance`] in memory.
+    ///
+    /// Account updates and the fee are posted only for a new allowance, a later body whose
+    /// claims include every claim already stored (a superset or the same set, including a
+    /// close), or a heal of two replicas that succeeds. A closed allowance stays closed. A
+    /// stale subset, a terms mismatch, and a failed heal leave the stored allowance and do
+    /// not credit accounts or burn the fee.
+    ///
+    /// A `tx_id` already in `finalized_txs` that also onboards an account, sets balances, or
+    /// burns a fee is skipped whole, so that record cannot pay twice. A record that does none
+    /// of those can still install an allowance this ledger does not have, or replace one with
+    /// a body that adds claims or closes it: a snapshot is anchored to a transaction that was
+    /// finalized for another reason, and that anchor must not become a second credit.
     pub fn apply_offline_allowance(
         &mut self,
         tx_id: Hash32,
@@ -245,15 +257,67 @@ impl LedgerState {
         fee_burned: Amount,
         update_acc: bool,
     ) {
+        let _ = self.apply_offline_allowance_checked(
+            tx_id,
+            allowance,
+            auto_onboard_account,
+            account_updates,
+            fee_burned,
+            update_acc,
+        );
+    }
+
+    /// Like [`Self::apply_offline_allowance`], returning `true` only when the record was actually
+    /// applied with its balance updates (and `false` when skipped or refused).
+    pub(crate) fn apply_offline_allowance_checked(
+        &mut self,
+        tx_id: Hash32,
+        allowance: StoredOfflineAllowance,
+        auto_onboard_account: Option<(Address, PublicKey, AccountState)>,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+        update_acc: bool,
+    ) -> bool {
+        let id = allowance.allowance_id;
+        let credits_accounts =
+            auto_onboard_account.is_some() || !account_updates.is_empty() || !fee_burned.is_zero();
+        if self.finalized_txs.contains(&tx_id) {
+            if credits_accounts {
+                return false;
+            }
+            let Some(next) =
+                zero_value_allowance_to_store(self.offline_allowances.get(&id), allowance)
+            else {
+                return false;
+            };
+            self.store_offline_allowance(id, next, update_acc);
+            self.insert_nullifier_mem(tx_id, update_acc);
+            self.finalized_txs.insert(tx_id);
+            return false;
+        }
+        let Some(next) = allowance_to_apply(self.offline_allowances.get(&id), allowance) else {
+            // The record was seen. It must not move money, and it must not be applied
+            // again after this allowance is gone.
+            self.insert_nullifier_mem(tx_id, update_acc);
+            self.finalized_txs.insert(tx_id);
+            return false;
+        };
         if let Some((addr, public_key, state)) = auto_onboard_account {
             self.upsert_account_mem(addr, StoredAccount { public_key, state }, update_acc);
         }
-        let id = allowance.allowance_id;
-        let allowance = if let Some(old) = self.offline_allowances.get(&id) {
-            reconcile_applied_allowance(old, allowance)
-        } else {
-            allowance
-        };
+        self.store_offline_allowance(id, next, update_acc);
+        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
+        self.insert_nullifier_mem(tx_id, update_acc);
+        self.finalized_txs.insert(tx_id);
+        true
+    }
+
+    fn store_offline_allowance(
+        &mut self,
+        id: Hash32,
+        allowance: StoredOfflineAllowance,
+        update_acc: bool,
+    ) {
         let new_locked = allowance.locked().bits() as u128;
         let new_leaf = allowance.leaf_hash();
         let old = self.offline_allowances.insert(id, allowance);
@@ -264,9 +328,6 @@ impl LedgerState {
             let old_leaf = old.as_ref().and_then(StoredOfflineAllowance::leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
         }
-        self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
-        self.insert_nullifier_mem(tx_id, update_acc);
-        self.finalized_txs.insert(tx_id);
     }
 
     /// Adds every open allowance to a state tree and returns what they hold, for a
@@ -524,44 +585,88 @@ fn claim_only_on(left: &[StoredOfflineClaim], right: &[StoredOfflineClaim]) -> b
         .any(|c| right.iter().all(|o| o.payment_id != c.payment_id))
 }
 
+/// How [`reconcile_applied_allowance`] treats `incoming` relative to the stored allowance.
+enum ReconcileApplied {
+    /// Store this allowance. The caller posts the record's account updates and fee only when
+    /// the transaction has not already been finalized.
+    Apply(StoredOfflineAllowance),
+    /// Leave the stored allowance unchanged and post no account update or fee.
+    Keep,
+}
+
 /// The allowance a ledger keeps when `incoming` is applied over `old`.
 ///
-/// A later record from the same history replaces `old` when its claims include every claim
-/// already stored. A stale replica that only repeats a subset is ignored. Two replicas that
-/// each recorded spends the other has not seen are healed with [`heal_allowance_replicas`].
-/// A closed allowance stays closed. An incoming copy that is closed is kept only when its
-/// claims cover every claim already stored.
+/// A later record replaces `old` when its claims include every claim already stored, and a
+/// close is that kind of record. A stale replica that only repeats a subset is ignored. Two
+/// open replicas that each recorded spends the other has not seen are healed with
+/// [`heal_allowance_replicas`] when that succeeds. A closed allowance stays closed: the
+/// incoming body is ignored, so an open replica cannot replace it after the owner was
+/// refunded. A heal that fails (a reused nonce, a spend past the allowance, or a mismatch)
+/// leaves `old` unchanged instead of keeping both claim sets.
 pub fn reconcile_applied_allowance(
     old: &StoredOfflineAllowance,
-    mut incoming: StoredOfflineAllowance,
+    incoming: StoredOfflineAllowance,
 ) -> StoredOfflineAllowance {
-    if !same_allowance_terms(old, &incoming) {
-        return incoming;
+    match reconcile_applied(old, incoming) {
+        ReconcileApplied::Apply(next) => next,
+        ReconcileApplied::Keep => old.clone(),
     }
-    let stay_closed = old.closed || incoming.closed;
-    if old.closed && !incoming.closed && !claim_only_on(&incoming.claims, &old.claims) {
-        return old.clone();
+}
+
+fn reconcile_applied(
+    old: &StoredOfflineAllowance,
+    incoming: StoredOfflineAllowance,
+) -> ReconcileApplied {
+    // `closed` is terminal. A later open body must not reopen it, even when `closed` is the
+    // only field that differs: that used to take the mismatch path and install `incoming`.
+    if old.closed || !same_allowance_terms(old, &incoming) {
+        return ReconcileApplied::Keep;
     }
-    if incoming.closed && !old.closed && claim_only_on(&old.claims, &incoming.claims) {
-        return old.clone();
+    let stored_has_other = claim_only_on(&old.claims, &incoming.claims);
+    let incoming_has_other = claim_only_on(&incoming.claims, &old.claims);
+    if !stored_has_other {
+        return ReconcileApplied::Apply(incoming);
     }
-    let mut old_aligned = old.clone();
-    old_aligned.closed = stay_closed;
-    incoming.closed = stay_closed;
-    let old_has_new = claim_only_on(&old_aligned.claims, &incoming.claims);
-    let new_has_old = claim_only_on(&incoming.claims, &old_aligned.claims);
-    let mut kept = if !old_has_new {
-        incoming
-    } else if !new_has_old {
-        old_aligned
-    } else {
-        match heal_allowance_replicas(&old_aligned, &incoming) {
-            Ok(merged) => merged,
-            Err(_) => merge_partitioned_allowances(&old_aligned, &incoming).unwrap_or(incoming),
-        }
+    if !incoming_has_other {
+        return ReconcileApplied::Keep;
+    }
+    match heal_allowance_replicas(old, &incoming) {
+        Ok(merged) => ReconcileApplied::Apply(merged),
+        Err(_) => ReconcileApplied::Keep,
+    }
+}
+
+/// Whether `next` is a later body of `old`: it records a claim `old` lacks, or it closes `old`.
+fn moves_allowance_forward(old: &StoredOfflineAllowance, next: &StoredOfflineAllowance) -> bool {
+    claim_only_on(&next.claims, &old.claims) || (next.closed && !old.closed)
+}
+
+fn allowance_to_apply(
+    old: Option<&StoredOfflineAllowance>,
+    incoming: StoredOfflineAllowance,
+) -> Option<StoredOfflineAllowance> {
+    let Some(old) = old else {
+        return Some(incoming);
     };
-    kept.closed = stay_closed;
-    kept
+    match reconcile_applied(old, incoming) {
+        ReconcileApplied::Apply(next) => Some(next),
+        ReconcileApplied::Keep => None,
+    }
+}
+
+/// A finalized transaction that carries no credit can still restore a missing allowance, or
+/// move one forward. It cannot rewind claims, reopen a closed allowance, or repeat an equal body.
+fn zero_value_allowance_to_store(
+    old: Option<&StoredOfflineAllowance>,
+    incoming: StoredOfflineAllowance,
+) -> Option<StoredOfflineAllowance> {
+    let Some(old) = old else {
+        return Some(incoming);
+    };
+    match reconcile_applied(old, incoming) {
+        ReconcileApplied::Apply(next) if moves_allowance_forward(old, &next) => Some(next),
+        _ => None,
+    }
 }
 
 /// The allowance both sides of a long partition can keep.
@@ -648,6 +753,8 @@ fn union_replica_claims(
 
 #[cfg(test)]
 mod tests {
+    use xcr_crypto::SignatureScheme;
+
     use super::*;
 
     fn spend(nonce: u32, amount_bits: u64, payment: u8) -> OfflineAllowanceSpend {
@@ -796,52 +903,484 @@ mod tests {
         );
     }
 
-    fn allowance(closed: bool, claims: Vec<StoredOfflineClaim>) -> StoredOfflineAllowance {
+    fn pk() -> PublicKey {
+        PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::from_bytes([0x33; 32]),
+        }
+    }
+
+    fn paid_claim(payment: u8, nonce: u32, amount_bits: u64) -> StoredOfflineClaim {
+        StoredOfflineClaim {
+            payment_id: Hash32::from_bytes([payment; 32]),
+            recipient: Address::from_bytes([payment; 32]),
+            counter: nonce,
+            slice_start: Amount::ZERO,
+            amount: Amount::from_bits(amount_bits),
+            status: CLAIM_PAID,
+            paid: Amount::from_bits(amount_bits),
+        }
+    }
+
+    fn replica(
+        amount_bits: u64,
+        claims: Vec<StoredOfflineClaim>,
+        closed: bool,
+    ) -> StoredOfflineAllowance {
+        let paid = claims.iter().fold(0u64, |acc, c| acc + c.paid.bits());
         StoredOfflineAllowance {
-            allowance_id: Hash32::from_bytes([1; 32]),
-            owner: Address::from_bytes([2; 32]),
-            owner_pubkey: PublicKey {
-                scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
-                merkle_root: Hash32::from_bytes([3; 32]),
-            },
-            amount: Amount::from_bits(1_000),
-            pay_until_unix: 100,
-            claims_until_unix: 200,
-            paid_out: Amount::ZERO,
+            allowance_id: Hash32::from_bytes([0x77; 32]),
+            owner: Address::from_bytes([0x01; 32]),
+            owner_pubkey: pk(),
+            amount: Amount::from_bits(amount_bits),
+            pay_until_unix: 2_000_000_000,
+            claims_until_unix: 2_000_086_400,
+            paid_out: Amount::from_bits(paid),
             double_spent: false,
             closed,
             claims,
         }
     }
 
-    fn paid(payment: u8) -> StoredOfflineClaim {
-        StoredOfflineClaim {
-            payment_id: Hash32::from_bytes([payment; 32]),
-            recipient: Address::from_bytes([payment; 32]),
-            counter: u32::from(payment),
-            slice_start: Amount::ZERO,
-            amount: Amount::from_bits(10),
-            status: CLAIM_PAID,
-            paid: Amount::from_bits(10),
-        }
+    fn fund(ledger: &mut LedgerState, addr: Address, balance: u64) {
+        ledger.upsert_account_mem(
+            addr,
+            StoredAccount {
+                public_key: pk(),
+                state: AccountState::new(Amount::from_bits(balance), Amount::from_bits(1_000_000)),
+            },
+            false,
+        );
+    }
+
+    fn balance(ledger: &LedgerState, addr: Address) -> Amount {
+        ledger.accounts.get(&addr).unwrap().state.balance
+    }
+
+    fn apply(
+        ledger: &mut LedgerState,
+        tag: u8,
+        allowance: StoredOfflineAllowance,
+        updates: Vec<(Address, Amount)>,
+        fee: u64,
+    ) {
+        ledger.apply_offline_allowance(
+            Hash32::from_bytes([tag; 32]),
+            allowance,
+            None,
+            updates,
+            Amount::from_bits(fee),
+            false,
+        );
     }
 
     #[test]
-    fn a_closed_allowance_stays_closed_and_a_shorter_close_is_refused() {
-        let open = allowance(false, vec![paid(1), paid(2)]);
-        let reopen = allowance(false, vec![paid(1)]);
-        let kept = reconcile_applied_allowance(&allowance(true, vec![paid(1), paid(2)]), reopen);
-        assert!(kept.closed);
-        assert_eq!(kept.claims.len(), 2);
+    fn reconcile_applied_allowance_merges_disjoint_replicas() {
+        let recipient_a = Address::from_bytes([0x10; 32]);
+        let recipient_b = Address::from_bytes([0x20; 32]);
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut ledger, recipient_a, 1_000);
+        fund(&mut ledger, recipient_b, 1_000);
+        apply(
+            &mut ledger,
+            1,
+            replica(1_000, vec![paid_claim(0x10, 1, 300)], false),
+            vec![(recipient_a, Amount::from_bits(1_300))],
+            0,
+        );
+        apply(
+            &mut ledger,
+            2,
+            replica(1_000, vec![paid_claim(0x20, 2, 450)], false),
+            vec![(recipient_b, Amount::from_bits(1_450))],
+            0,
+        );
+        let stored = &ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])];
+        assert_eq!(stored.claims.len(), 2);
+        assert_eq!(stored.paid_out, Amount::from_bits(750));
+        assert!(!stored.double_spent);
+        assert!(!stored.closed);
+        assert_eq!(balance(&ledger, recipient_a), Amount::from_bits(1_300));
+        assert_eq!(balance(&ledger, recipient_b), Amount::from_bits(1_450));
 
-        let shorter_close = allowance(true, vec![paid(1)]);
-        let still_open = reconcile_applied_allowance(&open, shorter_close);
-        assert!(!still_open.closed);
-        assert_eq!(still_open.claims.len(), 2);
+        let mut other = LedgerState::new();
+        apply(
+            &mut other,
+            2,
+            replica(1_000, vec![paid_claim(0x20, 2, 450)], false),
+            Vec::new(),
+            0,
+        );
+        apply(
+            &mut other,
+            1,
+            replica(1_000, vec![paid_claim(0x10, 1, 300)], false),
+            Vec::new(),
+            0,
+        );
+        assert_eq!(
+            other.offline_allowances[&Hash32::from_bytes([0x77; 32])].claims,
+            stored.claims
+        );
+    }
 
-        let full_close = allowance(true, vec![paid(1), paid(2)]);
-        let closed = reconcile_applied_allowance(&open, full_close);
+    #[test]
+    fn reconcile_applied_allowance_does_not_pay_a_failed_heal() {
+        let owner = Address::from_bytes([0x01; 32]);
+        let first = Address::from_bytes([0x10; 32]);
+        let second = Address::from_bytes([0x20; 32]);
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut ledger, owner, 5_000);
+        fund(&mut ledger, first, 100);
+        fund(&mut ledger, second, 100);
+        apply(
+            &mut ledger,
+            1,
+            replica(100, vec![paid_claim(0x10, 1, 60)], false),
+            vec![(first, Amount::from_bits(160))],
+            1,
+        );
+        let stored_before = ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])].clone();
+        // Same nonce, different payment: heal rejects, and the second spend must not be paid.
+        apply(
+            &mut ledger,
+            2,
+            replica(100, vec![paid_claim(0x20, 1, 60)], false),
+            vec![
+                (second, Amount::from_bits(9_999)),
+                (owner, Amount::from_bits(9_999)),
+            ],
+            40,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            stored_before
+        );
+        assert!(!stored_before.double_spent);
+        assert_eq!(balance(&ledger, first), Amount::from_bits(160));
+        assert_eq!(balance(&ledger, second), Amount::from_bits(100));
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(5_000));
+        assert_eq!(ledger.total_burned, Amount::from_bits(1));
+        assert_eq!(ledger.circulating_supply, Amount::from_bits(9_999));
+
+        // Each side fits; together they pass the allowance. Same refusal, no second credit.
+        let mut over = LedgerState::new();
+        over.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut over, first, 100);
+        fund(&mut over, second, 100);
+        apply(
+            &mut over,
+            3,
+            replica(100, vec![paid_claim(0x10, 1, 60)], false),
+            vec![(first, Amount::from_bits(160))],
+            0,
+        );
+        apply(
+            &mut over,
+            4,
+            replica(100, vec![paid_claim(0x20, 2, 50)], false),
+            vec![(second, Amount::from_bits(9_999))],
+            7,
+        );
+        assert_eq!(
+            over.offline_allowances[&Hash32::from_bytes([0x77; 32])]
+                .claims
+                .len(),
+            1
+        );
+        assert!(!over.offline_allowances[&Hash32::from_bytes([0x77; 32])].double_spent);
+        assert_eq!(balance(&over, second), Amount::from_bits(100));
+        assert!(over.total_burned.is_zero());
+
+        // A different allowance amount is a mismatch, not a second copy of the claims.
+        let mut mismatched = over.offline_allowances[&Hash32::from_bytes([0x77; 32])].clone();
+        mismatched.amount = Amount::from_bits(1_000);
+        let before = over.offline_allowances[&Hash32::from_bytes([0x77; 32])].clone();
+        apply(
+            &mut over,
+            5,
+            mismatched,
+            vec![(second, Amount::from_bits(9_999))],
+            3,
+        );
+        assert_eq!(
+            over.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            before
+        );
+        assert_eq!(balance(&over, second), Amount::from_bits(100));
+        assert!(over.total_burned.is_zero());
+    }
+
+    #[test]
+    fn reconcile_applied_allowance_does_not_reopen_a_closed_allowance() {
+        let owner = Address::from_bytes([0x01; 32]);
+        let recipient = Address::from_bytes([0x10; 32]);
+        let stranger = Address::from_bytes([0x20; 32]);
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut ledger, owner, 400);
+        fund(&mut ledger, recipient, 100);
+        let mut closed = replica(1_000, vec![paid_claim(0x10, 1, 300)], true);
+        closed.paid_out = Amount::from_bits(300);
+        apply(&mut ledger, 1, closed.clone(), Vec::new(), 0);
+        let open = replica(
+            1_000,
+            vec![paid_claim(0x10, 1, 300), paid_claim(0x20, 2, 450)],
+            false,
+        );
+        ledger.apply_offline_allowance(
+            Hash32::from_bytes([2; 32]),
+            open,
+            Some((
+                stranger,
+                pk(),
+                AccountState::new(Amount::from_bits(450), Amount::from_bits(1)),
+            )),
+            vec![
+                (owner, Amount::from_bits(9_000)),
+                (recipient, Amount::from_bits(9_000)),
+            ],
+            Amount::from_bits(15),
+            false,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            closed
+        );
+        assert!(ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])].closed);
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])].locked(),
+            Amount::ZERO
+        );
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(400));
+        assert_eq!(balance(&ledger, recipient), Amount::from_bits(100));
+        assert!(ledger.accounts.get(&stranger).is_none());
+        assert!(ledger.total_burned.is_zero());
+        assert_eq!(ledger.circulating_supply, Amount::from_bits(10_000));
+    }
+
+    #[test]
+    fn reconcile_applied_allowance_does_not_replay_a_stale_subset() {
+        let recipient = Address::from_bytes([0x10; 32]);
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut ledger, recipient, 500);
+        let full = replica(
+            1_000,
+            vec![paid_claim(0x10, 1, 300), paid_claim(0x20, 2, 450)],
+            false,
+        );
+        apply(
+            &mut ledger,
+            1,
+            full.clone(),
+            vec![(recipient, Amount::from_bits(800))],
+            4,
+        );
+        let stale = replica(1_000, vec![paid_claim(0x10, 1, 300)], false);
+        apply(
+            &mut ledger,
+            2,
+            stale,
+            vec![(recipient, Amount::from_bits(50))],
+            9,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            full
+        );
+        assert_eq!(balance(&ledger, recipient), Amount::from_bits(800));
+        assert_eq!(ledger.total_burned, Amount::from_bits(4));
+        assert_eq!(ledger.circulating_supply, Amount::from_bits(9_996));
+    }
+
+    #[test]
+    fn reconcile_applied_allowance_applies_a_later_superset() {
+        let owner = Address::from_bytes([0x01; 32]);
+        let recipient = Address::from_bytes([0x10; 32]);
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut ledger, owner, 1_000);
+        fund(&mut ledger, recipient, 100);
+        apply(
+            &mut ledger,
+            1,
+            replica(1_000, vec![paid_claim(0x10, 1, 300)], false),
+            vec![(recipient, Amount::from_bits(400))],
+            2,
+        );
+        let later = replica(
+            1_000,
+            vec![paid_claim(0x10, 1, 300), paid_claim(0x20, 2, 100)],
+            false,
+        );
+        apply(
+            &mut ledger,
+            2,
+            later.clone(),
+            vec![(recipient, Amount::from_bits(500))],
+            3,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            later
+        );
+        assert_eq!(balance(&ledger, recipient), Amount::from_bits(500));
+        assert_eq!(ledger.total_burned, Amount::from_bits(5));
+
+        // The same claim set on a new transaction still replaces and posts its accounts.
+        let mut equal = later.clone();
+        equal.paid_out = Amount::from_bits(350);
+        apply(
+            &mut ledger,
+            3,
+            equal.clone(),
+            vec![(owner, Amount::from_bits(1_250))],
+            1,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            equal
+        );
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(1_250));
+        assert_eq!(ledger.total_burned, Amount::from_bits(6));
+
+        // A close carries every stored claim, so it replaces the open allowance and pays.
+        let mut closed = equal.clone();
+        closed.closed = true;
+        closed.paid_out = Amount::from_bits(400);
+        apply(
+            &mut ledger,
+            4,
+            closed.clone(),
+            vec![(owner, Amount::from_bits(1_800))],
+            8,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            closed
+        );
         assert!(closed.closed);
-        assert_eq!(closed.claims.len(), 2);
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(1_800));
+        assert_eq!(ledger.total_burned, Amount::from_bits(14));
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])].locked(),
+            Amount::ZERO
+        );
+    }
+
+    #[test]
+    fn reconcile_applied_allowance_skips_a_finalized_tx_that_moves_money() {
+        let owner = Address::from_bytes([0x01; 32]);
+        let recipient = Address::from_bytes([0x10; 32]);
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        fund(&mut ledger, owner, 700);
+        fund(&mut ledger, recipient, 100);
+        let original = replica(1_000, vec![paid_claim(0x10, 1, 300)], false);
+        apply(
+            &mut ledger,
+            1,
+            original.clone(),
+            vec![(recipient, Amount::from_bits(400))],
+            5,
+        );
+        let tx = Hash32::from_bytes([1; 32]);
+        assert!(ledger.finalized_txs.contains(&tx));
+
+        let mut replay = replica(
+            1_000,
+            vec![paid_claim(0x10, 1, 300), paid_claim(0x20, 2, 450)],
+            false,
+        );
+        replay.closed = false;
+        ledger.apply_offline_allowance(
+            tx,
+            replay,
+            Some((
+                Address::from_bytes([0x44; 32]),
+                pk(),
+                AccountState::new(Amount::from_bits(450), Amount::from_bits(1)),
+            )),
+            vec![
+                (recipient, Amount::from_bits(9_999)),
+                (owner, Amount::from_bits(9_999)),
+            ],
+            Amount::from_bits(20),
+            false,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            original
+        );
+        assert_eq!(balance(&ledger, recipient), Amount::from_bits(400));
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(700));
+        assert!(
+            ledger
+                .accounts
+                .get(&Address::from_bytes([0x44; 32]))
+                .is_none()
+        );
+        assert_eq!(ledger.total_burned, Amount::from_bits(5));
+        assert_eq!(ledger.circulating_supply, Amount::from_bits(9_995));
+
+        // A new allowance id on a transaction that was already finalized does not mint.
+        let mut other = replica(1_000, vec![paid_claim(0x30, 1, 10)], false);
+        other.allowance_id = Hash32::from_bytes([0x88; 32]);
+        ledger.finalized_txs.insert(Hash32::from_bytes([9; 32]));
+        ledger.apply_offline_allowance(
+            Hash32::from_bytes([9; 32]),
+            other,
+            None,
+            vec![(owner, Amount::from_bits(50_000))],
+            Amount::from_bits(12),
+            false,
+        );
+        assert!(
+            ledger
+                .offline_allowances
+                .get(&Hash32::from_bytes([0x88; 32]))
+                .is_none()
+        );
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(700));
+        assert_eq!(ledger.total_burned, Amount::from_bits(5));
+    }
+
+    #[test]
+    fn reconcile_applied_allowance_restores_a_zero_value_later_body() {
+        // A snapshot and a leaf update reuse a transaction finalized for another reason.
+        // They carry no credit, so the allowance body is still stored.
+        let mut ledger = LedgerState::new();
+        ledger.circulating_supply = Amount::from_bits(10_000);
+        let anchor = Hash32::from_bytes([0xab; 32]);
+        ledger.finalized_txs.insert(anchor);
+        let open = replica(1_000, Vec::new(), false);
+        ledger.apply_offline_allowance(anchor, open.clone(), None, Vec::new(), Amount::ZERO, true);
+        assert_eq!(ledger.offline_allowances[&open.allowance_id], open);
+        assert!(ledger.total_burned.is_zero());
+        assert_eq!(ledger.locked_contracts_total_bits, 1_000);
+
+        let claimed = replica(1_000, vec![paid_claim(0x10, 1, 300)], false);
+        ledger.apply_offline_allowance(
+            anchor,
+            claimed.clone(),
+            None,
+            Vec::new(),
+            Amount::ZERO,
+            true,
+        );
+        assert_eq!(ledger.offline_allowances[&open.allowance_id], claimed);
+        assert_eq!(ledger.locked_contracts_total_bits, 700);
+        assert!(ledger.total_burned.is_zero());
+        assert_eq!(ledger.circulating_supply, Amount::from_bits(10_000));
+
+        // The same body again does not rewind or burn.
+        let mut tweaked = claimed.clone();
+        tweaked.paid_out = Amount::ZERO;
+        ledger.apply_offline_allowance(anchor, tweaked, None, Vec::new(), Amount::ZERO, true);
+        assert_eq!(ledger.offline_allowances[&open.allowance_id], claimed);
+        assert_eq!(ledger.locked_contracts_total_bits, 700);
     }
 }

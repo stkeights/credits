@@ -125,7 +125,8 @@ pub use session_cipher::SessionCipher;
 pub use sha256::{SHA256_IV, Sha256, sha256, sha256_compress_words};
 pub use signing_keys::{Keypair, PublicKey, Signature, SignatureScheme};
 pub use stealth::{
-    MAX_STEALTH_MEMO_BYTES, STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES, STEALTH_META_ADDRESS_BYTES,
+    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_MEMO_BYTES, STEALTH_KEM_CT_BYTES,
+    STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES,
     STEALTH_URI_MAX_LEN, STEALTH_VIEW_KEY_BYTES, StealthKeypair, StealthMetaAddress, StealthOutput,
     StealthViewKey, compute_view_tag, decrypt_stealth_memo, derive_stealth_output,
     derive_stealth_output_with_memo_key, matches_view_tag, one_time_address_for,

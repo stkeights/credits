@@ -59,8 +59,6 @@
 //! - Neither can spend: that needs `ask`, which no viewing key contains (it isn't even
 //!   derivable from `ak`, since RPO is one way).
 
-use std::hint::black_box;
-
 use xcr_crypto::domain_hash;
 
 use xcr_stark::field::{Fp, P};
@@ -70,26 +68,17 @@ use xcr_stark::rpo::Digest;
 
 #[inline]
 pub(super) fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc |= x ^ y;
-    }
-    black_box(acc) == 0
+    xcr_crypto::ct_eq_slice(a, b)
 }
 
 #[inline]
 pub(crate) fn zeroize_fp4(arr: &mut [Fp; 4]) {
-    arr.fill(Fp::ZERO);
-    black_box(arr);
+    xcr_crypto::zeroize_slice(arr);
 }
 
 #[inline]
 pub(super) fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    black_box(buf);
+    xcr_crypto::zeroize_bytes(buf);
 }
 
 pub(super) fn fp4_from(tag: &str, seed: &[u8; 32]) -> [Fp; 4] {
@@ -126,9 +115,13 @@ pub use note_tree::{
 };
 pub use notes::{
     CM_DOMAIN, EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_VALUE, NF_DOMAIN, Note,
-    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, create_note, create_note_with_recipient_view_tag,
-    digest_bytes, digest_from_bytes, global_position, note_commitment, note_view_tag, nullifier,
-    nullifier_domain, nullifier_in_era, recipient_view_tag, scanner_rejects_recipient_view_tag,
+    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, create_note, digest_bytes, digest_from_bytes,
+    global_position, note_commitment, note_view_tag, nullifier, nullifier_domain,
+    nullifier_in_era,
+};
+#[allow(deprecated)]
+pub use notes::{
+    create_note_with_recipient_view_tag, recipient_view_tag, scanner_rejects_recipient_view_tag,
 };
 pub use viewing_keys::{FullViewingKey, IncomingViewingKey};
 

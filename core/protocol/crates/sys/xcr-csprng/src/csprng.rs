@@ -33,7 +33,8 @@
 // ============================================================================================== //
 
 //! Operating-system cryptographically secure random number generator (`BCryptGenRandom` on
-//! Windows, `/dev/urandom` on Unix) with zero fallback.
+//! Windows, `getrandom(2)` on Linux/Android/FreeBSD/DragonFly/illumos/Solaris, `getentropy(2)` on
+//! macOS/OpenBSD/NetBSD, and `/dev/urandom` on other Unix targets) with zero fallback.
 
 use std::io;
 
@@ -92,21 +93,96 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "solaris"
+))]
+#[allow(unsafe_code)]
+mod imp {
+    use std::io;
+
+    unsafe extern "C" {
+        fn getrandom(
+            buf: *mut core::ffi::c_void,
+            buflen: usize,
+            flags: core::ffi::c_uint,
+        ) -> isize;
+    }
+
+    pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let rem = &mut buf[offset..];
+            // SAFETY: `rem` is a valid, writable, exclusively borrowed slice of `rem.len()` bytes;
+            // `flags == 0` requests the kernel urandom CSPRNG (waiting if unseeded at early boot).
+            let n = unsafe { getrandom(rem.as_mut_ptr().cast(), rem.len(), 0) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            let written = n as usize;
+            if written == 0 || written > rem.len() {
+                return Err(io::Error::other(format!(
+                    "getrandom returned invalid length {written} for {} requested bytes",
+                    rem.len()
+                )));
+            }
+            offset += written;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "openbsd", target_os = "netbsd"))]
+#[allow(unsafe_code)]
+mod imp {
+    use std::io;
+
+    unsafe extern "C" {
+        fn getentropy(buf: *mut core::ffi::c_void, buflen: usize) -> core::ffi::c_int;
+    }
+
+    pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
+        for chunk in buf.chunks_mut(256) {
+            // SAFETY: `chunk` is a valid, writable, exclusively borrowed slice of at most 256 bytes,
+            // which is the POSIX/BSD/macOS maximum accepted by `getentropy(2)`.
+            let rc = unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))
+))]
 mod imp {
     use std::fs::File;
     use std::io::{self, Read};
-    use std::sync::OnceLock;
-
-    static URANDOM: OnceLock<File> = OnceLock::new();
 
     pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
-        if let Some(mut file) = URANDOM.get() {
-            return file.read_exact(buf);
-        }
-        let opened = File::open("/dev/urandom")?;
-        let mut cached: &File = URANDOM.get_or_init(|| opened);
-        cached.read_exact(buf)
+        let mut file = File::open("/dev/urandom")?;
+        file.read_exact(buf)
     }
 }
 
