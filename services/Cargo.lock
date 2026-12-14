@@ -70,6 +70,7 @@ dependencies = [
 [[package]]
 name = "xcr-http-kit"
 version = "0.5.3"
+source = "git+https://github.com/xcr-org/xcr-gateway.git#87e5f2e036baad291f0f9e19a07017747dcc976f"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
