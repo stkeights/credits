@@ -66,8 +66,13 @@ jobs:
       - name: Checkout the document library
         if: matrix.workspace == 'core'
         shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
           if [ ! -f ../.github/docs/CLAIMS.md ]; then
             git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
           fi
@@ -139,8 +144,13 @@ jobs:
 
       - name: Checkout the document library
         shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
           if [ ! -f ../.github/docs/CLAIMS.md ]; then
             git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
           fi

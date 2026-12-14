@@ -7,3 +7,7 @@
 # prints the line for a new builder. A builder is added or removed only by a reviewed commit to
 # main; contrib/repro/check-builds.sh counts only the builders listed here, and a release needs
 # at least three of them, on separate machines, to agree (docs/GOVERNANCE.md §7).
+#
+# Status: 1 of >=3 required independent builders registered. Add at least two additional
+# independent builders on separate machines before signing a Mainnet release (`--min 3`).
+octokeights namespaces="xcr-build" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM

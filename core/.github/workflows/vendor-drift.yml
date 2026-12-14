@@ -28,11 +28,15 @@ jobs:
       - name: Clone canonical protocol and core
         run: |
           set -euo pipefail
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
           git clone https://github.com/xcr-org/xcr-protocol.git _canonical/protocol
           if [ -n "$PROTOCOL" ]; then git -C _canonical/protocol checkout "$PROTOCOL"; fi
           git clone https://github.com/xcr-org/xcr-core.git _canonical/core
           if [ -n "$CORE" ]; then git -C _canonical/core checkout "$CORE"; fi
         env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
           PROTOCOL: ${{ steps.revs.outputs.protocol }}
           CORE: ${{ steps.revs.outputs.core }}
 
