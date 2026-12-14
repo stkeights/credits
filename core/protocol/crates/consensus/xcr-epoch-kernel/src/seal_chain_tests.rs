@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 
 use xcr_consensus::{
     HandoverCertificate, HandoverVote, NetworkProfile, QuorumCommittee, RuleSchedule,
-    SealCertificate, SealPrecommit, SealVoteKind, seal_handover_message, seal_vote_message,
+    SealCertificate, SealPrecommit, SealVoteKind, seal_handover_message, seal_vote_signing_bytes,
 };
 use xcr_crypto::{HybridKeyBundle, Keypair, SignatureScheme, domain_hash};
 use xcr_ponc::{ComputeShare, WorkProof};
@@ -122,7 +122,8 @@ fn genesis_link(rules: &RuleSchedule, seed: &Hash32, shares: SealShares) -> Seal
     }
 }
 
-/// Signs a certificate for `link` by `signers`, each precommit naming `root`.
+/// Signs a certificate for `link` by `signers`, each precommit naming `root` and signing
+/// `reported_unix: Some(link.header.time_unix)` for Devnet's active `median_seal_clock`.
 fn certify(
     keys: &mut BTreeMap<Address, Keypair>,
     signers: &[Address],
@@ -131,6 +132,7 @@ fn certify(
 ) -> SealCertificate {
     let id = link.seal_id(&CHAIN);
     let epoch = link.header.epoch;
+    let reported_unix = Some(link.header.time_unix);
     SealCertificate {
         epoch,
         round: 0,
@@ -140,13 +142,22 @@ fn certify(
             .zip(roots.iter().cycle())
             .map(|(address, root)| {
                 let kp = keys.get_mut(address).expect("a signer's key");
-                let msg =
-                    seal_vote_message(&CHAIN, epoch, 0, SealVoteKind::Precommit, Some(&id), root);
+                let msg = seal_vote_signing_bytes(
+                    &CHAIN,
+                    epoch,
+                    0,
+                    SealVoteKind::Precommit,
+                    Some(id),
+                    *root,
+                    reported_unix,
+                    None,
+                );
                 SealPrecommit {
                     validator: *address,
                     state_root: *root,
-                    signature: kp.sign(msg.as_bytes()).to_bytes(),
-                reported_unix: None,
+                    signature: kp.sign(&msg).to_bytes(),
+                    reported_unix,
+                    wide_state_commitment: None,
                 }
             })
             .collect(),
@@ -1045,7 +1056,9 @@ mod remediation_tests {
 
         unpinned
             .accept_handover_batch(&backed_links, &BTreeMap::new())
-            .expect("unfinalized Epoch-0-only chain must yield when >1/3 of own committee backs rival");
+            .expect(
+                "unfinalized Epoch-0-only chain must yield when >1/3 of own committee backs rival",
+            );
         assert!(!unpinned.is_unfinalized_epoch0_only());
         assert_eq!(unpinned.latest_tip().next_epoch, EpochId(3));
 
@@ -1290,6 +1303,248 @@ mod remediation_tests {
                 .members()
                 .len(),
             5
+        );
+    }
+
+    #[test]
+    fn seal_chain_enforces_median_clock_policy_and_wide_state_commitments() {
+        use crate::seal_chain::check_certified_snapshot_commitment;
+        use xcr_primitives::{DigestWidth, StateCommitment};
+
+        // 1. On LocalDevnet (`median_seal_clock == true`), a certificate missing `reported_unix`
+        //    is rejected even with valid V2 signatures!
+        let root = hash("policy-root");
+        let mut f = fixture(2, root);
+        let id1 = f.links[1].seal_id(&CHAIN);
+        let signers: Vec<Address> = f.committee().members().iter().map(|m| m.address).collect();
+        let no_clock_cert = SealCertificate {
+            epoch: EpochId(1),
+            round: 0,
+            seal_id: id1,
+            precommits: signers
+                .iter()
+                .map(|addr| {
+                    let kp = f.keys.get_mut(addr).unwrap();
+                    let msg = xcr_consensus::seal_vote_message(
+                        &CHAIN,
+                        EpochId(1),
+                        0,
+                        SealVoteKind::Precommit,
+                        Some(&id1),
+                        &root,
+                    );
+                    SealPrecommit {
+                        validator: *addr,
+                        state_root: root,
+                        signature: kp.sign(msg.as_bytes()).to_bytes(),
+                        reported_unix: None,
+                        wide_state_commitment: None,
+                    }
+                })
+                .collect(),
+        };
+        let mut missing_clock_links = f.links.clone();
+        missing_clock_links[1].proof = SealProof::Certified(no_clock_cert.clone());
+        assert_eq!(
+            f.chain(&f.genesis(), &missing_clock_links).unwrap_err(),
+            ChainRejected("a seal's certificate is not signed by a quorum of its committee")
+        );
+
+        // 2. On TestnetBeta v1 (`median_seal_clock == false`), V2 certificates without
+        //    `reported_unix` are accepted while clock-carrying certificates are rejected.
+        let tn_rules = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+        let tip0 = ChainTip::after(&CHAIN, &f.links[0]);
+        let mut tn_links = f.links[..2].to_vec();
+        tn_links[1].proof = SealProof::Certified(no_clock_cert);
+        assert!(
+            check_seal_chain(
+                &CHAIN,
+                &tn_rules,
+                MIN_AUTHORS,
+                std::slice::from_ref(&tip0),
+                &tn_links,
+                &f.bundles,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_seal_chain(
+                &CHAIN,
+                &tn_rules,
+                MIN_AUTHORS,
+                std::slice::from_ref(&tip0),
+                &f.links[..2],
+                &f.bundles,
+            )
+            .is_err()
+        );
+
+        // 3. CLAIM-SAFE-14: Widening `state_commitment_width` to `Bits384` and `Bits512` at
+        //    Epochs 2 and 3 enforces exact width on certificates and snapshot verification!
+        let wide_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(2), |r| {
+                r.state_commitment_width = DigestWidth::Bits384;
+            })
+            .unwrap()
+            .with_local_test_activation(EpochId(3), |r| {
+                r.state_commitment_width = DigestWidth::Bits512;
+            })
+            .unwrap();
+
+        let epoch0_seed = hash("wide-epoch-0");
+        let miners: Vec<Keypair> = (0..4)
+            .map(|i| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x60 + i; 32]))
+            .collect();
+        let shares = mine_shares(&wide_rules, &epoch0_seed, &miners);
+        let bundles: BTreeMap<Address, HybridKeyBundle> = miners
+            .iter()
+            .map(|kp| (kp.address(), kp.hybrid_key_bundle().unwrap().clone()))
+            .collect();
+        let mut keys: BTreeMap<Address, Keypair> =
+            miners.into_iter().map(|kp| (kp.address(), kp)).collect();
+
+        let l0 = genesis_link(&wide_rules, &epoch0_seed, shares);
+        let tip0 = ChainTip::after(&CHAIN, &l0);
+        let l1 = certified_link(&mut keys, &tip0, hash("e1-root-256"));
+        let tip1 = ChainTip::after(&CHAIN, &l1);
+
+        let sign_wide_link = |keys: &mut BTreeMap<Address, Keypair>,
+                              tip: &ChainTip,
+                              wide: StateCommitment|
+         -> SealLink {
+            let committee = tip.committee.as_ref().unwrap();
+            let epoch = tip.next_epoch;
+            let mut link = SealLink {
+                header: SealHeader {
+                    epoch,
+                    epoch_seed: tip.next_epoch_seed,
+                    prev_seal_id: tip.seal_id,
+                    time_unix: tip.time_unix + 60,
+                    body_digest: hash(&format!("wide-body-{}", epoch.0)),
+                    next_epoch_seed: hash(&format!("wide-seed-{}", epoch.0 + 1)),
+                    next_committee_root: Hash32::ZERO,
+                    endurance_after: tip.endurance,
+                },
+                proof: SealProof::Genesis(Vec::new()),
+                next_committee: SealLink::seats_of(committee),
+            };
+            link.header.next_committee_root = committee_root(&link.elected_committee());
+            let sid = link.seal_id(&CHAIN);
+            let ts = Some(link.header.time_unix);
+            let precommits = committee
+                .members()
+                .iter()
+                .map(|m| {
+                    let kp = keys.get_mut(&m.address).unwrap();
+                    let msg = seal_vote_signing_bytes(
+                        &CHAIN,
+                        epoch,
+                        0,
+                        SealVoteKind::Precommit,
+                        Some(sid),
+                        Hash32::ZERO,
+                        ts,
+                        Some(wide),
+                    );
+                    SealPrecommit {
+                        validator: m.address,
+                        state_root: Hash32::ZERO,
+                        signature: kp.sign(&msg).to_bytes(),
+                        reported_unix: ts,
+                        wide_state_commitment: Some(wide),
+                    }
+                })
+                .collect();
+            link.proof = SealProof::Certified(SealCertificate {
+                epoch,
+                round: 0,
+                seal_id: sid,
+                precommits,
+            });
+            link
+        };
+
+        let c384 = StateCommitment::V2_384([0x38; 48]);
+        let c512 = StateCommitment::V3_512([0x51; 64]);
+        let l2 = sign_wide_link(&mut keys, &tip1, c384);
+        let tip2 = ChainTip::after(&CHAIN, &l2);
+        let l3 = sign_wide_link(&mut keys, &tip2, c512);
+
+        let gen_tip = ChainTip::genesis(epoch0_seed);
+        // Epoch 2 (`Bits384`): accepts matching V2_384 commitment, rejects V1_256 and wrong V2_384.
+        let (at2, _) = check_certified_snapshot_commitment(
+            &CHAIN,
+            &wide_rules,
+            MIN_AUTHORS,
+            std::slice::from_ref(&gen_tip),
+            &[l0.clone(), l1.clone(), l2.clone()],
+            &bundles,
+            &c384,
+        )
+        .expect("384-bit certified snapshot must verify");
+        assert_eq!(at2.next_epoch, EpochId(2));
+        assert!(
+            check_certified_snapshot(
+                &CHAIN,
+                &wide_rules,
+                MIN_AUTHORS,
+                std::slice::from_ref(&gen_tip),
+                &[l0.clone(), l1.clone(), l2.clone()],
+                &bundles,
+                &hash("wrong-256"),
+            )
+            .is_err()
+        );
+        assert!(
+            check_certified_snapshot_commitment(
+                &CHAIN,
+                &wide_rules,
+                MIN_AUTHORS,
+                std::slice::from_ref(&gen_tip),
+                &[l0.clone(), l1.clone(), l2.clone()],
+                &bundles,
+                &StateCommitment::V2_384([0x99; 48]),
+            )
+            .is_err()
+        );
+
+        // Epoch 3 (`Bits512`): accepts matching V3_512 commitment, rejects V2_384!
+        let (at3, _) = check_certified_snapshot_commitment(
+            &CHAIN,
+            &wide_rules,
+            MIN_AUTHORS,
+            std::slice::from_ref(&gen_tip),
+            &[l0.clone(), l1.clone(), l2.clone(), l3.clone()],
+            &bundles,
+            &c512,
+        )
+        .expect("512-bit certified snapshot must verify");
+        assert_eq!(at3.next_epoch, EpochId(3));
+        assert!(
+            check_certified_snapshot_commitment(
+                &CHAIN,
+                &wide_rules,
+                MIN_AUTHORS,
+                std::slice::from_ref(&gen_tip),
+                &[l0.clone(), l1.clone(), l2.clone(), l3],
+                &bundles,
+                &c384,
+            )
+            .is_err()
+        );
+
+        // A 256-bit certificate submitted at Epoch 2 (where Bits384 is required) is rejected!
+        let bad_l2_256 = certified_link(&mut keys, &tip1, hash("downgraded-256"));
+        assert!(
+            check_seal_chain(
+                &CHAIN,
+                &wide_rules,
+                MIN_AUTHORS,
+                std::slice::from_ref(&gen_tip),
+                &[l0, l1, bad_l2_256],
+                &bundles,
+            )
+            .is_err()
         );
     }
 }

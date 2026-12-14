@@ -473,3 +473,17 @@ pub(super) fn trailing_fee_ems(m: &mut Maker) -> WalRecord {
         unreplenished_archived_bits: m.u64(),
     }
 }
+
+pub(super) fn work_rate(m: &mut Maker) -> WalRecord {
+    WalRecord::SetWorkRate {
+        work_per_credit_micros_ema: m.u64(),
+        last_verified_work: m.u64(),
+        last_distributed_bits: m.u64(),
+    }
+}
+
+pub(super) fn forwarding_phi(m: &mut Maker) -> WalRecord {
+    WalRecord::SetForwardingPhi {
+        phi_bytes: m.arr::<36>(),
+    }
+}

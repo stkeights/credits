@@ -148,7 +148,7 @@ fn every_message_round_trips_and_survives_corruption() {
         }
     }
     println!("{} messages, {probed} corrupted inputs probed", all.len());
-    assert_eq!(message_table::TAGS.len(), 43);
+    assert_eq!(message_table::TAGS.len(), 52);
 }
 
 #[test]

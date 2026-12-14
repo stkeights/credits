@@ -44,8 +44,8 @@ use super::NodeRpcRequest;
 use super::fields::CookieInner;
 use super::offline_wire::{MAX_OFFLINE_ALLOWANCE_QUERY, MAX_OFFLINE_PAYMENT_WIRE_BYTES};
 use super::wire::{
-    MAX_LIMITED_KEY_GRANT_BYTES, MAX_LIMITED_KEY_QUERY, MAX_PQ_NULLIFIER_QUERY,
-    MAX_PQ_POOL_TX_BYTES,
+    MAX_LIMITED_KEY_GRANT_BYTES, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES,
+    MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES,
 };
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
@@ -372,6 +372,17 @@ wire_table! {
         fee: Amt, salt: Raw, signature_bytes: Sig,
     },
     234 => GetRecurringMandates { address: Addr },
+    // Stage-1 safety & sovereignty queries/mutations (CLAIM-SAFE-05, -06, -07b, -14).
+    235 => GetWorkCreditRate,
+    236 => GetStateCommitment,
+    237 => GetFeeMarket,
+    238 => GetTransportLocators { node: Opt(Addr) },
+    239 => SubmitLocalityBridgeCommit {
+        source_zone_id: U32, target_zone_id: U32, source_epoch: Epoch,
+        burned_on_source: Amt, claimable_on_target: Amt, stark_state_root: Hash,
+        target_locator_bytes: NonEmptyBytes(MAX_LOCALITY_TARGET_LOCATOR_BYTES),
+    },
+    240 => GetLocalityBridgeStatus { nullifier: Hash },
 }
 
 impl NodeRpcRequest {

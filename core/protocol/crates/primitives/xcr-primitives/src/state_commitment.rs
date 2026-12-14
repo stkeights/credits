@@ -90,6 +90,38 @@ impl StateCommitment {
         }
     }
 
+    #[inline]
+    pub const fn digest_width(&self) -> DigestWidth {
+        match self {
+            Self::V1_256(_) => DigestWidth::Bits256,
+            Self::V2_384(_) => DigestWidth::Bits384,
+            Self::V3_512(_) => DigestWidth::Bits512,
+        }
+    }
+
+    #[inline]
+    pub const fn tag(&self) -> u8 {
+        match self {
+            Self::V1_256(_) => Self::TAG_V1_256,
+            Self::V2_384(_) => Self::TAG_V2_384,
+            Self::V3_512(_) => Self::TAG_V3_512,
+        }
+    }
+
+    #[inline]
+    pub fn payload_bytes(&self) -> &[u8] {
+        match self {
+            Self::V1_256(h) => h.as_bytes(),
+            Self::V2_384(b) => b,
+            Self::V3_512(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.payload_bytes().iter().all(|&b| b == 0)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::V1_256(h) => {
@@ -165,5 +197,56 @@ mod freeze_pins {
 
         assert!(StateCommitment::from_bytes(&[9, 0]).is_none());
         assert!(StateCommitment::from_bytes(&[1, 0]).is_none()); // truncated V1
+    }
+
+    #[test]
+    fn helper_methods_report_width_tag_payload_and_zero_state() {
+        assert_eq!(ACTIVE_DIGEST_WIDTH, DigestWidth::Bits256);
+
+        let v1_zero = StateCommitment::V1_256(Hash32::ZERO);
+        let v2_zero = StateCommitment::V2_384([0u8; 48]);
+        let v3_zero = StateCommitment::V3_512([0u8; 64]);
+
+        assert_eq!(v1_zero.digest_width(), DigestWidth::Bits256);
+        assert_eq!(v1_zero.tag(), StateCommitment::TAG_V1_256);
+        assert_eq!(v1_zero.payload_bytes(), &[0u8; 32]);
+        assert!(v1_zero.is_zero());
+
+        assert_eq!(v2_zero.digest_width(), DigestWidth::Bits384);
+        assert_eq!(v2_zero.tag(), StateCommitment::TAG_V2_384);
+        assert_eq!(v2_zero.payload_bytes(), &[0u8; 48]);
+        assert!(v2_zero.is_zero());
+
+        assert_eq!(v3_zero.digest_width(), DigestWidth::Bits512);
+        assert_eq!(v3_zero.tag(), StateCommitment::TAG_V3_512);
+        assert_eq!(v3_zero.payload_bytes(), &[0u8; 64]);
+        assert!(v3_zero.is_zero());
+
+        let mut b32 = [0u8; 32];
+        b32[31] = 1;
+        let v1 = StateCommitment::v1(Hash32::from_bytes(b32));
+        assert!(!v1.is_zero());
+        assert_eq!(v1.payload_bytes(), &b32);
+        assert_eq!(v1.to_bytes()[0], v1.tag());
+        assert_eq!(&v1.to_bytes()[1..], v1.payload_bytes());
+        assert_eq!(v1.payload_bytes().len(), v1.digest_width().byte_len());
+
+        let mut b48 = [0u8; 48];
+        b48[47] = 0x80;
+        let v2 = StateCommitment::V2_384(b48);
+        assert!(!v2.is_zero());
+        assert_eq!(v2.payload_bytes(), &b48);
+        assert_eq!(v2.to_bytes()[0], v2.tag());
+        assert_eq!(&v2.to_bytes()[1..], v2.payload_bytes());
+        assert_eq!(v2.payload_bytes().len(), v2.digest_width().byte_len());
+
+        let mut b64 = [0u8; 64];
+        b64[0] = 0x01;
+        let v3 = StateCommitment::V3_512(b64);
+        assert!(!v3.is_zero());
+        assert_eq!(v3.payload_bytes(), &b64);
+        assert_eq!(v3.to_bytes()[0], v3.tag());
+        assert_eq!(&v3.to_bytes()[1..], v3.payload_bytes());
+        assert_eq!(v3.payload_bytes().len(), v3.digest_width().byte_len());
     }
 }

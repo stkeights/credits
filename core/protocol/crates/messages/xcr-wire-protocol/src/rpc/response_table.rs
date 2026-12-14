@@ -43,15 +43,17 @@ use xcr_crypto::STEALTH_META_ADDRESS_BYTES;
 use super::NodeRpcResponse;
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
-    MAX_CANCELLABLE_SENDS_REPLY, MAX_LIMITED_KEY_QUERY, MAX_MILESTONE_PLEDGE_LIST,
-    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, PQ_POOL_NOTES_PER_PAGE,
+    MAX_CANCELLABLE_SENDS_REPLY, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_STATUS_MESSAGE_BYTES,
+    MAX_MILESTONE_PLEDGE_LIST, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY,
+    MAX_STATE_COMMITMENT_WIRE_BYTES, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
+    MAX_TRANSPORT_LOCATORS_REPLY, PQ_POOL_NOTES_PER_PAGE,
 };
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, Kem, List8, List16, List32, Opt, Pubkey,
-    Raw, Str, U8, U16, U32, U64,
+    Addr, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, Kem, List8, List16, List32,
+    NonEmptyBytes, Opt, Pubkey, Raw, Str, U8, U16, U32, U64,
 };
 
 use crate::rpc_family::FamilyAccount;
@@ -198,6 +200,27 @@ wire_table! {
             0..=64,
             (Hash, Addr, Addr, Amt, U64, U64, U64, Amt, Opt(U64), Opt((Hash, Amt, U64)), Flag),
         ),
+    },
+    142 => WorkCreditRate {
+        epoch: Epoch, work_per_credit_micros_ema: U64, last_verified_work: U64,
+        last_distributed_bits: U64,
+    },
+    143 => StateCommitmentInfo {
+        epoch: Epoch, commitment_bytes: NonEmptyBytes(MAX_STATE_COMMITMENT_WIRE_BYTES),
+    },
+    144 => FeeMarketInfo {
+        epoch: Epoch, elastic_active: Flag, fast_pay_min_fee_bits: U64,
+        contract_min_fee_bits: U64, pool_min_fee_bits: U64,
+    },
+    145 => TransportLocators {
+        records: List8(
+            0..=MAX_TRANSPORT_LOCATORS_REPLY,
+            NonEmptyBytes(MAX_TRANSPORT_LOCATOR_RECORD_BYTES),
+        ),
+    },
+    146 => LocalityBridgeStatus {
+        accepted: Flag, nullifier: Hash, pending_outbox: U32, delivered_count: U32,
+        message: Str(MAX_LOCALITY_STATUS_MESSAGE_BYTES),
     },
 }
 

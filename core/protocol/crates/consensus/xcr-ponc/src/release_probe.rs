@@ -15,7 +15,8 @@ use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_with_buf};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
     canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
-    execute_zk_fold_from_context, execute_zk_fold_vm, fold_digests_match_pins, zk_fold_context_hash,
+    execute_zk_fold_from_context, execute_zk_fold_vm, fold_digests_match_pins,
+    zk_fold_context_hash,
 };
 
 /// The crate's pre-sign report. `Err` names the decision that came out the wrong way.

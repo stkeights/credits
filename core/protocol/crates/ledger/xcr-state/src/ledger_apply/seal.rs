@@ -222,6 +222,43 @@ impl LedgerState {
         self.trailing_fee_ems_bits = trailing_fee_ems_bits;
         self.unreplenished_archived_bits = unreplenished_archived_bits;
     }
+
+    pub(super) fn apply_set_work_rate(
+        &mut self,
+        work_per_credit_micros_ema: u64,
+        last_verified_work: u64,
+        last_distributed_bits: u64,
+        update_acc: bool,
+    ) {
+        if update_acc
+            && (self.work_per_credit_micros_ema != work_per_credit_micros_ema
+                || self.last_epoch_verified_work != last_verified_work
+                || self.last_epoch_distributed_bits != last_distributed_bits)
+        {
+            let old_h = self.work_rate_leaf();
+            let new_h = Self::work_rate_leaf_of(
+                work_per_credit_micros_ema,
+                last_verified_work,
+                last_distributed_bits,
+            );
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.work_per_credit_micros_ema = work_per_credit_micros_ema;
+        self.last_epoch_verified_work = last_verified_work;
+        self.last_epoch_distributed_bits = last_distributed_bits;
+        self.mark_state_dirty();
+    }
+
+    pub(super) fn apply_set_forwarding_phi(&mut self, phi_bytes: [u8; 36], update_acc: bool) {
+        let next = Some(phi_bytes);
+        if update_acc && self.forwarding_phi_bytes != next {
+            let old_h = self.forwarding_phi_leaf();
+            let new_h = Self::forwarding_phi_leaf_of(next.as_ref());
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.forwarding_phi_bytes = next;
+        self.mark_state_dirty();
+    }
 }
 
 /// A settlement the supply floor refused: it would not conserve minted and burned supply, or it
@@ -275,7 +312,10 @@ impl LedgerState {
             return Ok(());
         };
         if self.checked_miner_payouts(payouts).is_none()
-            || self.circulating_supply.checked_add(*minted_emission).is_none()
+            || self
+                .circulating_supply
+                .checked_add(*minted_emission)
+                .is_none()
             || self.total_burned.checked_add(*burned_fees).is_none()
         {
             return Err(EpochSettlementRefused(
@@ -304,7 +344,10 @@ impl LedgerState {
             ));
         };
         if burn > gross
-            || self.circulating_supply.checked_add(minted_emission).is_none()
+            || self
+                .circulating_supply
+                .checked_add(minted_emission)
+                .is_none()
             || self.total_burned.checked_add(burned_fees).is_none()
         {
             return Err(EpochSettlementRefused(

@@ -65,7 +65,8 @@ impl LedgerState {
             .accounts
             .get(reporter)
             .is_some_and(|a| a.state.balance.bits() >= ORACLE_MIN_REPORTER_BALANCE_BITS);
-        let fresh = reference_ts == 0 || reference_ts.saturating_sub(report_ts) <= MAX_ORACLE_AGE_SECS;
+        let fresh =
+            reference_ts == 0 || reference_ts.saturating_sub(report_ts) <= MAX_ORACLE_AGE_SECS;
         funded && fresh
     }
 

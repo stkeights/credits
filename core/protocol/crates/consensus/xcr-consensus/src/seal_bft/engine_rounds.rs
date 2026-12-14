@@ -56,6 +56,8 @@ impl SealEngine {
         // never dropping `resume()` back to round 0 if we restart before signing in `round`.
         if let Some(keep_floor) = self.signed.keys().map(|(r, _)| *r).max() {
             self.signed.retain(|&(r, _), _| r >= keep_floor);
+            self.signed_metadata
+                .retain(|k, _| self.signed.contains_key(k));
         }
         self.prevote_timeout_armed.retain(|r| *r >= round);
         self.precommit_timeout_armed.retain(|r| *r >= round);
@@ -96,6 +98,8 @@ impl SealEngine {
         let cur_round = self.round;
         self.signed.retain(|&(r, _), _| r >= cur_round);
         self.signed.insert(key, seal_id);
+        self.signed_metadata
+            .retain(|k, _| self.signed.contains_key(k));
         actions.push(SealAction::Vote {
             round: self.round,
             kind,
@@ -159,28 +163,29 @@ impl SealEngine {
             else {
                 continue;
             };
-            let mut signers: Vec<(u64, Address, Hash32, &Vec<u8>)> = set
+            let mut signers: Vec<(u64, Address, &StoredVote)> = set
                 .votes
                 .iter()
-                .filter(|(_, (id, _, _))| *id == Some(seal_id))
-                .filter_map(|(validator, (_, root, sig))| {
+                .filter(|(_, stored)| stored.seal_id == Some(seal_id))
+                .filter_map(|(validator, stored)| {
                     let member = self.committee.get_member(validator)?;
-                    Some((member.weight, *validator, *root, sig))
+                    Some((member.weight, *validator, stored))
                 })
                 .collect();
             signers.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let mut precommits = Vec::new();
             let mut weight: u128 = 0;
-            for (w, validator, state_root, sig) in signers {
+            for (w, validator, stored) in signers {
                 if weight >= threshold {
                     break;
                 }
                 weight += u128::from(w);
                 precommits.push(SealPrecommit {
                     validator,
-                    state_root,
-                    signature: sig.clone(),
-                    reported_unix: None,
+                    state_root: stored.state_root,
+                    signature: stored.signature.clone(),
+                    reported_unix: stored.reported_unix,
+                    wide_state_commitment: stored.wide_state_commitment,
                 });
             }
             if weight >= threshold {

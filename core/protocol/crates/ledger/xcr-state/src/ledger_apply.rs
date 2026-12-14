@@ -183,6 +183,23 @@ impl LedgerState {
                 );
                 true
             }
+            WalRecord::SetWorkRate {
+                work_per_credit_micros_ema,
+                last_verified_work,
+                last_distributed_bits,
+            } => {
+                self.apply_set_work_rate(
+                    work_per_credit_micros_ema,
+                    last_verified_work,
+                    last_distributed_bits,
+                    update_acc,
+                );
+                true
+            }
+            WalRecord::SetForwardingPhi { phi_bytes } => {
+                self.apply_set_forwarding_phi(phi_bytes, update_acc);
+                true
+            }
             WalRecord::UpsertVault {
                 owner,
                 timelock_ms,

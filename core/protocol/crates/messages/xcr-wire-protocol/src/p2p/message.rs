@@ -328,7 +328,64 @@ pub enum P2pMessage {
         salt_nonce: u64,
         missing_short_ids: Vec<u64>,
     },
+    /// Extended committee member seal vote carrying optional median-clock sample
+    /// (`CLAIM-SAFE-10b`) and/or wide (`384`/`512`-bit) state commitment (`CLAIM-SAFE-14`,
+    /// `tag 67`). Plain V1 votes without optional extensions stay on [`Self::SealVote`] (tag 41).
+    SealVoteV2 {
+        vote: SealVote,
+    },
+    /// Announces a signed transport locator record (e.g. QUIC / MASQUE / obfuscated fallback
+    /// endpoints) across the mesh (`CLAIM-SAFE-07b`, `tag 68`, `1..=2048` bytes).
+    AnnounceTransportLocators {
+        record_bytes: Vec<u8>,
+    },
+    /// Single signed forwarding acknowledgement receipt issued by an eligible PoNC receiver node
+    /// to a relay (`CLAIM-MINE-02`, `tag 69`).
+    RelayAckReceipt {
+        receipt: SignedRelayReceipt,
+    },
+    /// Bundle of verified forwarding receipts committed for an epoch relay claim
+    /// (`CLAIM-MINE-02`, `tag 70`, `1..=MAX_RELAY_RECEIPTS_PER_BUNDLE`).
+    RelayReceiptBundle {
+        epoch: EpochId,
+        relay_node: Address,
+        receipts: Vec<SignedRelayReceipt>,
+    },
+    /// Requests the relay receipt bundle matching `receipt_bundle_digest` for `epoch`
+    /// (`CLAIM-MINE-02`, `tag 71`).
+    RequestRelayReceipts {
+        epoch: EpochId,
+        receipt_bundle_digest: Hash32,
+    },
+    /// Authenticated BFT DAG vertex carrying causal parents and shared contract op IDs
+    /// (`CLAIM-CONS-01`, `tag 72`).
+    BftDagVertex {
+        vertex: DagVertex,
+    },
+    /// One committee member's signed vote attesting a linearized BFT DAG wave batch
+    /// (`CLAIM-CONS-01`, `tag 73`).
+    BftDagOrderVote {
+        vote: DagOrderVote,
+    },
+    /// Quorum-certified BFT DAG wave commit together with its linearized `ordered_ops`
+    /// (`CLAIM-CONS-01`, `tag 74`).
+    BftDagOrderCommit {
+        cert: DagOrderCertificate,
+        ordered_ops: Vec<Hash32>,
+    },
+    /// Requests a certified BFT DAG wave batch by `(epoch, wave, batch_digest)`
+    /// (`CLAIM-CONS-01`, `tag 75`).
+    RequestBftDagBatch {
+        epoch: EpochId,
+        wave: u64,
+        batch_digest: Hash32,
+    },
 }
+
+/// Maximum encoded byte length of one signed transport locator record carried in
+/// [`P2pMessage::AnnounceTransportLocators`] and `NodeRpcResponse::TransportLocators`
+/// (`CLAIM-SAFE-07b`).
+pub const MAX_TRANSPORT_LOCATOR_RECORD_BYTES: usize = 2_048;
 
 /// Maximum number of salted 64-bit short IDs carried in one [`P2pMessage::GossipSketch`] or
 /// [`P2pMessage::RequestSketchMissing`] (`IFR-20`).

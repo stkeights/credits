@@ -65,7 +65,10 @@ use xcr_consensus::{
 };
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_ponc::{ComputeShare, WorkProof};
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool};
+use xcr_primitives::{
+    Address, Amount, ChainDomain, DigestWidth, EpochId, Hash32, SecurityEndurancePool,
+    StateCommitment,
+};
 use xcr_wire_protocol::p2p::{SealHeader, SealReserves};
 
 use crate::epoch::prolonged_silence_elapsed_intervals;
@@ -267,6 +270,33 @@ pub fn verify_certificate_after_silence(
     }
     let weight: u128 = signers.values().map(|&w| u128::from(w)).sum();
     weight >= u128::from(threshold)
+}
+
+/// [`verify_certificate_after_silence`] enforcing `median_seal_clock` and `state_commitment_width`
+/// policy on every precommit.
+pub fn verify_certificate_after_silence_with_policy(
+    chain: &ChainDomain,
+    committee: &QuorumCommittee,
+    certificate: &SealCertificate,
+    silent_intervals: u64,
+    verified_cpu_shares: usize,
+    require_clock_samples: bool,
+    expected_width: DigestWidth,
+) -> bool {
+    if !certificate
+        .precommits
+        .iter()
+        .all(|p| p.matches_policy(require_clock_samples, expected_width))
+    {
+        return false;
+    }
+    verify_certificate_after_silence(
+        chain,
+        committee,
+        certificate,
+        silent_intervals,
+        verified_cpu_shares,
+    )
 }
 
 /// Checks `link` against `tip` and returns the tip after it. `bundles` holds the hybrid
@@ -589,17 +619,27 @@ fn check_seal_link_inner(
             {
                 return Err(ChainRejected("a certificate is for another seal"));
             }
+            let rules_at_epoch = rules.rules_at(header.epoch);
             let mut committee = committee.clone();
             attach_bundles(&mut committee, bundles);
             let verified_ok = match silence_relief {
-                Some((silent_intervals, verified_cpu_shares)) => verify_certificate_after_silence(
+                Some((silent_intervals, verified_cpu_shares)) => {
+                    verify_certificate_after_silence_with_policy(
+                        chain,
+                        &committee,
+                        certificate,
+                        silent_intervals,
+                        verified_cpu_shares,
+                        rules_at_epoch.median_seal_clock,
+                        rules_at_epoch.state_commitment_width,
+                    )
+                }
+                None => certificate.verify_with_policy(
                     chain,
                     &committee,
-                    certificate,
-                    silent_intervals,
-                    verified_cpu_shares,
+                    rules_at_epoch.median_seal_clock,
+                    rules_at_epoch.state_commitment_width,
                 ),
-                None => certificate.verify(chain, &committee),
             };
             if !verified_ok {
                 return Err(ChainRejected(
@@ -778,6 +818,30 @@ pub fn check_certified_snapshot(
     bundles: &BTreeMap<Address, HybridKeyBundle>,
     staged_root: &Hash32,
 ) -> Result<(ChainTip, Vec<ChainTip>), ChainRejected> {
+    check_certified_snapshot_commitment(
+        chain,
+        rules,
+        min_genesis_authors,
+        trusted,
+        links,
+        bundles,
+        &StateCommitment::v1(*staged_root),
+    )
+}
+
+/// Checks a peer's catch-up snapshot against a versioned [`StateCommitment`]:
+/// verifies the seal chain, checks that `staged_commitment.digest_width()` matches
+/// `rules.rules_at(at_epoch).state_commitment_width`, and requires precommits holding more than a
+/// third of the attesting committee's weight to attest `staged_commitment`.
+pub fn check_certified_snapshot_commitment(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    trusted: &[ChainTip],
+    links: &[SealLink],
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+    staged_commitment: &StateCommitment,
+) -> Result<(ChainTip, Vec<ChainTip>), ChainRejected> {
     let tips = check_seal_chain(chain, rules, min_genesis_authors, trusted, links, bundles)?;
     let (Some(last), true) = (links.last(), tips.len() >= 2) else {
         return Err(ChainRejected(
@@ -791,7 +855,13 @@ pub fn check_certified_snapshot(
     let Some(committee) = at.committee.as_ref() else {
         return Err(ChainRejected("no committee attests the snapshot"));
     };
-    if !certificate.attests_state_root(committee, staged_root) {
+    let expected_width = rules.rules_at(last.header.epoch).state_commitment_width;
+    if staged_commitment.digest_width() != expected_width {
+        return Err(ChainRejected(
+            "the snapshot's state commitment width does not match the rules in force",
+        ));
+    }
+    if !certificate.attests_state_commitment(committee, staged_commitment) {
         return Err(ChainRejected(
             "the snapshot's state root is not the one the committee attests",
         ));
@@ -985,7 +1055,7 @@ mod prolonged_silence_chain_tests {
     use super::*;
     use xcr_consensus::{
         MIN_PROLONGED_SILENCE_CPU_SHARES, PROLONGED_SILENCE_START_INTERVALS,
-        PROLONGED_SILENCE_STEP_INTERVALS, SealPrecommit, SealVoteKind, seal_vote_message,
+        PROLONGED_SILENCE_STEP_INTERVALS, SealPrecommit, SealVoteKind, seal_vote_signing_bytes,
     };
     use xcr_crypto::{Keypair, SignatureScheme, domain_hash};
 
@@ -1091,39 +1161,40 @@ mod prolonged_silence_chain_tests {
         );
         let seal_id = seal_header_id(&chain, &header);
 
-        let sign_header_with = |hdr: &SealHeader,
-                                round: u32,
-                                count: usize,
-                                keys: &mut [Keypair]|
-         -> SealCertificate {
-            let sid = seal_header_id(&chain, hdr);
-            let root = domain_hash("XCR.TEST", &[b"state"]);
-            let precommits = keys[..count]
-                .iter_mut()
-                .map(|kp| {
-                    let msg = seal_vote_message(
-                        &chain,
-                        EpochId(1),
-                        round,
-                        SealVoteKind::Precommit,
-                        Some(&sid),
-                        &root,
-                    );
-                    SealPrecommit {
-                        validator: kp.address(),
-                        state_root: root,
-                        signature: kp.sign(msg.as_bytes()).to_bytes(),
-                        reported_unix: None,
-                    }
-                })
-                .collect();
-            SealCertificate {
-                epoch: EpochId(1),
-                round,
-                seal_id: sid,
-                precommits,
-            }
-        };
+        let sign_header_with =
+            |hdr: &SealHeader, round: u32, count: usize, keys: &mut [Keypair]| -> SealCertificate {
+                let sid = seal_header_id(&chain, hdr);
+                let root = domain_hash("XCR.TEST", &[b"state"]);
+                let precommits = keys[..count]
+                    .iter_mut()
+                    .map(|kp| {
+                        let reported_unix = Some(hdr.time_unix);
+                        let msg = seal_vote_signing_bytes(
+                            &chain,
+                            EpochId(1),
+                            round,
+                            SealVoteKind::Precommit,
+                            Some(sid),
+                            root,
+                            reported_unix,
+                            None,
+                        );
+                        SealPrecommit {
+                            validator: kp.address(),
+                            state_root: root,
+                            signature: kp.sign(&msg).to_bytes(),
+                            reported_unix,
+                            wide_state_commitment: None,
+                        }
+                    })
+                    .collect();
+                SealCertificate {
+                    epoch: EpochId(1),
+                    round,
+                    seal_id: sid,
+                    precommits,
+                }
+            };
 
         // 6 equal-weight members (`W = 600`): strict 2/3+1 = 401 (5 members), >1/2 floor = 301 (4 members).
         // 4 of 6 (`weight = 400`) < strict 401 and >= 301 floor; 3 of 6 (`300 == W/2`) and 2 of 6 (`200`) fail!
@@ -1139,8 +1210,15 @@ mod prolonged_silence_chain_tests {
             next_committee: SealLink::seats_of(&next_comm),
         };
         assert!(
-            check_seal_link(&chain, &fast_rules, 3, &tip, &link_majority, &BTreeMap::new())
-                .is_err()
+            check_seal_link(
+                &chain,
+                &fast_rules,
+                3,
+                &tip,
+                &link_majority,
+                &BTreeMap::new()
+            )
+            .is_err()
         );
 
         // 2. `< 72h` or `< 64` CPU shares rejects `cert_majority`.

@@ -42,17 +42,22 @@
 use std::net::SocketAddr;
 
 use xcr_consensus::{
-    BITCOIN_HEADER_BYTES, HandoverCertificate, HandoverSignature, HandoverVote, InclusionProof,
-    MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS, QuorumCertificate, SealCertificate,
-    SealProposal, SealVote,
+    BITCOIN_HEADER_BYTES, DagOrderCertificate, DagOrderVote, DagVertex, HandoverCertificate,
+    HandoverSignature, HandoverVote, InclusionProof, MAX_DAG_VERTEX_PARENTS,
+    MAX_DAG_VERTEX_SHARED_TXS, MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS,
+    NetworkProfile, QuorumCertificate, SealCertificate, SealProposal, SealVote,
 };
 use xcr_crypto::{
+    HYBRID_KEY_BUNDLE_BYTES, HYBRID_SIGNATURE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES,
     HandshakeAuth, HandshakeInit, HandshakeResp, HybridKeyBundle, PublicKey,
-    STEALTH_META_ADDRESS_BYTES,
+    STEALTH_META_ADDRESS_BYTES, Signature, SignatureScheme,
 };
-use xcr_ponc::{ComputeShare, WorkProof};
+use xcr_ponc::{
+    ComputeShare, MAX_RELAY_RECEIPTS_PER_BUNDLE, RelayTrafficKind, SignedRelayReceipt, WorkProof,
+};
 use xcr_primitives::{
-    AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind,
+    AccountState, Address, Amount, ChainDomain, EpochId, Hash32, StateCommitment, Transaction,
+    TransactionKind,
 };
 
 use crate::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};

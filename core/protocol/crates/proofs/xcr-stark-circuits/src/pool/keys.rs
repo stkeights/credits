@@ -95,11 +95,26 @@ pub struct LegacySweepKey {
     pub kem_ek: Vec<u8>,
 }
 
-/// Where to send pool notes: the owner digest and an ML-KEM-768 encapsulation key.
+/// Where to send pool notes: the owner digest, an ML-KEM-768 encapsulation key, and an optional
+/// X25519 view-tag scan public key (`Some` for V2 tagged addresses, `None` for legacy V1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShieldedAddress {
     pub owner: Digest,
     pub kem_ek: Vec<u8>,
+    pub scan_pub: Option<[u8; 32]>,
+}
+
+/// Deterministically derives the X25519 view-tag scanning keypair `(scan_sk, scan_pub)` from an
+/// ML-KEM-768 decapsulation key under `"XCR.POOL.NOTE.CHEAPKEX.V1"`.
+pub(crate) fn derive_scan_keypair(kem_dk: &MlKemDecapsulationKey) -> ([u8; 32], [u8; 32]) {
+    let mut raw = domain_hash(
+        "XCR.POOL.NOTE.CHEAPKEX.V1",
+        &[b"scan_sk", kem_dk.as_bytes()],
+    );
+    let scan_sk = raw.0;
+    zeroize_bytes(&mut raw.0);
+    let scan_pub = xcr_crypto::x25519_basepoint(&scan_sk);
+    (scan_sk, scan_pub)
 }
 
 impl Drop for SpendingKey {
@@ -168,14 +183,32 @@ impl SpendingKey {
         ShieldedAddress {
             owner: self.owner(),
             kem_ek: self.kem_ek.clone(),
+            scan_pub: None,
+        }
+    }
+
+    /// Deterministic X25519 public key used by senders to compute 1-byte cheap-KEX view tags.
+    pub fn scan_pub(&self) -> [u8; 32] {
+        let (mut scan_sk, scan_pub) = derive_scan_keypair(&self.kem_dk);
+        zeroize_bytes(&mut scan_sk);
+        scan_pub
+    }
+
+    /// V2 shielded receiving address including the X25519 view-tag scan public key.
+    pub fn tagged_address(&self) -> ShieldedAddress {
+        ShieldedAddress {
+            owner: self.owner(),
+            kem_ek: self.kem_ek.clone(),
+            scan_pub: Some(self.scan_pub()),
         }
     }
 
     pub fn incoming_viewing_key(&self) -> IncomingViewingKey {
-        IncomingViewingKey {
-            owner: self.owner(),
-            kem_dk: MlKemDecapsulationKey::from_bytes(self.kem_dk.as_bytes()),
-        }
+        IncomingViewingKey::from_parts(
+            self.owner(),
+            MlKemDecapsulationKey::from_bytes(self.kem_dk.as_bytes()),
+        )
+        .expect("SpendingKey always holds a valid ML-KEM-768 decapsulation key")
     }
 
     pub fn full_viewing_key(&self) -> FullViewingKey {
@@ -201,6 +234,7 @@ impl LegacySweepKey {
         ShieldedAddress {
             owner: self.fvk.incoming.owner,
             kem_ek: self.kem_ek.clone(),
+            scan_pub: None,
         }
     }
 

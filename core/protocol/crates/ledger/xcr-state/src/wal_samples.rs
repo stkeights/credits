@@ -310,6 +310,8 @@ const KINDS: &[(&str, Build, &[&str])] = &[
         recurring_mandate,
         &["last_pulled", "escrowed_pull"],
     ),
+    ("SetWorkRate", work_rate, &[]),
+    ("SetForwardingPhi", forwarding_phi, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.

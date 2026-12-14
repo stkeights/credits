@@ -51,9 +51,10 @@ use xcr_contracts::wire::{
 use xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
 use super::fields::{
-    BtcHeaders, FastTx, FramedItem, GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr,
-    PacketBounded, PacketBoundedBytes, Peer, Proof, Proposal, QuorumCert, Reserves, SealCert,
-    SealShares, Share, SockAddr, Vote,
+    BtcHeaders, DagOrderCertCodec, DagOrderVoteCodec, DagVertexCodec, FastTx, FramedItem,
+    GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr, PacketBounded, PacketBoundedBytes,
+    Peer, Proof, Proposal, QuorumCert, RelayReceiptCodec, Reserves, SealCert, SealShares, Share,
+    SockAddr, Vote, VoteV2,
 };
 use super::*;
 use crate::rpc_node_update::{
@@ -142,10 +143,36 @@ wire_table! {
         kind: U8, epoch: Epoch, salt_nonce: U64,
         missing_short_ids: List32(1..=MAX_GOSSIP_SKETCH_IDS, U64),
     },
+    67 => SealVoteV2 { vote: VoteV2 },
+    68 => AnnounceTransportLocators {
+        record_bytes: NonEmptyBytes(MAX_TRANSPORT_LOCATOR_RECORD_BYTES),
+    },
+    69 => RelayAckReceipt { receipt: RelayReceiptCodec },
+    70 => RelayReceiptBundle {
+        epoch: Epoch, relay_node: Addr,
+        receipts: List32(1..=MAX_RELAY_RECEIPTS_PER_BUNDLE, RelayReceiptCodec),
+    },
+    71 => RequestRelayReceipts { epoch: Epoch, receipt_bundle_digest: Hash },
+    72 => BftDagVertex { vertex: DagVertexCodec },
+    73 => BftDagOrderVote { vote: DagOrderVoteCodec },
+    74 => BftDagOrderCommit {
+        cert: DagOrderCertCodec, ordered_ops: Unique32(0..=MAX_SEAL_OPS, Hash),
+    },
+    75 => RequestBftDagBatch { epoch: Epoch, wave: U64, batch_digest: Hash },
     26 | 44 => [Hello, GenesisSeal] via super::message_special,
 }
 
 impl P2pMessage {
+    /// Wraps `vote` as V1 [`Self::SealVote`] (tag 41) when both optional extensions are `None`,
+    /// or [`Self::SealVoteV2`] (tag 67) when `reported_unix` or `wide_state_commitment` is `Some`.
+    pub fn seal_vote(vote: SealVote) -> Self {
+        if vote.reported_unix.is_none() && vote.wide_state_commitment.is_none() {
+            Self::SealVote { vote }
+        } else {
+            Self::SealVoteV2 { vote }
+        }
+    }
+
     /// Exact encoded length.
     pub fn encoded_size_hint(&self) -> usize {
         size_hint(self)

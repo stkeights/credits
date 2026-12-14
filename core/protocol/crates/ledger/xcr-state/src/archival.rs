@@ -1301,7 +1301,7 @@ mod tests {
         assert!(state.key_bundles.contains_key(&dormant));
 
         state.apply_in_memory(record, true);
-        assert!(state.accounts.get(&dormant).is_none());
+        assert!(!state.accounts.contains_key(&dormant));
         assert!(!state.key_bundles.contains_key(&dormant));
         assert_eq!(state.accounts[&recent].state.balance, recent_before);
         assert_eq!(
@@ -1361,11 +1361,7 @@ mod tests {
 
         // 2. Old empty accounts (current_day = 1) that participate in any active contract or
         //    hold tokens/LP shares must all be spared from archival.
-        fn add_old_empty(
-            state: &mut LedgerState,
-            limit: Amount,
-            tag: u8,
-        ) -> (Address, PublicKey) {
+        fn add_old_empty(state: &mut LedgerState, limit: Amount, tag: u8) -> (Address, PublicKey) {
             let (addr, pk) = test_pubkey(tag);
             let mut st = AccountState::new(Amount::ZERO, limit);
             st.current_day = 1;
@@ -1542,7 +1538,9 @@ mod tests {
         );
 
         let (tok_holder, _) = add_old_empty(&mut state, limit, 79);
-        state.asset_balances.insert((tok_holder, Hash32([79; 32])), 1);
+        state
+            .asset_balances
+            .insert((tok_holder, Hash32([79; 32])), 1);
 
         let (lp_holder, _) = add_old_empty(&mut state, limit, 80);
         state.amm_lp_shares.insert((lp_holder, Hash32([80; 32])), 1);

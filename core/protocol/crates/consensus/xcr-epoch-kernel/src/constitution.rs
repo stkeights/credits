@@ -159,6 +159,11 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         cohort_committee_rotation,
         launch_equal_seat_epochs,
         state_hygiene,
+        edge_relay_rewards,
+        certified_bft_dag_ordering,
+        records_work_rate,
+        median_seal_clock,
+        state_commitment_width,
     } = rules;
     let StateHygieneRules {
         order_storage_bond_bits,
@@ -201,10 +206,7 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         ),
         ("room_quiet_floor_bits", "1".to_owned()),
         // Freeze SHOULD S-C7: secrets only from xcr-csprng; no weaker entropy fallback.
-        (
-            "os_rng_contract",
-            xcr_crypto::OS_RNG_CONTRACT.to_owned(),
-        ),
+        ("os_rng_contract", xcr_crypto::OS_RNG_CONTRACT.to_owned()),
         ("max_committee_members", max_committee_members.to_string()),
         ("min_cpu_zero_bits", min_cpu_zero_bits.to_string()),
         ("ponc_vm", format!("{ponc_vm:?}")),
@@ -272,10 +274,7 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         ("supply_line", supply_line.to_string()),
         ("elastic_fee_rooms", elastic_fee_rooms.to_string()),
         ("seal_lane_capacity", seal_lane_capacity.to_string()),
-        (
-            "shielded_lane_capacity",
-            shielded_lane_capacity.to_string(),
-        ),
+        ("shielded_lane_capacity", shielded_lane_capacity.to_string()),
         (
             "fast_path_lane_capacity",
             fast_path_lane_capacity.to_string(),
@@ -330,6 +329,17 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
             max_future_epochs.to_string(),
         ),
         ("key_rotation.max_age_epochs", max_age_epochs.to_string()),
+        ("edge_relay_rewards", edge_relay_rewards.to_string()),
+        (
+            "certified_bft_dag_ordering",
+            certified_bft_dag_ordering.to_string(),
+        ),
+        ("records_work_rate", records_work_rate.to_string()),
+        ("median_seal_clock", median_seal_clock.to_string()),
+        (
+            "state_commitment_width",
+            format!("{state_commitment_width:?}"),
+        ),
     ]
 }
 
@@ -385,11 +395,7 @@ fn split_line(kind: &str, input: &str, s: FeeSplit) -> String {
     )
 }
 
-fn supply_line_split_line(
-    input: &str,
-    s: FeeSplit,
-    relief: u64,
-) -> String {
+fn supply_line_split_line(input: &str, s: FeeSplit, relief: u64) -> String {
     format!(
         "feesplit with_supply_line {input} = {} {} {} {} relief={}",
         s.total.bits(),
@@ -507,7 +513,7 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
         let emission = Amount::from_bits(draw(challenge, "line.emission", i) >> 20);
         let live = u128::from(draw(challenge, "line.live", i));
         let line = u128::from(draw(challenge, "line.ems", i));
-        let archived = (draw(challenge, "line.archived", i) >> 16) as u64;
+        let archived = draw(challenge, "line.archived", i) >> 16;
         let (line_split, relief) =
             FeeSplit::compute_with_supply_line(fee, emission, live, line, archived);
         out.push(supply_line_split_line(
@@ -544,9 +550,7 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
     for step in 0..(y as u64 + 3) {
         walk = next_trailing_fee_ems_bits(walk, Amount::from_bits(100));
         if step == 0 || step + 1 == y as u64 || step == y as u64 || step == y as u64 + 2 {
-            out.push(format!(
-                "trailing_fee_ems walk step={step} A_prime={walk}"
-            ));
+            out.push(format!("trailing_fee_ems walk step={step} A_prime={walk}"));
         }
     }
     for (case, refused) in guard_probes(challenge) {
@@ -930,10 +934,9 @@ mod tests {
             ConstitutionViolation::Differs { .. }
         ));
         // Dual-path regression: supply_line must stay true beside a zero legacy floor.
-        let dual = edit(
-            &|l| l.starts_with("rule mainnet 0 supply_line="),
-            &|_| "rule mainnet 0 supply_line=false".to_owned(),
-        );
+        let dual = edit(&|l| l.starts_with("rule mainnet 0 supply_line="), &|_| {
+            "rule mainnet 0 supply_line=false".to_owned()
+        });
         assert!(matches!(
             refuse(dual),
             ConstitutionViolation::Differs { .. }

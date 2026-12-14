@@ -41,7 +41,7 @@ use xcr_stark::rpo::{self, Digest};
 
 use super::keys::ShieldedAddress;
 use super::note_tree::MAX_NOTE_ERA;
-use super::{fp4_from, zeroize_bytes};
+use super::{ct_eq_slice, fp4_from, zeroize_bytes};
 
 pub const CM_DOMAIN: u64 = 4;
 
@@ -112,29 +112,72 @@ impl Note {
 
 /// A note as published on chain: its commitment and its contents encrypted to the recipient.
 ///
-/// `view_tag` reserves the cheap-scan / KEX byte (freeze SHOULD S-C3). Genesis notes write `0`;
-/// a later cheap KEX may fill it without a note-format bump. [`note_view_tag`] stays the
-/// ML-KEM-derived helper for when that path activates.
+/// Legacy V1 notes (`ephemeral_x25519: None`) write `view_tag = 0`. Tagged V2 notes
+/// (`ephemeral_x25519: Some(eph_pub)`) populate `view_tag` via [`cheap_kex_view_tag`] so
+/// wallets can bypass ~255/256 ML-KEM-768 decapsulations while keeping note payload encryption
+/// 100% ML-KEM-768 keyed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptedNote {
     pub cm: Digest,
-    /// Reserved cheap-scan tag. `0` until a non-ML-KEM KEX fills it.
+    /// 1-byte cheap-scan tag (`0` for legacy untagged V1 notes; [`cheap_kex_view_tag`] for V2).
     pub view_tag: u8,
+    /// Ephemeral X25519 public key paired with `view_tag` (`None` for legacy V1 notes).
+    pub ephemeral_x25519: Option<[u8; 32]>,
     pub kem_ciphertext: Vec<u8>,
     pub payload: Vec<u8>,
     pub mac: [u8; 32],
 }
 
+/// Derives a 1-byte cheap-KEX view tag from an ephemeral X25519 shared secret, the ephemeral
+/// public key, and the note commitment under `"XCR.POOL.NOTE.CHEAPKEX.V1"`.
+#[inline]
+pub fn cheap_kex_view_tag(x25519_ss: &[u8; 32], eph_pub: &[u8; 32], cm: &Digest) -> u8 {
+    domain_hash(
+        "XCR.POOL.NOTE.CHEAPKEX.V1",
+        &[b"view_tag", x25519_ss, eph_pub, &digest_bytes(cm)],
+    )
+    .0[0]
+}
+
 /// Creates a note of `value` for `to` and encrypts it. `entropy` must be fresh secret
-/// randomness (it picks the note randomness and the ML-KEM encapsulation).
+/// randomness (it picks the note randomness, the ML-KEM encapsulation, and when `to.scan_pub` is
+/// `Some`, the ephemeral X25519 key for the 1-byte view tag).
 pub fn create_note(
     to: &ShieldedAddress,
     value: u64,
     memo: &[u8],
     entropy: &[u8; 32],
 ) -> Option<(Note, EncryptedNote)> {
-    // Reserved: cheap KEX (not ML-KEM decap) will populate this for mobile scan.
-    create_note_with_view_tag(to, value, memo, entropy, 0)
+    if value > MAX_NOTE_VALUE || memo.len() > MAX_MEMO_BYTES {
+        return None;
+    }
+    let rs = fp4_from("XCR.POOL.NOTE.R.V1", entropy);
+    let note = Note {
+        owner: to.owner,
+        value,
+        r: [rs[0], rs[1], rs[2]],
+        memo: memo.to_vec(),
+    };
+    let cm = note.commitment();
+    let (view_tag, ephemeral_x25519) = match to.scan_pub {
+        Some(scan_pub) => {
+            let mut eph_hash = domain_hash("XCR.POOL.NOTE.CHEAPKEX.V1", &[b"eph_sk", entropy]);
+            let mut eph_sk = eph_hash.0;
+            zeroize_bytes(&mut eph_hash.0);
+            let eph_pub = xcr_crypto::x25519_basepoint(&eph_sk);
+            let mut x_ss = xcr_crypto::x25519(&eph_sk, &scan_pub);
+            zeroize_bytes(&mut eph_sk);
+            if ct_eq_slice(&x_ss, &[0u8; 32]) || ct_eq_slice(&eph_pub, &[0u8; 32]) {
+                zeroize_bytes(&mut x_ss);
+                return None;
+            }
+            let tag = cheap_kex_view_tag(&x_ss, &eph_pub, &cm);
+            zeroize_bytes(&mut x_ss);
+            (tag, Some(eph_pub))
+        }
+        None => (0, None),
+    };
+    encrypt_note_inner(to, note, cm, entropy, view_tag, ephemeral_x25519)
 }
 
 fn create_note_with_view_tag(
@@ -154,26 +197,38 @@ fn create_note_with_view_tag(
         r: [rs[0], rs[1], rs[2]],
         memo: memo.to_vec(),
     };
+    let cm = note.commitment();
+    encrypt_note_inner(to, note, cm, entropy, view_tag, None)
+}
+
+fn encrypt_note_inner(
+    to: &ShieldedAddress,
+    note: Note,
+    cm: Digest,
+    entropy: &[u8; 32],
+    view_tag: u8,
+    ephemeral_x25519: Option<[u8; 32]>,
+) -> Option<(Note, EncryptedNote)> {
     let mut m = domain_hash("XCR.POOL.NOTE.KEM.V1", &[entropy]).0;
     let res = ML_KEM_768.encapsulate_internal(&to.kem_ek, &m);
     zeroize_bytes(&mut m);
     let (mut ss, kem_ciphertext) = res.ok()?;
-    let mut plain = Vec::with_capacity(32 + memo.len());
-    plain.extend_from_slice(&value.to_le_bytes());
+    let mut plain = Vec::with_capacity(32 + note.memo.len());
+    plain.extend_from_slice(&note.value.to_le_bytes());
     for x in &note.r {
         plain.extend_from_slice(&x.value().to_le_bytes());
     }
-    plain.extend_from_slice(memo);
-    let cm = note.commitment();
+    plain.extend_from_slice(&note.memo);
     let payload = xor_keystream(&ss, &plain);
     xcr_crypto::zeroize_vec(&mut plain);
-    let mac = mac(&ss, &cm, view_tag, &payload);
+    let mac = mac_for_note(&ss, &cm, view_tag, ephemeral_x25519.as_ref(), &payload);
     zeroize_bytes(&mut ss);
     Some((
         note,
         EncryptedNote {
             cm,
             view_tag,
+            ephemeral_x25519,
             kem_ciphertext,
             payload,
             mac,
@@ -233,12 +288,25 @@ pub(super) fn xor_keystream(ss: &[u8; 32], data: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn mac(ss: &[u8; 32], cm: &Digest, view_tag: u8, payload: &[u8]) -> [u8; 32] {
-    domain_hash(
-        "XCR.POOL.NOTE.MAC.V1",
-        &[ss, &digest_bytes(cm), &[view_tag], payload],
-    )
-    .0
+pub(super) fn mac_for_note(
+    ss: &[u8; 32],
+    cm: &Digest,
+    view_tag: u8,
+    ephemeral_x25519: Option<&[u8; 32]>,
+    payload: &[u8],
+) -> [u8; 32] {
+    let cm_bytes = digest_bytes(cm);
+    let tag = [view_tag];
+    match ephemeral_x25519 {
+        Some(eph_pub) => {
+            domain_hash(
+                "XCR.POOL.NOTE.MAC.V1",
+                &[ss, &cm_bytes, &tag, eph_pub, payload],
+            )
+            .0
+        }
+        None => domain_hash("XCR.POOL.NOTE.MAC.V1", &[ss, &cm_bytes, &tag, payload]).0,
+    }
 }
 
 pub fn digest_bytes(d: &[Fp; 4]) -> [u8; 32] {

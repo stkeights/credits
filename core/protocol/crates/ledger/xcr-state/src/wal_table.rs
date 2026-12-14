@@ -43,7 +43,9 @@
 //! `is_known_wal_tag` to cover the tag and add a sample to `wal_samples`.
 
 use xcr_codec::payload_table;
-use xcr_contracts::wire::{Addr, Amt, Bundle, Epoch, Hash, Opt, Pubkey, U8, U16, U32, U64, U128};
+use xcr_contracts::wire::{
+    Addr, Amt, Bundle, Epoch, Hash, Opt, Pubkey, Raw, U8, U16, U32, U64, U128,
+};
 
 use crate::archival::TAG_ARCHIVE;
 use crate::archival::wire::ArchivePayload;
@@ -215,6 +217,14 @@ payload_table! {
     },
     TAG_UPSERT_RECURRING_MANDATE => UpsertRecurringMandate {
         tx_id: Hash, mandate: RecurringMandate, fee_burned: Amt, account_updates: ACCOUNTS,
+    },
+    TAG_SET_WORK_RATE => SetWorkRate {
+        work_per_credit_micros_ema: U64,
+        last_verified_work: U64,
+        last_distributed_bits: U64,
+    },
+    TAG_SET_FORWARDING_PHI => SetForwardingPhi {
+        phi_bytes: Raw,
     },
 }
 

@@ -37,28 +37,27 @@
 
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(super) struct StoredVote {
+    pub(super) seal_id: Option<Hash32>,
+    pub(super) state_root: Hash32,
+    pub(super) reported_unix: Option<u64>,
+    pub(super) wide_state_commitment: Option<StateCommitment>,
+    pub(super) signature: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct VoteSet {
-    /// Each validator's vote: the seal (or nil), the state root it signed with, its signature.
-    pub(super) votes: BTreeMap<Address, (Option<Hash32>, Hash32, Vec<u8>)>,
+    /// Each validator's vote: the seal (or nil), state root, optional clock/wide extensions, signature.
+    pub(super) votes: BTreeMap<Address, StoredVote>,
     pub(super) weight_for: BTreeMap<Option<Hash32>, u128>,
     pub(super) total: u128,
 }
 
 impl VoteSet {
-    pub(super) fn insert(
-        &mut self,
-        validator: Address,
-        seal_id: Option<Hash32>,
-        state_root: Hash32,
-        sig: Vec<u8>,
-        weight: u64,
-    ) {
-        if self
-            .votes
-            .insert(validator, (seal_id, state_root, sig))
-            .is_none()
-        {
+    pub(super) fn insert(&mut self, validator: Address, vote: StoredVote, weight: u64) {
+        let seal_id = vote.seal_id;
+        if self.votes.insert(validator, vote).is_none() {
             let w = u128::from(weight);
             let entry = self.weight_for.entry(seal_id).or_insert(0);
             *entry = entry.saturating_add(w);
@@ -67,12 +66,12 @@ impl VoteSet {
     }
 
     pub(super) fn remove(&mut self, validator: &Address, weight: u64) {
-        if let Some((seal_id, _, _)) = self.votes.remove(validator) {
+        if let Some(removed) = self.votes.remove(validator) {
             let w = u128::from(weight);
-            if let Some(entry) = self.weight_for.get_mut(&seal_id) {
+            if let Some(entry) = self.weight_for.get_mut(&removed.seal_id) {
                 *entry = entry.saturating_sub(w);
                 if *entry == 0 {
-                    self.weight_for.remove(&seal_id);
+                    self.weight_for.remove(&removed.seal_id);
                 }
             }
             self.total = self.total.saturating_sub(w);
@@ -111,6 +110,10 @@ pub struct SealEngine {
     /// Rounds ahead of ours for which each member's votes are held.
     pub(super) future_rounds: BTreeMap<Address, BTreeSet<u32>>,
     pub(super) signed: BTreeMap<(u32, SealVoteKind), Option<Hash32>>,
+    pub(super) signed_metadata:
+        BTreeMap<(u32, SealVoteKind), (Option<u64>, Option<StateCommitment>)>,
+    pub(super) require_clock_samples: bool,
+    pub(super) commitment_width: DigestWidth,
     pub(super) prevote_timeout_armed: BTreeSet<u32>,
     pub(super) precommit_timeout_armed: BTreeSet<u32>,
     pub(super) quorum_prevote_handled: BTreeSet<u32>,
@@ -171,6 +174,9 @@ impl SealEngine {
             highest_round: BTreeMap::new(),
             future_rounds: BTreeMap::new(),
             signed: BTreeMap::new(),
+            signed_metadata: BTreeMap::new(),
+            require_clock_samples: false,
+            commitment_width: DigestWidth::Bits256,
             prevote_timeout_armed: BTreeSet::new(),
             precommit_timeout_armed: BTreeSet::new(),
             quorum_prevote_handled: BTreeSet::new(),
@@ -231,6 +237,66 @@ impl SealEngine {
         self.committee.attach_key_bundle(bundle)
     }
 
+    /// Configures whether `Precommit` votes and certificates require signed validator clock
+    /// samples (`ProtocolRules::median_seal_clock`, `CLAIM-SAFE-10b`). Defaults to `false`.
+    #[inline]
+    pub const fn with_clock_policy(mut self, require_clock_samples: bool) -> Self {
+        self.require_clock_samples = require_clock_samples;
+        self
+    }
+
+    /// Configures the required state-commitment width on `Precommit` votes and certificates
+    /// (`ProtocolRules::state_commitment_width`, `CLAIM-SAFE-14`). Defaults to `Bits256`.
+    #[inline]
+    pub const fn with_commitment_width(mut self, width: DigestWidth) -> Self {
+        self.commitment_width = width;
+        self
+    }
+
+    #[inline]
+    pub const fn require_clock_samples(&self) -> bool {
+        self.require_clock_samples
+    }
+
+    #[inline]
+    pub const fn commitment_width(&self) -> DigestWidth {
+        self.commitment_width
+    }
+
+    /// Returns the persisted `(reported_unix, wide_state_commitment)` metadata for a vote signed
+    /// in `(round, kind)` so a restarted host re-signs the exact same payload.
+    pub fn signed_vote_metadata(
+        &self,
+        round: u32,
+        kind: SealVoteKind,
+    ) -> Option<(Option<u64>, Option<StateCommitment>)> {
+        if let Some(&meta) = self.signed_metadata.get(&(round, kind)) {
+            return Some(meta);
+        }
+        self.signed
+            .contains_key(&(round, kind))
+            .then_some((None, None))
+    }
+
+    /// Records the `(reported_unix, wide_state_commitment)` metadata this validator used when
+    /// signing `(round, kind)`, preserving the first recorded value to prevent self-equivocation.
+    pub fn record_signed_vote_metadata(
+        &mut self,
+        round: u32,
+        kind: SealVoteKind,
+        reported_unix: Option<u64>,
+        wide_state_commitment: Option<StateCommitment>,
+    ) {
+        if matches!(wide_state_commitment, Some(StateCommitment::V1_256(_))) {
+            return;
+        }
+        if reported_unix.is_some() || wide_state_commitment.is_some() {
+            self.signed_metadata
+                .entry((round, kind))
+                .or_insert((reported_unix, wide_state_commitment));
+        }
+    }
+
     /// What must be on disk before a vote from this engine is gossiped.
     pub fn safety_state(&self) -> SealSafetyState {
         SealSafetyState {
@@ -238,17 +304,22 @@ impl SealEngine {
             locked: self.locked,
             valid: self.valid,
             signed: self.signed.clone(),
+            signed_metadata: self.signed_metadata.clone(),
         }
     }
 
-    /// `true` if this exact vote (same validator, round, step and seal) is already held. A host
-    /// relays a vote only when this turns from `false` to `true` across [`SealEngine::on_vote`].
+    /// `true` if this exact vote (same validator, round, step, seal, state root, and extensions)
+    /// is already held. A host relays a vote only when this turns from `false` to `true` across
+    /// [`SealEngine::on_vote`].
     pub fn holds_vote(&self, vote: &SealVote) -> bool {
         self.votes
             .get(&(vote.round, vote.kind))
             .and_then(|set| set.votes.get(&vote.validator))
-            .is_some_and(|(seal_id, state_root, _)| {
-                *seal_id == vote.seal_id && *state_root == vote.state_root
+            .is_some_and(|stored| {
+                stored.seal_id == vote.seal_id
+                    && stored.state_root == vote.state_root
+                    && stored.reported_unix == vote.reported_unix
+                    && stored.wide_state_commitment == vote.wide_state_commitment
             })
     }
 
@@ -281,15 +352,17 @@ impl SealEngine {
             let Some(set) = self.votes.get(&(round, kind)) else {
                 continue;
             };
-            for (validator, (seal_id, state_root, signature)) in &set.votes {
+            for (validator, stored) in &set.votes {
                 votes.push(SealVote {
                     epoch: self.committee.epoch,
                     round,
                     kind,
-                    seal_id: *seal_id,
-                    state_root: *state_root,
+                    seal_id: stored.seal_id,
+                    state_root: stored.state_root,
                     validator: *validator,
-                    signature: signature.clone(),
+                    signature: stored.signature.clone(),
+                    reported_unix: stored.reported_unix,
+                    wide_state_commitment: stored.wide_state_commitment,
                 });
             }
         }
@@ -329,6 +402,12 @@ impl SealEngine {
             .signed
             .iter()
             .filter(|&(&(r, _), _)| r >= round)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        self.signed_metadata = state
+            .signed_metadata
+            .iter()
+            .filter(|&(&k, _)| self.signed.contains_key(&k))
             .map(|(&k, &v)| (k, v))
             .collect();
         let mut actions = Vec::new();
@@ -424,12 +503,16 @@ impl SealEngine {
             return actions;
         }
         let key = (vote.round, vote.kind);
-        if let Some((existing_id, existing_root, existing_sig)) = self
+        if let Some(existing) = self
             .votes
             .get(&key)
             .and_then(|set| set.votes.get(&vote.validator))
         {
-            if *existing_id == vote.seal_id && *existing_root == vote.state_root {
+            if existing.seal_id == vote.seal_id
+                && existing.state_root == vote.state_root
+                && existing.reported_unix == vote.reported_unix
+                && existing.wide_state_commitment == vote.wide_state_commitment
+            {
                 return actions;
             }
             if vote.verify(&self.chain, &self.committee).is_some() {
@@ -437,10 +520,12 @@ impl SealEngine {
                     epoch: vote.epoch,
                     round: vote.round,
                     kind: vote.kind,
-                    seal_id: *existing_id,
-                    state_root: *existing_root,
+                    seal_id: existing.seal_id,
+                    state_root: existing.state_root,
                     validator: vote.validator,
-                    signature: existing_sig.clone(),
+                    signature: existing.signature.clone(),
+                    reported_unix: existing.reported_unix,
+                    wide_state_commitment: existing.wide_state_commitment,
                 };
                 actions.push(SealAction::Equivocation(SealEquivocation::Vote {
                     first,
@@ -452,16 +537,33 @@ impl SealEngine {
         let Some(weight) = vote.verify(&self.chain, &self.committee) else {
             return actions;
         };
+        if vote.kind == SealVoteKind::Precommit
+            && !vote.matches_policy(self.require_clock_samples, self.commitment_width)
+        {
+            return actions;
+        }
         if vote.round > self.round && !self.admit_future_round(&vote.validator, vote.round) {
             return actions;
+        }
+        if self.me == Some(vote.validator) && self.signed.contains_key(&key) {
+            self.record_signed_vote_metadata(
+                vote.round,
+                vote.kind,
+                vote.reported_unix,
+                vote.wide_state_commitment,
+            );
         }
         let highest = self.highest_round.entry(vote.validator).or_insert(0);
         *highest = (*highest).max(vote.round);
         self.votes.entry(key).or_default().insert(
             vote.validator,
-            vote.seal_id,
-            vote.state_root,
-            vote.signature,
+            StoredVote {
+                seal_id: vote.seal_id,
+                state_root: vote.state_root,
+                reported_unix: vote.reported_unix,
+                wide_state_commitment: vote.wide_state_commitment,
+                signature: vote.signature,
+            },
             weight,
         );
         self.evaluate(&mut actions);
@@ -493,9 +595,17 @@ impl SealEngine {
     }
 
     /// Accepts a certificate produced elsewhere (a node that fell behind learns the decision
-    /// this way). Returns [`SealAction::Decided`] if the certificate verifies.
+    /// this way). Returns [`SealAction::Decided`] if the certificate verifies under this engine's
+    /// clock and state-commitment width policy.
     pub fn on_certificate(&mut self, certificate: SealCertificate) -> Vec<SealAction> {
-        if self.decided.is_some() || !certificate.verify(&self.chain, &self.committee) {
+        if self.decided.is_some()
+            || !certificate.verify_with_policy(
+                &self.chain,
+                &self.committee,
+                self.require_clock_samples,
+                self.commitment_width,
+            )
+        {
             return Vec::new();
         }
         self.step = SealStep::Decided;

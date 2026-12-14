@@ -65,6 +65,9 @@ use xcr_stark::{StarkError, VerifyError};
 
 /// ML-KEM-768 ciphertext size.
 pub const NOTE_KEM_CT_BYTES: usize = 1088;
+/// High bit of the 16-bit note `payload_len` field indicating a 32-byte ephemeral X25519
+/// public key precedes `payload` (V2 cheap-KEX view-tag note encoding).
+pub const NOTE_FLAG_X25519_VIEW_TAG: u16 = 0x8000;
 /// Largest encoded transaction a node accepts.
 pub const MAX_POOL_TX_BYTES: usize = 100 * 1024;
 
@@ -118,19 +121,34 @@ pub struct PoolTx {
     pub proof: StarkProof,
 }
 
-/// `cm (32) ‖ view_tag (1) ‖ kem_ciphertext ‖ payload_len (2) ‖ payload ‖ mac (32)`.
+/// V1 (`ephemeral_x25519: None`):
+/// `cm (32) ‖ view_tag (1) ‖ kem_ciphertext (1088) ‖ payload_len (2) ‖ payload ‖ mac (32)`.
+///
+/// V2 (`ephemeral_x25519: Some(eph_pub)`):
+/// `cm (32) ‖ view_tag (1) ‖ kem_ciphertext (1088) ‖ (payload_len | 0x8000) (2) ‖ eph_pub (32) ‖ payload ‖ mac (32)`.
 fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
     out.extend_from_slice(&digest_bytes(&n.cm));
     out.push(n.view_tag);
     out.extend_from_slice(&n.kem_ciphertext);
-    out.extend_from_slice(&(n.payload.len() as u16).to_le_bytes());
+    let base_len = n.payload.len() as u16;
+    match &n.ephemeral_x25519 {
+        Some(eph_pub) => {
+            out.extend_from_slice(&(base_len | NOTE_FLAG_X25519_VIEW_TAG).to_le_bytes());
+            out.extend_from_slice(eph_pub);
+        }
+        None => {
+            out.extend_from_slice(&base_len.to_le_bytes());
+        }
+    }
     out.extend_from_slice(&n.payload);
     out.extend_from_slice(&n.mac);
 }
 
 /// One encrypted note's bytes (as nodes store and serve them).
 pub fn note_bytes(n: &EncryptedNote) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + 1 + NOTE_KEM_CT_BYTES + 2 + n.payload.len() + 32);
+    let eph_len = if n.ephemeral_x25519.is_some() { 32 } else { 0 };
+    let mut out =
+        Vec::with_capacity(32 + 1 + NOTE_KEM_CT_BYTES + 2 + eph_len + n.payload.len() + 32);
     encode_note(n, &mut out);
     out
 }
@@ -146,8 +164,8 @@ impl Reader<'_> {
     fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Option<usize> {
-        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?) as usize)
+    fn u16_raw(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }
     fn u32(&mut self) -> Option<usize> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
@@ -165,15 +183,27 @@ impl Reader<'_> {
         let cm = self.digest()?;
         let view_tag = self.u8()?;
         let kem_ciphertext = self.take(NOTE_KEM_CT_BYTES)?.to_vec();
-        let len = self.u16()?;
+        let raw_len = self.u16_raw()?;
+        let has_eph = (raw_len & NOTE_FLAG_X25519_VIEW_TAG) != 0;
+        let len = (raw_len & !NOTE_FLAG_X25519_VIEW_TAG) as usize;
         if !(32..=32 + MAX_MEMO_BYTES).contains(&len) {
             return None;
         }
+        let ephemeral_x25519 = if has_eph {
+            let pk: [u8; 32] = self.take(32)?.try_into().ok()?;
+            if pk == [0u8; 32] {
+                return None;
+            }
+            Some(pk)
+        } else {
+            None
+        };
         let payload = self.take(len)?.to_vec();
         let mac = self.take(32)?.try_into().ok()?;
         Some(EncryptedNote {
             cm,
             view_tag,
+            ephemeral_x25519,
             kem_ciphertext,
             payload,
             mac,
@@ -615,23 +645,42 @@ pub const SHIELDED_ADDRESS_PREFIX: &str = "address/shielded:";
 
 pub fn address_to_uri(a: &crate::pool::ShieldedAddress) -> String {
     let owner_bytes = digest_bytes(&a.owner);
-    let mut raw = Vec::with_capacity(owner_bytes.len() + a.kem_ek.len());
+    let scan_len = if a.scan_pub.is_some() { 32 } else { 0 };
+    let mut raw = Vec::with_capacity(owner_bytes.len() + a.kem_ek.len() + scan_len);
     raw.extend_from_slice(&owner_bytes);
     raw.extend_from_slice(&a.kem_ek);
+    if let Some(scan_pub) = &a.scan_pub {
+        raw.extend_from_slice(scan_pub);
+    }
     xcr_crypto::format_shielded_address(&raw)
 }
 
 pub fn address_from_uri(uri: &str) -> Option<crate::pool::ShieldedAddress> {
     let raw = xcr_crypto::parse_address_text(xcr_crypto::WORD_SHIELDED, uri)?;
-    let expected_raw_len = 32 + xcr_crypto::ML_KEM_768.encapsulation_key_bytes;
-    if raw.len() != expected_raw_len {
+    let v1_len = 32 + xcr_crypto::ML_KEM_768.encapsulation_key_bytes;
+    let v2_len = v1_len + 32;
+    if raw.len() != v1_len && raw.len() != v2_len {
         return None;
     }
     let owner = digest_from_bytes(&raw[..32])?;
-    let kem_ek = raw[32..].to_vec();
-    xcr_crypto::ML_KEM_768
-        .check_encapsulation_key(&kem_ek)
-        .then_some(crate::pool::ShieldedAddress { owner, kem_ek })
+    let kem_ek = raw[32..v1_len].to_vec();
+    if !xcr_crypto::ML_KEM_768.check_encapsulation_key(&kem_ek) {
+        return None;
+    }
+    let scan_pub = if raw.len() == v2_len {
+        let pk: [u8; 32] = raw[v1_len..].try_into().ok()?;
+        if pk == [0u8; 32] {
+            return None;
+        }
+        Some(pk)
+    } else {
+        None
+    };
+    Some(crate::pool::ShieldedAddress {
+        owner,
+        kem_ek,
+        scan_pub,
+    })
 }
 
 #[cfg(test)]

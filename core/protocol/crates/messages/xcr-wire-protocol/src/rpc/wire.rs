@@ -76,3 +76,18 @@ pub const MAX_PEERS_IN_REPLY: usize = 32;
 /// up to 5,359 bytes for a hybrid account. (This was 360, which only fit Schnorr owners, so
 /// every spend or revoke of a key issued by a hybrid wallet was refused as malformed.)
 pub const MAX_LIMITED_KEY_GRANT_BYTES: usize = 230 + HYBRID_SIGNATURE_WITH_KEY_BYTES;
+/// Largest tagged [`xcr_primitives::StateCommitment`] envelope carried in
+/// `NodeRpcResponse::StateCommitmentInfo` (`CLAIM-SAFE-14`).
+pub const MAX_STATE_COMMITMENT_WIRE_BYTES: usize = 128;
+/// Most signed transport locator records returned in one `NodeRpcResponse::TransportLocators`
+/// reply (`CLAIM-SAFE-07b`).
+pub const MAX_TRANSPORT_LOCATORS_REPLY: usize = 32;
+/// Largest signed transport locator record carried in `NodeRpcResponse::TransportLocators`
+/// (`CLAIM-SAFE-07b`).
+pub const MAX_TRANSPORT_LOCATOR_RECORD_BYTES: usize =
+    crate::p2p::MAX_TRANSPORT_LOCATOR_RECORD_BYTES;
+/// Largest target-zone locator byte payload carried in
+/// `NodeRpcRequest::SubmitLocalityBridgeCommit` (`CLAIM-SAFE-07b`).
+pub const MAX_LOCALITY_TARGET_LOCATOR_BYTES: usize = 256;
+/// Largest status message carried in `NodeRpcResponse::LocalityBridgeStatus` (`CLAIM-SAFE-07b`).
+pub const MAX_LOCALITY_STATUS_MESSAGE_BYTES: usize = 256;

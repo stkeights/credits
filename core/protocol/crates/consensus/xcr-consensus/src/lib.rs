@@ -76,10 +76,13 @@ pub use seal_bft::{
     HandoverCertificate, HandoverSignature, HandoverVote, MAX_PROPOSAL_ROUNDS_AHEAD,
     MAX_SEAL_SIGNATURE_BYTES, SealAction, SealCertificate, SealEngine, SealEquivocation,
     SealPrecommit, SealProposal, SealSafetyState, SealStep, SealTimeouts, SealVote, SealVoteKind,
-    seal_handover_message, seal_proposal_message, seal_vote_message,
+    VOTE_TAG_V3, seal_handover_message, seal_proposal_message, seal_vote_message,
+    seal_vote_signing_bytes,
 };
 
-pub use bft_median_clock::{ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample};
+pub use bft_median_clock::{
+    ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample, weighted_median_unix,
+};
 pub use compute_price::hashes_per_credit;
 pub use epoch_state_machine::{EpochLifecycleEngine, EpochTransitionReport};
 pub use fee_floor::{FEE_FLOOR_MIN_BITS, LOW_UTILISATION_PPT, step_fee_floor};

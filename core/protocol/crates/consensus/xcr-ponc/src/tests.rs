@@ -1106,3 +1106,319 @@ fn c4_silence_decay_keeps_weight_baseline_invariant_across_pre_and_post_decay_sh
     verify_dag.submit_share(post_share.clone()).unwrap();
     assert!(pre_share.verified_weight > post_share.verified_weight);
 }
+
+#[test]
+fn edge_relay_dag_gate_defaults_closed_and_opt_in_binds_receipt_root_without_committee_weight() {
+    const {
+        assert!(!EDGE_RELAY_ACTIVATED);
+    }
+    assert!(!edge_relay_accepted());
+
+    let seed = domain_hash("TEST.EDGE_RELAY.DAG", &[b"ep4"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let epoch = EpochId(4);
+    let miner = Address::from_bytes([0x11; 32]);
+    let relay_only = Address::from_bytes([0x22; 32]);
+    let root1 = Hash32([0xa1; 32]);
+    let root2 = Hash32([0xa2; 32]);
+    let root3 = Hash32([0xa3; 32]);
+
+    // Constructor rejects zero packets or zero receipt root.
+    assert!(ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 0, root1).is_none());
+    assert!(
+        ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 10, Hash32::ZERO).is_none()
+    );
+
+    let edge1 = ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 10, root1)
+        .expect("canonical edge relay share");
+    assert_eq!(edge1.verified_weight, 0);
+    // Genesis pin: `has_canonical_id` remains false for EdgeRelay; explicit helper checks EdgeRelay ID.
+    assert!(!edge1.has_canonical_id());
+    assert!(edge1.has_canonical_edge_relay_id());
+    assert!(!edge1.has_canonical_id_allowing_edge_relay(false));
+    assert!(edge1.has_canonical_id_allowing_edge_relay(true));
+
+    // Default DAG has `allow_edge_relay == false` and refuses EdgeRelay on all paths.
+    let mut default_dag = EpochShareDag::new(epoch, seed, 2, cfg);
+    assert!(!default_dag.allow_edge_relay);
+    assert_eq!(
+        default_dag.precheck_share_header(&edge1),
+        Err(ShareError::EdgeRelayDisabled)
+    );
+    assert_eq!(
+        default_dag.submit_share(edge1.clone()),
+        Err(ShareError::EdgeRelayDisabled)
+    );
+    assert_eq!(
+        default_dag.upsert_best_cpu_share(edge1.clone()),
+        Err(ShareError::EdgeRelayDisabled)
+    );
+
+    // Opt-in DAG accepts canonical zero-weight EdgeRelay shares and rejects forged non-zero weight.
+    let mut dag = EpochShareDag::new(epoch, seed, 2, cfg).with_edge_relay(true);
+    assert!(dag.allow_edge_relay);
+
+    let mut inflated = edge1.clone();
+    inflated.verified_weight = 1;
+    assert_eq!(
+        dag.precheck_share_header(&inflated),
+        Err(ShareError::InvalidWeight {
+            claimed: 1,
+            max_allowed: 0,
+        })
+    );
+    assert_eq!(
+        dag.submit_share(inflated),
+        Err(ShareError::InvalidWeight {
+            claimed: 1,
+            max_allowed: 0,
+        })
+    );
+
+    assert_eq!(dag.precheck_share_header(&edge1), Ok(()));
+    assert_eq!(dag.upsert_best_cpu_share(edge1.clone()), Ok(true));
+    assert_eq!(dag.worker_weight(&relay_only), 0);
+    assert_eq!(dag.edge_relay_commitments(), vec![(relay_only, 10, root1)]);
+
+    // Upgrading with equal or fewer packets is ignored; strictly more packets upgrades in-place.
+    let edge_same =
+        ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 10, root2).unwrap();
+    assert_eq!(dag.upsert_best_edge_relay_share(edge_same), Ok(false));
+
+    let edge2 = ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 25, root2).unwrap();
+    assert_eq!(dag.upsert_best_edge_relay_share(edge2.clone()), Ok(true));
+    assert_eq!(dag.edge_relay_commitments(), vec![(relay_only, 25, root2)]);
+    assert_eq!(dag.worker_weight(&relay_only), 0);
+    // Evicted `edge1` remains retired so it cannot be re-submitted.
+    assert_eq!(
+        dag.submit_share(edge1),
+        Err(ShareError::DuplicateShare(compute_share_id(
+            epoch,
+            &relay_only,
+            &[],
+            &root1,
+            0
+        )))
+    );
+
+    // A CPU share referencing `edge2` as parent prevents evicting `edge2` (`CONS-01`), and an
+    // `EdgeRelay` share from `miner` never inflates `miner`'s PoNC compute weight.
+    let cpu = ComputeShare::mine_cpu_share(epoch, &seed, miner, None, vec![edge2.id], 0, 2, &cfg);
+    let cpu_w = cpu.verified_weight;
+    dag.submit_share(cpu).unwrap();
+    assert_eq!(dag.worker_weight(&miner), cpu_w);
+
+    let miner_edge =
+        ComputeShare::new_edge_relay_share(epoch, miner, vec![], 16, Hash32([0xb1; 32])).unwrap();
+    dag.submit_share(miner_edge).unwrap();
+    assert_eq!(dag.worker_weight(&miner), cpu_w);
+
+    let edge3 = ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 50, root3).unwrap();
+    assert_eq!(dag.upsert_best_edge_relay_share(edge3), Ok(false));
+
+    // Work-only settlement ignores relay-only nodes and pays strictly by PoNC compute weight.
+    let work_only = dag.settle_epoch(Amount::from_bits(10_000));
+    assert_eq!(work_only.payouts.len(), 1);
+    assert_eq!(work_only.payouts[0].0, miner);
+    assert_eq!(work_only.payouts[0].2, cpu_w);
+}
+
+#[test]
+fn two_pool_forwarding_settlement_conserves_to_exact_bit_caps_at_half_and_never_inflates_committee_weight()
+ {
+    use std::collections::BTreeMap;
+    use xcr_crypto::{HybridKeyBundle, Keypair, SignatureScheme};
+    use xcr_primitives::{ChainDomain, FeeSplit};
+
+    let chain = ChainDomain::new("xcr-test-settle-fwd", Hash32([0x99; 32]));
+    let seed = domain_hash("TEST.FWD.SETTLE", &[b"ep5"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let epoch = EpochId(5);
+
+    // 4 hybrid PoNC CPU miners (`m0..m3`) + 2 relay-only nodes (`relay_1x`, `relay_4x`).
+    // `m0` is BOTH a PoNC miner AND a relay (earns from both pools, committee weight unchanged).
+    let mut miners: Vec<Keypair> = (10u8..14)
+        .map(|b| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [b; 32]))
+        .collect();
+    let mut eligible: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
+    for kp in &miners {
+        eligible.insert(kp.address(), kp.hybrid_key_bundle().unwrap().clone());
+    }
+
+    let relay_1x = Address::from_bytes([0xd1; 32]);
+    let relay_4x = Address::from_bytes([0xd2; 32]);
+    let miner_relay = miners[0].address();
+
+    let mut dag = EpochShareDag::new(epoch, seed, 2, cfg).with_edge_relay(true);
+    let mut expected_work_weights: BTreeMap<Address, u64> = BTreeMap::new();
+    for (i, kp) in miners.iter().enumerate() {
+        let sh = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            kp.address(),
+            None,
+            vec![],
+            (i as u64) * 50,
+            2,
+            &cfg,
+        );
+        expected_work_weights.insert(kp.address(), sh.verified_weight);
+        dag.submit_share(sh).unwrap();
+    }
+
+    // Issue verified hybrid receipts:
+    // - `relay_1x`: 3 peers × 3 packets = 9 credits => weight = √9 = 3
+    // - `relay_4x`: 3 peers × 12 packets = 36 credits => weight = √36 = 6 (4× credit => 2× weight!)
+    // - `miner_relay` (`miners[0]`): 3 other peers (`miners[1..4]`) × 3 packets = 9 credits => weight = √9 = 3
+    let mut receipts = Vec::new();
+    let mut next_pkt = 0u64;
+    let mut push_receipts = |relay: Address, rx: &mut Keypair, count: usize| {
+        for _ in 0..count {
+            let d = domain_hash("TEST.SETTLE.PKT", &[&next_pkt.to_le_bytes()]);
+            next_pkt += 1;
+            receipts.push(
+                SignedRelayReceipt::sign_with_hybrid(
+                    chain,
+                    epoch,
+                    relay,
+                    RelayTrafficKind::FastPayment,
+                    d,
+                    rx,
+                )
+                .unwrap(),
+            );
+        }
+    };
+    for miner in miners.iter_mut().take(3) {
+        push_receipts(relay_1x, miner, 3);
+        push_receipts(relay_4x, miner, 12);
+    }
+    for miner in miners.iter_mut().skip(1).take(3) {
+        push_receipts(miner_relay, miner, 3);
+    }
+
+    let relay_credits = score_relay_receipts(
+        &chain,
+        epoch,
+        &receipts,
+        &eligible,
+        MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+        MIN_DISTINCT_RELAY_PEERS_MAINNET,
+    );
+    assert_eq!(relay_credits.get(&relay_1x), Some(&9));
+    assert_eq!(relay_credits.get(&relay_4x), Some(&36));
+    assert_eq!(relay_credits.get(&miner_relay), Some(&9));
+
+    // Commit relay receipt roots into the Share-DAG and verify zero PoNC weight inflation.
+    let r1_root = compute_receipt_root(epoch, relay_1x, &receipts);
+    dag.submit_share(
+        ComputeShare::new_edge_relay_share(epoch, relay_1x, vec![], 9, r1_root).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dag.worker_weight(&relay_1x), 0);
+    assert_eq!(
+        dag.worker_weight(&miner_relay),
+        expected_work_weights[&miner_relay]
+    );
+
+    // 1. Inactive (`phi_bps == 0` or empty/zero credits) is bit-identical to `settle_epoch_with_split`.
+    let split = FeeSplit::compute(Amount::from_bits(123_457));
+    let drip = Amount::from_bits(777);
+    let baseline = dag.settle_epoch_with_split(split, drip);
+    assert_eq!(
+        dag.settle_split_with_forwarding(split, drip, 0, &relay_credits),
+        baseline
+    );
+    assert_eq!(
+        dag.settle_split_with_forwarding(split, drip, PHI_GENESIS_BPS, &BTreeMap::new()),
+        baseline
+    );
+    let mut zero_credits = BTreeMap::new();
+    zero_credits.insert(relay_1x, 0u128);
+    assert_eq!(
+        dag.settle_split_with_forwarding(split, drip, PHI_GENESIS_BPS, &zero_credits),
+        baseline
+    );
+
+    // 2. Active settlement across varied `phi_bps` including > 50% hard cap and odd/prime fee bits.
+    for (fee_bits, drip_bits, phi_bps) in [
+        (0u64, 0u64, 1u16),
+        (10_000, 500, PHI_GENESIS_BPS),
+        (123_457, 777, PHI_CEILING_GENESIS_BPS),
+        (99_999, 13, PHI_HARD_CAP_BPS),
+        (1, 3, 7_500),
+        (7, 11, u16::MAX),
+    ] {
+        let sp = FeeSplit::compute(Amount::from_bits(fee_bits));
+        let dr = Amount::from_bits(drip_bits);
+        let breakdown = dag.settle_split_with_forwarding_breakdown(sp, dr, phi_bps, &relay_credits);
+        let s = &breakdown.settlement;
+        assert_eq!(
+            dag.settle_split_with_forwarding(sp, dr, phi_bps, &relay_credits),
+            *s
+        );
+
+        let distributable =
+            s.minted_emission.bits() + s.worker_fee_pool.bits() + s.endurance_drip.bits();
+        let total_paid: u64 = s.payouts.iter().map(|(_, amt, _)| amt.bits()).sum();
+        let relay_sum: u64 = breakdown.relay_payouts.values().map(|a| a.bits()).sum();
+
+        // Exact 1-bit conservation.
+        assert_eq!(
+            total_paid, distributable,
+            "phi={phi_bps} must conserve exact bits"
+        );
+        assert_eq!(
+            breakdown.work_pool_paid.bits() + breakdown.forwarding_pool_paid.bits(),
+            distributable
+        );
+        assert_eq!(relay_sum, breakdown.forwarding_pool_paid.bits());
+
+        // Hard cap: forwarding pool NEVER exceeds half of distributable bits.
+        assert!(
+            breakdown.forwarding_pool_paid.bits() * 2 <= distributable,
+            "phi={phi_bps} exceeded 50% hard cap"
+        );
+        if phi_bps >= PHI_HARD_CAP_BPS {
+            assert_eq!(breakdown.forwarding_pool_paid.bits(), distributable / 2);
+        }
+
+        // Strict canonical `Address` ordering without duplicates.
+        assert!(s.payouts.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // Zero committee-weight inflation: relay-only nodes have weight 0, miners keep exact PoNC weight.
+        for &(addr, amt, weight) in &s.payouts {
+            if let Some(&expected_w) = expected_work_weights.get(&addr) {
+                assert_eq!(
+                    weight, expected_w,
+                    "miner committee weight must not be inflated"
+                );
+            } else {
+                assert_eq!(weight, 0, "relay-only node must carry 0 committee weight");
+                assert!(amt.bits() > 0);
+            }
+        }
+
+        // √-credit ratio check: weights 3 : 6 : 3 (total 12) give `relay_1x = miner_relay = F/4`
+        // and `relay_4x = F - 2*(F/4) = 2*(F/4) + (F % 4)` (exact to the single bit!).
+        let p_1x = breakdown.relay_payouts[&relay_1x].bits();
+        let p_4x = breakdown.relay_payouts[&relay_4x].bits();
+        let p_miner_relay = breakdown.relay_payouts[&miner_relay].bits();
+        assert_eq!(p_1x, p_miner_relay);
+        assert_eq!(p_4x, p_1x * 2 + (breakdown.forwarding_pool_paid.bits() % 4));
+    }
+
+    // 3. Empty DAG (zero PoNC compute work) mints 0 and pays 0 even with non-empty relay_credits.
+    let empty_dag = EpochShareDag::new(epoch, seed, 2, cfg).with_edge_relay(true);
+    let empty_settled =
+        empty_dag.settle_split_with_forwarding(split, drip, PHI_GENESIS_BPS, &relay_credits);
+    assert_eq!(empty_settled.minted_emission, Amount::ZERO);
+    assert!(empty_settled.payouts.is_empty());
+    assert_eq!(
+        empty_settled.endurance_deposited,
+        split
+            .endurance_deposit
+            .saturating_add(split.worker_reward)
+            .saturating_add(drip)
+    );
+}

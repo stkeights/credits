@@ -41,8 +41,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use xcr_consensus::vote_batch::MAX_PROOF_DEPTH;
 use xcr_consensus::{BatchVote, MAX_SEAL_SIGNATURE_BYTES, SealPrecommit};
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Codec, Hash, Opt, Pubkey, Raw, SampleMode, Sampler, Sig, Str, U8, U32, U64,
-    ZeroIsUnset,
+    Addr, Amt, Bundle, Bytes, Codec, Epoch, Hash, List32, NonEmptyBytes, Opt, Pubkey, Raw,
+    SampleMode, Sampler, Sig, Str, U8, U32, U64, Unique32, ZeroIsUnset,
 };
 
 use super::*;
@@ -420,6 +420,8 @@ impl Codec<SealReserves> for Reserves {
             // The list's reference is covered by its own tests (`p2p::tests`); sampling it here
             // would shift every pinned vector after it.
             pool: None,
+            relay: None,
+            dag_batches: None,
         }
     }
 }
@@ -588,6 +590,8 @@ consensus_codec!(
         state_root: Hash.sample(s),
         validator: Addr.sample(s),
         signature: sample_seal_signature(s),
+        reported_unix: None,
+        wide_state_commitment: None,
     }
 );
 consensus_codec!(
@@ -604,6 +608,7 @@ consensus_codec!(
                 state_root: Hash.sample(s),
                 signature: sample_seal_signature(s),
                 reported_unix: None,
+                wide_state_commitment: None,
             })
             .collect(),
     }
@@ -635,6 +640,290 @@ consensus_codec!(
                 validator: Addr.sample(s),
                 signature: sample_seal_signature(s),
             })
+            .collect(),
+    }
+);
+
+/// Extended committee member seal vote (`P2pMessage::SealVoteV2`, tag 67): V1 body followed by
+/// optional `reported_unix` (`CLAIM-SAFE-10b`) and/or wide `StateCommitment` (`CLAIM-SAFE-14`).
+pub(super) struct VoteV2;
+impl Codec<SealVote> for VoteV2 {
+    fn put(&self, value: &SealVote, out: &mut Vec<u8>) {
+        value.encode_extended_into(out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SealVote> {
+        SealVote::decode_extended_from(bytes, pos)
+    }
+    fn len(&self, value: &SealVote) -> usize {
+        value.encoded_extended_len()
+    }
+    fn sample(&self, s: &mut Sampler) -> SealVote {
+        let mut vote = Vote.sample(s);
+        match s.mode {
+            SampleMode::Smallest => {}
+            SampleMode::Typical => {
+                vote.reported_unix = Some(s.next());
+                let mut wide = [0u8; 48];
+                s.fill(&mut wide);
+                vote.wide_state_commitment = Some(StateCommitment::V2_384(wide));
+            }
+            SampleMode::Largest => {
+                vote.reported_unix = Some(s.next());
+                let mut wide = [0u8; 64];
+                s.fill(&mut wide);
+                vote.wide_state_commitment = Some(StateCommitment::V3_512(wide));
+            }
+        }
+        vote
+    }
+}
+
+/// Canonical network-profile tag + 32-byte genesis hash for a [`ChainDomain`].
+///
+/// Only the three canonical [`NetworkProfile`] chain IDs (`Mainnet`, `TestnetBeta`,
+/// `LocalDevnet`) are accepted on the wire so decoding never allocates or leaks `&'static str`.
+pub(super) struct ChainDomainCodec;
+impl ChainDomainCodec {
+    const MAINNET_TAG: u8 = 1;
+    const TESTNET_BETA_TAG: u8 = 2;
+    const LOCAL_DEVNET_TAG: u8 = 3;
+
+    fn tag_for(chain_id: &str) -> u8 {
+        if chain_id == NetworkProfile::Mainnet.chain_id() {
+            Self::MAINNET_TAG
+        } else if chain_id == NetworkProfile::TestnetBeta.chain_id() {
+            Self::TESTNET_BETA_TAG
+        } else if chain_id == NetworkProfile::LocalDevnet.chain_id() {
+            Self::LOCAL_DEVNET_TAG
+        } else {
+            0
+        }
+    }
+
+    fn chain_id_for(tag: u8) -> Option<&'static str> {
+        match tag {
+            Self::MAINNET_TAG => Some(NetworkProfile::Mainnet.chain_id()),
+            Self::TESTNET_BETA_TAG => Some(NetworkProfile::TestnetBeta.chain_id()),
+            Self::LOCAL_DEVNET_TAG => Some(NetworkProfile::LocalDevnet.chain_id()),
+            _ => None,
+        }
+    }
+}
+impl Codec<ChainDomain> for ChainDomainCodec {
+    fn put(&self, value: &ChainDomain, out: &mut Vec<u8>) {
+        out.push(Self::tag_for(value.chain_id));
+        Hash.put(&value.genesis_hash, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ChainDomain> {
+        let tag = U8.take(bytes, pos)?;
+        let chain_id = Self::chain_id_for(tag)?;
+        let genesis_hash = Hash.take(bytes, pos)?;
+        Some(ChainDomain::new(chain_id, genesis_hash))
+    }
+    fn len(&self, _: &ChainDomain) -> usize {
+        33
+    }
+    fn sample(&self, s: &mut Sampler) -> ChainDomain {
+        let tag = 1 + (s.next() % 3) as u8;
+        let chain_id = Self::chain_id_for(tag).expect("1..=3");
+        ChainDomain::new(chain_id, Hash.sample(s))
+    }
+}
+
+/// Signed forwarding receipt (`CLAIM-MINE-02`), checking `RelayTrafficKind::from_u8` and
+/// bounding signature length to `1..=HYBRID_SIGNATURE_WITH_KEY_BYTES`.
+pub(super) struct RelayReceiptCodec;
+impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
+    fn put(&self, value: &SignedRelayReceipt, out: &mut Vec<u8>) {
+        ChainDomainCodec.put(&value.chain, out);
+        Epoch.put(&value.epoch, out);
+        Addr.put(&value.relay_node, out);
+        Addr.put(&value.receiver_node, out);
+        U8.put(&value.traffic_kind.as_u8(), out);
+        Hash.put(&value.packet_digest, out);
+        NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).put(&value.signature, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SignedRelayReceipt> {
+        let chain = ChainDomainCodec.take(bytes, pos)?;
+        let epoch = Epoch.take(bytes, pos)?;
+        let relay_node = Addr.take(bytes, pos)?;
+        let receiver_node = Addr.take(bytes, pos)?;
+        let traffic_kind = RelayTrafficKind::from_u8(U8.take(bytes, pos)?)?;
+        let packet_digest = Hash.take(bytes, pos)?;
+        let signature = NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).take(bytes, pos)?;
+        Some(SignedRelayReceipt {
+            chain,
+            epoch,
+            relay_node,
+            receiver_node,
+            traffic_kind,
+            packet_digest,
+            signature,
+        })
+    }
+    fn len(&self, value: &SignedRelayReceipt) -> usize {
+        ChainDomainCodec.len(&value.chain)
+            + Epoch.len(&value.epoch)
+            + Addr.len(&value.relay_node)
+            + Addr.len(&value.receiver_node)
+            + 1
+            + Hash.len(&value.packet_digest)
+            + NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).len(&value.signature)
+    }
+    fn sample(&self, s: &mut Sampler) -> SignedRelayReceipt {
+        let kind_u8 = 1 + (s.next() % 4) as u8;
+        SignedRelayReceipt {
+            chain: ChainDomainCodec.sample(s),
+            epoch: Epoch.sample(s),
+            relay_node: Addr.sample(s),
+            receiver_node: Addr.sample(s),
+            traffic_kind: RelayTrafficKind::from_u8(kind_u8).expect("1..=4"),
+            packet_digest: Hash.sample(s),
+            signature: sample_seal_signature(s),
+        }
+    }
+}
+
+/// Authenticated BFT DAG vertex (`CLAIM-CONS-01`), enforcing `MAX_DAG_VERTEX_PARENTS` unique
+/// parent hashes, `MAX_DAG_VERTEX_SHARED_TXS` shared op IDs, canonical `ChainDomain`, and a
+/// validator signature (`FastSchnorr` or `Hybrid`) of at most `HYBRID_SIGNATURE_WITH_KEY_BYTES`.
+pub(super) struct DagVertexCodec;
+impl DagVertexCodec {
+    fn sig_encoded_len(sig: &Signature) -> usize {
+        match sig {
+            Signature::FastSchnorr { .. } => 65,
+            Signature::Hybrid {
+                ml_dsa_sig,
+                key_bundle: None,
+                ..
+            } => 1 + 64 + ml_dsa_sig.len() + 1,
+            Signature::Hybrid {
+                ml_dsa_sig,
+                key_bundle: Some(_),
+                ..
+            } => 1 + 64 + ml_dsa_sig.len() + 1 + HYBRID_KEY_BUNDLE_BYTES,
+            other => other.to_bytes().len(),
+        }
+    }
+}
+impl Codec<DagVertex> for DagVertexCodec {
+    fn put(&self, value: &DagVertex, out: &mut Vec<u8>) {
+        Hash.put(&value.id, out);
+        ChainDomainCodec.put(&value.chain, out);
+        Epoch.put(&value.epoch, out);
+        U64.put(&value.round, out);
+        Addr.put(&value.author, out);
+        Pubkey.put(&value.public_key, out);
+        Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).put(&value.parents, out);
+        List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).put(&value.shared_tx_ids, out);
+        let sig_bytes = value.signature.to_bytes();
+        NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).put(&sig_bytes, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<DagVertex> {
+        let id = Hash.take(bytes, pos)?;
+        let chain = ChainDomainCodec.take(bytes, pos)?;
+        let epoch = Epoch.take(bytes, pos)?;
+        let round = U64.take(bytes, pos)?;
+        let author = Addr.take(bytes, pos)?;
+        let public_key = Pubkey.take(bytes, pos)?;
+        let parents = Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).take(bytes, pos)?;
+        let shared_tx_ids = List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).take(bytes, pos)?;
+        let sig_bytes = NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).take(bytes, pos)?;
+        let signature = Signature::from_bytes(&sig_bytes)?;
+        if !matches!(
+            signature,
+            Signature::FastSchnorr { .. } | Signature::Hybrid { .. }
+        ) {
+            return None;
+        }
+        Some(DagVertex {
+            id,
+            chain,
+            epoch,
+            round,
+            author,
+            public_key,
+            parents,
+            shared_tx_ids,
+            signature,
+        })
+    }
+    fn len(&self, value: &DagVertex) -> usize {
+        Hash.len(&value.id)
+            + ChainDomainCodec.len(&value.chain)
+            + Epoch.len(&value.epoch)
+            + U64.len(&value.round)
+            + Addr.len(&value.author)
+            + Pubkey.len(&value.public_key)
+            + Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).len(&value.parents)
+            + List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).len(&value.shared_tx_ids)
+            + 4
+            + Self::sig_encoded_len(&value.signature)
+    }
+    fn sample(&self, s: &mut Sampler) -> DagVertex {
+        let id = Hash.sample(s);
+        let chain = ChainDomainCodec.sample(s);
+        let epoch = Epoch.sample(s);
+        let round = U64.sample(s);
+        let author = Addr.sample(s);
+        let public_key = Pubkey.sample(s);
+        let parents = Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).sample(s);
+        let shared_tx_ids = List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).sample(s);
+        let signature = match s.mode {
+            SampleMode::Smallest => Signature::FastSchnorr {
+                scheme: SignatureScheme::AccountSchnorr25519,
+                sig64: Raw.sample(s),
+            },
+            SampleMode::Typical => Signature::Hybrid {
+                sig64: Raw.sample(s),
+                ml_dsa_sig: s.bytes(HYBRID_SIGNATURE_BYTES - 66).into_boxed_slice(),
+                key_bundle: None,
+            },
+            SampleMode::Largest => Signature::Hybrid {
+                sig64: Raw.sample(s),
+                ml_dsa_sig: s.bytes(HYBRID_SIGNATURE_BYTES - 66).into_boxed_slice(),
+                key_bundle: Some(Box::new(Bundle.sample(s))),
+            },
+        };
+        DagVertex {
+            id,
+            chain,
+            epoch,
+            round,
+            author,
+            public_key,
+            parents,
+            shared_tx_ids,
+            signature,
+        }
+    }
+}
+
+consensus_codec!(
+    /// One committee member's signed vote attesting a linearized BFT DAG wave (`CLAIM-CONS-01`).
+    DagOrderVoteCodec,
+    DagOrderVote,
+    |s| DagOrderVote {
+        epoch: EpochId(s.next()),
+        wave: s.next(),
+        anchor_id: Hash.sample(s),
+        batch_digest: Hash.sample(s),
+        validator: Addr.sample(s),
+        signature: sample_seal_signature(s),
+    }
+);
+
+consensus_codec!(
+    /// Quorum certificate over a linearized BFT DAG wave (`CLAIM-CONS-01`).
+    DagOrderCertCodec,
+    DagOrderCertificate,
+    |s| DagOrderCertificate {
+        epoch: EpochId(s.next()),
+        wave: s.next(),
+        anchor_id: Hash.sample(s),
+        batch_digest: Hash.sample(s),
+        votes: (0..s.count(1, xcr_consensus::MAX_COMMITTEE_MEMBERS))
+            .map(|_| (Addr.sample(s), sample_seal_signature(s)))
             .collect(),
     }
 );

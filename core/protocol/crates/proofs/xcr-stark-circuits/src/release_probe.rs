@@ -583,6 +583,7 @@ fn proofs() -> Result<String, String> {
         EncryptedNote {
             cm: [Fp::ZERO; 4],
             view_tag: 0,
+            ephemeral_x25519: None,
             kem_ciphertext: Vec::new(),
             payload: Vec::new(),
             mac: [0; 32],

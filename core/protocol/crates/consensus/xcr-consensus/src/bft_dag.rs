@@ -37,6 +37,17 @@
 use super::*;
 use crate::seal_bft::verify_member_signature;
 
+/// Domain tag for deterministic BFT DAG wave leader selection and linearized wave batch digests
+/// (`CLAIM-CONS-01`).
+pub const DAG_BATCH_DOMAIN: &str = "XCR.BFTDAG.BATCH.V1";
+
+/// Chain-bound signing domain for quorum certificates over linearized BFT DAG waves
+/// (`CLAIM-CONS-01`).
+pub const DAG_CERT_DOMAIN: &str = "XCR.BFTDAG.CERT.V1";
+
+/// Maximum entries persisted per map in [`DagSafetyState`].
+pub const MAX_DAG_SAFETY_ENTRIES: usize = 8_192;
+
 /// Maximum number of parent vertex hashes permitted in a single [`DagVertex`] (`CONS-04`).
 pub const MAX_DAG_VERTEX_PARENTS: usize = 256;
 
@@ -191,7 +202,7 @@ impl DagVertex {
     }
 }
 
-/// Three-round uncertified pipelined BFT DAG ordering shared Vault transactions.
+/// Three-round pipelined BFT DAG ordering shared Vault and contract transactions.
 pub struct BftDagEngine {
     chain: ChainDomain,
     committee: QuorumCommittee,
@@ -199,6 +210,9 @@ pub struct BftDagEngine {
     by_round: BTreeMap<u64, Vec<Hash32>>,
     author_round_vertex: BTreeMap<(u64, Address), Hash32>,
     equivocators: BTreeSet<(u64, Address)>,
+    committed_vertices: BTreeSet<Hash32>,
+    committed_waves: BTreeSet<u64>,
+    ordered_ops: BTreeSet<Hash32>,
 }
 
 impl BftDagEngine {
@@ -210,7 +224,32 @@ impl BftDagEngine {
             by_round: BTreeMap::new(),
             author_round_vertex: BTreeMap::new(),
             equivocators: BTreeSet::new(),
+            committed_vertices: BTreeSet::new(),
+            committed_waves: BTreeSet::new(),
+            ordered_ops: BTreeSet::new(),
         }
+    }
+
+    #[inline]
+    pub const fn committee(&self) -> &QuorumCommittee {
+        &self.committee
+    }
+
+    #[inline]
+    pub const fn chain(&self) -> &ChainDomain {
+        &self.chain
+    }
+
+    pub fn vertex(&self, id: &Hash32) -> Option<&DagVertex> {
+        self.vertices.get(id)
+    }
+
+    pub fn round_vertices(&self, round: u64) -> &[Hash32] {
+        self.by_round.get(&round).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn is_wave_committed(&self, wave: u64) -> bool {
+        self.committed_waves.contains(&wave)
     }
 
     pub fn attach_key_bundle(&mut self, bundle: &HybridKeyBundle) -> bool {
@@ -335,8 +374,554 @@ impl BftDagEngine {
         self.has_2f_plus_1_round2_support(anchor_id)
     }
 
+    /// Deterministically linearizes wave `wave` (`anchor_round = 3 * wave`) once the wave leader's
+    /// anchor vertex achieves 3-round BFT commit finality.
+    ///
+    /// Traverses the anchor's uncommitted causal cone via DFS over `parents`, sorts uncommitted
+    /// vertices by `(round asc, author asc, id asc)`, marks them committed, collects unique
+    /// `shared_tx_ids` (excluding op IDs already ordered in earlier waves of this epoch, capped to
+    /// `max_ops`), and returns the [`CommittedDagWave`]. Returns `None` if the wave was already
+    /// committed, the leader has no vertex at `3 * wave`, or the anchor lacks 3-round commit.
+    pub fn linearize_committed_wave(
+        &mut self,
+        epoch_seed: Hash32,
+        wave: u64,
+        max_ops: usize,
+    ) -> Option<CommittedDagWave> {
+        if self
+            .committed_waves
+            .iter()
+            .next_back()
+            .is_some_and(|&last| wave <= last)
+        {
+            return None;
+        }
+        let anchor_round = wave.checked_mul(3)?;
+        let leader = wave_leader(&self.committee, epoch_seed, wave)?;
+        let &anchor_id = self.author_round_vertex.get(&(anchor_round, leader))?;
+        if self.committed_vertices.contains(&anchor_id) || !self.is_committed_3round(&anchor_id) {
+            return None;
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![anchor_id];
+        while let Some(vid) = stack.pop() {
+            if self.committed_vertices.contains(&vid) || !visited.insert(vid) {
+                continue;
+            }
+            if let Some(v) = self.vertices.get(&vid) {
+                for &parent in &v.parents {
+                    if !self.committed_vertices.contains(&parent) && !visited.contains(&parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+
+        let mut cone: Vec<(u64, Address, Hash32)> = visited
+            .into_iter()
+            .filter_map(|vid| {
+                let v = self.vertices.get(&vid)?;
+                Some((v.round, v.author, v.id))
+            })
+            .collect();
+        cone.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        self.committed_waves.insert(wave);
+        let mut ordered_ops = Vec::new();
+        for (_, _, vid) in cone {
+            self.committed_vertices.insert(vid);
+            if let Some(v) = self.vertices.get(&vid) {
+                for &tx_id in &v.shared_tx_ids {
+                    if ordered_ops.len() >= max_ops {
+                        break;
+                    }
+                    if self.ordered_ops.insert(tx_id) {
+                        ordered_ops.push(tx_id);
+                    }
+                }
+            }
+        }
+
+        let batch_digest =
+            compute_batch_digest(self.committee.epoch, wave, anchor_id, &ordered_ops);
+        Some(CommittedDagWave {
+            epoch: self.committee.epoch,
+            wave,
+            anchor_id,
+            ordered_ops,
+            batch_digest,
+        })
+    }
+
     #[inline]
     fn member_weight(&self, author: &Address) -> Option<u64> {
         self.committee.get_member(author).map(|m| m.weight)
     }
+}
+
+/// Deterministic compute-weighted wave leader selection for anchor round `3 * wave`, seeded by
+/// `domain_hash(DAG_BATCH_DOMAIN, &[b"leader", &epoch_seed.0, &wave.to_le_bytes()])`.
+pub fn wave_leader(committee: &QuorumCommittee, epoch_seed: Hash32, wave: u64) -> Option<Address> {
+    let members = committee.members();
+    if members.is_empty() {
+        return None;
+    }
+    let total: u128 = members.iter().map(|m| u128::from(m.weight)).sum();
+    if total == 0 {
+        return None;
+    }
+    let h = domain_hash(
+        DAG_BATCH_DOMAIN,
+        &[b"leader", &epoch_seed.0, &wave.to_le_bytes()],
+    );
+    let draw = u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes"));
+    let mut target = draw % total;
+    for m in members {
+        let w = u128::from(m.weight);
+        if target < w {
+            return Some(m.address);
+        }
+        target -= w;
+    }
+    members.last().map(|m| m.address)
+}
+
+/// Computes the canonical batch digest over a linearized BFT DAG wave under [`DAG_BATCH_DOMAIN`].
+pub fn compute_batch_digest(
+    epoch: EpochId,
+    wave: u64,
+    anchor_id: Hash32,
+    ordered_ops: &[Hash32],
+) -> Hash32 {
+    let mut ops_bytes = Vec::with_capacity(ordered_ops.len().saturating_mul(32));
+    for op in ordered_ops {
+        ops_bytes.extend_from_slice(op.as_bytes());
+    }
+    domain_hash(
+        DAG_BATCH_DOMAIN,
+        &[
+            &epoch.0.to_le_bytes(),
+            &wave.to_le_bytes(),
+            anchor_id.as_bytes(),
+            &(ordered_ops.len() as u32).to_le_bytes(),
+            &ops_bytes,
+        ],
+    )
+}
+
+/// A committed, deterministically linearized BFT DAG wave (`CLAIM-CONS-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedDagWave {
+    pub epoch: EpochId,
+    pub wave: u64,
+    pub anchor_id: Hash32,
+    pub ordered_ops: Vec<Hash32>,
+    pub batch_digest: Hash32,
+}
+
+impl CommittedDagWave {
+    /// Computes the canonical batch digest for `(epoch, wave, anchor_id, ordered_ops)`.
+    #[inline]
+    pub fn compute_batch_digest(
+        epoch: EpochId,
+        wave: u64,
+        anchor_id: Hash32,
+        ordered_ops: &[Hash32],
+    ) -> Hash32 {
+        compute_batch_digest(epoch, wave, anchor_id, ordered_ops)
+    }
+}
+
+/// Chain-bound signing digest for a [`DagOrderVote`] / [`DagOrderCertificate`] under
+/// [`DAG_CERT_DOMAIN`].
+pub fn dag_order_vote_message(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    wave: u64,
+    anchor_id: Hash32,
+    batch_digest: Hash32,
+) -> Hash32 {
+    chain_domain_hash(
+        DAG_CERT_DOMAIN,
+        chain,
+        &[
+            &epoch.0.to_le_bytes(),
+            &wave.to_le_bytes(),
+            anchor_id.as_bytes(),
+            batch_digest.as_bytes(),
+        ],
+    )
+}
+
+/// One committee member's signed vote attesting the linearized batch of a committed BFT DAG wave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagOrderVote {
+    pub epoch: EpochId,
+    pub wave: u64,
+    pub anchor_id: Hash32,
+    pub batch_digest: Hash32,
+    pub validator: Address,
+    pub signature: Vec<u8>,
+}
+
+impl DagOrderVote {
+    /// Chain- and epoch-bound signing message covered by `self.signature`.
+    pub fn signing_message(&self, chain: &ChainDomain) -> Hash32 {
+        dag_order_vote_message(
+            chain,
+            self.epoch,
+            self.wave,
+            self.anchor_id,
+            self.batch_digest,
+        )
+    }
+
+    /// Returns the validator's voting weight if it is a member of `committee` and signed this vote.
+    pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
+        if committee.epoch != self.epoch {
+            return None;
+        }
+        verify_member_signature(
+            committee,
+            &self.validator,
+            &self.signing_message(chain),
+            &self.signature,
+        )
+    }
+
+    /// Deterministic wire layout: `epoch (8) ‖ wave (8) ‖ anchor_id (32) ‖ batch_digest (32) ‖
+    /// validator (32) ‖ sig_len (2) ‖ signature`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.wave.to_le_bytes());
+        out.extend_from_slice(self.anchor_id.as_bytes());
+        out.extend_from_slice(self.batch_digest.as_bytes());
+        out.extend_from_slice(self.validator.as_bytes());
+        out.extend_from_slice(&(self.signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.signature);
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        8 + 8 + 32 + 32 + 32 + 2 + self.signature.len()
+    }
+
+    pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let epoch = EpochId(dag_take_u64(bytes, pos)?);
+        let wave = dag_take_u64(bytes, pos)?;
+        let anchor_id = Hash32::from_bytes(dag_take_array::<32>(bytes, pos)?);
+        let batch_digest = Hash32::from_bytes(dag_take_array::<32>(bytes, pos)?);
+        let validator = Address::from_bytes(dag_take_array::<32>(bytes, pos)?);
+        let signature = dag_take_signature(bytes, pos)?;
+        Some(Self {
+            epoch,
+            wave,
+            anchor_id,
+            batch_digest,
+            validator,
+            signature,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let vote = Self::decode_from(bytes, &mut pos)?;
+        (pos == bytes.len()).then_some(vote)
+    }
+}
+
+/// Quorum certificate (`>= 2f + 1` distinct committee weight) over a linearized BFT DAG wave
+/// (`CLAIM-CONS-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagOrderCertificate {
+    pub epoch: EpochId,
+    pub wave: u64,
+    pub anchor_id: Hash32,
+    pub batch_digest: Hash32,
+    pub votes: Vec<(Address, Vec<u8>)>,
+}
+
+impl DagOrderCertificate {
+    /// Assembles a verified [`DagOrderCertificate`] from matching valid [`DagOrderVote`]s if their
+    /// deduplicated committee weight reaches `quorum_threshold`.
+    pub fn from_votes(
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        votes: &[DagOrderVote],
+    ) -> Option<Self> {
+        let first = votes.first()?;
+        let mut collected: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
+        for vote in votes {
+            if (vote.epoch, vote.wave, vote.anchor_id, vote.batch_digest)
+                == (first.epoch, first.wave, first.anchor_id, first.batch_digest)
+                && vote.verify(chain, committee).is_some()
+            {
+                collected.insert(vote.validator, vote.signature.clone());
+            }
+        }
+        let cert = Self {
+            epoch: first.epoch,
+            wave: first.wave,
+            anchor_id: first.anchor_id,
+            batch_digest: first.batch_digest,
+            votes: collected.into_iter().collect(),
+        };
+        cert.verify(chain, committee).then_some(cert)
+    }
+
+    /// `true` iff every signature comes from a distinct member of `committee` (matching
+    /// `self.epoch`), verifies cryptographically (including hybrid key bundles), and the total
+    /// verified weight reaches [`QuorumCommittee::quorum_threshold`].
+    pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
+        if committee.epoch != self.epoch
+            || self.votes.is_empty()
+            || self.votes.len() > committee.members().len()
+        {
+            return false;
+        }
+        let message = dag_order_vote_message(
+            chain,
+            self.epoch,
+            self.wave,
+            self.anchor_id,
+            self.batch_digest,
+        );
+        let mut seen = BTreeSet::new();
+        let mut weight: u128 = 0;
+        for (validator, signature) in &self.votes {
+            if !seen.insert(*validator) {
+                return false;
+            }
+            match verify_member_signature(committee, validator, &message, signature) {
+                Some(w) => weight += u128::from(w),
+                None => return false,
+            }
+        }
+        weight >= u128::from(committee.quorum_threshold())
+    }
+
+    /// Deterministic wire layout: `epoch (8) ‖ wave (8) ‖ anchor_id (32) ‖ batch_digest (32) ‖
+    /// vote_count (2) ‖ votes`, each `validator (32) ‖ sig_len (2) ‖ signature`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.wave.to_le_bytes());
+        out.extend_from_slice(self.anchor_id.as_bytes());
+        out.extend_from_slice(self.batch_digest.as_bytes());
+        out.extend_from_slice(&(self.votes.len() as u16).to_le_bytes());
+        for (validator, sig) in &self.votes {
+            out.extend_from_slice(validator.as_bytes());
+            out.extend_from_slice(&(sig.len() as u16).to_le_bytes());
+            out.extend_from_slice(sig);
+        }
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        8 + 8
+            + 32
+            + 32
+            + 2
+            + self
+                .votes
+                .iter()
+                .map(|(_, sig)| 32 + 2 + sig.len())
+                .sum::<usize>()
+    }
+
+    pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let epoch = EpochId(dag_take_u64(bytes, pos)?);
+        let wave = dag_take_u64(bytes, pos)?;
+        let anchor_id = Hash32::from_bytes(dag_take_array::<32>(bytes, pos)?);
+        let batch_digest = Hash32::from_bytes(dag_take_array::<32>(bytes, pos)?);
+        let count = dag_take_u16(bytes, pos)? as usize;
+        if count == 0 || count > crate::COMMITTEE_DECODE_BOUND {
+            return None;
+        }
+        let mut votes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let validator = Address::from_bytes(dag_take_array::<32>(bytes, pos)?);
+            let signature = dag_take_signature(bytes, pos)?;
+            votes.push((validator, signature));
+        }
+        Some(Self {
+            epoch,
+            wave,
+            anchor_id,
+            batch_digest,
+            votes,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let cert = Self::decode_from(bytes, &mut pos)?;
+        (pos == bytes.len()).then_some(cert)
+    }
+}
+
+/// Durable anti-equivocation safety state persisted to `dag_votes.bin` so a restarted validator
+/// never authors two conflicting DAG vertices for one round or signs two conflicting order votes
+/// for one wave (`CLAIM-CONS-01`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DagSafetyState {
+    pub epoch: EpochId,
+    pub authored_rounds: BTreeMap<u32, Hash32>,
+    pub order_votes: BTreeMap<u64, (Hash32, Hash32)>,
+}
+
+const DAG_SAFETY_VERSION_V1: u8 = 1;
+
+impl DagSafetyState {
+    pub const fn new(epoch: EpochId) -> Self {
+        Self {
+            epoch,
+            authored_rounds: BTreeMap::new(),
+            order_votes: BTreeMap::new(),
+        }
+    }
+
+    /// Records `vertex_id` for `round`. Returns `false` if a different vertex was already authored
+    /// for `round` (blocking equivocation).
+    pub fn record_authored_round(&mut self, round: u32, vertex_id: Hash32) -> bool {
+        match self.authored_rounds.get(&round) {
+            Some(&existing) => existing == vertex_id,
+            None => {
+                self.authored_rounds.insert(round, vertex_id);
+                true
+            }
+        }
+    }
+
+    /// Records `(anchor_id, batch_digest)` for `wave`. Returns `false` if a different pair was
+    /// already signed for `wave` (blocking equivocation).
+    pub fn record_order_vote(
+        &mut self,
+        wave: u64,
+        anchor_id: Hash32,
+        batch_digest: Hash32,
+    ) -> bool {
+        match self.order_votes.get(&wave) {
+            Some(&existing) => existing == (anchor_id, batch_digest),
+            None => {
+                self.order_votes.insert(wave, (anchor_id, batch_digest));
+                true
+            }
+        }
+    }
+
+    /// Deterministic wire layout: `version (1) ‖ epoch (8) ‖ authored_count (4) ‖
+    /// [round (4) ‖ vertex_id (32)]* ‖ vote_count (4) ‖ [wave (8) ‖ anchor_id (32) ‖ batch_digest (32)]*`.
+    pub fn encode(&self) -> Vec<u8> {
+        let skip_authored = self
+            .authored_rounds
+            .len()
+            .saturating_sub(MAX_DAG_SAFETY_ENTRIES);
+        let kept_authored = self.authored_rounds.len() - skip_authored;
+        let skip_votes = self
+            .order_votes
+            .len()
+            .saturating_sub(MAX_DAG_SAFETY_ENTRIES);
+        let kept_votes = self.order_votes.len() - skip_votes;
+        let mut out = Vec::with_capacity(
+            1 + 8 + 4 + kept_authored.saturating_mul(36) + 4 + kept_votes.saturating_mul(72),
+        );
+        out.push(DAG_SAFETY_VERSION_V1);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&(kept_authored as u32).to_le_bytes());
+        for (&round, vertex_id) in self.authored_rounds.iter().skip(skip_authored) {
+            out.extend_from_slice(&round.to_le_bytes());
+            out.extend_from_slice(vertex_id.as_bytes());
+        }
+        out.extend_from_slice(&(kept_votes as u32).to_le_bytes());
+        for (&wave, (anchor_id, batch_digest)) in self.order_votes.iter().skip(skip_votes) {
+            out.extend_from_slice(&wave.to_le_bytes());
+            out.extend_from_slice(anchor_id.as_bytes());
+            out.extend_from_slice(batch_digest.as_bytes());
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let version = dag_take_array::<1>(bytes, &mut pos)?[0];
+        if version != DAG_SAFETY_VERSION_V1 {
+            return None;
+        }
+        let epoch = EpochId(dag_take_u64(bytes, &mut pos)?);
+        let authored_count = dag_take_u32(bytes, &mut pos)? as usize;
+        if authored_count > MAX_DAG_SAFETY_ENTRIES {
+            return None;
+        }
+        let mut authored_rounds = BTreeMap::new();
+        for _ in 0..authored_count {
+            let round = dag_take_u32(bytes, &mut pos)?;
+            let vertex_id = Hash32::from_bytes(dag_take_array::<32>(bytes, &mut pos)?);
+            if authored_rounds.insert(round, vertex_id).is_some() {
+                return None;
+            }
+        }
+        let vote_count = dag_take_u32(bytes, &mut pos)? as usize;
+        if vote_count > MAX_DAG_SAFETY_ENTRIES {
+            return None;
+        }
+        let mut order_votes = BTreeMap::new();
+        for _ in 0..vote_count {
+            let wave = dag_take_u64(bytes, &mut pos)?;
+            let anchor_id = Hash32::from_bytes(dag_take_array::<32>(bytes, &mut pos)?);
+            let batch_digest = Hash32::from_bytes(dag_take_array::<32>(bytes, &mut pos)?);
+            if order_votes
+                .insert(wave, (anchor_id, batch_digest))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        if pos != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            authored_rounds,
+            order_votes,
+        })
+    }
+}
+
+fn dag_take_array<const N: usize>(bytes: &[u8], pos: &mut usize) -> Option<[u8; N]> {
+    let arr = bytes.get(*pos..pos.checked_add(N)?)?.try_into().ok()?;
+    *pos += N;
+    Some(arr)
+}
+
+fn dag_take_u16(bytes: &[u8], pos: &mut usize) -> Option<u16> {
+    dag_take_array::<2>(bytes, pos).map(u16::from_le_bytes)
+}
+
+fn dag_take_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    dag_take_array::<4>(bytes, pos).map(u32::from_le_bytes)
+}
+
+fn dag_take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    dag_take_array::<8>(bytes, pos).map(u64::from_le_bytes)
+}
+
+fn dag_take_signature(bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let len = dag_take_u16(bytes, pos)? as usize;
+    if len == 0 || len > crate::MAX_SEAL_SIGNATURE_BYTES {
+        return None;
+    }
+    let sig = bytes.get(*pos..pos.checked_add(len)?)?.to_vec();
+    *pos += len;
+    Some(sig)
 }

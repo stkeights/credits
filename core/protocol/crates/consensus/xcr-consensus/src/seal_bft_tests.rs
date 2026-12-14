@@ -86,6 +86,8 @@ fn sign_vote(
         state_root: Hash32::ZERO,
         validator: kp.address(),
         signature: kp.sign(msg.as_bytes()).to_bytes(),
+        reported_unix: None,
+        wide_state_commitment: None,
     }
 }
 
@@ -890,6 +892,8 @@ fn a_node_outside_the_committee_follows_the_votes_and_the_certificate() {
             state_root: precommit.state_root,
             validator: precommit.validator,
             signature: precommit.signature.clone(),
+            reported_unix: precommit.reported_unix,
+            wide_state_commitment: precommit.wide_state_commitment,
         };
         for action in from_votes.on_vote(vote) {
             if let SealAction::Decided(c) = action {
@@ -967,6 +971,7 @@ fn a_certificate_must_carry_a_real_quorum() {
                     state_root: vote.state_root,
                     signature: vote.signature,
                     reported_unix: None,
+                    wide_state_commitment: None,
                 }
             })
             .collect(),
@@ -988,6 +993,7 @@ fn a_certificate_must_carry_a_real_quorum() {
                     state_root: vote.state_root,
                     signature: vote.signature,
                     reported_unix: None,
+                    wide_state_commitment: None,
                 }
             })
             .collect(),
@@ -1059,6 +1065,7 @@ fn messages_round_trip_and_reject_malformed_bytes() {
             state_root: vote.state_root,
             signature: vote.signature.clone(),
             reported_unix: None,
+            wide_state_commitment: None,
         }],
     };
     let mut absent_bytes = Vec::new();
@@ -1408,6 +1415,7 @@ fn hybrid_validator_precommits_need_their_key_bundle() {
                 state_root: vote.state_root,
                 signature: vote.signature,
                 reported_unix: None,
+                wide_state_commitment: None,
             }
         })
         .collect();
@@ -1449,6 +1457,7 @@ fn precommit_with_root(
         state_root: root,
         signature: kp.sign(msg.as_bytes()).to_bytes(),
         reported_unix: None,
+        wide_state_commitment: None,
     }
 }
 
@@ -1680,7 +1689,11 @@ fn h3_safety_state_stays_bounded_across_five_thousand_rounds_and_resumes_monoton
     let capped = SealSafetyState::decode(&bloated.encode())
         .expect("encode must cap signed entries to MAX_SAFETY_STATE_VOTES");
     assert_eq!(capped.signed.len(), 4_096);
-    assert!(capped.signed.contains_key(&(2_999, SealVoteKind::Precommit)));
+    assert!(
+        capped
+            .signed
+            .contains_key(&(2_999, SealVoteKind::Precommit))
+    );
 }
 
 #[test]
@@ -1696,6 +1709,7 @@ fn h6_certificates_decode_up_to_committee_decode_bound_and_reject_above() {
                     state_root: Hash32::ZERO,
                     signature: vec![0xaa; 65],
                     reported_unix: None,
+                    wide_state_commitment: None,
                 })
                 .collect(),
         }
@@ -1704,7 +1718,10 @@ fn h6_certificates_decode_up_to_committee_decode_bound_and_reject_above() {
     let mut bytes = Vec::new();
     cert_32.encode_into(&mut bytes);
     let mut pos = 0;
-    assert_eq!(SealCertificate::decode_from(&bytes, &mut pos), Some(cert_32));
+    assert_eq!(
+        SealCertificate::decode_from(&bytes, &mut pos),
+        Some(cert_32)
+    );
     assert_eq!(pos, bytes.len());
 
     let cert_65 = make_cert(crate::COMMITTEE_DECODE_BOUND + 1);
@@ -1776,6 +1793,7 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
             state_root: root_a,
             signature: sig_a.clone(),
             reported_unix: None,
+            wide_state_commitment: None,
         }],
     };
     assert!(valid_cert.verify(&CHAIN, &comm));
@@ -1805,6 +1823,8 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
         state_root: root_a,
         validator: kp.address(),
         signature: sig_a,
+        reported_unix: None,
+        wide_state_commitment: None,
     };
     let v2 = SealVote {
         epoch: EPOCH,
@@ -1814,6 +1834,8 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
         state_root: root_b,
         validator: kp.address(),
         signature: sig_b,
+        reported_unix: None,
+        wide_state_commitment: None,
     };
     let equiv = SealEquivocation::Vote {
         first: v1.clone(),
@@ -1825,8 +1847,22 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
     let mut sim = Sim::new(&[100, 100, 100, 100], &[]);
     let mut watcher = sim.engines[1].clone().expect("engine");
     let kp0 = &mut sim.keys[0];
-    let p_a = seal_vote_message(&CHAIN, EPOCH, 0, SealVoteKind::Prevote, Some(&s_id), &root_a);
-    let p_b = seal_vote_message(&CHAIN, EPOCH, 0, SealVoteKind::Prevote, Some(&s_id), &root_b);
+    let p_a = seal_vote_message(
+        &CHAIN,
+        EPOCH,
+        0,
+        SealVoteKind::Prevote,
+        Some(&s_id),
+        &root_a,
+    );
+    let p_b = seal_vote_message(
+        &CHAIN,
+        EPOCH,
+        0,
+        SealVoteKind::Prevote,
+        Some(&s_id),
+        &root_b,
+    );
     let pv1 = SealVote {
         epoch: EPOCH,
         round: 0,
@@ -1835,6 +1871,8 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
         state_root: root_a,
         validator: kp0.address(),
         signature: kp0.sign(p_a.as_bytes()).to_bytes(),
+        reported_unix: None,
+        wide_state_commitment: None,
     };
     let pv2 = SealVote {
         epoch: EPOCH,
@@ -1844,6 +1882,8 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
         state_root: root_b,
         validator: kp0.address(),
         signature: kp0.sign(p_b.as_bytes()).to_bytes(),
+        reported_unix: None,
+        wide_state_commitment: None,
     };
     let _ = watcher.on_vote(pv1.clone());
     assert!(watcher.holds_vote(&pv1));
@@ -1854,4 +1894,350 @@ fn m3_certificate_rejects_uncommitted_reported_unix_and_m9_detects_state_root_eq
         SealAction::Equivocation(SealEquivocation::Vote { first, second })
         if first.state_root == root_a && second.state_root == root_b
     )));
+}
+
+#[test]
+fn v3_votes_certificates_safety_state_and_engine_enforce_clock_and_wide_commitments() {
+    use xcr_primitives::{DigestWidth, StateCommitment};
+
+    let mut keys: Vec<Keypair> = (0..4)
+        .map(|i| {
+            let mut seed = [0u8; 32];
+            seed[0] = i as u8 + 1;
+            seed[1] = 0x77;
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, seed)
+        })
+        .collect();
+    let mut committee = committee_of(&keys, &[100, 100, 100, 100]);
+    for kp in &keys {
+        assert!(committee.attach_key_bundle(kp.hybrid_key_bundle().expect("hybrid")));
+    }
+
+    let seal_id = seal("v3-seal");
+    let root256 = seal("root-256");
+    let wide384 = StateCommitment::V2_384([0x38; 48]);
+    let wide512 = StateCommitment::V3_512([0x51; 64]);
+
+    // 1. Signing byte widths: V2=32B, V3 clock-only=32B, V3 384-bit=48B, V3 512-bit=64B.
+    assert_eq!(
+        seal_vote_signing_bytes(
+            &CHAIN,
+            EPOCH,
+            0,
+            SealVoteKind::Precommit,
+            Some(seal_id),
+            root256,
+            None,
+            None
+        )
+        .len(),
+        32
+    );
+    assert_eq!(
+        seal_vote_signing_bytes(
+            &CHAIN,
+            EPOCH,
+            0,
+            SealVoteKind::Precommit,
+            Some(seal_id),
+            root256,
+            Some(1_800_000_000),
+            None
+        )
+        .len(),
+        32
+    );
+    assert_eq!(
+        seal_vote_signing_bytes(
+            &CHAIN,
+            EPOCH,
+            0,
+            SealVoteKind::Precommit,
+            Some(seal_id),
+            root256,
+            Some(1_800_000_000),
+            Some(wide384)
+        )
+        .len(),
+        48
+    );
+    assert_eq!(
+        seal_vote_signing_bytes(
+            &CHAIN,
+            EPOCH,
+            0,
+            SealVoteKind::Precommit,
+            Some(seal_id),
+            root256,
+            Some(1_800_000_000),
+            Some(wide512)
+        )
+        .len(),
+        64
+    );
+
+    let make_vote = |kp: &mut Keypair,
+                     round: u32,
+                     kind: SealVoteKind,
+                     ts: Option<u64>,
+                     wide: Option<StateCommitment>|
+     -> SealVote {
+        let msg =
+            seal_vote_signing_bytes(&CHAIN, EPOCH, round, kind, Some(seal_id), root256, ts, wide);
+        SealVote {
+            epoch: EPOCH,
+            round,
+            kind,
+            seal_id: Some(seal_id),
+            state_root: root256,
+            validator: kp.address(),
+            signature: kp.sign(&msg).to_bytes(),
+            reported_unix: ts,
+            wide_state_commitment: wide,
+        }
+    };
+
+    // 2. Hybrid signatures verify over 48B and 64B V3 digests, and extended vote wire codec
+    //    round-trips all 4 flag combinations (0x00..=0x03) while rejecting V1_256 and > 0x03.
+    for (ts, wide) in [
+        (None, None),
+        (Some(1_800_000_010), None),
+        (None, Some(wide384)),
+        (Some(1_800_000_020), Some(wide384)),
+        (Some(1_800_000_030), Some(wide512)),
+    ] {
+        let v = make_vote(&mut keys[0], 0, SealVoteKind::Precommit, ts, wide);
+        assert_eq!(v.verify(&CHAIN, &committee), Some(100));
+        let mut ext_bytes = Vec::new();
+        v.encode_extended_into(&mut ext_bytes);
+        assert_eq!(ext_bytes.len(), v.encoded_extended_len());
+        let mut pos = 0;
+        assert_eq!(
+            SealVote::decode_extended_from(&ext_bytes, &mut pos),
+            Some(v)
+        );
+        assert_eq!(pos, ext_bytes.len());
+    }
+    // Reject V1_256 inside wide_state_commitment on both verify and decode.
+    let bad_v1_wide = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_000),
+        Some(StateCommitment::v1(root256)),
+    );
+    assert!(bad_v1_wide.verify(&CHAIN, &committee).is_none());
+    let mut bad_v1_bytes = Vec::new();
+    bad_v1_wide.encode_extended_into(&mut bad_v1_bytes);
+    assert!(SealVote::decode_extended_from(&bad_v1_bytes, &mut 0).is_none());
+
+    // Reject unknown ext_flags > 0x03.
+    let plain_vote = make_vote(&mut keys[0], 0, SealVoteKind::Precommit, None, None);
+    let mut bad_flag_vote = Vec::new();
+    plain_vote.encode_extended_into(&mut bad_flag_vote);
+    *bad_flag_vote.last_mut().unwrap() = 0x04;
+    assert!(SealVote::decode_extended_from(&bad_flag_vote, &mut 0).is_none());
+
+    // 3. Equivocation catches conflicting `reported_unix` and conflicting `wide_state_commitment`.
+    let v_ts_a = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_010),
+        None,
+    );
+    let v_ts_b = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_099),
+        None,
+    );
+    assert_eq!(
+        SealEquivocation::Vote {
+            first: v_ts_a,
+            second: v_ts_b,
+        }
+        .verify(&CHAIN, &committee),
+        Some(keys[0].address())
+    );
+    let v_w_a = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_010),
+        Some(wide384),
+    );
+    let v_w_b = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_010),
+        Some(StateCommitment::V2_384([0x39; 48])),
+    );
+    assert_eq!(
+        SealEquivocation::Vote {
+            first: v_w_a,
+            second: v_w_b,
+        }
+        .verify(&CHAIN, &committee),
+        Some(keys[0].address())
+    );
+
+    // 4. SealEngine policy enforcement (`with_clock_policy(true).with_commitment_width(Bits384)`):
+    //    rejects non-conforming precommits, decides conforming quorum, preserves extensions in
+    //    `gossip_messages` and `SealCertificate`, and computes Byzantine-resistant weighted median!
+    let mut engine = SealEngine::new(
+        CHAIN,
+        committee.clone(),
+        &seal("proposer-seed"),
+        Some(keys[0].address()),
+        SealTimeouts::default(),
+    )
+    .expect("engine")
+    .with_clock_policy(true)
+    .with_commitment_width(DigestWidth::Bits384);
+
+    // Precommit missing clock or using 256-bit width is rejected by policy.
+    let v_no_clock = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        None,
+        Some(wide384),
+    );
+    assert!(engine.on_vote(v_no_clock.clone()).is_empty());
+    assert!(!engine.holds_vote(&v_no_clock));
+    let v_wrong_width = make_vote(
+        &mut keys[0],
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_060),
+        None,
+    );
+    assert!(engine.on_vote(v_wrong_width.clone()).is_empty());
+    assert!(!engine.holds_vote(&v_wrong_width));
+
+    // Three conforming precommits (one Byzantine extreme timestamp, two honest timestamps):
+    let timestamps = [1_800_000_060u64, 1_800_000_062, u64::MAX];
+    let mut decided_cert = None;
+    for (idx, &ts) in timestamps.iter().enumerate() {
+        let vote = make_vote(
+            &mut keys[idx],
+            0,
+            SealVoteKind::Precommit,
+            Some(ts),
+            Some(wide384),
+        );
+        for act in engine.on_vote(vote.clone()) {
+            if let SealAction::Decided(cert) = act {
+                decided_cert = Some(cert);
+            }
+        }
+        assert!(engine.holds_vote(&vote));
+    }
+    let cert = decided_cert.expect("quorum of 384-bit clock-carrying precommits decides");
+    assert!(cert.verify_with_policy(&CHAIN, &committee, true, DigestWidth::Bits384));
+    assert!(!cert.verify_with_policy(&CHAIN, &committee, false, DigestWidth::Bits384));
+    assert!(!cert.verify_with_policy(&CHAIN, &committee, true, DigestWidth::Bits256));
+    assert!(!cert.verify_with_policy(&CHAIN, &committee, true, DigestWidth::Bits512));
+    assert_eq!(cert.weighted_median_unix(&committee), Some(1_800_000_062));
+    assert!(cert.attests_state_commitment(&committee, &wide384));
+    assert!(!cert.attests_state_commitment(&committee, &StateCommitment::v1(root256)));
+    assert!(!cert.attests_state_commitment(&committee, &StateCommitment::V2_384([0u8; 48])));
+    assert!(!cert.attests_state_commitment(&committee, &wide512));
+
+    // Certificate wire round-trip with both clock + 384-bit commitment (`flags == 0x03`).
+    let mut cert_bytes = Vec::new();
+    cert.encode_into(&mut cert_bytes);
+    assert_eq!(cert_bytes.len(), cert.encoded_len());
+    let mut pos = 0;
+    assert_eq!(
+        SealCertificate::decode_from(&cert_bytes, &mut pos),
+        Some(cert.clone())
+    );
+    assert_eq!(pos, cert_bytes.len());
+
+    // `gossip_messages` preserves `reported_unix` and `wide_state_commitment`.
+    let (_, gossip_votes) = engine.gossip_messages();
+    assert_eq!(gossip_votes.len(), 3);
+    assert!(
+        gossip_votes
+            .iter()
+            .all(|v| v.reported_unix.is_some() && v.wide_state_commitment == Some(wide384))
+    );
+
+    // 5. SealSafetyState V3 persistence + legacy V2 decode + crash-restart metadata reuse.
+    let mut restart_eng = SealEngine::new(
+        CHAIN,
+        committee.clone(),
+        &seal("proposer-seed"),
+        Some(keys[0].address()),
+        SealTimeouts::default(),
+    )
+    .expect("engine")
+    .with_clock_policy(true)
+    .with_commitment_width(DigestWidth::Bits512);
+    let _ = restart_eng.start();
+    let _ = restart_eng.on_timeout(0, SealStep::Propose);
+    let _ = restart_eng.on_timeout(0, SealStep::Prevote);
+    restart_eng.record_signed_vote_metadata(
+        0,
+        SealVoteKind::Precommit,
+        Some(1_800_000_123),
+        Some(wide512),
+    );
+    // Attempting to overwrite the recorded timestamp for the same `(round, kind)` is ignored!
+    restart_eng.record_signed_vote_metadata(
+        0,
+        SealVoteKind::Precommit,
+        Some(1_999_999_999),
+        Some(wide384),
+    );
+    let saved = restart_eng.safety_state();
+    assert_eq!(
+        saved.signed_vote_metadata(0, SealVoteKind::Precommit),
+        Some((Some(1_800_000_123), Some(wide512)))
+    );
+    let saved_bytes = saved.encode();
+    let restored = SealSafetyState::decode(&saved_bytes).expect("v3 safety state decodes");
+    assert_eq!(restored, saved);
+
+    let mut after_crash = SealEngine::new(
+        CHAIN,
+        committee,
+        &seal("proposer-seed"),
+        Some(keys[0].address()),
+        SealTimeouts::default(),
+    )
+    .expect("engine")
+    .with_clock_policy(true)
+    .with_commitment_width(DigestWidth::Bits512);
+    let _ = after_crash.resume(&restored);
+    assert_eq!(
+        after_crash.signed_vote_metadata(0, SealVoteKind::Precommit),
+        Some((Some(1_800_000_123), Some(wide512)))
+    );
+
+    // Legacy V2 bytes (`0x80` without `0x40` and without per-vote ext_flags) still decode cleanly.
+    let mut legacy_v2 = Vec::new();
+    legacy_v2.extend_from_slice(&EPOCH.0.to_le_bytes());
+    legacy_v2.push(0x80 | 1); // V2 + locked
+    legacy_v2.extend_from_slice(&0u32.to_le_bytes());
+    legacy_v2.extend_from_slice(seal_id.as_bytes());
+    legacy_v2.push(1); // valid
+    legacy_v2.extend_from_slice(&0u32.to_le_bytes());
+    legacy_v2.extend_from_slice(seal_id.as_bytes());
+    legacy_v2.extend_from_slice(&1u32.to_le_bytes()); // 1 vote
+    legacy_v2.extend_from_slice(&0u32.to_le_bytes());
+    legacy_v2.push(SealVoteKind::Precommit as u8);
+    legacy_v2.push(1);
+    legacy_v2.extend_from_slice(seal_id.as_bytes());
+    let decoded_v2 = SealSafetyState::decode(&legacy_v2).expect("legacy v2 decodes");
+    assert_eq!(decoded_v2.locked, Some((0, seal_id)));
+    assert_eq!(decoded_v2.valid, Some((0, seal_id)));
+    assert_eq!(
+        decoded_v2.signed_vote_metadata(0, SealVoteKind::Precommit),
+        Some((None, None))
+    );
 }

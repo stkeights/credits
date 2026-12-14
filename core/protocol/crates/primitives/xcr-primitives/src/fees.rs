@@ -414,6 +414,38 @@ impl LaneFeeMarket {
         }
     }
 
+    /// Reconfigures all three fee lanes when active `ProtocolRules` change at an epoch boundary.
+    ///
+    /// Preserves each lane's live `base_fee_bits` whenever it is already at or above the new
+    /// floor so crossing an activation epoch never resets accumulated congestion pricing.
+    pub fn reconfigure_for_rules(
+        &mut self,
+        min_base_fee_bits: u64,
+        elastic_1bit_floor: bool,
+        fast_cap: usize,
+        seal_cap: usize,
+        shielded_cap: usize,
+    ) {
+        let floor = if elastic_1bit_floor {
+            1
+        } else {
+            min_base_fee_bits.max(1)
+        };
+        for lane in [
+            &mut self.fast_pay,
+            &mut self.contract_seal,
+            &mut self.shielded_pool,
+        ] {
+            lane.min_fee_bits = floor;
+            if lane.base_fee_bits < floor {
+                lane.base_fee_bits = floor;
+            }
+        }
+        self.fast_path_lane_capacity = fast_cap.max(1);
+        self.seal_lane_capacity = seal_cap.max(1);
+        self.shielded_lane_capacity = shielded_cap.max(1);
+    }
+
     /// Updates all three rooms at an epoch seal from the epoch's observed counts.
     pub fn on_epoch_sealed(
         &mut self,
@@ -1136,5 +1168,81 @@ mod tests {
             assert_compute_conserves(bits);
             assert_supply_line_conserves(bits);
         }
+    }
+
+    #[test]
+    fn reconfigure_for_rules_enables_1bit_floor_while_preserving_live_fees() {
+        let mut rooms = LaneFeeMarket::new_for_rules(MIN_BASE_FEE_BITS, false);
+        assert_eq!(rooms.fast_pay.min_fee_bits, MIN_BASE_FEE_BITS);
+        assert_eq!(rooms.contract_seal.min_fee_bits, MIN_BASE_FEE_BITS);
+        assert_eq!(rooms.shielded_pool.min_fee_bits, MIN_BASE_FEE_BITS);
+
+        // Congest contract_seal while fast_pay and shielded_pool stay quiet at the 10-bit floor.
+        for _ in 0..10 {
+            rooms.on_epoch_sealed(0, rooms.seal_lane_capacity, 0);
+        }
+        let fast_before = rooms.fast_pay.base_fee().bits();
+        let seal_before = rooms.contract_seal.base_fee().bits();
+        let shielded_before = rooms.shielded_pool.base_fee().bits();
+        assert_eq!(fast_before, MIN_BASE_FEE_BITS);
+        assert!(seal_before > MIN_BASE_FEE_BITS);
+        assert_eq!(shielded_before, MIN_BASE_FEE_BITS);
+
+        // Activate elastic 1-bit floor and updated lane capacities at an epoch boundary.
+        rooms.reconfigure_for_rules(MIN_BASE_FEE_BITS, true, 12_000, 512, 4_096);
+        assert_eq!(rooms.fast_path_lane_capacity, 12_000);
+        assert_eq!(rooms.seal_lane_capacity, 512);
+        assert_eq!(rooms.shielded_lane_capacity, 4_096);
+        assert_eq!(rooms.fast_pay.min_fee_bits, 1);
+        assert_eq!(rooms.contract_seal.min_fee_bits, 1);
+        assert_eq!(rooms.shielded_pool.min_fee_bits, 1);
+
+        // Live fees are preserved across activation (not reset).
+        assert_eq!(rooms.fast_pay.base_fee().bits(), fast_before);
+        assert_eq!(rooms.contract_seal.base_fee().bits(), seal_before);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), shielded_before);
+
+        // Subsequent quiet epochs step all three lanes down to the 1-bit floor.
+        for _ in 0..64 {
+            rooms.on_epoch_sealed(0, 0, 0);
+        }
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        assert_eq!(rooms.contract_seal.base_fee().bits(), 1);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+    }
+
+    #[test]
+    fn reconfigure_for_rules_clamps_below_new_floor_and_zero_capacities() {
+        let mut rooms = LaneFeeMarket::new_for_rules(MIN_BASE_FEE_BITS, true);
+        for _ in 0..32 {
+            rooms.on_epoch_sealed(0, 0, 0);
+        }
+        // Push contract_seal above 25 bits while other lanes remain at 1 bit.
+        for _ in 0..25 {
+            rooms.on_epoch_sealed(0, rooms.seal_lane_capacity, 0);
+        }
+        let elevated_seal = rooms.contract_seal.base_fee().bits();
+        assert!(elevated_seal > 25);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 1);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 1);
+
+        // Disable elastic floor with floor = 25 and zero capacities (clamped to >= 1).
+        rooms.reconfigure_for_rules(25, false, 0, 0, 0);
+        assert_eq!(rooms.fast_path_lane_capacity, 1);
+        assert_eq!(rooms.seal_lane_capacity, 1);
+        assert_eq!(rooms.shielded_lane_capacity, 1);
+        assert_eq!(rooms.fast_pay.min_fee_bits, 25);
+        assert_eq!(rooms.contract_seal.min_fee_bits, 25);
+        assert_eq!(rooms.shielded_pool.min_fee_bits, 25);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 25);
+        assert_eq!(rooms.shielded_pool.base_fee().bits(), 25);
+        assert_eq!(rooms.contract_seal.base_fee().bits(), elevated_seal);
+
+        // Passing min_base_fee_bits = 0 with elastic = false still enforces a minimum floor of 1.
+        rooms.reconfigure_for_rules(0, false, 16, 16, 16);
+        assert_eq!(rooms.fast_pay.min_fee_bits, 1);
+        assert_eq!(rooms.contract_seal.min_fee_bits, 1);
+        assert_eq!(rooms.shielded_pool.min_fee_bits, 1);
+        assert_eq!(rooms.fast_pay.base_fee().bits(), 25);
     }
 }
