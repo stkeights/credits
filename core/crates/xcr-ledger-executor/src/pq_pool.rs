@@ -583,6 +583,231 @@ mod tests {
         assert!(!accepted, "{msg}");
     }
 
+    /// Proves CLAIM-SAFE-17b.
+    #[test]
+    fn wallets_bypass_ml_kem_trial_decryption_via_lightweight_view_tag() {
+        use xcr_stark_circuits::pool::{cheap_kex_view_tag, digest_bytes};
+        use xcr_stark_circuits::pool_tx::{note_bytes, note_from_bytes};
+
+        let mut w = world("view_tag_bypass");
+        let chain = crate::test_chain();
+        let rules = crate::test_genesis_rules();
+        let bob = SpendingKey::from_seed(&[0xb1; 32]);
+        let carol = SpendingKey::from_seed(&[0xc1; 32]);
+
+        let sign_deposit = |w: &mut World, outputs: &[(xcr_stark_circuits::pool::Note, xcr_stark_circuits::pool::EncryptedNote)], amount: u64, seed: u8| {
+            let deposit = Deposit {
+                from: w.account.address(),
+                amount,
+                public_key: w.account.public_key(),
+                signature: Vec::new(),
+            };
+            let mut tx = build_pool_tx(
+                &chain,
+                w.tree.root(),
+                &[],
+                outputs,
+                FEE,
+                Some(deposit),
+                None,
+                [seed; 32],
+            )
+            .unwrap();
+            let sig = w
+                .account
+                .sign_publishing_key_bundle(tx.tx_id(&chain).as_bytes())
+                .unwrap();
+            tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
+            tx
+        };
+
+        // 1. Submit two V2 tagged notes for Alice through `PqPoolTransact`.
+        let alice_v2_a = create_note(&w.alice.tagged_address(), 1_200, b"v2-a", &[0x11; 32]).unwrap();
+        let alice_v2_b = create_note(&w.alice.tagged_address(), 1_800, b"v2-b", &[0x12; 32]).unwrap();
+        assert!(alice_v2_a.1.ephemeral_x25519.is_some());
+        assert!(alice_v2_b.1.ephemeral_x25519.is_some());
+        let tagged_tx = sign_deposit(&mut w, &[alice_v2_a.clone(), alice_v2_b.clone()], 3_000 + FEE, 0x13);
+        let (accepted, msg) = submit(&mut w, &chain, &tagged_tx);
+        assert!(accepted, "{msg}");
+        let pos_v2_a = w.tree.append(tagged_tx.outputs[0].cm);
+        w.tree.append(tagged_tx.outputs[1].cm);
+
+        // 2. Submit one legacy V1 untagged note for Alice + one V2 tagged decoy note for Bob.
+        let alice_v1 = create_note(&w.alice.address(), 900, b"v1-legacy", &[0x14; 32]).unwrap();
+        let bob_v2 = create_note(&bob.tagged_address(), 1_100, b"bob-v2", &[0x15; 32]).unwrap();
+        assert!(alice_v1.1.ephemeral_x25519.is_none());
+        assert_eq!(alice_v1.1.view_tag, 0);
+        assert!(bob_v2.1.ephemeral_x25519.is_some());
+        let mixed_tx = sign_deposit(&mut w, &[alice_v1.clone(), bob_v2], 2_000 + FEE, 0x16);
+        let (accepted, msg) = submit(&mut w, &chain, &mixed_tx);
+        assert!(accepted, "{msg}");
+        w.tree.append(mixed_tx.outputs[0].cm);
+        w.tree.append(mixed_tx.outputs[1].cm);
+
+        // 3. Spend one of Alice's V2 tagged notes into a fresh V2 tagged change note + Carol decoy.
+        let spend_in = SpendInput {
+            note: alice_v2_a.0.clone(),
+            position: pos_v2_a,
+            path: w.tree.path(pos_v2_a).unwrap(),
+            ask: w.alice.ask,
+            nk: w.alice.nk,
+        };
+        let alice_v2_c =
+            create_note(&w.alice.tagged_address(), 700, b"v2-change", &[0x17; 32]).unwrap();
+        let carol_v2 =
+            create_note(&carol.tagged_address(), 500 - FEE, b"carol-v2", &[0x18; 32]).unwrap();
+        let spend = build_pool_tx(
+            &chain,
+            w.tree.root(),
+            &[spend_in],
+            &[alice_v2_c.clone(), carol_v2],
+            FEE,
+            None,
+            None,
+            [0x19; 32],
+        )
+        .unwrap();
+        let (accepted, msg) = submit(&mut w, &chain, &spend);
+        assert!(accepted, "{msg}");
+        w.tree.append(spend.outputs[0].cm);
+        w.tree.append(spend.outputs[1].cm);
+
+        // 4. Append 256 unrelated V2 tagged decoy notes for Bob/Carol into the ledger frontier so
+        //    `GetPqPoolNotes` serves a realistic multi-page stream (> 256 unrelated V2 notes).
+        const DECOY_COUNT: usize = 256;
+        let bob_tagged = bob.tagged_address();
+        let carol_tagged = carol.tagged_address();
+        let mut frontier = NoteFrontier::from_bytes(&w.ledger.pq_pool_frontier).unwrap();
+        let mut decoy_raw = Vec::with_capacity(DECOY_COUNT);
+        for i in 0..DECOY_COUNT {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            seed[8] = 0xde;
+            let recip = if i % 2 == 0 { &bob_tagged } else { &carol_tagged };
+            let (_, enc) = create_note(recip, 100 + i as u64, b"decoy", &seed).unwrap();
+            assert!(enc.ephemeral_x25519.is_some());
+            frontier.append(enc.cm).unwrap();
+            w.tree.append(enc.cm);
+            decoy_raw.push(note_bytes(&enc));
+        }
+        w.ledger
+            .append(WalRecord::UpsertPqPool {
+                tx_id: Hash32([0x7b; 32]),
+                nullifiers: Vec::new(),
+                notes: decoy_raw,
+                roots: vec![anchor_key(0, &frontier.root())],
+                frontier: frontier.to_bytes(),
+                new_pool_balance: w.ledger.pq_pool_balance,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            })
+            .unwrap();
+
+        // 5. Read the full note stream back through `execute_pq_pool_rpc(GetPqPoolNotes)`.
+        let mut fetched = Vec::new();
+        let mut scanned_tree = NoteTree::new();
+        let expected_total = (6 + DECOY_COUNT) as u32;
+        let node_root = loop {
+            let req = NodeRpcRequest::GetPqPoolNotes {
+                start_index: fetched.len() as u32,
+            };
+            let (resp, mutated) =
+                execute_pq_pool_rpc(&chain, &req, &mut w.ledger, &mut w.fees, &rules)
+                    .unwrap()
+                    .unwrap();
+            assert!(!mutated);
+            let NodeRpcResponse::PqPoolNotes {
+                total_notes,
+                notes,
+                root,
+                ..
+            } = resp
+            else {
+                panic!("unexpected response {resp:?}");
+            };
+            assert_eq!(total_notes, expected_total);
+            if notes.is_empty() {
+                break root;
+            }
+            for raw in notes {
+                let enc = note_from_bytes(&raw).expect("valid encoded note");
+                scanned_tree.append(enc.cm);
+                fetched.push(enc);
+            }
+        };
+        assert_eq!(fetched.len(), expected_total as usize);
+        assert_eq!(digest_bytes(&scanned_tree.root()), node_root);
+        assert_eq!(scanned_tree.root(), w.tree.root());
+
+        // 6. Scan with Alice's IVK via `decrypt_with_stats`: assert 100% recall (3 V2 + 1 V1),
+        //    0 false positives, and >= 95% ML-KEM-768 bypass on unrelated V2 notes (`<= 12 / 258`).
+        let ivk = w.alice.incoming_viewing_key();
+        let mut own_found = Vec::new();
+        let mut unrelated_v2_total = 0usize;
+        let mut unrelated_v2_ml_kem = 0usize;
+        let mut legacy_v1_found = false;
+        for enc in &fetched {
+            let (maybe_note, ran_ml_kem) = ivk.decrypt_with_stats(enc);
+            match maybe_note {
+                Some(note) => {
+                    assert!(ran_ml_kem, "decryption of own note must run ML-KEM-768");
+                    if enc.ephemeral_x25519.is_none() {
+                        legacy_v1_found = true;
+                    }
+                    own_found.push((note.value, note.memo));
+                }
+                None => {
+                    assert!(
+                        enc.ephemeral_x25519.is_some(),
+                        "every unrelated note in this stream is V2 tagged"
+                    );
+                    unrelated_v2_total += 1;
+                    if ran_ml_kem {
+                        unrelated_v2_ml_kem += 1;
+                    }
+                }
+            }
+        }
+        assert!(legacy_v1_found, "legacy V1 untagged note must remain readable");
+        assert_eq!(
+            own_found,
+            vec![
+                (1_200, b"v2-a".to_vec()),
+                (1_800, b"v2-b".to_vec()),
+                (900, b"v1-legacy".to_vec()),
+                (700, b"v2-change".to_vec()),
+            ]
+        );
+        assert_eq!(unrelated_v2_total, 2 + DECOY_COUNT);
+        assert!(
+            unrelated_v2_ml_kem <= 12,
+            "expected <= 12 ML-KEM decapsulations out of {unrelated_v2_total} unrelated V2 notes, got {unrelated_v2_ml_kem}"
+        );
+
+        // 7. Tampering `view_tag` or `ephemeral_x25519` fails both `ivk.decrypt` and `verify_proof`.
+        let mut bad_tag_tx = tagged_tx.clone();
+        bad_tag_tx.outputs[0].view_tag ^= 0x01;
+        assert_eq!(ivk.decrypt_with_stats(&bad_tag_tx.outputs[0]), (None, false));
+        assert!(bad_tag_tx.verify_proof(&chain).is_err());
+
+        let mut bad_eph_tx = tagged_tx.clone();
+        let mut forged_eph = bad_eph_tx.outputs[0].ephemeral_x25519.unwrap();
+        forged_eph[0] ^= 0x01;
+        bad_eph_tx.outputs[0].ephemeral_x25519 = Some(forged_eph);
+        assert_eq!(ivk.decrypt(&bad_eph_tx.outputs[0]), None);
+        assert!(bad_eph_tx.verify_proof(&chain).is_err());
+
+        // Even if an attacker swaps `ephemeral_x25519` to a fresh key whose derived `view_tag`
+        // matches Alice, the MAC over `ephemeral_x25519` rejects decryption.
+        let fake_eph_sk = [0x42u8; 32];
+        let fake_eph_pub = xcr_crypto::x25519_basepoint(&fake_eph_sk);
+        let fake_ss = xcr_crypto::x25519(&fake_eph_sk, &w.alice.scan_pub());
+        let mut mac_tampered = tagged_tx.outputs[0].clone();
+        mac_tampered.ephemeral_x25519 = Some(fake_eph_pub);
+        mac_tampered.view_tag = cheap_kex_view_tag(&fake_ss, &fake_eph_pub, &mac_tampered.cm);
+        assert_eq!(ivk.decrypt_with_stats(&mac_tampered), (None, true));
+    }
+
     #[test]
     fn a_pool_transaction_for_another_network_or_run_is_refused() {
         let mut w = world("network");

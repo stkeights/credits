@@ -56,7 +56,9 @@ fn escape_formats_land_while_key_rotation_stays_off() {
     }
     // Formats exist in the freeze (immutable): DEPLOYMENT / ESCAPE_SIGNED_ONLY remain available
     // for a later signalled upgrade without changing these OFF genesis pins.
-    assert!(KeyRotationRules::DEPLOYMENT.enabled);
-    assert!(KeyRotationRules::ESCAPE_SIGNED_ONLY.enabled);
-    assert!(KeyRotationRules::ESCAPE_SIGNED_ONLY.escape_signed_only);
+    const {
+        assert!(KeyRotationRules::DEPLOYMENT.enabled);
+        assert!(KeyRotationRules::ESCAPE_SIGNED_ONLY.enabled);
+        assert!(KeyRotationRules::ESCAPE_SIGNED_ONLY.escape_signed_only);
+    }
 }

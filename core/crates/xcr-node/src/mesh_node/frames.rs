@@ -165,7 +165,9 @@ impl NodeState {
                 }
                 msg @ P2pMessage::GossipShare { .. } => return self.on_gossip_share(src, msg),
                 msg @ P2pMessage::SealProposal { .. } => return self.on_seal_proposal(src, msg),
-                msg @ P2pMessage::SealVote { .. } => return self.on_seal_vote(src, msg),
+                msg @ (P2pMessage::SealVote { .. } | P2pMessage::SealVoteV2 { .. }) => {
+                    return self.on_seal_vote(src, msg);
+                }
                 msg @ P2pMessage::SealCommit { .. } => return self.on_seal_commit(src, msg),
                 msg @ P2pMessage::RequestSeal { .. } => return self.on_request_seal(src, msg),
                 msg @ P2pMessage::GenesisSeal { .. } => return self.on_genesis_seal(src, msg),
@@ -328,6 +330,38 @@ impl NodeState {
                             &req_msg,
                         );
                     }
+                }
+                P2pMessage::AnnounceTransportLocators { record_bytes } => {
+                    if self.alt_transports.handle_announce_locators(&record_bytes) {
+                        broadcast_reliable(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            &mut self.gossip_outbox,
+                            Some(src),
+                            &P2pMessage::AnnounceTransportLocators { record_bytes },
+                        );
+                    }
+                }
+                msg @ P2pMessage::RelayAckReceipt { .. } => {
+                    return self.on_relay_ack_receipt(src, msg);
+                }
+                msg @ P2pMessage::RelayReceiptBundle { .. } => {
+                    return self.on_relay_receipt_bundle(src, msg);
+                }
+                msg @ P2pMessage::RequestRelayReceipts { .. } => {
+                    return self.on_request_relay_receipts(src, msg);
+                }
+                msg @ P2pMessage::BftDagVertex { .. } => {
+                    return self.on_bft_dag_vertex(src, msg);
+                }
+                msg @ P2pMessage::BftDagOrderVote { .. } => {
+                    return self.on_bft_dag_order_vote(src, msg);
+                }
+                msg @ P2pMessage::BftDagOrderCommit { .. } => {
+                    return self.on_bft_dag_order_commit(src, msg);
+                }
+                msg @ P2pMessage::RequestBftDagBatch { .. } => {
+                    return self.on_request_bft_dag_batch(src, msg);
                 }
             }
         }

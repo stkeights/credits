@@ -159,7 +159,9 @@ node.cancel_copilot none_in_force
 node.cancellable_sends none_due unsigned_cancel_refused
 node.vault_and_legacy vault_read_is_read status_is_not
 node.self_update shadow_day=1440 shadow_deadline=60 mode_parsed side_document health_rollback
+mesh.alt_transports has_alt=false pending=0 delivered=0
 mesh.anchors bad=0 good=1
+mesh.bft_dag_ordering good=true reordered=false omitted=false prefix_bad=false
 mesh.client_rpc socket-loop
 mesh.commits missing=none day=19675
 mesh.contract_ops socket-loop
@@ -184,6 +186,7 @@ mesh.ponc_miner one_core=1 many_cores=32
 mesh.pool_spend_handlers socket-loop
 mesh.pool_spends empty_refused=true cap_one=3072 cap_eight=384 digest_stable=true
 mesh.rate_limits allowed=12 cap=12
+mesh.relay_rewards empty_zero=true non_empty=true default_ms=1000 median_ms=200
 mesh.seal_agreement grace_short=1s grace_long=2s
 mesh.seal_apply empty_circulating=0 empty_burned=0
 mesh.seal_chain_store finalized_tx_is_link=false

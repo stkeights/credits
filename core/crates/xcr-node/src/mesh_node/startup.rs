@@ -128,7 +128,7 @@ pub(super) fn build_mesh_node_state(
     };
 
     let wal_path = cfg.data_dir.join("credit.wal");
-    let floor_schedule = match cfg.rules.clone() {
+    let mut floor_schedule = match cfg.rules.clone() {
         Some(schedule) if schedule.network() == cfg.network => schedule,
         Some(_) => {
             return Err(io::Error::new(
@@ -138,6 +138,14 @@ pub(super) fn build_mesh_node_state(
         }
         None => RuleSchedule::for_network(cfg.network),
     };
+    if cfg.network == NetworkProfile::LocalDevnet
+        && std::env::var_os("XCR_DEVNET_EDGE_RELAY").is_some_and(|v| v == "1")
+        && !floor_schedule.rules_at(EpochId(0)).edge_relay_rewards
+    {
+        floor_schedule = floor_schedule
+            .with_local_test_activation(EpochId(0), |r| r.edge_relay_rewards = true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     // Replay uses the floor in force at genesis. A floor that turns on later is applied to new
     // settlements after the tally is loaded; replaying it onto a compacted log from before that
     // epoch would refuse a restatement of burns the old rules allowed.
@@ -172,6 +180,8 @@ pub(super) fn build_mesh_node_state(
         DatagramEndpoint::bind(cfg.bind_addr, 0x7270_0001, Duration::from_millis(4))?;
     endpoint.spawn_receive_thread()?;
     let actual_bind = endpoint.local_addr();
+    let alt_transports =
+        AltTransportManager::load_for_node(&cfg.data_dir, local_address, actual_bind);
     let _ = fs::write(
         cfg.data_dir.join(xcr_secrets::BOUND_PORT_FILE),
         actual_bind.port().to_string(),
@@ -598,13 +608,25 @@ pub(super) fn build_mesh_node_state(
     }
 
     let initial_last_seed_dns = (!cfg.seed_peers.is_empty()).then(Instant::now);
+    let (consensus_clock, prev_cert_mtp_unix) = seal_chain.reconstruct_consensus_clock(
+        last_seal_time_unix,
+        active_epoch,
+        cfg.epoch_interval,
+    );
+    let mut seal = seal_agreement::SealAgreement::new(last_seal_time_unix);
+    seal.prev_cert_mtp_unix = prev_cert_mtp_unix;
+    let mut relay_book = relay_rewards::RelayBook::new(active_epoch);
+    relay_book.seed_peer_reward_addrs(&last_seal_shares);
+    let bft_dag = bft_dag_ordering::BftDagCoordinator::load(&cfg.data_dir, active_epoch)?;
     let mut node = NodeState {
         active_epoch,
         active_epoch_seed,
         actual_bind,
         admin_token,
+        alt_transports,
         awaiting_initial_sync,
         beacon_file,
+        bft_dag,
         bg_gpu_zk_pool,
         bg_ponc_pool,
         boot_instant,
@@ -616,16 +638,7 @@ pub(super) fn build_mesh_node_state(
         commit_tracker,
         committee,
         committee_history,
-        consensus_clock: {
-            let init_mtp_unix = seal_chain.last().map_or(last_seal_time_unix, |l| {
-                l.header.time_unix.max(last_seal_time_unix)
-            });
-            let mut clk = xcr_consensus::bft_median_clock::ConsensusClock::new(init_mtp_unix);
-            if active_epoch.0 > 0 {
-                clk.last_epoch = EpochId(active_epoch.0 - 1);
-            }
-            clk
-        },
+        consensus_clock,
         dht,
         dial_failures: BTreeMap::new(),
         endpoint,
@@ -686,10 +699,11 @@ pub(super) fn build_mesh_node_state(
         pool_bad_proof_sources: BTreeMap::new(),
         pool_book,
         private_relay: dandelion_relay::PrivateRelay::new(),
+        relay_book,
         reserved_seal_accounts: None,
         rules,
         saved_epoch_state,
-        seal: seal_agreement::SealAgreement::new(last_seal_time_unix),
+        seal,
         seal_chain,
         handovers: handovers::HandoverGossip::default(),
         epoch0_seed,

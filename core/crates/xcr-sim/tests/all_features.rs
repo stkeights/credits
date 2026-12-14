@@ -89,10 +89,12 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
     );
     let first_archival_year = dormancy.div_ceil(EPOCHS_PER_YEAR);
 
-    assert!(!EDGE_RELAY_ACTIVATED);
+    const {
+        assert!(!EDGE_RELAY_ACTIVATED);
+        assert!(PHI_GENESIS_BPS <= PHI_HARD_CAP_BPS);
+    }
     assert!(!edge_relay_accepted());
     assert_eq!(PHI_HARD_CAP_BPS, 5_000);
-    assert!(PHI_GENESIS_BPS <= PHI_HARD_CAP_BPS);
     let (capped, rest) = split_reward_pools(10_000, PHI_HARD_CAP_BPS.saturating_add(1));
     assert_eq!(capped + rest, 10_000);
     assert!(u128::from(capped) * 2 <= 10_000);

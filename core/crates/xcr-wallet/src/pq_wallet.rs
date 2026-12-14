@@ -109,7 +109,7 @@ pub fn pool_spending_key(seed: &[u8; 32]) -> SpendingKey {
 pub fn cli_pool_keys(wallet_path: &WalletFile) -> io::Result<(String, String, String)> {
     let key = pool_spending_key(&load_wallet_seed(wallet_path)?);
     Ok((
-        address_to_uri(&key.address()),
+        address_to_uri(&key.tagged_address()),
         format!(
             "{IVK_PREFIX}{}",
             hex(&key.incoming_viewing_key().to_bytes())
@@ -290,9 +290,11 @@ pub fn scan_pool(
     })
 }
 
-/// Trial-decrypts `encs` with `ivk` across the machine's cores. Each attempt is an ML-KEM
-/// decapsulation (about 80 µs) and must stay one, to keep the pool quantum-safe, so the
-/// speed-up comes from doing them side by side (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.4).
+/// Trial-decrypts `encs` with `ivk` across the machine's cores. Tagged V2 notes pre-filter via
+/// ephemeral X25519 + a 1-byte view tag before running `ML-KEM-768` decapsulation (bypassing
+/// ~255/256 decapsulations for unrelated notes while keeping payload encryption 100% ML-KEM-768
+/// keyed and legacy V1 untagged notes readable); work runs side by side across cores
+/// (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.4).
 fn decrypt_in_parallel(ivk: &IncomingViewingKey, encs: &[EncryptedNote]) -> Vec<Option<Note>> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -675,7 +677,7 @@ pub fn build_shield_tx(
         .checked_sub(fee.bits())
         .filter(|v| *v > 0)
         .ok_or_else(|| bad("amount must exceed the fee"))?;
-    let out = new_note(&key.address(), value, b"")?;
+    let out = new_note(&key.tagged_address(), value, b"")?;
     let deposit = Deposit {
         from: account.address(),
         amount: amount.bits(),
@@ -811,7 +813,7 @@ fn spend_picked(
         .ok_or_else(|| bad("selected notes do not cover spend amount + fee"))?;
     // Every transaction has at least one output; an unshield with no change sends 0 to self.
     if change > 0 || outputs.is_empty() {
-        outputs.push(new_note(&key.address(), change, b"change")?);
+        outputs.push(new_note(&key.tagged_address(), change, b"change")?);
     }
     let withdrawal = withdraw.map(|(to, a)| Withdrawal {
         to,
@@ -1000,7 +1002,7 @@ pub fn consolidate_until_covered(
 ) -> io::Result<PoolView> {
     let seed = load_wallet_seed(wallet_path)?;
     let key = pool_spending_key(&seed);
-    let self_addr = key.address();
+    let self_addr = key.tagged_address();
     let mut view = cli_pool_scan(wallet_path, node_addr)?;
     const MAX_CONSOLIDATION_ROUNDS: usize = 64;
     let mut rounds = 0usize;
@@ -1392,7 +1394,7 @@ mod scan_cache_tests {
 
         let key = pool_spending_key(&crate::cli_keys_seed(&master));
         let (address, ivk, fvk) = cli_pool_keys(&wallet).unwrap();
-        assert_eq!(address, address_to_uri(&key.address()));
+        assert_eq!(address, address_to_uri(&key.tagged_address()));
         assert_eq!(
             ivk,
             format!(

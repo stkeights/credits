@@ -146,6 +146,9 @@ impl NodeState {
                         NodeRpcRequest::GetStatus
                             | NodeRpcRequest::GetAccount { .. }
                             | NodeRpcRequest::GetNetworkTelemetry
+                            | NodeRpcRequest::GetWorkCreditRate
+                            | NodeRpcRequest::GetStateCommitment
+                            | NodeRpcRequest::GetFeeMarket
                     ));
             if needs_cookie && !cookie_verified {
                 let cookie = self.endpoint.cookie_for(src);
@@ -372,6 +375,92 @@ impl NodeState {
                         self.rules.rules_at(self.active_epoch),
                         crate::cancellable_sends::unix_now_secs(),
                     );
+                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                }
+                NodeRpcRequest::GetWorkCreditRate => {
+                    let resp = NodeRpcResponse::WorkCreditRate {
+                        epoch: self.active_epoch,
+                        work_per_credit_micros_ema: self.ledger.work_per_credit_micros_ema,
+                        last_verified_work: self.ledger.last_epoch_verified_work,
+                        last_distributed_bits: self.ledger.last_epoch_distributed_bits,
+                    };
+                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                }
+                NodeRpcRequest::GetStateCommitment => {
+                    let width = self.rules.rules_at(self.active_epoch).state_commitment_width;
+                    let resp = NodeRpcResponse::StateCommitmentInfo {
+                        epoch: self.active_epoch,
+                        commitment_bytes: self.ledger.state_commitment(width).to_bytes(),
+                    };
+                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                }
+                NodeRpcRequest::GetFeeMarket => {
+                    let r = self.rules.rules_at(self.active_epoch);
+                    let resp = NodeRpcResponse::FeeMarketInfo {
+                        epoch: self.active_epoch,
+                        elastic_active: r.elastic_fee_rooms,
+                        fast_pay_min_fee_bits: self.fast_pay_min_fee_bits(),
+                        contract_min_fee_bits: self.contract_min_fee_bits(),
+                        pool_min_fee_bits: self.pool_room_min_fee_bits(),
+                    };
+                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                }
+                NodeRpcRequest::GetTransportLocators { node } => {
+                    let resp = NodeRpcResponse::TransportLocators {
+                        records: self.alt_transports.get_locators_bytes(node),
+                    };
+                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                }
+                NodeRpcRequest::SubmitLocalityBridgeCommit {
+                    source_zone_id,
+                    target_zone_id,
+                    source_epoch,
+                    burned_on_source,
+                    claimable_on_target,
+                    stark_state_root,
+                    target_locator_bytes,
+                } => {
+                    if !self.admin_received_on_loopback() || !admin_verified {
+                        let resp = NodeRpcResponse::LocalityBridgeStatus {
+                            accepted: false,
+                            nullifier: Hash32::ZERO,
+                            pending_outbox: self.alt_transports.pending_outbox_count(),
+                            delivered_count: self.alt_transports.delivered_bridge_count(),
+                            message: "SubmitLocalityBridgeCommit requires loopback and valid admin.cookie".to_owned(),
+                        };
+                        let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                        return Ok(Flow::Continue);
+                    }
+                    let commit = xcr_p2p::LocalityBridgeCommit {
+                        source_zone_id,
+                        target_zone_id,
+                        source_epoch,
+                        burned_on_source,
+                        claimable_on_target,
+                        stark_state_root,
+                    };
+                    let (accepted, nullifier, pending_outbox, delivered_count, message) = self
+                        .alt_transports
+                        .submit_locality_bridge_commit(commit, &target_locator_bytes);
+                    let resp = NodeRpcResponse::LocalityBridgeStatus {
+                        accepted,
+                        nullifier,
+                        pending_outbox,
+                        delivered_count,
+                        message,
+                    };
+                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                }
+                NodeRpcRequest::GetLocalityBridgeStatus { nullifier } => {
+                    let (accepted, nullifier, pending_outbox, delivered_count, message) =
+                        self.alt_transports.bridge_status(nullifier);
+                    let resp = NodeRpcResponse::LocalityBridgeStatus {
+                        accepted,
+                        nullifier,
+                        pending_outbox,
+                        delivered_count,
+                        message,
+                    };
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 req @ NodeRpcRequest::ClaimStealthUtxo { .. } => {

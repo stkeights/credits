@@ -898,7 +898,7 @@ mod tests {
             restored.blocked_stealth_reserve(&xcr_p2p::SealReserves {
                 account_nonce_pins: Vec::new(),
                 stealth: vec![(input_ot, Amount::from_bits(5_000))],
-                pool: None,
+                ..xcr_p2p::SealReserves::default()
             }),
             Some(input_ot)
         );
@@ -1049,7 +1049,7 @@ mod tests {
             guards.blocked_stealth_reserve(&xcr_p2p::SealReserves {
                 account_nonce_pins: Vec::new(),
                 stealth: vec![(credited, live)],
-                pool: None,
+                ..xcr_p2p::SealReserves::default()
             }),
             None
         );

@@ -37,7 +37,9 @@
 use super::*;
 
 pub(crate) use xcr_epoch_kernel::seal::VerifiedSeal;
-use xcr_epoch_kernel::seal::{SealOutcome, SupplyBeforeSeal, seal_outcome_with_context};
+use xcr_epoch_kernel::seal::{
+    RelaySealContext, SealOutcome, SupplyBeforeSeal, seal_outcome_with_relay_context,
+};
 
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
 /// ([`SupplyBeforeSeal`]).
@@ -48,6 +50,11 @@ pub(crate) fn supply_before_seal(ledger: &PersistentLedger) -> SupplyBeforeSeal 
         archived_bits: ledger.archived_total_bits,
         trailing_fee_ems_bits: ledger.trailing_fee_ems_bits,
         unreplenished_archived_bits: ledger.unreplenished_archived_bits,
+        work_per_credit_micros_ema: ledger.work_per_credit_micros_ema,
+        forwarding_phi_before: ledger
+            .forwarding_phi_bytes
+            .and_then(|b| xcr_ponc::ForwardingPhi::from_bytes(&b))
+            .unwrap_or_else(xcr_ponc::ForwardingPhi::genesis),
     }
 }
 
@@ -182,6 +189,7 @@ pub(crate) fn tidy_ledger_after_seal(
 /// and seed: pays the epoch's rewards and `settled_fees`, elects the next epoch's committee and
 /// moves to the next epoch. `seal_time_unix` is the time the seal itself carries, so every node
 /// that applies it does exactly the same thing whatever its own clock says.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_verified_seal(
     rules: &mut RuleSchedule,
@@ -192,6 +200,59 @@ pub(crate) fn apply_verified_seal(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
     verified: &VerifiedSeal,
     reserves: &SealReserves,
+    active_epoch: &mut EpochId,
+    active_epoch_seed: &mut Hash32,
+    share_dag: &mut EpochShareDag,
+    share_meta: &mut BTreeMap<Address, (PublicKey, PublicKey)>,
+    unsettled_fee_bits: &mut i64,
+    endurance_pool: &mut SecurityEndurancePool,
+    ledger: &mut PersistentLedger,
+    stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
+    data_dir: Option<&Path>,
+    committee: &mut Option<QuorumCommittee>,
+    last_seal_shares: &mut Vec<(ComputeShare, PublicKey, PublicKey)>,
+    epoch_started_at: &mut Instant,
+    has_mined_current_epoch: &mut bool,
+) -> io::Result<()> {
+    apply_verified_seal_with_relay(
+        rules,
+        sealing_epoch,
+        settled_fees,
+        supply,
+        seal_time_unix,
+        sealed_shares,
+        verified,
+        reserves,
+        None,
+        active_epoch,
+        active_epoch_seed,
+        share_dag,
+        share_meta,
+        unsettled_fee_bits,
+        endurance_pool,
+        ledger,
+        stealth_announcements,
+        data_dir,
+        committee,
+        last_seal_shares,
+        epoch_started_at,
+        has_mined_current_epoch,
+    )
+}
+
+/// [`apply_verified_seal`] with optional [`RelaySealContext`] for networks where
+/// `ProtocolRules::edge_relay_rewards` is active.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_verified_seal_with_relay(
+    rules: &mut RuleSchedule,
+    sealing_epoch: EpochId,
+    settled_fees: Amount,
+    supply: SupplyBeforeSeal,
+    seal_time_unix: u64,
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    verified: &VerifiedSeal,
+    reserves: &SealReserves,
+    relay_context: Option<&RelaySealContext>,
     active_epoch: &mut EpochId,
     active_epoch_seed: &mut Hash32,
     share_dag: &mut EpochShareDag,
@@ -217,7 +278,13 @@ pub(crate) fn apply_verified_seal(
         trailing_fee_ems_after_bits,
         unreplenished_archived_after_bits,
         uses_supply_line_body_v2,
-    } = seal_outcome_with_context(
+        work_per_credit_micros_after,
+        epoch_verified_work,
+        epoch_distributed_bits,
+        state_commitment_width,
+        forwarding_phi_after,
+        relay_payout_total_bits,
+    } = seal_outcome_with_relay_context(
         rules,
         sealing_epoch,
         active_epoch_seed,
@@ -227,7 +294,9 @@ pub(crate) fn apply_verified_seal(
         *endurance_pool,
         committee.as_ref(),
         Some(&proven_miners),
+        relay_context,
     );
+    let _ = (state_commitment_width, relay_payout_total_bits);
     // The money rules (`docs/UPGRADES.md` §12): a settlement that would mint more than its
     // epoch's emission, mint twice for one epoch or, on Mainnet, take supply above the
     // schedule stops the node before anything is written.
@@ -278,6 +347,18 @@ pub(crate) fn apply_verified_seal(
         batch_records.push(WalRecord::SetTrailingFeeEms {
             trailing_fee_ems_bits: trailing_fee_ems_after_bits,
             unreplenished_archived_bits: unreplenished_archived_after_bits,
+        });
+    }
+    if rules.rules_at(sealing_epoch).records_work_rate && work_per_credit_micros_after > 0 {
+        batch_records.push(WalRecord::SetWorkRate {
+            work_per_credit_micros_ema: work_per_credit_micros_after,
+            last_verified_work: epoch_verified_work,
+            last_distributed_bits: epoch_distributed_bits,
+        });
+    }
+    if rules.rules_at(sealing_epoch).edge_relay_rewards {
+        batch_records.push(WalRecord::SetForwardingPhi {
+            phi_bytes: forwarding_phi_after.to_bytes(),
         });
     }
     // Auto-credit each miner's reward account. Two miners may name one reward key; both

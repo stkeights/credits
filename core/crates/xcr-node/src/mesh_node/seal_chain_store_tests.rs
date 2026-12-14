@@ -75,6 +75,7 @@ fn link_after(chain: &ChainDomain, prev: Option<&SealLink>, epoch: u64) -> SealL
                     state_root: Hash32::from_bytes([4; 32]),
                     signature: vec![5; 64],
                     reported_unix: None,
+                    wide_state_commitment: None,
                 }],
             })
         },

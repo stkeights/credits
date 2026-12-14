@@ -149,6 +149,7 @@ pub(super) fn judge_seal(
     now_unix: u64,
     last_seal_time_unix: u64,
     seal_time_cap_epoch: Option<Duration>,
+    prev_cert_mtp_unix: Option<u64>,
     known: &KnownWork,
     dag: &EpochShareDag,
     share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
@@ -164,6 +165,7 @@ pub(super) fn judge_seal(
         now_unix,
         last_seal_time_unix,
         seal_time_cap_epoch_ms: seal_time_cap_epoch.map(epoch_interval_ms),
+        prev_cert_mtp_unix,
         settled_work: &known.settled(),
         dag,
         share_meta,
@@ -215,6 +217,7 @@ pub(super) fn judge_genesis_seal(
         last_seal_time_unix: 0,
         // No previous seal, so no floor or cap applies.
         seal_time_cap_epoch_ms: None,
+        prev_cert_mtp_unix: None,
         settled_work: &known.settled(),
         dag,
         share_meta,

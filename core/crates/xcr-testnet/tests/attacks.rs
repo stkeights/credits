@@ -109,6 +109,9 @@ impl Stranger {
 
     /// The cookie the node hands this address.
     fn cookie(&mut self) -> [u8; 8] {
+        if let Some(c) = self.endpoint.peer_cookie(&self.node) {
+            return c;
+        }
         self.endpoint.request_cookie(self.node).unwrap();
         wait_for("the node answers a cookie request", WAIT, || {
             let _ = self.endpoint.recv_packet();
@@ -118,12 +121,18 @@ impl Stranger {
 
     /// Runs the whole handshake and the `Hello` exchange, and returns the session.
     fn connect(&mut self) -> SessionCipher {
-        let cookie = self.cookie();
-        let (mut state, init) =
-            InitiatorHandshake::start(&self.identity, &Self::network_id(), &os_random_32());
-        self.send_handshake(&P2pHandshakePacket::Init { cookie, init });
-        let Some(P2pHandshakePacket::Resp(resp)) = self.next_handshake(WAIT) else {
-            panic!("no flight 2 from the node");
+        let deadline = Instant::now() + WAIT;
+        let (mut state, resp) = loop {
+            let cookie = self.cookie();
+            let (state, init) =
+                InitiatorHandshake::start(&self.identity, &Self::network_id(), &os_random_32());
+            self.send_handshake(&P2pHandshakePacket::Init { cookie, init });
+            if let Some(P2pHandshakePacket::Resp(resp)) =
+                self.next_handshake(Duration::from_secs(2))
+            {
+                break (state, resp);
+            }
+            assert!(Instant::now() < deadline, "no flight 2 from the node");
         };
         let flight3 = state.answer(&self.identity, &resp).expect("flight 2");
         self.send_handshake(&P2pHandshakePacket::InitiatorAuth(flight3));
@@ -527,4 +536,213 @@ fn a_minority_that_seals_its_own_epoch_0_cannot_pull_honest_nodes_onto_it() {
         std::thread::sleep(Duration::from_millis(200));
     }
     net.wait_for_agreement(&honest, WAIT);
+}
+
+/// Proves CLAIM-MINE-02: against a live multi-process network with `edge_relay_rewards` enabled,
+/// forged relay receipts, self-signed receipts, and colluding non-mining Sybil bundles earn 0
+/// rewards, and deliberate network latency throttling cannot break the `<= 50%` hard cap or daily
+/// thermostat step bound on `ForwardingPhi`.
+#[test]
+fn forged_and_colluding_relay_receipts_and_throttling_cannot_steal_rewards() {
+    let mut config = Config::new("relay-attacks", 5).with_edge_relay_rewards(true);
+    config.epoch_ms = 2_000;
+    let net = Testnet::start(config);
+    let all = net.all();
+    net.wait_for_sealed_epochs(&all, 1, WAIT);
+    let base_status = net.wait_for_agreement(&all, WAIT);
+    let chain = NETWORK.chain_domain();
+
+    // Connect an adversarial stranger to node 0 and inject forged, self-signed, and non-mining
+    // Sybil-colluding relay bundles + EdgeRelay shares across two live epochs.
+    let mut thief = Stranger::new(net.addr(0));
+    let mut cipher = thief.connect();
+    let thief_addr = thief.identity.address();
+    let thief_pk = thief.identity.validator_public_key();
+    thief.send(
+        &mut cipher,
+        &P2pMessage::ValidatorKeyBundle {
+            bundle: thief.identity.validator_key_bundle().clone(),
+        },
+    );
+
+    let mut sybil1 = PeerIdentity::from_seed(os_random_32());
+    let mut sybil2 = PeerIdentity::from_seed(os_random_32());
+    thief.send(
+        &mut cipher,
+        &P2pMessage::ValidatorKeyBundle {
+            bundle: sybil1.validator_key_bundle().clone(),
+        },
+    );
+    thief.send(
+        &mut cipher,
+        &P2pMessage::ValidatorKeyBundle {
+            bundle: sybil2.validator_key_bundle().clone(),
+        },
+    );
+
+    let attack_epoch = base_status.epoch;
+
+    // Attack 1: Forged receipt claiming signature from honest node 0's validator identity.
+    let forged_receipt = xcr_ponc::SignedRelayReceipt {
+        chain,
+        epoch: attack_epoch,
+        relay_node: thief_addr,
+        receiver_node: base_status.validator,
+        traffic_kind: xcr_ponc::RelayTrafficKind::FastPayment,
+        packet_digest: Hash32([0xfe; 32]),
+        signature: vec![0xab; 65],
+    };
+    thief.send(
+        &mut cipher,
+        &P2pMessage::RelayReceiptBundle {
+            epoch: attack_epoch,
+            relay_node: thief_addr,
+            receipts: vec![forged_receipt],
+        },
+    );
+
+    // Attack 2: Self-signed receipt (`relay_node == receiver_node`).
+    let mut self_receipt = xcr_ponc::SignedRelayReceipt {
+        chain,
+        epoch: attack_epoch,
+        relay_node: thief_addr,
+        receiver_node: thief_addr,
+        traffic_kind: xcr_ponc::RelayTrafficKind::ContractOp,
+        packet_digest: Hash32([0xee; 32]),
+        signature: Vec::new(),
+    };
+    let self_msg = self_receipt.signing_message();
+    self_receipt.signature = thief
+        .identity
+        .validator_keypair_mut()
+        .sign(self_msg.as_bytes())
+        .to_bytes();
+    thief.send(
+        &mut cipher,
+        &P2pMessage::RelayReceiptBundle {
+            epoch: attack_epoch,
+            relay_node: thief_addr,
+            receipts: vec![self_receipt],
+        },
+    );
+
+    // Attack 3: Two colluding non-mining Sybils sign valid receipts for `thief_addr`, paired with
+    // a syntactically well-formed `EdgeRelay` commitment share. Because neither Sybil is a verified
+    // CPU share author or committee member, the seal must score them 0.
+    let sybil_r1 = xcr_ponc::SignedRelayReceipt::sign_with_hybrid(
+        chain,
+        attack_epoch,
+        thief_addr,
+        xcr_ponc::RelayTrafficKind::FastPayment,
+        Hash32([0x51; 32]),
+        sybil1.validator_keypair_mut(),
+    )
+    .expect("sybil1 signs");
+    let sybil_r2 = xcr_ponc::SignedRelayReceipt::sign_with_hybrid(
+        chain,
+        attack_epoch,
+        thief_addr,
+        xcr_ponc::RelayTrafficKind::ContractOp,
+        Hash32([0x52; 32]),
+        sybil2.validator_keypair_mut(),
+    )
+    .expect("sybil2 signs");
+    let sybil_bundle = vec![sybil_r1, sybil_r2];
+    let sybil_root = xcr_ponc::compute_receipt_root(attack_epoch, thief_addr, &sybil_bundle);
+    thief.send(
+        &mut cipher,
+        &P2pMessage::RelayReceiptBundle {
+            epoch: attack_epoch,
+            relay_node: thief_addr,
+            receipts: sybil_bundle,
+        },
+    );
+    if let Some(edge_share) = xcr_ponc::ComputeShare::new_edge_relay_share(
+        attack_epoch,
+        thief_addr,
+        Vec::new(),
+        2,
+        sybil_root,
+    ) {
+        thief.send(
+            &mut cipher,
+            &P2pMessage::GossipShare {
+                share: edge_share,
+                author_pubkey: thief_pk,
+                reward_pubkey: thief_pk,
+            },
+        );
+    }
+
+    // Wait for two seals and verify attacker earned strictly 0 on every honest node.
+    net.wait_for_sealed_epochs(&all, 2, WAIT);
+    net.wait_for_agreement(&all, WAIT);
+    for &i in &all {
+        assert_eq!(
+            net.balance(&thief_addr, i),
+            None,
+            "attacker stole forwarding rewards on node {i}"
+        );
+    }
+
+    // Attack 4: Deliberate network latency throttling (`set_conditions`) over real traffic cannot
+    // spike `ForwardingPhi` past the `<= 50%` hard cap or daily thermostat step bound, and all
+    // honest nodes stay in exact consensus.
+    let (alice, alice_addr) = net.new_wallet("throttle-alice", [0xc4; 32], 1);
+    net.wait_for_balance(&alice_addr, xcr(20), &all, WAIT);
+    net.set_conditions(xcr_testnet::LinkConditions {
+        latency: Duration::from_millis(120),
+        jitter: Duration::from_millis(40),
+        loss_ppm: 0,
+    });
+    let pay_resp = net
+        .pay(
+            &alice,
+            &xcr_testnet::recipient("throttled-merchant"),
+            Amount::from_chips(50).unwrap(),
+            Amount::from_bits(1_000),
+            2,
+        )
+        .expect("throttled payment answered");
+    assert!(
+        matches!(pay_resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+        "honest payment under throttling failed: {pay_resp:?}"
+    );
+    net.wait_for_sealed_epochs(&all, 2, WAIT);
+    net.set_conditions(xcr_testnet::LinkConditions::PERFECT);
+    net.wait_for_agreement(&all, WAIT);
+
+    let mut agreed_phi: Option<xcr_ponc::ForwardingPhi> = None;
+    for &i in &all {
+        let src = net.data_dir(i).join("credit.wal");
+        let copy_path = std::env::temp_dir().join(format!(
+            "xcr_testnet_atk_wal_{}_n{i}.wal",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&copy_path);
+        std::fs::copy(&src, &copy_path).expect("copy WAL");
+        let ledger = xcr_wal_store::PersistentLedger::open(&copy_path).expect("replay WAL");
+        let _ = std::fs::remove_file(&copy_path);
+
+        assert!(
+            !ledger.miner_balances.contains_key(&thief_addr),
+            "thief appeared in miner_balances on node {i}"
+        );
+        let phi_bytes = ledger
+            .forwarding_phi_bytes
+            .expect("ForwardingPhi persisted");
+        let phi = xcr_ponc::ForwardingPhi::from_bytes(&phi_bytes).expect("decode ForwardingPhi");
+        assert!(phi.phi_bps <= xcr_ponc::PHI_HARD_CAP_BPS);
+        // Within a single day (< 1,440 epochs), bounded daily stepping ensures short-term
+        // latency throttling cannot spike `phi_bps` above genesis + 1% step.
+        assert!(
+            phi.phi_bps <= xcr_ponc::PHI_GENESIS_BPS.saturating_add(5),
+            "throttling spiked phi_bps beyond bounded step: {phi:?}"
+        );
+        if let Some(prev) = agreed_phi {
+            assert_eq!(phi, prev, "node {i} diverged on ForwardingPhi");
+        } else {
+            agreed_phi = Some(phi);
+        }
+    }
 }

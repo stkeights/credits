@@ -3222,3 +3222,82 @@ fn open_fails_closed_when_parity_heal_exceeds_two_bad_sectors() {
     assert_eq!(fs::read(&wal).unwrap(), too_many, "WAL must be left alone");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Proves CLAIM-SAFE-06 and CLAIM-MINE-02 WAL persistence: `SetWorkRate` and `SetForwardingPhi`
+/// survive `contract_snapshot_records`, `compact_checkpoint`, restart reopen, and snapshot import
+/// with identical `state_merkle_root()` and `state_commitment()`.
+#[test]
+fn work_rate_and_forwarding_phi_survive_compaction_reopen_and_snapshot_import() {
+    let dir = env::temp_dir().join(format!(
+        "xcr_wal_work_rate_phi_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+    let imported_wal = dir.join("imported.wal");
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    let root_empty = ledger.state_merkle_root();
+
+    let mut phi_bytes = [0u8; 36];
+    for (i, b) in phi_bytes.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+    }
+    ledger
+        .append_batch(vec![
+            WalRecord::SetWorkRate {
+                work_per_credit_micros_ema: 1_010_000,
+                last_verified_work: 500_000,
+                last_distributed_bits: 12_345_678,
+            },
+            WalRecord::SetForwardingPhi { phi_bytes },
+        ])
+        .unwrap();
+
+    let root_after = ledger.state_merkle_root();
+    assert_ne!(root_after, root_empty);
+    assert_eq!(ledger.work_per_credit_micros_ema, 1_010_000);
+    assert_eq!(ledger.last_epoch_verified_work, 500_000);
+    assert_eq!(ledger.last_epoch_distributed_bits, 12_345_678);
+    assert_eq!(ledger.forwarding_phi_bytes, Some(phi_bytes));
+
+    let snap_records = ledger.contract_snapshot_records(None);
+    assert!(snap_records.iter().any(|r| matches!(
+        r,
+        WalRecord::SetWorkRate {
+            work_per_credit_micros_ema: 1_010_000,
+            last_verified_work: 500_000,
+            last_distributed_bits: 12_345_678,
+        }
+    )));
+    assert!(snap_records.iter().any(|r| matches!(
+        r,
+        WalRecord::SetForwardingPhi { phi_bytes: b } if *b == phi_bytes
+    )));
+
+    // Compaction + restart recovery preserves exact state and root.
+    ledger.compact_checkpoint().unwrap();
+    drop(ledger);
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.work_per_credit_micros_ema, 1_010_000);
+    assert_eq!(reopened.last_epoch_verified_work, 500_000);
+    assert_eq!(reopened.last_epoch_distributed_bits, 12_345_678);
+    assert_eq!(reopened.forwarding_phi_bytes, Some(phi_bytes));
+    assert_eq!(reopened.state_merkle_root(), root_after);
+
+    // Snapshot import into a fresh WAL reconstructs the exact same state & root.
+    let mut imported = PersistentLedger::open(&imported_wal).unwrap();
+    for rec in snap_records {
+        let round_trip = WalRecord::from_tagged_bytes(&rec.to_tagged_bytes()).expect("tagged decode");
+        imported.append_nosync(round_trip).unwrap();
+    }
+    imported.flush_wal().unwrap();
+    assert_eq!(imported.work_per_credit_micros_ema, 1_010_000);
+    assert_eq!(imported.last_epoch_verified_work, 500_000);
+    assert_eq!(imported.last_epoch_distributed_bits, 12_345_678);
+    assert_eq!(imported.forwarding_phi_bytes, Some(phi_bytes));
+    assert_eq!(imported.state_merkle_root(), root_after);
+
+    let _ = fs::remove_dir_all(&dir);
+}

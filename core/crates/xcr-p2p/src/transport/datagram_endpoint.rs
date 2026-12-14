@@ -561,11 +561,20 @@ impl DatagramEndpoint {
     }
 
     /// Whether this endpoint can send to `peer` at all: a unicast address of a family its socket
-    /// speaks. An IPv4 socket can't reach an IPv6 peer; an IPv6 socket reaches IPv4 peers at their
-    /// IPv4-mapped addresses. A multicast, broadcast or unspecified address is never a peer (an
-    /// unspecified one would reach this very host).
+    /// speaks.
+    ///
+    /// - An IPv4 socket reaches only IPv4 peers (mapped IPv4 unwrapped).
+    /// - A specific-IPv6 socket (e.g. `[::1]` or `[2001:db8::1]`) reaches only native IPv6 peers,
+    ///   because OS kernels refuse IPv4-mapped (`::ffff:a.b.c.d`) sends from a specific IPv6 bind.
+    /// - An unspecified `[::]` dual-stack socket reaches both IPv4 (via IPv4-mapped addresses) and
+    ///   native IPv6 peers.
+    ///
+    /// A multicast, broadcast or unspecified address is never a peer (an unspecified one would
+    /// reach this very host).
     pub fn can_dial(&self, peer: &SocketAddr) -> bool {
-        crate::transport::fragments::can_dial(self.local_addr.is_ipv6(), *peer)
+        let socket_is_ipv6 = self.local_addr.is_ipv6();
+        let socket_is_dual_stack = socket_is_ipv6 && self.local_addr.ip().is_unspecified();
+        crate::transport::fragments::can_dial_mode(socket_is_ipv6, socket_is_dual_stack, *peer)
     }
 
     fn is_unicast_peer(peer: &SocketAddr) -> bool {

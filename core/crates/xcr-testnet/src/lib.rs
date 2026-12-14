@@ -117,6 +117,9 @@ pub struct Config {
     /// Local-devnet only: nodes stay in genesis standby until `genesis_headers.bin` holds the
     /// rehearsal Bitcoin header chain. Ignored by every other test.
     pub rehearse_genesis_standby: bool,
+    /// Local-devnet only: activates `ProtocolRules::edge_relay_rewards` via `XCR_DEVNET_EDGE_RELAY=1`
+    /// (`CLAIM-MINE-02`). Defaults to `false` (preserving genesis defaults).
+    pub edge_relay_rewards: bool,
 }
 
 impl Config {
@@ -130,7 +133,14 @@ impl Config {
             founders: 3.min(nodes),
             split_at_start: Vec::new(),
             rehearse_genesis_standby: false,
+            edge_relay_rewards: false,
         }
+    }
+
+    /// Opts into `ProtocolRules::edge_relay_rewards` on local-devnet nodes.
+    pub fn with_edge_relay_rewards(mut self, enabled: bool) -> Self {
+        self.edge_relay_rewards = enabled;
+        self
     }
 }
 
@@ -766,9 +776,13 @@ fn start_node(
     cmd.env_remove("XCR_SEED_PEERS")
         .env_remove("XCR_MINER_THREADS")
         .env_remove("XCR_AUTO_UPDATE")
+        .env_remove("XCR_DEVNET_EDGE_RELAY")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
+    if config.edge_relay_rewards {
+        cmd.env("XCR_DEVNET_EDGE_RELAY", "1");
+    }
     cmd.spawn().expect("start xcr-testnet-node")
 }
 

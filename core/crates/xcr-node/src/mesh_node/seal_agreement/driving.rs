@@ -61,6 +61,7 @@ impl NodeState {
             && epoch_over
         {
             round.started = true;
+            self.bft_dag.begin_seal(self.active_epoch);
             // From here on this member votes for no more pool spends of the epoch.
             if self.rules.rules_at(self.active_epoch).fast_pool_spends
                 && let Err(e) = self.pool_book.begin_seal(self.active_epoch)
@@ -198,7 +199,8 @@ impl NodeState {
             let messages = if let Some(round) = self.seal.round.as_mut() {
                 round.last_gossip = now;
                 let (proposal, votes) = round.engine.gossip_messages();
-                let mut messages = Vec::with_capacity(votes.len() + 2);
+                const MAX_GOSSIP_VOTES_PER_PASS: usize = 4;
+                let mut messages = Vec::with_capacity(MAX_GOSSIP_VOTES_PER_PASS + 3);
                 if let Some(body) = proposal.and_then(|p| round.bodies.get(&p.seal_id)) {
                     if let Some(list) = body
                         .reserves
@@ -212,7 +214,16 @@ impl NodeState {
                     }
                     messages.push(body.message());
                 }
-                messages.extend(votes.into_iter().map(|vote| P2pMessage::SealVote { vote }));
+                if votes.len() <= MAX_GOSSIP_VOTES_PER_PASS {
+                    messages.extend(votes.into_iter().map(P2pMessage::seal_vote));
+                } else {
+                    let n = votes.len();
+                    let start = round.vote_gossip_cursor % n;
+                    round.vote_gossip_cursor = start.wrapping_add(MAX_GOSSIP_VOTES_PER_PASS);
+                    for i in 0..MAX_GOSSIP_VOTES_PER_PASS {
+                        messages.push(P2pMessage::seal_vote(votes[(start + i) % n].clone()));
+                    }
+                }
                 if let Some(certificate) = &round.certificate {
                     messages.push(P2pMessage::RequestSeal {
                         epoch: certificate.epoch,
@@ -317,7 +328,7 @@ impl NodeState {
     /// proves it; it is recorded in the chain of applied seals only after that ledger group
     /// commits, so a later failure does not leave a seal for a group that did not commit.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_seal(
+    pub(in crate::mesh_node) fn apply_seal(
         &mut self,
         epoch: EpochId,
         settled_fees: Amount,
@@ -344,6 +355,11 @@ impl NodeState {
             &self.last_seal_shares,
         );
         let elects = link.header.next_committee_root;
+        // Capture the sealing committee and proof BEFORE `apply_verified_seal` replaces
+        // `self.committee` and `seal_chain.append` moves `link` (`CLAIM-SAFE-10b`).
+        let sealing_committee = self.committee.clone();
+        let link_proof = link.proof.clone();
+        let relay_ctx = self.build_relay_seal_context(epoch, verified, reserves);
         // The supply the seal's outcome was computed with: before its own operations.
         let supply = supply_before_seal(&self.ledger);
         self.ledger.begin_group();
@@ -359,7 +375,7 @@ impl NodeState {
             xcr_epoch_kernel::SealApplyStep::RunContractOps => {
                 self.run_sealed_contract_ops(epoch, time_unix, ops, reserves)
             }
-            xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => apply_verified_seal(
+            xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => apply_verified_seal_with_relay(
                 &mut self.rules,
                 epoch,
                 settled_fees,
@@ -368,6 +384,7 @@ impl NodeState {
                 shares,
                 verified,
                 reserves,
+                relay_ctx.as_ref(),
                 &mut self.active_epoch,
                 &mut self.active_epoch_seed,
                 &mut self.share_dag,
@@ -396,10 +413,21 @@ impl NodeState {
         self.seal_chain.append(link, &self.validator_bundles)?;
         tidy_ledger_after_seal(&mut self.ledger, epoch, time_unix);
         self.tidy_pool_spends(epoch);
+        let r_next = self.rules.rules_at(self.active_epoch);
+        self.fee_rooms.reconfigure_for_rules(
+            r_next.min_base_fee_bits,
+            r_next.elastic_fee_rooms,
+            r_next.fast_path_lane_capacity as usize,
+            r_next.seal_lane_capacity as usize,
+            r_next.shielded_lane_capacity as usize,
+        );
         self.fee_rooms
             .on_epoch_sealed(epoch_fast_pay_count, ops.len(), pool_spend_count);
         self.epoch_start_tx_count = self.ledger.finalized_txs.len();
         self.on_post_epoch_sealed(epoch);
+        self.relay_book.reset_for_epoch(self.active_epoch);
+        self.relay_book.seed_peer_reward_addrs(&self.last_seal_shares);
+        self.bft_dag.reset_for_epoch(self.active_epoch);
         debug_assert!(
             self.committee
                 .as_ref()
@@ -408,42 +436,82 @@ impl NodeState {
         );
         let _ = elects;
         // The state this node holds right after the seal, before any payment of the new epoch:
-        // its precommits in the next seal attest this root, and joiners are served this state
-        // once that seal's certificate does.
-        let ledger_root = self.ledger.state_merkle_root();
-        let root = self.pin_seal_snapshot(
+        // its precommits in the next seal (`self.active_epoch`) attest this commitment, and
+        // joiners are served this state once that seal's certificate does (`CLAIM-SAFE-14`).
+        let next_width = self.rules.rules_at(self.active_epoch).state_commitment_width;
+        let ledger_commitment = self.ledger.state_commitment(next_width);
+        let commitment = self.pin_seal_snapshot(
             epoch,
-            ledger_root,
+            ledger_commitment,
             time_unix,
             ops,
             reserves,
             settled_fees,
             shares,
         );
-        self.seal_chain.note_root(&self.cfg.data_dir, root);
+        self.seal_chain
+            .note_commitment(&self.cfg.data_dir, commitment);
         self.seal.round = None;
         self.seal.last_seal_time_unix = time_unix;
-        if self.consensus_clock.current_mtp_unix == 0 {
-            self.consensus_clock = xcr_consensus::bft_median_clock::ConsensusClock {
-                current_mtp_unix: time_unix,
-                last_epoch: epoch,
-            };
-        } else if self.cfg.epoch_interval >= Duration::from_secs(1) {
-            let sample = xcr_consensus::bft_median_clock::ValidatorTimeSample {
-                validator: self.local_address,
-                weight: 1,
-                reported_unix: time_unix,
-            };
-            let _ = self
-                .consensus_clock
-                .advance_from_quorum(epoch, &[sample], 1);
-            if time_unix > self.consensus_clock.current_mtp_unix {
-                self.consensus_clock.current_mtp_unix = time_unix;
+        // CLAIM-SAFE-10b: Derive committee-weighted median-time-past directly from all signed
+        // validator clock samples in the certified seal's precommits.
+        let interval_ms = seal_agreement::epoch_interval_ms(self.cfg.epoch_interval);
+        let floor_secs = xcr_epoch_kernel::seal::seal_time_floor_secs(interval_ms);
+        let cap_secs = xcr_epoch_kernel::seal::seal_time_cap_secs(interval_ms);
+        let mut updated_from_cert = false;
+        if let (SealProof::Certified(cert), Some(sealing_comm)) =
+            (&link_proof, sealing_committee.as_ref())
+        {
+            let samples: Vec<xcr_consensus::bft_median_clock::ValidatorTimeSample> = cert
+                .precommits
+                .iter()
+                .filter_map(|p| {
+                    let reported_unix = p.reported_unix?;
+                    let member = sealing_comm.get_member(&p.validator)?;
+                    Some(xcr_consensus::bft_median_clock::ValidatorTimeSample {
+                        validator: p.validator,
+                        weight: member.weight,
+                        reported_unix,
+                    })
+                })
+                .collect();
+            if !samples.is_empty() {
+                if self.consensus_clock.current_mtp_unix == 0 {
+                    if let Some(raw_mtp) = xcr_consensus::bft_median_clock::weighted_median_unix(
+                        &samples,
+                        u128::from(sealing_comm.quorum_threshold()),
+                    ) {
+                        self.consensus_clock = xcr_consensus::bft_median_clock::ConsensusClock {
+                            current_mtp_unix: raw_mtp,
+                            last_epoch: epoch,
+                        };
+                        self.seal.prev_cert_mtp_unix = Some(raw_mtp);
+                        updated_from_cert = true;
+                    }
+                } else if let Some(mtp) = self.consensus_clock.advance_from_quorum_bounded(
+                    epoch,
+                    &samples,
+                    u128::from(sealing_comm.quorum_threshold()),
+                    floor_secs,
+                    cap_secs,
+                ) {
+                    self.seal.prev_cert_mtp_unix = Some(mtp);
+                    updated_from_cert = true;
+                }
             }
-        } else {
-            self.consensus_clock.current_mtp_unix =
-                self.consensus_clock.current_mtp_unix.max(time_unix);
-            self.consensus_clock.last_epoch = epoch;
+        }
+        if !updated_from_cert {
+            self.seal.prev_cert_mtp_unix = None;
+            if self.consensus_clock.current_mtp_unix == 0 {
+                self.consensus_clock = xcr_consensus::bft_median_clock::ConsensusClock {
+                    current_mtp_unix: time_unix,
+                    last_epoch: epoch,
+                };
+            } else {
+                self.consensus_clock.current_mtp_unix =
+                    self.consensus_clock.current_mtp_unix.max(time_unix);
+                self.consensus_clock.last_epoch = epoch;
+            }
         }
         // The seal opened an epoch and may have created or funded Accounts: certified payments
         // that waited for either can be applied now.
@@ -481,6 +549,7 @@ impl NodeState {
             .is_none_or(|round| round.engine.epoch() != self.active_epoch)
         {
             let members = committee.members().len();
+            let rules_now = self.rules.rules_at(self.active_epoch);
             self.seal.round = SealEngine::new(
                 self.chain,
                 committee.clone(),
@@ -488,20 +557,26 @@ impl NodeState {
                 Some(self.local_address),
                 seal_timeouts(self.cfg.epoch_interval, members),
             )
-            .map(|engine| SealRound {
-                engine,
-                started: false,
-                bodies: BTreeMap::new(),
-                rejected: BTreeSet::new(),
-                awaiting_fees: Vec::new(),
-                relayed: BTreeSet::new(),
-                timers: Vec::new(),
-                timeout_hold_until: None,
-                last_gossip: Instant::now(),
-                relay_cursor: 0,
-                certificate: None,
-                complained: BTreeSet::new(),
-                deferred_proposals: BTreeMap::new(),
+            .map(|engine| {
+                let engine = engine
+                    .with_clock_policy(rules_now.median_seal_clock)
+                    .with_commitment_width(rules_now.state_commitment_width);
+                SealRound {
+                    engine,
+                    started: false,
+                    bodies: BTreeMap::new(),
+                    rejected: BTreeSet::new(),
+                    awaiting_fees: Vec::new(),
+                    relayed: BTreeSet::new(),
+                    timers: Vec::new(),
+                    timeout_hold_until: None,
+                    last_gossip: Instant::now(),
+                    relay_cursor: 0,
+                    vote_gossip_cursor: 0,
+                    certificate: None,
+                    complained: BTreeSet::new(),
+                    deferred_proposals: BTreeMap::new(),
+                }
             });
         }
         // Members' quantum-safe keys may arrive after the committee is known.
@@ -515,9 +590,13 @@ impl NodeState {
     }
 
     pub(in crate::mesh_node) fn sign_seal_message(&mut self, message: &Hash32) -> Vec<u8> {
+        self.sign_seal_bytes(message.as_bytes())
+    }
+
+    pub(in crate::mesh_node) fn sign_seal_bytes(&mut self, message: &[u8]) -> Vec<u8> {
         self.identity
             .validator_keypair_mut()
-            .sign(message.as_bytes())
+            .sign(message)
             .to_bytes()
     }
 

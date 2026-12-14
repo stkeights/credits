@@ -306,16 +306,48 @@ pub fn canonical_peer_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Whether a socket of this family may dial `peer`.
+/// Whether a socket with the given IPv6 and dual-stack mode may dial `peer`.
 ///
-/// An IPv4 socket reaches only IPv4 peers (an IPv4-mapped address counts as its IPv4 form).
-/// An IPv6 socket reaches both. A multicast, broadcast, or unspecified address is never a peer:
-/// an unspecified address would reach this host. Port 0 is not a peer.
-/// [`crate::DatagramEndpoint::can_dial`] is this check for a bound socket.
-pub fn can_dial(socket_is_ipv6: bool, peer: SocketAddr) -> bool {
+/// - An IPv4 socket (`socket_is_ipv6 == false`, `socket_is_dual_stack == false`) reaches only
+///   IPv4 peers (an IPv4-mapped address counts as its IPv4 form).
+/// - A specific-IPv6 socket (`socket_is_ipv6 == true`, `socket_is_dual_stack == false`, such as
+///   `[::1]:9400` or `[2001:db8::1]:9400`) reaches only native IPv6 peers, because OS kernels
+///   refuse IPv4-mapped (`::ffff:a.b.c.d`) sends from a specific IPv6 bind address.
+/// - An unspecified IPv6 dual-stack socket (`[::]`, `socket_is_ipv6 == true`,
+///   `socket_is_dual_stack == true`) reaches both IPv4 and IPv6 peers.
+///
+/// A multicast, broadcast, or unspecified address is never a peer: an unspecified address would
+/// reach this host. Port 0 is not a peer. [`crate::DatagramEndpoint::can_dial`] is this check for
+/// a bound socket.
+pub fn can_dial_mode(socket_is_ipv6: bool, socket_is_dual_stack: bool, peer: SocketAddr) -> bool {
     let canonical = canonical_peer_addr(peer);
-    let family_ok = socket_is_ipv6 || canonical.is_ipv4();
+    let family_ok = if socket_is_dual_stack {
+        true
+    } else if socket_is_ipv6 {
+        canonical.is_ipv6()
+    } else {
+        canonical.is_ipv4()
+    };
     family_ok && peer.port() != 0 && is_unicast_peer(&canonical)
+}
+
+/// Whether a socket bound to `local_addr` may dial `peer`.
+///
+/// Distinguishes IPv4 (`127.0.0.1` / `0.0.0.0`), specific IPv6 (`[::1]` / `[2001:db8::1]`), and
+/// dual-stack unspecified IPv6 (`[::]`).
+pub fn can_dial_from(local_addr: SocketAddr, peer: SocketAddr) -> bool {
+    let socket_is_ipv6 = local_addr.is_ipv6();
+    let socket_is_dual_stack = socket_is_ipv6 && local_addr.ip().is_unspecified();
+    can_dial_mode(socket_is_ipv6, socket_is_dual_stack, peer)
+}
+
+/// Whether a dual-stack IPv6 (`socket_is_ipv6 = true`) or IPv4 (`socket_is_ipv6 = false`) socket
+/// may dial `peer`.
+///
+/// Prefer [`can_dial_from`] or [`crate::DatagramEndpoint::can_dial`] when a concrete bound address
+/// is known so specific-IPv6 sockets (`[::1]`, `[2001:db8::1]`) never dial IPv4 peers.
+pub fn can_dial(socket_is_ipv6: bool, peer: SocketAddr) -> bool {
+    can_dial_mode(socket_is_ipv6, socket_is_ipv6, peer)
 }
 
 /// A unicast address with a real port. Mapped IPv6 addresses are judged as their IPv4 form.
@@ -526,11 +558,12 @@ impl Reassembler {
 
 #[cfg(test)]
 mod dial_tests {
-    use super::{can_dial, canonical_peer_addr};
+    use super::{can_dial, can_dial_from, can_dial_mode, canonical_peer_addr};
     use std::net::SocketAddr;
 
-    /// No socket: an IPv4-mapped peer has one IPv4 address, and unspecified or multicast
-    /// addresses are refused for both families.
+    /// No socket: an IPv4-mapped peer has one IPv4 address, unspecified/multicast addresses are
+    /// refused for all families, and IPv4 vs specific-IPv6 vs unspecified `[::]` dual-stack
+    /// sockets enforce distinct peer-family rules (`CLAIM-SAFE-07`).
     #[test]
     fn canonical_peer_addr_and_can_dial_refuse_unspecified_and_multicast() {
         let v4: SocketAddr = "203.0.113.7:9400".parse().unwrap();
@@ -555,7 +588,8 @@ mod dial_tests {
             "239.255.88.67:9400".parse().unwrap()
         );
 
-        assert!(can_dial(true, v4), "an IPv6 socket dials an IPv4 peer");
+        // Legacy dual-stack vs IPv4 helper.
+        assert!(can_dial(true, v4), "a dual-stack socket dials an IPv4 peer");
         assert!(can_dial(true, mapped));
         assert!(can_dial(true, v6));
         assert!(can_dial(true, loopback_v6));
@@ -563,6 +597,42 @@ mod dial_tests {
         assert!(can_dial(false, mapped));
         assert!(!can_dial(false, v6));
         assert!(!can_dial(false, loopback_v6));
+
+        // 1. IPv4-only binds (`127.0.0.1` and `0.0.0.0`): dial ONLY IPv4 (mapped unwrapped).
+        for local in [
+            "127.0.0.1:9400".parse().unwrap(),
+            "0.0.0.0:9400".parse().unwrap(),
+        ] {
+            assert!(can_dial_from(local, v4), "{local} -> {v4}");
+            assert!(can_dial_from(local, mapped), "{local} -> {mapped}");
+            assert!(!can_dial_from(local, v6), "{local} -> {v6}");
+            assert!(!can_dial_from(local, loopback_v6), "{local} -> {loopback_v6}");
+        }
+
+        // 2. Specific IPv6 binds (`[::1]` and `[2001:db8::1]`): dial ONLY native IPv6, NEVER IPv4.
+        for local in [
+            "[::1]:9400".parse().unwrap(),
+            "[2001:db8::1]:9400".parse().unwrap(),
+        ] {
+            assert!(!can_dial_from(local, v4), "{local} must not dial IPv4 {v4}");
+            assert!(
+                !can_dial_from(local, mapped),
+                "{local} must not dial mapped IPv4 {mapped}"
+            );
+            assert!(can_dial_from(local, v6), "{local} -> {v6}");
+            assert!(can_dial_from(local, loopback_v6), "{local} -> {loopback_v6}");
+        }
+        assert!(!can_dial_mode(true, false, v4));
+        assert!(!can_dial_mode(true, false, mapped));
+        assert!(can_dial_mode(true, false, v6));
+        assert!(can_dial_mode(true, false, loopback_v6));
+
+        // 3. Unspecified IPv6 dual-stack bind (`[::]`): dials BOTH IPv4 and native IPv6.
+        let dual_stack: SocketAddr = "[::]:9400".parse().unwrap();
+        assert!(can_dial_from(dual_stack, v4));
+        assert!(can_dial_from(dual_stack, mapped));
+        assert!(can_dial_from(dual_stack, v6));
+        assert!(can_dial_from(dual_stack, loopback_v6));
 
         for peer in [
             unspecified_v6,
@@ -575,8 +645,20 @@ mod dial_tests {
             "127.0.0.1:0".parse().unwrap(),
             "[::1]:0".parse().unwrap(),
         ] {
-            assert!(!can_dial(true, peer), "IPv6 socket dialled {peer}");
+            assert!(!can_dial(true, peer), "dual-stack socket dialled {peer}");
             assert!(!can_dial(false, peer), "IPv4 socket dialled {peer}");
+            assert!(
+                !can_dial_from(dual_stack, peer),
+                "dual-stack [::] dialled {peer}"
+            );
+            assert!(
+                !can_dial_from(loopback_v6, peer),
+                "specific IPv6 [::1] dialled {peer}"
+            );
+            assert!(
+                !can_dial_from("127.0.0.1:9400".parse().unwrap(), peer),
+                "IPv4 socket dialled {peer}"
+            );
         }
     }
 }

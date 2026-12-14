@@ -229,6 +229,17 @@ impl NodeState {
                         target: self.local_address,
                     },
                 );
+                if self.alt_transports.has_alt_drivers() {
+                    let record_bytes = self.alt_transports.local_record_bytes();
+                    if !record_bytes.is_empty() {
+                        broadcast_encrypted(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            None,
+                            &P2pMessage::AnnounceTransportLocators { record_bytes },
+                        );
+                    }
+                }
                 self.ask_for_genesis_proof();
                 if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
                     for sh in self.share_dag.shares() {
@@ -543,6 +554,31 @@ impl NodeState {
         self.hello_backoff.remove(&src);
         self.dial_failures.remove(&src);
         self.send_hello(src);
+        if first {
+            // Reliably send our hybrid validator key bundle after `Hello` so jitter reordering
+            // before `Hello` can never drop a committee member's bundle (`frames.rs` ignores
+            // non-`Hello` frames until `Hello` arrives, leaving `ReliableGossip` unacked to retry).
+            let our_bundle = P2pMessage::ValidatorKeyBundle {
+                bundle: self.identity.validator_key_bundle().clone(),
+            };
+            send_reliable_to_peers(
+                &mut self.endpoint,
+                &mut self.sessions,
+                &mut self.gossip_outbox,
+                &[src],
+                &our_bundle,
+            );
+            self.bundle_sent_to.insert(src);
+            let record_bytes = self.alt_transports.local_record_bytes();
+            if !record_bytes.is_empty() {
+                let _ = send_encrypted(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    src,
+                    &P2pMessage::AnnounceTransportLocators { record_bytes },
+                );
+            }
+        }
         if self.awaiting_initial_sync && self.wan_sync.peer.is_none() {
             self.wan_sync.begin(src);
             let _ = send_encrypted(

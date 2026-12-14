@@ -649,6 +649,8 @@ impl PersistentLedger {
         self.push_archive_snapshot(&mut out);
         self.push_release_handover_snapshot(&mut out);
         self.push_fee_year_snapshot(&mut out);
+        self.push_work_rate_snapshot(&mut out);
+        self.push_forwarding_phi_snapshot(&mut out);
 
         out
     }

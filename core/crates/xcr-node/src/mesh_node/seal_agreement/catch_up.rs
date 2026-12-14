@@ -106,6 +106,55 @@ impl NodeState {
             replies.push(body.message());
         }
         if !replies.is_empty() {
+            // Also include up to 2 signer key bundles (rotating across replies) so a lagging peer
+            // on a partial mesh that missed a committee member's `ValidatorKeyBundle` can still
+            // verify the returned `SealCommit` / `SealLinkProof` without overflowing per-peer
+            // fragment reassembly slots (`MAX_PENDING_PER_PEER = 8`).
+            let mut signer_addrs = Vec::new();
+            for reply in &replies {
+                match reply {
+                    P2pMessage::SealCommit { certificate } => {
+                        for p in &certificate.precommits {
+                            signer_addrs.push(p.validator);
+                        }
+                    }
+                    P2pMessage::SealLinkProof {
+                        link: SyncItem::SealLink { certificate, .. },
+                    } => {
+                        for p in &certificate.precommits {
+                            signer_addrs.push(p.validator);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !signer_addrs.is_empty() {
+                let start = (self.active_epoch.0 as usize)
+                    .wrapping_add(src.port() as usize)
+                    .wrapping_add(self.seal.last_reply.len())
+                    % signer_addrs.len();
+                let mut sent_bundles = 0usize;
+                for offset in 0..signer_addrs.len() {
+                    if sent_bundles >= 2 {
+                        break;
+                    }
+                    let addr = signer_addrs[(start + offset) % signer_addrs.len()];
+                    if let Some(bundle) = self
+                        .validator_bundles
+                        .get(&addr)
+                        .or_else(|| self.seal_chain.bundles.get(&addr))
+                        .cloned()
+                    {
+                        let _ = send_encrypted(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            src,
+                            &P2pMessage::ValidatorKeyBundle { bundle },
+                        );
+                        sent_bundles += 1;
+                    }
+                }
+            }
             self.seal.last_reply.insert(src, now);
         }
         for reply in &replies {

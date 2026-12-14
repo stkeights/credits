@@ -145,6 +145,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "a validator's key bundle names its node identity",
     ),
     (
+        "xcr-node/src/mesh_node/relay_rewards.rs",
+        "pubkey.to_address()",
+        "an EdgeRelay share's author address is derived from its share public key, not an account spend authorization",
+    ),
+    (
         "xcr-node/src/mesh_node/seal_chain_store.rs",
         ".to_address()",
         "a validator's key bundle names its node identity (`bundle_address`)",

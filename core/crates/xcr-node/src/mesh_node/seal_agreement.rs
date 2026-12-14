@@ -64,7 +64,7 @@
 use super::*;
 use xcr_consensus::{
     SealAction, SealCertificate, SealEngine, SealProposal, SealSafetyState, SealStep, SealTimeouts,
-    SealVote, SealVoteKind, seal_proposal_message, seal_vote_message,
+    SealVote, SealVoteKind, seal_proposal_message,
 };
 #[cfg(test)]
 use xcr_p2p::MAX_SEAL_SHARES_WIRE_BYTES;
@@ -192,6 +192,10 @@ pub(in crate::mesh_node) struct SealRound {
     /// Start of the next relay window on a wide mesh. Each relay covers a few peers, then the
     /// window moves, so a seal vote still reaches every peer without a copy for every peer.
     relay_cursor: usize,
+    /// Rotating cursor into `engine.gossip_messages().1` so each periodic repair pass emits at
+    /// most `MAX_GOSSIP_VOTES_PER_PASS` multi-fragment votes per peer (strictly under
+    /// `MAX_PENDING_PER_PEER = 8` in `xcr-p2p` under jitter).
+    vote_gossip_cursor: usize,
     last_gossip: Instant,
     /// The committee's decision, held until the seal it names, and every contract operation
     /// that seal lists, has arrived.
@@ -218,6 +222,9 @@ pub(crate) struct SealAgreement {
     known_work: KnownWork,
     /// The time carried by the last seal this node applied (0 if it has applied none).
     pub(crate) last_seal_time_unix: u64,
+    /// Committee-weighted median-time-past extracted from the previous certified seal's
+    /// precommits (`CLAIM-SAFE-10b`), `None` before any certified clock-sampled seal.
+    pub(crate) prev_cert_mtp_unix: Option<u64>,
     decided: VecDeque<DecidedSeal>,
     behind_since: Option<Instant>,
     /// When each peer was last asked for the seal this node is missing.
@@ -235,6 +242,7 @@ impl SealAgreement {
             round: None,
             known_work: KnownWork::default(),
             last_seal_time_unix,
+            prev_cert_mtp_unix: None,
             decided: VecDeque::new(),
             behind_since: None,
             catch_up_asked: BTreeMap::new(),
@@ -247,6 +255,7 @@ impl SealAgreement {
     pub(crate) fn reset_after_sync(&mut self, seal_time_unix: u64) {
         self.round = None;
         self.last_seal_time_unix = seal_time_unix;
+        self.prev_cert_mtp_unix = None;
         self.behind_since = None;
         self.catch_up_asked.clear();
         self.proven_behind = None;

@@ -53,19 +53,35 @@ use super::*;
 
 const SNAPSHOT_DIR: &str = "seal_snapshots";
 const SNAPSHOT_MAGIC: [u8; 8] = *b"XCRSSN01";
+const SNAPSHOT_MAGIC_V2: [u8; 8] = *b"XCRSSN02";
 const SNAPSHOT_CHECK_TAG: &str = "XCR.NODE.SEAL_SNAPSHOT_FILE.V1";
 
 fn snapshot_path(dir: &Path, epoch: EpochId) -> PathBuf {
     dir.join(format!("{}.bin", epoch.0))
 }
 
-/// `snapshot` as its file's bytes.
+/// `snapshot` as its file's bytes. V1 (`Bits256`) keeps the exact `XCRSSN01` layout; wide
+/// commitments (`V2_384`/`V3_512`) write self-identifying `XCRSSN02` frames.
 pub(super) fn encode_snapshot(snapshot: &SealSnapshot) -> Vec<u8> {
     let items_len: usize = snapshot.items().iter().map(SyncItem::framed_len).sum();
-    let mut out = Vec::with_capacity(8 + 8 + 32 + 4 + items_len + 32);
-    out.extend_from_slice(&SNAPSHOT_MAGIC);
-    out.extend_from_slice(&snapshot.epoch.0.to_le_bytes());
-    out.extend_from_slice(snapshot.root.as_bytes());
+    let mut out = match snapshot.commitment {
+        xcr_primitives::StateCommitment::V1_256(root) => {
+            let mut out = Vec::with_capacity(8 + 8 + 32 + 4 + items_len + 32);
+            out.extend_from_slice(&SNAPSHOT_MAGIC);
+            out.extend_from_slice(&snapshot.epoch.0.to_le_bytes());
+            out.extend_from_slice(root.as_bytes());
+            out
+        }
+        wide => {
+            let sc_bytes = wide.to_bytes();
+            let mut out = Vec::with_capacity(8 + 8 + 1 + sc_bytes.len() + 4 + items_len + 32);
+            out.extend_from_slice(&SNAPSHOT_MAGIC_V2);
+            out.extend_from_slice(&snapshot.epoch.0.to_le_bytes());
+            out.push(sc_bytes.len() as u8);
+            out.extend_from_slice(&sc_bytes);
+            out
+        }
+    };
     out.extend_from_slice(&(snapshot.items().len() as u32).to_le_bytes());
     for item in snapshot.items().iter() {
         item.encode_framed(&mut out);
@@ -79,22 +95,31 @@ pub(super) fn encode_snapshot(snapshot: &SealSnapshot) -> Vec<u8> {
 pub(super) fn decode_snapshot(bytes: &[u8]) -> Option<SealSnapshot> {
     let body_len = bytes.len().checked_sub(32)?;
     let (body, check) = bytes.split_at(body_len);
-    if body.get(..8)? != SNAPSHOT_MAGIC
+    let magic = body.get(..8)?;
+    if (magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_V2)
         || domain_hash(SNAPSHOT_CHECK_TAG, &[body]).as_bytes() != check
     {
         return None;
     }
     let epoch = EpochId(u64::from_le_bytes(body.get(8..16)?.try_into().ok()?));
-    let root = Hash32::from_bytes(body.get(16..48)?.try_into().ok()?);
-    let count = u32::from_le_bytes(body.get(48..52)?.try_into().ok()?) as usize;
-    let mut pos = 52;
+    let (commitment, mut pos) = if magic == SNAPSHOT_MAGIC {
+        let root = Hash32::from_bytes(body.get(16..48)?.try_into().ok()?);
+        (xcr_primitives::StateCommitment::v1(root), 48usize)
+    } else {
+        let sc_len = usize::from(*body.get(16)?);
+        let sc_end = 17usize.checked_add(sc_len)?;
+        let sc = xcr_primitives::StateCommitment::from_bytes(body.get(17..sc_end)?)?;
+        (sc, sc_end)
+    };
+    let count = u32::from_le_bytes(body.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+    pos += 4;
     // Each framed item takes at least its frame header, which bounds the count.
     let mut items = Vec::with_capacity(count.min(body.len() / 5));
     for _ in 0..count {
         items.push(SyncItem::decode_framed(body, &mut pos)?);
     }
     (pos == body.len()).then(|| {
-        SealSnapshot::from_materialized_items(epoch, root, Arc::new(items))
+        SealSnapshot::from_materialized_commitment(epoch, commitment, Arc::new(items))
     })
 }
 
@@ -177,9 +202,9 @@ impl SealSnapshotWriter {
         // Materialize once on the node thread so the writer encodes a stable Vec; CoW sets stay
         // shared until that expansion.
         self.send(SnapshotWrite {
-            write: Some(SealSnapshot::from_materialized_items(
+            write: Some(SealSnapshot::from_materialized_commitment(
                 snapshot.epoch,
-                snapshot.root,
+                snapshot.commitment,
                 snapshot.items(),
             )),
             keep: kept.iter().map(|s| s.epoch).collect(),

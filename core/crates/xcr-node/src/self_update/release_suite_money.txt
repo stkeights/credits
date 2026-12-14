@@ -4507,6 +4507,11 @@ rule mainnet 0 key_rotation.enabled=false
 rule mainnet 0 key_rotation.escape_signed_only=false
 rule mainnet 0 key_rotation.max_future_epochs=0
 rule mainnet 0 key_rotation.max_age_epochs=0
+rule mainnet 0 edge_relay_rewards=false
+rule mainnet 0 certified_bft_dag_ordering=true
+rule mainnet 0 records_work_rate=true
+rule mainnet 0 median_seal_clock=true
+rule mainnet 0 state_commitment_width=Bits256
 rules testnet entries=2
 rule testnet 0 activation.kind=genesis
 rule testnet 0 version=1
@@ -4561,6 +4566,11 @@ rule testnet 0 key_rotation.enabled=false
 rule testnet 0 key_rotation.escape_signed_only=false
 rule testnet 0 key_rotation.max_future_epochs=0
 rule testnet 0 key_rotation.max_age_epochs=0
+rule testnet 0 edge_relay_rewards=false
+rule testnet 0 certified_bft_dag_ordering=false
+rule testnet 0 records_work_rate=false
+rule testnet 0 median_seal_clock=false
+rule testnet 0 state_commitment_width=Bits256
 rule testnet 1 activation.kind=fixed
 rule testnet 1 activation.epoch=1000000
 rule testnet 1 activation.reason=practice network: fees burn at the seal under the supply line (legacy_supply_floor_bps = 0), handles can be released and freed, stateless guardian keys work, the pool rolls to new note-tree eras, seal times move by at most three epochs, unclaimed estate shares go to the heirs who claimed, and pool spends are confirmed by committee vote, as on Mainnet
@@ -4616,6 +4626,11 @@ rule testnet 1 key_rotation.enabled=false
 rule testnet 1 key_rotation.escape_signed_only=false
 rule testnet 1 key_rotation.max_future_epochs=0
 rule testnet 1 key_rotation.max_age_epochs=0
+rule testnet 1 edge_relay_rewards=false
+rule testnet 1 certified_bft_dag_ordering=true
+rule testnet 1 records_work_rate=true
+rule testnet 1 median_seal_clock=true
+rule testnet 1 state_commitment_width=Bits256
 rules devnet entries=1
 rule devnet 0 activation.kind=genesis
 rule devnet 0 version=1
@@ -4670,6 +4685,11 @@ rule devnet 0 key_rotation.enabled=false
 rule devnet 0 key_rotation.escape_signed_only=false
 rule devnet 0 key_rotation.max_future_epochs=0
 rule devnet 0 key_rotation.max_age_epochs=0
+rule devnet 0 edge_relay_rewards=false
+rule devnet 0 certified_bft_dag_ordering=true
+rule devnet 0 records_work_rate=true
+rule devnet 0 median_seal_clock=true
+rule devnet 0 state_commitment_width=Bits256
 guard pool creates_one_bit refused
 guard pool keeps_within_the_pool accepted
 end

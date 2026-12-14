@@ -1407,7 +1407,7 @@ mod tests {
             guards.blocked_stealth_reserve(&SealReserves {
                 account_nonce_pins: Vec::new(),
                 stealth: vec![(bob_in_out.one_time_address, input_amount)],
-                pool: None,
+                ..SealReserves::default()
             }),
             Some(bob_in_out.one_time_address)
         );
