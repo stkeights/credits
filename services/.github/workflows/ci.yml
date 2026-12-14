@@ -1,6 +1,9 @@
 name: Credits EVM Atomic Swaps CI
 
 on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
