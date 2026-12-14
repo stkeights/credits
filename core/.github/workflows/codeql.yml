@@ -1,11 +1,18 @@
 name: "CodeQL Security Scan"
 
-# Manual-only during active development sessions to conserve GitHub Actions minutes.
 on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   analyze:
@@ -35,6 +42,14 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      - name: Configure private xcr-org git authentication
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          if [ -n "$ORG_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
