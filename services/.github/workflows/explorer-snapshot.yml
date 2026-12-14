@@ -1,0 +1,110 @@
+name: Publish Explorer Snapshot
+
+# Periodically samples the trusted seed quorum with keyless `xcr-explorer --snapshot` and
+# publishes the aggregate-only JSON to the `explorer-data` orphan branch at `explorer.json`,
+# which `xcr-credits.net` reads from:
+#   https://raw.githubusercontent.com/xcr-org/xcr-explorer/explorer-data/explorer.json
+#
+# Set repository variable `XCR_EXPLORER_NETWORK` to `mainnet` when switching the live site
+# from Testnet to Mainnet (defaults to `testnet`). Optionally set `XCR_EXPLORER_SEEDS` to
+# override seed endpoints (`Name=IP:PORT,...`).
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      network:
+        description: "Network profile to sample (testnet or mainnet)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - testnet
+          - mainnet
+
+permissions:
+  contents: write
+
+concurrency:
+  group: explorer-snapshot
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  publish-snapshot:
+    name: Sample seeds and publish explorer-data/explorer.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Configure private xcr-org git authentication
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          if [ -n "$ORG_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build and generate network snapshot
+        env:
+          INPUT_NETWORK: ${{ inputs.network }}
+          VAR_NETWORK: ${{ vars.XCR_EXPLORER_NETWORK }}
+          VAR_SEEDS: ${{ vars.XCR_EXPLORER_SEEDS }}
+        run: |
+          set -euo pipefail
+          net="${INPUT_NETWORK:-${VAR_NETWORK:-testnet}}"
+          case "$net" in
+            testnet) net_flag="--testnet" ;;
+            mainnet) net_flag="--mainnet" ;;
+            *) echo "::error::unsupported network '$net' (expected testnet or mainnet)" >&2; exit 1 ;;
+          esac
+          args=("$net_flag" "--snapshot" "/tmp/explorer.json")
+          if [ -n "$VAR_SEEDS" ]; then
+            args+=("--seeds" "$VAR_SEEDS")
+          fi
+          cargo run --release --locked -- "${args[@]}" > /dev/null
+          python3 -c '
+          import json
+          data = json.load(open("/tmp/explorer.json", encoding="utf-8"))
+          for k in ("generated_unix", "network", "epoch", "circulating_supply", "canonical_state_root"):
+              assert k in data, f"missing required key: {k}"
+          print("Snapshot verified:", data["network"], "online=", data.get("network_online"), "epoch=", data["epoch"])
+          '
+
+      - name: Clear cross-repo git credential helper before pushing
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          if [ -n "$ORG_TOKEN" ]; then
+            git config --global --remove-section "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/" 2>/dev/null || true
+          fi
+
+      - name: Publish explorer.json to explorer-data orphan branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          git -C "$work" init -b explorer-data
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp /tmp/explorer.json "$work/explorer.json"
+          git -C "$work" add explorer.json
+          git -C "$work" commit -m "chore(explorer): publish network snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git -C "$work" remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+          git -C "$work" push --force origin explorer-data:explorer-data
