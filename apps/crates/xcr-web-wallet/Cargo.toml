@@ -8,11 +8,10 @@ repository.workspace = true
 description = "Loopback-only browser wallet UI, <xcr-micropass> visitor wallet, and standalone practice-chain sandbox for Credits (XCR)."
 
 [dependencies]
-# Local sibling paths for coordinated workspace development; pin to xcr-org/xcr-gateway.git rev for standalone CI releases.
-xcr-http-kit = { path = "../../../xcr-gateway/crates/xcr-http-kit" }
-xcr-tx-broadcaster = { path = "../../../xcr-gateway/crates/xcr-tx-broadcaster" }
-xcr-merchant-pos = { path = "../../../xcr-gateway/crates/xcr-merchant-pos" }
-xcr-http402 = { path = "../../../xcr-gateway/crates/xcr-http402" }
+xcr-http-kit = { git = "https://github.com/xcr-org/xcr-gateway.git" }
+xcr-tx-broadcaster = { git = "https://github.com/xcr-org/xcr-gateway.git" }
+xcr-merchant-pos = { git = "https://github.com/xcr-org/xcr-gateway.git" }
+xcr-http402 = { git = "https://github.com/xcr-org/xcr-gateway.git" }
 xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git" }

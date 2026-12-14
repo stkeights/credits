@@ -75,6 +75,7 @@ source = "git+https://github.com/xcr-org/xcr-core.git#fff6b0c394853f6975e7d0905b
 [[package]]
 name = "xcr-http-kit"
 version = "0.5.3"
+source = "git+https://github.com/xcr-org/xcr-gateway.git#87e5f2e036baad291f0f9e19a07017747dcc976f"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -87,6 +88,7 @@ dependencies = [
 [[package]]
 name = "xcr-http402"
 version = "0.5.3"
+source = "git+https://github.com/xcr-org/xcr-gateway.git#87e5f2e036baad291f0f9e19a07017747dcc976f"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -116,6 +118,7 @@ dependencies = [
 [[package]]
 name = "xcr-merchant-pos"
 version = "0.5.3"
+source = "git+https://github.com/xcr-org/xcr-gateway.git#87e5f2e036baad291f0f9e19a07017747dcc976f"
 dependencies = [
  "xcr-crypto",
  "xcr-http-kit",
@@ -291,6 +294,7 @@ dependencies = [
 [[package]]
 name = "xcr-tx-broadcaster"
 version = "0.5.3"
+source = "git+https://github.com/xcr-org/xcr-gateway.git#87e5f2e036baad291f0f9e19a07017747dcc976f"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
