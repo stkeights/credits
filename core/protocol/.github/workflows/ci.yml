@@ -1,9 +1,9 @@
 name: Credits Rules (xcr-protocol) CI
 
-# GitHub does not run this file. Only .github/workflows at the repository root
-# is loaded. The protocol workspace is tested by .github/workflows/protocol.yml.
-
 on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
