@@ -225,7 +225,7 @@ pub fn handle_reserves_publish(
                 r#"{{"accepted":true,"assets":"{}","customers":{},"leaves":{},"entries":[{}]}}"#,
                 built.assets_total.format_symbolic(),
                 built.entries.len(),
-                built.report.leaves.len(),
+                built.report.entry_count(),
                 entries.join(",")
             )
         }

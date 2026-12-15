@@ -534,7 +534,7 @@ fn reserves_report_is_checked_against_live_balances() {
         node,
     )
     .unwrap();
-    assert_eq!(built.report.leaves.len(), 8);
+    assert_eq!(built.report.entry_count(), 8);
     let report_path = xcr_gateway::merchant::reserves_path(&exchange);
     fs::write(&report_path, built.report.to_text()).unwrap();
 
