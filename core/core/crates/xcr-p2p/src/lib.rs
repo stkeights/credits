@@ -42,6 +42,7 @@
 //! here under their old paths, so `xcr_p2p::p2p::P2pMessage` and `xcr_p2p::NodeRpcRequest` still
 //! work.
 
+pub mod alt_transport;
 pub mod btc_genesis_fetch;
 pub mod delay_tolerant_bridge;
 pub mod discovery;
@@ -67,6 +68,18 @@ pub use xcr_wire_protocol::{
     rpc_inheritance, rpc_key_rotation, rpc_node_update, rpc_vault,
 };
 
+pub use alt_transport::{
+    ALT_LINK_MAC_DOMAIN, ALT_LINK_MAC_LEN, ALT_LINK_MAGIC, AltLinkEnvelope, AltMessageClass,
+    AltTransportDriver, BLE_MTU, BRIDGE_COMMIT_WIRE_LEN, DEFAULT_DTN_TTL_SECS, DTN_BUNDLE_MAGIC,
+    DTN_BUNDLE_VERSION, DTN_MTU, DtnBundle, DtnBundleSpoolDriver, KISS_DATA_CMD, KISS_FEND,
+    KISS_FESC, KISS_TFEND, KISS_TFESC, KissDecoder, LORA_MTU, MAX_ALT_ENVELOPE_PAYLOAD,
+    MAX_OVERLAY_ROUTES, MAX_PENDING_RADIO_REASSEMBLIES, MAX_RADIO_FRAGMENTS, OVERLAY_MTU,
+    OverlayBridgeDriver, PacketRadioKissDriver, RADIO_FRAG_HEADER_LEN, RADIO_FRAG_MAGIC,
+    RADIO_REASSEMBLY_TIMEOUT, RadioFragment, RadioReassembler, compute_alt_link_mac,
+    decode_bridge_commit, decode_radio_fragment, derive_overlay_link_key, encode_bridge_commit,
+    encode_radio_fragment, fragment_for_radio, is_non_ip_locator, kiss_decode_frame, kiss_encode,
+    non_ip_locator_tag, same_non_ip_kind,
+};
 pub use delay_tolerant_bridge::LocalityBridgeCommit;
 pub use discovery::{
     HolePunchPlan, HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC,
@@ -136,7 +149,8 @@ pub use rpc_vault::{
     VaultInfoWire, VaultQueueWire,
 };
 pub use transport::{
-    DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, can_dial, canonical_peer_addr, wire_peer_addr,
+    DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, can_dial, can_dial_from, can_dial_mode,
+    canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{PeerBook, PeerSource, find_nearby_nodes};
 

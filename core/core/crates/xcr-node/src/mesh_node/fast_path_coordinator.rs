@@ -151,6 +151,7 @@ impl NodeState {
             }
         }
 
+        let min_fee_bits = self.fast_pay_min_fee_bits();
         for (request_id, tx, value_commitment, bulletproof_672) in vote_again {
             // The same checks as for any vote: the payment must still be good as the ledger
             // stands in the new epoch.
@@ -162,7 +163,7 @@ impl NodeState {
                 &self.ledger,
                 &mut self.non_equivocation_locks,
                 false,
-                self.rules.rules_at(self.active_epoch).min_base_fee_bits,
+                min_fee_bits,
                 self.active_epoch,
                 self.seal.last_seal_time_unix / 86_400,
                 self.payment_guards.frozen_in(self.active_epoch),
@@ -350,27 +351,31 @@ impl NodeState {
                                 &reply,
                             );
                         }
-                        None => record_vote(
-                            sv.request_id,
-                            sv.tx_id,
-                            BatchVote {
-                                validator: self.local_address,
-                                proof: sv.proof,
-                                signature: sv.signature,
-                            },
-                            sv.epoch,
-                            &self.chain,
-                            &self.committee,
-                            &mut self.pending_votes,
-                            &mut self.vote_cache,
-                            &mut self.commit_tracker,
-                            &mut self.ledger,
-                            &mut self.non_equivocation_locks,
-                            &mut self.unsettled_fee_bits,
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            &self.rules,
-                        )?,
+                        None => {
+                            if let Some(rtt_ms) = record_vote(
+                                sv.request_id,
+                                sv.tx_id,
+                                BatchVote {
+                                    validator: self.local_address,
+                                    proof: sv.proof,
+                                    signature: sv.signature,
+                                },
+                                sv.epoch,
+                                &self.chain,
+                                &self.committee,
+                                &mut self.pending_votes,
+                                &mut self.vote_cache,
+                                &mut self.commit_tracker,
+                                &mut self.ledger,
+                                &mut self.non_equivocation_locks,
+                                &mut self.unsettled_fee_bits,
+                                &mut self.endpoint,
+                                &mut self.sessions,
+                                &self.rules,
+                            )? {
+                                self.relay_book.record_confirm_ms(u64::from(rtt_ms));
+                            }
+                        }
                     }
                 }
             } else {

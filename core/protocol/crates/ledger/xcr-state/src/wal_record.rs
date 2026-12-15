@@ -109,6 +109,10 @@ pub const TAG_SET_HOLDER_TALLY: u8 = 63;
 /// WAL record tag for [`WalRecord::UpsertRecurringMandate`] (`IFR-18`).
 /// Tag 63 is the frozen holder-consent tally, so this record takes the next tag.
 pub const TAG_UPSERT_RECURRING_MANDATE: u8 = 64;
+/// WAL record tag for [`WalRecord::SetWorkRate`] (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+pub const TAG_SET_WORK_RATE: u8 = 65;
+/// WAL record tag for [`WalRecord::SetForwardingPhi`] (`CLAIM-MINE-02`).
+pub const TAG_SET_FORWARDING_PHI: u8 = 66;
 /// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry.
 pub const MAX_SIGNAL_TALLY_ROWS: usize = 64;
 /// Most deployments one [`WalRecord::SetHolderTally`] may carry.
@@ -485,6 +489,19 @@ pub enum WalRecord {
         mandate: StoredRecurringMandate,
         account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
+    },
+    /// Verified-work-per-credit EMA and last epoch verified work / distributed bits counters
+    /// (`TAG_SET_WORK_RATE = 65`, `CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+    SetWorkRate {
+        work_per_credit_micros_ema: u64,
+        last_verified_work: u64,
+        last_distributed_bits: u64,
+    },
+    /// Canonical 36-byte `ForwardingPhi::to_bytes()` payload (`TAG_SET_FORWARDING_PHI = 66`,
+    /// `CLAIM-MINE-02`).
+    SetForwardingPhi {
+        /// Canonical 36-byte `ForwardingPhi::to_bytes()` payload (`xcr-ponc`).
+        phi_bytes: [u8; 36],
     },
 }
 

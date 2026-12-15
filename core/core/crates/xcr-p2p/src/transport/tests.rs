@@ -732,27 +732,60 @@ fn an_ipv6_endpoint_reaches_an_ipv4_peer() {
     send_to_peer(&ep.socket, true, &[1u8], v4.local_addr().unwrap()).unwrap();
 }
 
-/// An IPv4 endpoint dials only unicast IPv4 addresses (IPv4-mapped ones included); never an IPv6
-/// address it has no route to, nor a multicast, broadcast or unspecified one, nor port 0.
+/// Endpoints dial only unicast addresses compatible with their bound socket family (`CLAIM-SAFE-07`):
+/// - IPv4 (`127.0.0.1:0`): IPv4 (including IPv4-mapped) only, never native IPv6;
+/// - Specific IPv6 (`[::1]:0`): native IPv6 only, never IPv4 or IPv4-mapped;
+/// - Dual-stack unspecified IPv6 (`[::]:0`): both IPv4 (including IPv4-mapped) and native IPv6;
+/// - All three refuse multicast, broadcast, unspecified, and port 0.
 #[test]
 fn an_endpoint_dials_only_unicast_addresses_of_its_family() {
-    let ep = DatagramEndpoint::bind_loopback(1, Duration::from_millis(5)).unwrap();
-    for ok in [
-        "127.0.0.1:9400",
-        "203.0.113.7:9400",
-        "[::ffff:203.0.113.7]:9400",
-    ] {
-        assert!(ep.can_dial(&ok.parse().unwrap()), "{ok}");
-    }
-    for no in [
-        "[2001:db8::7]:9400",
-        "[::1]:9400",
+    let non_unicast = [
         "0.0.0.0:9400",
         "255.255.255.255:9400",
         "239.255.88.67:9400",
+        "[::]:9400",
+        "[ff02::1]:9400",
         "127.0.0.1:0",
-    ] {
-        assert!(!ep.can_dial(&no.parse().unwrap()), "{no}");
+        "[::1]:0",
+    ];
+    let v4_peers = [
+        "127.0.0.1:9400",
+        "203.0.113.7:9400",
+        "[::ffff:203.0.113.7]:9400",
+    ];
+    let v6_peers = ["[2001:db8::7]:9400", "[::1]:9400"];
+
+    // 1. IPv4-only endpoint (`127.0.0.1:0`).
+    let ep_v4 = DatagramEndpoint::bind_loopback(1, Duration::from_millis(5)).unwrap();
+    for ok in v4_peers {
+        assert!(ep_v4.can_dial(&ok.parse().unwrap()), "v4 -> {ok}");
+    }
+    for no in v6_peers.into_iter().chain(non_unicast) {
+        assert!(!ep_v4.can_dial(&no.parse().unwrap()), "v4 -> {no}");
+    }
+
+    // 2. Specific-IPv6 endpoint (`[::1]:0`): native IPv6 only, never IPv4 or IPv4-mapped.
+    if let Ok(ep_v6_only) =
+        DatagramEndpoint::bind("[::1]:0".parse().unwrap(), 2, Duration::from_millis(5))
+    {
+        for ok in v6_peers {
+            assert!(ep_v6_only.can_dial(&ok.parse().unwrap()), "[::1] -> {ok}");
+        }
+        for no in v4_peers.into_iter().chain(non_unicast) {
+            assert!(!ep_v6_only.can_dial(&no.parse().unwrap()), "[::1] -> {no}");
+        }
+    }
+
+    // 3. Unspecified dual-stack IPv6 endpoint (`[::]:0`): both IPv4 and native IPv6.
+    if let Ok(ep_dual) =
+        DatagramEndpoint::bind("[::]:0".parse().unwrap(), 3, Duration::from_millis(5))
+    {
+        for ok in v4_peers.into_iter().chain(v6_peers) {
+            assert!(ep_dual.can_dial(&ok.parse().unwrap()), "[::] -> {ok}");
+        }
+        for no in non_unicast {
+            assert!(!ep_dual.can_dial(&no.parse().unwrap()), "[::] -> {no}");
+        }
     }
 }
 

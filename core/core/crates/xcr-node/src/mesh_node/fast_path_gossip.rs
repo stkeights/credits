@@ -94,6 +94,12 @@ impl NodeState {
                                 tx_id: tx.id,
                             });
                             self.vote_queue_since.get_or_insert(now);
+                            self.maybe_issue_relay_ack(
+                                src,
+                                xcr_ponc::RelayTrafficKind::FastPayment,
+                                1,
+                                &tx.id,
+                            );
                         }
                     }
                 } else if let Some(slot) = fast_path_slot(&tx) {
@@ -178,6 +184,12 @@ impl NodeState {
                                 tx_id: tx.id,
                             });
                             self.vote_queue_since.get_or_insert_with(Instant::now);
+                            self.maybe_issue_relay_ack(
+                                src,
+                                xcr_ponc::RelayTrafficKind::FastPayment,
+                                1,
+                                &tx.id,
+                            );
                         } else if let Some(waiters) = self.in_flight_peer_votes.get_mut(&tx.id) {
                             if waiters.len() < 64 && !waiters.contains(&(src, request_id)) {
                                 waiters.push((src, request_id));
@@ -240,7 +252,7 @@ impl NodeState {
                 self.record_pool_vote(request_id, tx_id, vote, epoch);
                 return Ok(Flow::Continue);
             }
-            record_vote(
+            if let Some(rtt_ms) = record_vote(
                 request_id,
                 tx_id,
                 vote,
@@ -256,7 +268,9 @@ impl NodeState {
                 &mut self.endpoint,
                 &mut self.sessions,
                 &self.rules,
-            )?;
+            )? {
+                self.relay_book.record_confirm_ms(u64::from(rtt_ms));
+            }
         }
         Ok(Flow::Continue)
     }
@@ -302,19 +316,27 @@ impl NodeState {
                 &self.committee_history,
                 &mut self.vote_cache,
                 &self.rules,
-            ) && self.commit_tracker.apply_or_defer(
-                &commit,
-                &mut self.ledger,
-                &mut self.non_equivocation_locks,
-                &mut self.unsettled_fee_bits,
-                &self.rules,
-            )? {
-                broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    Some(src),
-                    &commit.to_message(),
+            ) {
+                self.maybe_issue_relay_ack(
+                    src,
+                    xcr_ponc::RelayTrafficKind::FastPayment,
+                    2,
+                    &commit.tx.id,
                 );
+                if self.commit_tracker.apply_or_defer(
+                    &commit,
+                    &mut self.ledger,
+                    &mut self.non_equivocation_locks,
+                    &mut self.unsettled_fee_bits,
+                    &self.rules,
+                )? {
+                    broadcast_encrypted(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        Some(src),
+                        &commit.to_message(),
+                    );
+                }
             }
         }
         Ok(Flow::Continue)

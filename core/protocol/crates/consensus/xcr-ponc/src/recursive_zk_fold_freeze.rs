@@ -127,9 +127,7 @@ pub fn pin_digests() -> (Hash32, Hash32, Hash32) {
 /// Whether the live fold matches the frozen golden digests (call after constants are blessed).
 pub fn fold_digests_match_pins() -> bool {
     let (ctx, fold0, fold7) = pin_digests();
-    ctx.as_bytes() == &PIN_CTX
-        && fold0.as_bytes() == &PIN_FOLD_0
-        && fold7.as_bytes() == &PIN_FOLD_7
+    ctx.as_bytes() == &PIN_CTX && fold0.as_bytes() == &PIN_FOLD_0 && fold7.as_bytes() == &PIN_FOLD_7
 }
 
 #[cfg(test)]

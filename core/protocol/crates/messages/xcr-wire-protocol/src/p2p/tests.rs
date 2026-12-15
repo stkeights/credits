@@ -106,6 +106,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
         state_root: Hash32([7u8; 32]),
         validator: validator.address(),
         signature: signature.clone(),
+        reported_unix: None,
+        wide_state_commitment: None,
     };
     let certificate = SealCertificate {
         epoch: EpochId(9),
@@ -115,7 +117,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             validator: validator.address(),
             state_root: Hash32([7u8; 32]),
             signature: signature.clone(),
-                reported_unix: None,
+            reported_unix: None,
+            wide_state_commitment: None,
         }],
     };
     for msg in [
@@ -132,6 +135,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
                 ],
                 stealth: vec![(Address::from_bytes([5u8; 32]), Amount::from_bits(900))],
                 pool: None,
+                relay: None,
+                dag_batches: None,
             },
             next_epoch_seed: Hash32([8u8; 32]),
             next_committee_root: Hash32([9u8; 32]),
@@ -204,6 +209,16 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
                 spends: MAX_SEAL_POOL_SPENDS as u32,
                 releases: MAX_SEAL_POOL_RELEASES as u32,
             }),
+            relay: Some(SealRelayRef {
+                receipt_bundle_digest: Hash32([8u8; 32]),
+                confirm_ms: 400,
+                relay_count: 12,
+            }),
+            dag_batches: Some(SealDagOrderRef {
+                digest: Hash32([9u8; 32]),
+                wave_count: 5,
+                op_count: MAX_SEAL_OPS as u32,
+            }),
         },
         next_epoch_seed: Hash32([8u8; 32]),
         next_committee_root: Hash32([9u8; 32]),
@@ -227,6 +242,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             account_nonce_pins: accounts,
             stealth: Vec::new(),
             pool: None,
+            relay: None,
+            dag_batches: None,
         }
         .encode_into(&mut bytes);
         assert_eq!(SealReserves::decode_from(&bytes, &mut 0), None);
@@ -736,6 +753,8 @@ fn a_pool_spend_list_is_named_by_the_reserves_without_changing_older_seals() {
         account_nonce_pins: vec![(Address::from_bytes([1u8; 32]), 7)],
         stealth: Vec::new(),
         pool: None,
+        relay: None,
+        dag_batches: None,
     };
     let mut old = Vec::new();
     old.extend_from_slice(&1u32.to_le_bytes());
@@ -900,10 +919,7 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
     ];
 
     // Domain-separated signing digests are all pairwise distinct and network-bound:
-    let digests: Vec<Hash32> = kinds
-        .iter()
-        .map(|k| tx_signing_digest(&chain, k))
-        .collect();
+    let digests: Vec<Hash32> = kinds.iter().map(|k| tx_signing_digest(&chain, k)).collect();
     for i in 0..digests.len() {
         assert_ne!(digests[i], tx_signing_digest(&other_chain, &kinds[i]));
         for j in (i + 1)..digests.len() {
@@ -1048,4 +1064,185 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
         unknown[153] = bad_tag;
         assert_eq!(wire::decode_fast_tx(&unknown, &mut 0), None);
     }
+}
+
+#[test]
+fn p2p_tags_67_through_75_round_trip_and_enforce_wire_bounds() {
+    let mut validator = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
+    let mut receiver = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x72; 32]);
+    let chain = NetworkProfile::Mainnet.chain_domain();
+
+    // Tag 41 vs Tag 67 via `P2pMessage::seal_vote`.
+    let v1_vote = SealVote {
+        epoch: EpochId(12),
+        round: 1,
+        kind: xcr_consensus::SealVoteKind::Precommit,
+        seal_id: Some(Hash32::from_bytes([0x11; 32])),
+        state_root: Hash32::from_bytes([0x22; 32]),
+        validator: validator.address(),
+        signature: validator.sign(b"v1-vote").to_bytes(),
+        reported_unix: None,
+        wide_state_commitment: None,
+    };
+    let msg_v1 = P2pMessage::seal_vote(v1_vote.clone());
+    assert!(matches!(msg_v1, P2pMessage::SealVote { .. }));
+    let raw_v1 = msg_v1.encode();
+    assert_eq!(raw_v1[0], 41);
+    assert_eq!(P2pMessage::decode(&raw_v1), Some(msg_v1));
+
+    let v2_vote = SealVote {
+        reported_unix: Some(1_800_000_000),
+        wide_state_commitment: Some(StateCommitment::V2_384([0x33; 48])),
+        ..v1_vote.clone()
+    };
+    let msg_v2 = P2pMessage::seal_vote(v2_vote);
+    assert!(matches!(msg_v2, P2pMessage::SealVoteV2 { .. }));
+    let raw_v2 = msg_v2.encode();
+    assert_eq!(raw_v2[0], 67);
+    assert_eq!(raw_v2.len(), msg_v2.encoded_size_hint());
+    assert_eq!(P2pMessage::decode(&raw_v2), Some(msg_v2));
+
+    // V1_256 inside SealVoteV2 wide_state_commitment is refused.
+    let bad_wide = P2pMessage::SealVoteV2 {
+        vote: SealVote {
+            wide_state_commitment: Some(StateCommitment::V1_256(Hash32::from_bytes([0x44; 32]))),
+            ..v1_vote
+        },
+    };
+    assert_eq!(P2pMessage::decode(&bad_wide.encode_unchecked()), None);
+
+    // Tag 68: AnnounceTransportLocators (1..=2048).
+    let loc = P2pMessage::AnnounceTransportLocators {
+        record_bytes: vec![0xab; MAX_TRANSPORT_LOCATOR_RECORD_BYTES],
+    };
+    let raw_loc = loc.encode();
+    assert_eq!(raw_loc[0], 68);
+    assert_eq!(P2pMessage::decode(&raw_loc), Some(loc));
+    let empty_loc = P2pMessage::AnnounceTransportLocators {
+        record_bytes: Vec::new(),
+    };
+    assert_eq!(P2pMessage::decode(&empty_loc.encode_unchecked()), None);
+    let over_loc = P2pMessage::AnnounceTransportLocators {
+        record_bytes: vec![1; MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1],
+    };
+    assert_eq!(P2pMessage::decode(&over_loc.encode_unchecked()), None);
+
+    // Tags 69..=71: RelayAckReceipt, RelayReceiptBundle, RequestRelayReceipts.
+    let receipt = SignedRelayReceipt::sign_with_hybrid(
+        chain,
+        EpochId(12),
+        validator.address(),
+        RelayTrafficKind::FastPayment,
+        Hash32::from_bytes([0x55; 32]),
+        &mut receiver,
+    )
+    .expect("signed relay receipt");
+    let ack = P2pMessage::RelayAckReceipt {
+        receipt: receipt.clone(),
+    };
+    let raw_ack = ack.encode();
+    assert_eq!(raw_ack[0], 69);
+    assert_eq!(raw_ack.len(), ack.encoded_size_hint());
+    assert_eq!(P2pMessage::decode(&raw_ack), Some(ack));
+    // Corrupt traffic_kind byte (offset: 1 tag + 33 chain + 8 epoch + 32 relay + 32 receiver = 106).
+    let mut bad_kind = raw_ack.clone();
+    bad_kind[106] = 99;
+    assert_eq!(P2pMessage::decode(&bad_kind), None);
+    // Corrupt chain profile tag (offset 1).
+    let mut bad_chain = raw_ack;
+    bad_chain[1] = 0;
+    assert_eq!(P2pMessage::decode(&bad_chain), None);
+
+    let bundle = P2pMessage::RelayReceiptBundle {
+        epoch: EpochId(12),
+        relay_node: validator.address(),
+        receipts: vec![receipt.clone()],
+    };
+    let raw_bundle = bundle.encode();
+    assert_eq!(raw_bundle[0], 70);
+    assert_eq!(P2pMessage::decode(&raw_bundle), Some(bundle));
+    let empty_bundle = P2pMessage::RelayReceiptBundle {
+        epoch: EpochId(12),
+        relay_node: validator.address(),
+        receipts: Vec::new(),
+    };
+    assert_eq!(P2pMessage::decode(&empty_bundle.encode_unchecked()), None);
+
+    let req_relay = P2pMessage::RequestRelayReceipts {
+        epoch: EpochId(12),
+        receipt_bundle_digest: Hash32::from_bytes([0x66; 32]),
+    };
+    let raw_req_relay = req_relay.encode();
+    assert_eq!(raw_req_relay[0], 71);
+    assert_eq!(P2pMessage::decode(&raw_req_relay), Some(req_relay));
+
+    // Tags 72..=75: BftDagVertex, BftDagOrderVote, BftDagOrderCommit, RequestBftDagBatch.
+    let vertex = DagVertex::sign(
+        chain,
+        EpochId(12),
+        1,
+        &mut validator,
+        vec![
+            Hash32::from_bytes([0x10; 32]),
+            Hash32::from_bytes([0x20; 32]),
+        ],
+        vec![Hash32::from_bytes([0x30; 32])],
+    )
+    .expect("signed dag vertex");
+    let dag_v_msg = P2pMessage::BftDagVertex {
+        vertex: vertex.clone(),
+    };
+    let raw_dag_v = dag_v_msg.encode();
+    assert_eq!(raw_dag_v[0], 72);
+    assert_eq!(raw_dag_v.len(), dag_v_msg.encoded_size_hint());
+    assert_eq!(P2pMessage::decode(&raw_dag_v), Some(dag_v_msg));
+
+    // Duplicate parent hash in BftDagVertex is refused on decode.
+    let mut dup_vertex = vertex;
+    dup_vertex.parents = vec![Hash32::from_bytes([0x10; 32]); 2];
+    let bad_dag_v = P2pMessage::BftDagVertex { vertex: dup_vertex };
+    assert_eq!(P2pMessage::decode(&bad_dag_v.encode_unchecked()), None);
+
+    let dag_vote = DagOrderVote {
+        epoch: EpochId(12),
+        wave: 3,
+        anchor_id: Hash32::from_bytes([0x77; 32]),
+        batch_digest: Hash32::from_bytes([0x88; 32]),
+        validator: validator.address(),
+        signature: validator.sign(b"dag-order-vote").to_bytes(),
+    };
+    let dag_vote_msg = P2pMessage::BftDagOrderVote {
+        vote: dag_vote.clone(),
+    };
+    let raw_dag_vote = dag_vote_msg.encode();
+    assert_eq!(raw_dag_vote[0], 73);
+    assert_eq!(P2pMessage::decode(&raw_dag_vote), Some(dag_vote_msg));
+
+    let dag_cert = DagOrderCertificate {
+        epoch: EpochId(12),
+        wave: 3,
+        anchor_id: dag_vote.anchor_id,
+        batch_digest: dag_vote.batch_digest,
+        votes: vec![(dag_vote.validator, dag_vote.signature)],
+    };
+    let dag_commit = P2pMessage::BftDagOrderCommit {
+        cert: dag_cert,
+        ordered_ops: vec![
+            Hash32::from_bytes([0x99; 32]),
+            Hash32::from_bytes([0xaa; 32]),
+        ],
+    };
+    let raw_dag_commit = dag_commit.encode();
+    assert_eq!(raw_dag_commit[0], 74);
+    assert_eq!(raw_dag_commit.len(), dag_commit.encoded_size_hint());
+    assert_eq!(P2pMessage::decode(&raw_dag_commit), Some(dag_commit));
+
+    let req_dag = P2pMessage::RequestBftDagBatch {
+        epoch: EpochId(12),
+        wave: 3,
+        batch_digest: Hash32::from_bytes([0x88; 32]),
+    };
+    let raw_req_dag = req_dag.encode();
+    assert_eq!(raw_req_dag[0], 75);
+    assert_eq!(P2pMessage::decode(&raw_req_dag), Some(req_dag));
 }

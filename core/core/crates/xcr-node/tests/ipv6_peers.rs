@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_primitives::{EpochId, Hash32};
 
 const TEST: &str = "nodes_peer_over_ipv6_and_dial_no_unreachable_address";
 const ENV_DATADIR: &str = "XCR_TEST_IPV6_DATADIR";
@@ -147,6 +148,20 @@ fn peers_of(node: &RunningPeer) -> BTreeSet<SocketAddr> {
     }
 }
 
+/// Active epoch and state root reported by `node` via `GetStatus`.
+fn status_of(node: &RunningPeer) -> Option<(EpochId, Hash32)> {
+    match rpc_call(
+        node.addr(),
+        &NodeRpcRequest::GetStatus,
+        Duration::from_secs(2),
+    ) {
+        Ok(NodeRpcResponse::Status {
+            epoch, state_root, ..
+        }) => Some((epoch, state_root)),
+        _ => None,
+    }
+}
+
 fn wait_until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while !ok() {
@@ -173,6 +188,7 @@ fn ipv6_or_skip() -> bool {
 
 /// The wiring test for the IPv6 safeguard (item 7), listed under its claim once CI shows it
 /// passing.
+/// Proves CLAIM-SAFE-07.
 #[test]
 fn nodes_peer_over_ipv6_and_dial_no_unreachable_address() {
     // Child process: run one node.
@@ -242,5 +258,84 @@ fn nodes_peer_over_ipv6_and_dial_no_unreachable_address() {
     assert!(!peers_of(&a).contains(&c.bind));
 
     drop((a, b, c, d, e));
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Proves CLAIM-SAFE-07.
+#[test]
+fn dual_stack_bridge_connects_ipv4_only_and_ipv6_only_peers() {
+    if !ipv6_or_skip() {
+        return;
+    }
+
+    let base = env::temp_dir().join(format!("xcr_ipv6_bridge_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Dual-stack bridge node D on `[::]:0`.
+    let d = spawn_peer(&base.join("d"), "[::]:0", &[]);
+    assert!(d.bind.is_ipv6() && d.bind.ip().is_unspecified());
+    let d_port = d.bind.port();
+    let d_v4: SocketAddr = format!("127.0.0.1:{d_port}").parse().unwrap();
+    let d_v6: SocketAddr = format!("[::1]:{d_port}").parse().unwrap();
+
+    // IPv4-only peer E seeded with D over IPv4, and IPv6-only peer A seeded with D over IPv6.
+    let e = spawn_peer(&base.join("e"), "127.0.0.1:0", &[d_v4]);
+    assert!(e.bind.is_ipv4());
+    let a = spawn_peer(&base.join("a"), "[::1]:0", &[d_v6]);
+    assert!(a.bind.is_ipv6() && !a.bind.ip().is_unspecified());
+
+    // D bridges both peers simultaneously: E as plain IPv4 (no `::ffff:`) and A as native IPv6.
+    wait_until("dual-stack bridge D to connect both E (IPv4) and A (IPv6)", 30, || {
+        let d_peers = peers_of(&d);
+        let e_peers = peers_of(&e);
+        let a_peers = peers_of(&a);
+        d_peers.contains(&e.bind)
+            && d_peers.contains(&a.bind)
+            && e_peers.contains(&d_v4)
+            && a_peers.contains(&d_v6)
+    });
+
+    let d_peers = peers_of(&d);
+    assert!(
+        d_peers.iter().all(|p| !p.to_string().contains("::ffff:")),
+        "D leaked an IPv4-mapped address: {d_peers:?}"
+    );
+    assert!(d_peers.contains(&e.bind) && e.bind.is_ipv4());
+    assert!(d_peers.contains(&a.bind) && a.bind.is_ipv6());
+
+    // End-to-end mesh bridging through D: all 3 nodes mine, gossip shares across E <-> D <-> A,
+    // seal past Epoch 0, and converge on an identical non-zero state root at epoch >= 1.
+    wait_until(
+        "E (IPv4), D (dual-stack), and A (IPv6) to converge on identical state root at epoch >= 1",
+        60,
+        || {
+            let (Some((ee, er)), Some((de, dr)), Some((ae, ar))) =
+                (status_of(&e), status_of(&d), status_of(&a))
+            else {
+                return false;
+            };
+            ee.0 >= 1 && ee == de && de == ae && er == dr && dr == ar && er != Hash32::ZERO
+        },
+    );
+
+    // Family isolation holds even after DHT peer introductions from D:
+    // E (IPv4-only) sees D over IPv4 and never dials A (IPv6);
+    // A (specific IPv6 `[::1]`) sees D over IPv6 and never dials E (IPv4).
+    let e_peers = peers_of(&e);
+    assert!(e_peers.contains(&d_v4));
+    assert!(
+        !e_peers.contains(&a.bind) && e_peers.iter().all(SocketAddr::is_ipv4),
+        "IPv4-only node E unexpectedly tracked an IPv6 peer: {e_peers:?}"
+    );
+
+    let a_peers = peers_of(&a);
+    assert!(a_peers.contains(&d_v6));
+    assert!(
+        !a_peers.contains(&e.bind) && a_peers.iter().all(SocketAddr::is_ipv6),
+        "IPv6-only node A unexpectedly tracked an IPv4 peer: {a_peers:?}"
+    );
+
+    drop((a, e, d));
     let _ = fs::remove_dir_all(&base);
 }

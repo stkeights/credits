@@ -306,7 +306,7 @@ fn reserves_build(o: &Opts) -> Result<(), String> {
         built.assets_total.format_display(),
         built.report.assets.len(),
         built.entries.len(),
-        built.report.leaves.len()
+        built.report.entry_count()
     );
     println!(
         "Kept private: the total owed ({}) and every customer's balance.",

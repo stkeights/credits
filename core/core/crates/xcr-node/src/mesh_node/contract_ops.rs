@@ -619,6 +619,8 @@ impl ReservesInProgress {
             account_nonce_pins: self.accounts.into_iter().collect(),
             stealth: self.stealth.into_iter().collect(),
             pool: None,
+            relay: None,
+            dag_batches: None,
         }
     }
 }
@@ -837,6 +839,10 @@ impl NodeState {
     }
 
     /// Chooses eligible operations and their exact canonical `SealReserves` at `seal_time_unix` (`NODE-01`, `NODE-02`).
+    ///
+    /// When `certified_bft_dag_ordering` is active (`CLAIM-CONS-01`), quorum-certified BFT DAG
+    /// wave operations are placed FIRST in exact `(wave asc, position asc)` DAG-certified order
+    /// (without SR-18 re-shuffling), followed by any remaining unbatched eligible operations.
     pub(super) fn choose_seal_ops_at(
         &mut self,
         seal_time_unix: u64,
@@ -844,7 +850,21 @@ impl NodeState {
         let mut ops = Vec::new();
         let mut reserves = ReservesInProgress::default();
         let epoch_seed = self.active_epoch_seed;
+        let mut candidate_order = Vec::new();
+        let mut seen_candidates = BTreeSet::new();
+        if self.bft_dag_active() {
+            for id in bft_dag_ordering::flatten_certified_ops(&self.bft_dag.certified_waves) {
+                if seen_candidates.insert(id) {
+                    candidate_order.push(id);
+                }
+            }
+        }
         for id in self.contract_ops.eligible_in_order_for_epoch(&epoch_seed) {
+            if seen_candidates.insert(id) {
+                candidate_order.push(id);
+            }
+        }
+        for id in candidate_order {
             if ops.len() >= xcr_p2p::p2p::MAX_SEAL_OPS {
                 break;
             }
@@ -1077,6 +1097,7 @@ impl NodeState {
                         encoded_rpc: encoded,
                     },
                 );
+                self.drive_bft_dag();
             }
         }
         self.reply_contract_pending(src, id);
@@ -1128,7 +1149,10 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         let id = xcr_p2p::contract_op_id(&encoded_rpc);
-        if self.contract_ops.held.contains_key(&id) {
+        if let Some(existing) = self.contract_ops.held.get(&id) {
+            if existing.eligible {
+                self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &id);
+            }
             return Ok(Flow::Continue);
         }
         let Some(req) = decode_contract_op(&encoded_rpc) else {
@@ -1147,6 +1171,7 @@ impl NodeState {
         if eligible {
             // If it ran before, it would run again: its old result is out of date.
             self.contract_ops.drop_receipt(&id);
+            self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &id);
         }
         if self
             .contract_ops
@@ -1154,6 +1179,7 @@ impl NodeState {
             && eligible
         {
             self.broadcast_contract_op_gossip(Some(src), &P2pMessage::ContractOp { encoded_rpc });
+            self.drive_bft_dag();
         }
         Ok(Flow::Continue)
     }
@@ -1412,6 +1438,47 @@ impl NodeState {
                 )))
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Reconciles pending `contract_ops.held` after adopting a certified snapshot: any held op
+    /// that now has nothing left to mutate (because it already ran inside a skipped seal) is
+    /// removed from `held` and, if it had been admitted as eligible, its current answer is
+    /// recorded as its receipt so clients polling `GetContractReceipt` do not stay stuck on
+    /// `ContractPending`.
+    pub(super) fn reconcile_held_contract_ops_after_sync(&mut self) {
+        let ids: Vec<(Hash32, bool)> = self
+            .contract_ops
+            .held
+            .iter()
+            .map(|(id, op)| (*id, op.eligible))
+            .collect();
+        for (id, was_eligible) in ids {
+            let Some((encoded_len, req)) = self
+                .contract_ops
+                .body(&id)
+                .and_then(|enc| decode_contract_op(enc).map(|r| (enc.len(), r)))
+            else {
+                self.contract_ops.forget(&id);
+                continue;
+            };
+            match self.check_contract_op(&req, encoded_len) {
+                Ok(OpCheck::WouldRun { .. }) => {
+                    if let Some(op) = self.contract_ops.held.get_mut(&id) {
+                        op.eligible = true;
+                    }
+                }
+                Ok(OpCheck::Answer(resp)) => {
+                    if let Some(encoded) = self.contract_ops.forget(&id) {
+                        self.private_relay.cancel(&id);
+                        if was_eligible {
+                            self.contract_ops
+                                .record(self.active_epoch, id, encoded, resp);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
         }
     }
 

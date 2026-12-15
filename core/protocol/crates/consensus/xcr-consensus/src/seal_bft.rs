@@ -70,13 +70,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use xcr_crypto::{Signature, SignatureScheme, chain_domain_hash, domain_hash};
-use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
+use xcr_crypto::{
+    Signature, SignatureScheme, chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512,
+    domain_hash,
+};
+use xcr_primitives::{Address, ChainDomain, DigestWidth, EpochId, Hash32, StateCommitment};
 
 use crate::QuorumCommittee;
 
 const PROPOSAL_TAG: &str = "XCR.CONSENSUS.SEAL_PROPOSAL.V2";
 const VOTE_TAG: &str = "XCR.CONSENSUS.SEAL_VOTE.V2";
+/// Versioned vote signing domain committing to optional validator clock samples (`CLAIM-SAFE-10b`)
+/// and optional wide (`384`/`512`-bit) state commitments (`CLAIM-SAFE-14`).
+pub const VOTE_TAG_V3: &str = "XCR.CONSENSUS.SEAL_VOTE.V3";
 const PROPOSER_ORDER_TAG: &str = "XCR.CONSENSUS.SEAL_PROPOSER_ORDER.V1";
 
 /// Longest accepted signature on a seal message (a hybrid validator signature).
@@ -182,12 +188,87 @@ pub fn seal_vote_message(
     )
 }
 
-/// Checks `signature` over `message` against committee member `validator` and returns the
-/// member's weight. Hybrid members verify through the committee's key bundle registry.
-pub(crate) fn verify_member_signature(
+/// Computes the canonical signing bytes for a prevote or precommit:
+///
+/// - When both `reported_unix` and `wide_state_commitment` are `None`, returns the exact 32-byte
+///   V2 [`seal_vote_message`] digest (100% backward-compatible with V1/V2 votes).
+/// - Otherwise commits canonically under [`VOTE_TAG_V3`] to all vote fields including
+///   `reported_unix` and `wide_state_commitment`, outputting:
+///   - `32` bytes (`SHA-256`) when `wide_state_commitment` is `None` or `V1_256`;
+///   - `48` bytes (`SHA3-384`) when `wide_state_commitment` is `Some(StateCommitment::V2_384(_))`;
+///   - `64` bytes (`SHA3-512`) when `wide_state_commitment` is `Some(StateCommitment::V3_512(_))`.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_vote_signing_bytes(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    round: u32,
+    kind: SealVoteKind,
+    seal_id: Option<Hash32>,
+    state_root: Hash32,
+    reported_unix: Option<u64>,
+    wide_state_commitment: Option<StateCommitment>,
+) -> Vec<u8> {
+    if reported_unix.is_none() && wide_state_commitment.is_none() {
+        return seal_vote_message(chain, epoch, round, kind, seal_id.as_ref(), &state_root)
+            .0
+            .to_vec();
+    }
+    let epoch_le = epoch.0.to_le_bytes();
+    let round_le = round.to_le_bytes();
+    let kind_byte = [kind as u8];
+    let zero = Hash32::from_bytes([0u8; 32]);
+    let (seal_flag, id_ref) = match seal_id.as_ref() {
+        Some(id) => ([1u8], id),
+        None => ([0u8], &zero),
+    };
+    let clock_le_buf: [u8; 8];
+    let (clock_flag, clock_slice): ([u8; 1], &[u8]) = match reported_unix {
+        Some(ts) => {
+            clock_le_buf = ts.to_le_bytes();
+            ([1u8], &clock_le_buf)
+        }
+        None => ([0u8], &[]),
+    };
+    let wide_vec: Vec<u8>;
+    let (wide_flag, wide_slice): ([u8; 1], &[u8]) = match wide_state_commitment {
+        Some(c) => {
+            wide_vec = c.to_bytes();
+            ([1u8], &wide_vec)
+        }
+        None => ([0u8], &[]),
+    };
+    let parts: [&[u8]; 10] = [
+        &epoch_le,
+        &round_le,
+        &kind_byte,
+        &seal_flag,
+        id_ref.as_bytes(),
+        state_root.as_bytes(),
+        &clock_flag,
+        clock_slice,
+        &wide_flag,
+        wide_slice,
+    ];
+    match wide_state_commitment {
+        None | Some(StateCommitment::V1_256(_)) => {
+            chain_domain_hash(VOTE_TAG_V3, chain, &parts).0.to_vec()
+        }
+        Some(StateCommitment::V2_384(_)) => {
+            chain_domain_hash_384(VOTE_TAG_V3, chain, &parts).to_vec()
+        }
+        Some(StateCommitment::V3_512(_)) => {
+            chain_domain_hash_512(VOTE_TAG_V3, chain, &parts).to_vec()
+        }
+    }
+}
+
+/// Checks `signature` over raw `message` bytes (32B, 48B, or 64B digest) against committee member
+/// `validator` and returns the member's weight. Hybrid members verify through the committee's key
+/// bundle registry.
+pub(crate) fn verify_member_signature_bytes(
     committee: &QuorumCommittee,
     validator: &Address,
-    message: &Hash32,
+    message: &[u8],
     signature: &[u8],
 ) -> Option<u64> {
     let member = committee.get_member(validator)?;
@@ -199,12 +280,23 @@ pub(crate) fn verify_member_signature(
         committee.key_bundle(validator).is_some_and(|bundle| {
             member
                 .public_key
-                .verify_with_key_bundle(message.as_bytes(), &sig, bundle)
+                .verify_with_key_bundle(message, &sig, bundle)
         })
     } else {
-        member.public_key.verify(message.as_bytes(), &sig)
+        member.public_key.verify(message, &sig)
     };
     valid.then_some(member.weight)
+}
+
+/// Checks `signature` over `message` against committee member `validator` and returns the
+/// member's weight. Hybrid members verify through the committee's key bundle registry.
+pub(crate) fn verify_member_signature(
+    committee: &QuorumCommittee,
+    validator: &Address,
+    message: &Hash32,
+    signature: &[u8],
+) -> Option<u64> {
+    verify_member_signature_bytes(committee, validator, message.as_bytes(), signature)
 }
 
 mod engine;

@@ -375,7 +375,10 @@ mod tests {
         mismatched.signal_nullifier = [0x55; 32];
         mismatched.pool_value_at_snapshot = 1;
         assert!(!count_sealed_holder_signal(&mut tally, &mismatched));
-        assert_eq!(tally.snapshot_pool_value(), Some(signal.pool_value_at_snapshot));
+        assert_eq!(
+            tally.snapshot_pool_value(),
+            Some(signal.pool_value_at_snapshot)
+        );
         assert_eq!(tally.no_weight, u128::from(signal.value));
         assert!(tally.refuses(signal.pool_value_at_snapshot));
 

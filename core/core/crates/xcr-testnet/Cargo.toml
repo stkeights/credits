@@ -21,6 +21,10 @@ xcr-node = { path = "../xcr-node" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-wallet = { path = "../xcr-wallet" }
 
+[dev-dependencies]
+xcr-ponc = { path = "../../../protocol/crates/consensus/xcr-ponc" }
+xcr-wal-store = { path = "../xcr-wal-store" }
+
 
 [lints]
 workspace = true

@@ -43,6 +43,13 @@
 //! All arithmetic is integer-only and epoch-indexed. φ is stored in basis points and never exceeds
 //! one half ([`PHI_HARD_CAP_BPS`]).
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use xcr_crypto::{
+    HybridKeyBundle, Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash,
+};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
+
 /// Epochs in one Mainnet day (60-second epochs).
 pub const EPOCHS_PER_DAY: u64 = 1_440;
 /// Trailing window for the self-adjusting confirmation-time target (~one year).
@@ -69,6 +76,305 @@ pub const TARGET_GENESIS_MS: u64 = 1_000;
 /// trapping φ inside the deadband under a permanent latency attack.
 pub const TARGET_MAX_MS: u64 = 86_400_000;
 
+/// Maximum verified forwarding receipts credited per `(relay_node, receiver_node)` pair in one epoch.
+pub const MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH: u64 = 16;
+/// Minimum distinct eligible PoNC receiver peers required for a relay to earn forwarding credit on Mainnet.
+pub const MIN_DISTINCT_RELAY_PEERS_MAINNET: usize = 3;
+/// Minimum distinct eligible PoNC receiver peers required for a relay to earn forwarding credit on Devnet.
+pub const MIN_DISTINCT_RELAY_PEERS_DEVNET: usize = 2;
+/// Maximum number of signed relay receipts permitted in a single receipt bundle.
+pub const MAX_RELAY_RECEIPTS_PER_BUNDLE: usize = 256;
+/// Chain-bound signing domain for individual verified forwarding receipts.
+pub const RELAY_RECEIPT_DOMAIN: &str = "XCR.RELAY.RECEIPT.V1";
+/// Domain-separated digest tag over all fields of a [`SignedRelayReceipt`].
+pub const RELAY_RECEIPT_DIGEST_DOMAIN: &str = "XCR.RELAY.RECEIPT_DIGEST.V1";
+/// Domain for canonical root commitment over sorted unique relay receipt digests.
+pub const RELAY_RECEIPT_ROOT_DOMAIN: &str = "XCR.RELAY.RECEIPT_ROOT.V1";
+/// Canonical little-endian encoded byte length of [`ForwardingPhi`].
+pub const FORWARDING_PHI_BYTES: usize = 36;
+
+/// Sender-motivated traffic classes eligible for verified forwarding receipts.
+/// Excludes discovery and peer-exchange chatter so nodes cannot farm relay credit from noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RelayTrafficKind {
+    FastPayment = 1,
+    PoolSpend = 2,
+    ContractOp = 3,
+    SealConsensus = 4,
+}
+
+impl RelayTrafficKind {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::FastPayment),
+            2 => Some(Self::PoolSpend),
+            3 => Some(Self::ContractOp),
+            4 => Some(Self::SealConsensus),
+            _ => None,
+        }
+    }
+}
+
+/// Cryptographically signed forwarding receipt issued by an eligible PoNC receiver node to the
+/// relay node that forwarded a sender-motivated packet during `epoch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedRelayReceipt {
+    pub chain: ChainDomain,
+    pub epoch: EpochId,
+    pub relay_node: Address,
+    pub receiver_node: Address,
+    pub traffic_kind: RelayTrafficKind,
+    pub packet_digest: Hash32,
+    pub signature: Vec<u8>,
+}
+
+impl SignedRelayReceipt {
+    /// Chain- and epoch-bound signing message covered by `self.signature`.
+    pub fn signing_message(&self) -> Hash32 {
+        chain_domain_hash(
+            RELAY_RECEIPT_DOMAIN,
+            &self.chain,
+            &[
+                &self.epoch.0.to_le_bytes(),
+                self.relay_node.as_bytes(),
+                self.receiver_node.as_bytes(),
+                &[self.traffic_kind.as_u8()],
+                self.packet_digest.as_bytes(),
+            ],
+        )
+    }
+
+    /// Deterministic digest over all receipt fields (including chain and signature), used for
+    /// receipt deduplication and [`compute_receipt_root`].
+    pub fn receipt_digest(&self) -> Hash32 {
+        chain_domain_hash(
+            RELAY_RECEIPT_DIGEST_DOMAIN,
+            &self.chain,
+            &[
+                &self.epoch.0.to_le_bytes(),
+                self.relay_node.as_bytes(),
+                self.receiver_node.as_bytes(),
+                &[self.traffic_kind.as_u8()],
+                self.packet_digest.as_bytes(),
+                &self.signature,
+            ],
+        )
+    }
+
+    /// Constructs and signs a forwarding receipt with the receiver's hybrid
+    /// (`Schnorr25519 + ML-DSA-65`) keypair. Returns `None` if `receiver_keypair` is not a hybrid
+    /// keypair or if `relay_node == receiver_keypair.address()`.
+    pub fn sign_with_hybrid(
+        chain: ChainDomain,
+        epoch: EpochId,
+        relay_node: Address,
+        traffic_kind: RelayTrafficKind,
+        packet_digest: Hash32,
+        receiver_keypair: &mut Keypair,
+    ) -> Option<Self> {
+        if receiver_keypair.public_key().scheme() != SignatureScheme::HybridSchnorr25519MlDsa65 {
+            return None;
+        }
+        let receiver_node = receiver_keypair.address();
+        if relay_node == receiver_node {
+            return None;
+        }
+        let mut receipt = Self {
+            chain,
+            epoch,
+            relay_node,
+            receiver_node,
+            traffic_kind,
+            packet_digest,
+            signature: Vec::new(),
+        };
+        let msg = receipt.signing_message();
+        receipt.signature = receiver_keypair.sign(msg.as_bytes()).to_bytes();
+        Some(receipt)
+    }
+
+    /// Deterministic hybrid receipt signing using caller-supplied hedge inputs for golden vector
+    /// tests. Production callers must use [`Self::sign_with_hybrid`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_hybrid_aux(
+        chain: ChainDomain,
+        epoch: EpochId,
+        relay_node: Address,
+        traffic_kind: RelayTrafficKind,
+        packet_digest: Hash32,
+        receiver_keypair: &Keypair,
+        schnorr_aux: &[u8; 32],
+        ml_dsa_os_rnd: &[u8; 32],
+    ) -> Option<Self> {
+        if receiver_keypair.public_key().scheme() != SignatureScheme::HybridSchnorr25519MlDsa65 {
+            return None;
+        }
+        let receiver_node = receiver_keypair.address();
+        if relay_node == receiver_node {
+            return None;
+        }
+        let mut receipt = Self {
+            chain,
+            epoch,
+            relay_node,
+            receiver_node,
+            traffic_kind,
+            packet_digest,
+            signature: Vec::new(),
+        };
+        let msg = receipt.signing_message();
+        let sig = receiver_keypair.sign_hybrid_with_aux(
+            msg.as_bytes(),
+            schnorr_aux,
+            ml_dsa_os_rnd,
+            false,
+        )?;
+        receipt.signature = sig.to_bytes();
+        Some(receipt)
+    }
+
+    /// Verifies that this receipt is bound to `(expected_chain, expected_epoch)`, is not a
+    /// self-receipt, matches `receiver_bundle`'s canonical hybrid address, and carries a valid
+    /// hybrid (`Schnorr25519 + ML-DSA-65`) signature over [`Self::signing_message`].
+    pub fn verify_with_bundle(
+        &self,
+        expected_chain: &ChainDomain,
+        expected_epoch: EpochId,
+        receiver_bundle: &HybridKeyBundle,
+    ) -> bool {
+        if &self.chain != expected_chain || self.epoch != expected_epoch {
+            return false;
+        }
+        if self.relay_node == self.receiver_node {
+            return false;
+        }
+        let pk = PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: receiver_bundle.commitment(),
+        };
+        if pk.to_address() != self.receiver_node {
+            return false;
+        }
+        let Some(sig) = Signature::from_bytes(&self.signature) else {
+            return false;
+        };
+        if !matches!(sig, Signature::Hybrid { .. }) {
+            return false;
+        }
+        let msg = self.signing_message();
+        pk.verify_with_key_bundle(msg.as_bytes(), &sig, receiver_bundle)
+    }
+}
+
+/// Computes the canonical, order-independent root commitment over the sorted unique
+/// [`SignedRelayReceipt::receipt_digest`] values for `(epoch, relay_node)`.
+/// Returns [`Hash32::ZERO`] when `receipts` is empty.
+pub fn compute_receipt_root(
+    epoch: EpochId,
+    relay_node: Address,
+    receipts: &[SignedRelayReceipt],
+) -> Hash32 {
+    if receipts.is_empty() {
+        return Hash32::ZERO;
+    }
+    let unique: BTreeSet<Hash32> = receipts
+        .iter()
+        .map(SignedRelayReceipt::receipt_digest)
+        .collect();
+    let epoch_le = epoch.0.to_le_bytes();
+    let count_le = (unique.len() as u64).to_le_bytes();
+    let mut concat = Vec::with_capacity(unique.len().saturating_mul(32));
+    for digest in &unique {
+        concat.extend_from_slice(digest.as_bytes());
+    }
+    domain_hash(
+        RELAY_RECEIPT_ROOT_DOMAIN,
+        &[&epoch_le, relay_node.as_bytes(), &count_le, &concat],
+    )
+}
+
+/// Verifies and scores signed forwarding receipts for `(chain, epoch)` with strict anti-collusion
+/// bounds:
+/// 1. `receiver_node` must be present in `eligible_cpu_receivers` (non-mining Sybils earn 0).
+/// 2. Each receipt must pass [`SignedRelayReceipt::verify_with_bundle`] for `(chain, epoch)`
+///    (forged, tampered, wrong-epoch, wrong-chain, wrong-bundle, and self-receipts score 0).
+/// 3. Verified receipts are deduplicated by `(relay_node, receiver_node, traffic_kind, packet_digest)`.
+/// 4. Accepted receipts per `(relay_node, receiver_node)` pair are capped at `pair_cap`.
+/// 5. Each qualifying relay must have verified receipts from at least `min_distinct_peers`
+///    distinct eligible receivers (strictly enforced).
+/// 6. Returns `BTreeMap<Address, u128>` mapping each qualifying relay to its summed capped credit.
+pub fn score_relay_receipts(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    receipts: &[SignedRelayReceipt],
+    eligible_cpu_receivers: &BTreeMap<Address, HybridKeyBundle>,
+    pair_cap: u64,
+    min_distinct_peers: usize,
+) -> BTreeMap<Address, u128> {
+    if pair_cap == 0 || receipts.is_empty() || eligible_cpu_receivers.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut seen_verified: BTreeSet<(Address, Address, RelayTrafficKind, Hash32)> = BTreeSet::new();
+    let mut pair_counts: BTreeMap<(Address, Address), u64> = BTreeMap::new();
+
+    for receipt in receipts {
+        if &receipt.chain != chain
+            || receipt.epoch != epoch
+            || receipt.relay_node == receipt.receiver_node
+        {
+            continue;
+        }
+        let Some(receiver_bundle) = eligible_cpu_receivers.get(&receipt.receiver_node) else {
+            continue;
+        };
+        let pair_key = (receipt.relay_node, receipt.receiver_node);
+        let current_pair_count = pair_counts.get(&pair_key).copied().unwrap_or(0);
+        if current_pair_count >= pair_cap {
+            continue;
+        }
+        let dedup_key = (
+            receipt.relay_node,
+            receipt.receiver_node,
+            receipt.traffic_kind,
+            receipt.packet_digest,
+        );
+        if seen_verified.contains(&dedup_key) {
+            continue;
+        }
+        if !receipt.verify_with_bundle(chain, epoch, receiver_bundle) {
+            continue;
+        }
+        seen_verified.insert(dedup_key);
+        pair_counts.insert(pair_key, current_pair_count + 1);
+    }
+
+    let mut relay_totals: BTreeMap<Address, (usize, u128)> = BTreeMap::new();
+    for ((relay_node, _receiver_node), count) in pair_counts {
+        if count == 0 {
+            continue;
+        }
+        let entry = relay_totals.entry(relay_node).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(u128::from(count));
+    }
+
+    relay_totals
+        .into_iter()
+        .filter_map(|(relay_node, (distinct_peers, total_credit))| {
+            (distinct_peers >= min_distinct_peers && total_credit > 0)
+                .then_some((relay_node, total_credit))
+        })
+        .collect()
+}
+
 /// Long-horizon sims of this formula are green (see tests in this module). Required by
 /// [`edge_relay_accepted`]. Do not set false to “disable” EdgeRelay — use [`EDGE_RELAY_ACTIVATED`].
 pub const FORWARDING_PAY_SIMS_GREEN: bool = true;
@@ -87,10 +393,12 @@ pub const fn edge_relay_accepted() -> bool {
 /// instead of a bare `EdgeRelayDisabled` so flipping [`EDGE_RELAY_ACTIVATED`] without green sims
 /// cannot open an accept path.
 pub fn refuse_edge_relay() -> Result<(), crate::ShareError> {
-    debug_assert!(
-        FORWARDING_PAY_SIMS_GREEN,
-        "EdgeRelay activation requires green forwarding-pay sims"
-    );
+    const {
+        assert!(
+            FORWARDING_PAY_SIMS_GREEN,
+            "EdgeRelay activation requires green forwarding-pay sims"
+        );
+    }
     let _ = edge_relay_accepted();
     Err(crate::ShareError::EdgeRelayDisabled)
 }
@@ -173,6 +481,77 @@ impl ForwardingPhi {
             day_slow: 0,
             day_fast: 0,
         }
+    }
+
+    /// Encodes every thermostat state field losslessly in canonical little-endian byte order
+    /// ([`FORWARDING_PHI_BYTES`] = 36 bytes) for durable WAL persistence (`SetForwardingPhi`).
+    pub const fn to_bytes(&self) -> [u8; FORWARDING_PHI_BYTES] {
+        let mut out = [0u8; FORWARDING_PHI_BYTES];
+        let p = self.phi_bps.to_le_bytes();
+        let fl = self.floor_bps.to_le_bytes();
+        let ce = self.ceiling_bps.to_le_bytes();
+        let t = self.target_ms.to_le_bytes();
+        let ef = self.epochs_at_floor.to_le_bytes();
+        let ec = self.epochs_at_ceiling.to_le_bytes();
+        let de = self.day_epochs.to_le_bytes();
+        let ds = self.day_slow.to_le_bytes();
+        let df = self.day_fast.to_le_bytes();
+        out[0] = p[0];
+        out[1] = p[1];
+        out[2] = fl[0];
+        out[3] = fl[1];
+        out[4] = ce[0];
+        out[5] = ce[1];
+        out[6] = t[0];
+        out[7] = t[1];
+        out[8] = t[2];
+        out[9] = t[3];
+        out[10] = t[4];
+        out[11] = t[5];
+        out[12] = t[6];
+        out[13] = t[7];
+        out[14] = ef[0];
+        out[15] = ef[1];
+        out[16] = ef[2];
+        out[17] = ef[3];
+        out[18] = ef[4];
+        out[19] = ef[5];
+        out[20] = ef[6];
+        out[21] = ef[7];
+        out[22] = ec[0];
+        out[23] = ec[1];
+        out[24] = ec[2];
+        out[25] = ec[3];
+        out[26] = ec[4];
+        out[27] = ec[5];
+        out[28] = ec[6];
+        out[29] = ec[7];
+        out[30] = de[0];
+        out[31] = de[1];
+        out[32] = ds[0];
+        out[33] = ds[1];
+        out[34] = df[0];
+        out[35] = df[1];
+        out
+    }
+
+    /// Decodes a [`ForwardingPhi`] losslessly from its canonical [`FORWARDING_PHI_BYTES`]-byte
+    /// little-endian encoding. Returns `None` if `bytes.len() != FORWARDING_PHI_BYTES`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != FORWARDING_PHI_BYTES {
+            return None;
+        }
+        Some(Self {
+            phi_bps: u16::from_le_bytes([bytes[0], bytes[1]]),
+            floor_bps: u16::from_le_bytes([bytes[2], bytes[3]]),
+            ceiling_bps: u16::from_le_bytes([bytes[4], bytes[5]]),
+            target_ms: u64::from_le_bytes(bytes[6..14].try_into().ok()?),
+            epochs_at_floor: u64::from_le_bytes(bytes[14..22].try_into().ok()?),
+            epochs_at_ceiling: u64::from_le_bytes(bytes[22..30].try_into().ok()?),
+            day_epochs: u16::from_le_bytes([bytes[30], bytes[31]]),
+            day_slow: u16::from_le_bytes([bytes[32], bytes[33]]),
+            day_fast: u16::from_le_bytes([bytes[34], bytes[35]]),
+        })
     }
 
     /// Clamps φ into `[floor, min(ceiling, hard cap)]` and keeps floor/ceiling ordered.
@@ -374,7 +753,9 @@ mod tests {
 
     #[test]
     fn relay_reward_pays_at_most_half_when_activated_and_rejects_a_forged_receipt() {
-        assert!(!EDGE_RELAY_ACTIVATED);
+        const {
+            assert!(!EDGE_RELAY_ACTIVATED);
+        }
         let receipt = xcr_primitives::Hash32::from_bytes([0xab; 32]);
         let forged = xcr_primitives::Hash32::from_bytes([0xcd; 32]);
         assert_eq!(
@@ -403,17 +784,21 @@ mod tests {
             ),
             Err(RelayPayError::ForgedReceipt)
         );
-        assert!(!EDGE_RELAY_ACTIVATED);
-        assert!(FORWARDING_PAY_SIMS_GREEN);
+        const {
+            assert!(!EDGE_RELAY_ACTIVATED);
+            assert!(FORWARDING_PAY_SIMS_GREEN);
+        }
     }
 
     #[test]
     fn edge_relay_stays_disabled_while_activation_latch_is_off() {
-        assert!(
-            FORWARDING_PAY_SIMS_GREEN,
-            "sims must be green in this commit"
-        );
-        assert!(!EDGE_RELAY_ACTIVATED);
+        const {
+            assert!(
+                FORWARDING_PAY_SIMS_GREEN,
+                "sims must be green in this commit"
+            );
+            assert!(!EDGE_RELAY_ACTIVATED);
+        }
         assert!(!edge_relay_accepted());
     }
 
@@ -584,5 +969,545 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    fn test_chain(tag: &'static str, genesis_byte: u8) -> ChainDomain {
+        ChainDomain::new(tag, Hash32([genesis_byte; 32]))
+    }
+
+    fn hybrid_keypair(seed_byte: u8) -> Keypair {
+        Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [seed_byte; 32])
+    }
+
+    fn pkt(tag: u8, idx: u64) -> Hash32 {
+        domain_hash("TEST.RELAY.PKT", &[&[tag], &idx.to_le_bytes()])
+    }
+
+    #[test]
+    fn relay_traffic_kind_round_trips_and_rejects_unknown_tags() {
+        let kinds = [
+            (1u8, RelayTrafficKind::FastPayment),
+            (2u8, RelayTrafficKind::PoolSpend),
+            (3u8, RelayTrafficKind::ContractOp),
+            (4u8, RelayTrafficKind::SealConsensus),
+        ];
+        for (raw, kind) in kinds {
+            assert_eq!(kind.as_u8(), raw);
+            assert_eq!(RelayTrafficKind::from_u8(raw), Some(kind));
+        }
+        for invalid in [0u8, 5, 6, 128, u8::MAX] {
+            assert_eq!(RelayTrafficKind::from_u8(invalid), None);
+        }
+    }
+
+    #[test]
+    fn signed_relay_receipt_rejects_forged_tampered_self_wrong_epoch_wrong_chain_and_non_hybrid() {
+        let chain = test_chain("xcr-test-relay", 0x11);
+        let wrong_chain_id = test_chain("xcr-other-net", 0x11);
+        let wrong_genesis = test_chain("xcr-test-relay", 0x22);
+        let epoch = EpochId(7);
+
+        let relay = Address::from_bytes([0xaa; 32]);
+        let mut rx_kp = hybrid_keypair(0x01);
+        let rx_bundle = rx_kp.hybrid_key_bundle().unwrap().clone();
+        let other_kp = hybrid_keypair(0x02);
+        let other_bundle = other_kp.hybrid_key_bundle().unwrap().clone();
+        let mut ed_kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x03; 32]);
+
+        let digest = pkt(1, 42);
+
+        // Non-hybrid keypair is refused by `sign_with_hybrid` and `sign_with_hybrid_aux`.
+        assert!(
+            SignedRelayReceipt::sign_with_hybrid(
+                chain,
+                epoch,
+                relay,
+                RelayTrafficKind::FastPayment,
+                digest,
+                &mut ed_kp,
+            )
+            .is_none()
+        );
+        assert!(
+            SignedRelayReceipt::sign_with_hybrid_aux(
+                chain,
+                epoch,
+                relay,
+                RelayTrafficKind::FastPayment,
+                digest,
+                &ed_kp,
+                &[0x10; 32],
+                &[0x20; 32],
+            )
+            .is_none()
+        );
+
+        // Self-receipt is refused by `sign_with_hybrid`.
+        assert!(
+            SignedRelayReceipt::sign_with_hybrid(
+                chain,
+                epoch,
+                rx_kp.address(),
+                RelayTrafficKind::FastPayment,
+                digest,
+                &mut rx_kp,
+            )
+            .is_none()
+        );
+
+        // Validly self-signed receipt (constructed manually) is still rejected by `verify_with_bundle`.
+        let mut self_receipt = SignedRelayReceipt {
+            chain,
+            epoch,
+            relay_node: rx_kp.address(),
+            receiver_node: rx_kp.address(),
+            traffic_kind: RelayTrafficKind::FastPayment,
+            packet_digest: digest,
+            signature: Vec::new(),
+        };
+        let self_msg = self_receipt.signing_message();
+        self_receipt.signature = rx_kp.sign(self_msg.as_bytes()).to_bytes();
+        assert!(!self_receipt.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        // Honest hybrid receipt verifies.
+        let receipt = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::PoolSpend,
+            digest,
+            &mut rx_kp,
+        )
+        .expect("hybrid receipt signs");
+        assert!(receipt.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        // Deterministic aux signing is repeatable and verifies.
+        let det1 = SignedRelayReceipt::sign_with_hybrid_aux(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::ContractOp,
+            digest,
+            &rx_kp,
+            &[0x33; 32],
+            &[0x44; 32],
+        )
+        .unwrap();
+        let det2 = SignedRelayReceipt::sign_with_hybrid_aux(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::ContractOp,
+            digest,
+            &rx_kp,
+            &[0x33; 32],
+            &[0x44; 32],
+        )
+        .unwrap();
+        assert_eq!(det1, det2);
+        assert!(det1.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        // Wrong chain id, wrong genesis hash, wrong epoch, wrong bundle all fail.
+        assert!(!receipt.verify_with_bundle(&wrong_chain_id, epoch, &rx_bundle));
+        assert!(!receipt.verify_with_bundle(&wrong_genesis, epoch, &rx_bundle));
+        assert!(!receipt.verify_with_bundle(&chain, EpochId(8), &rx_bundle));
+        assert!(!receipt.verify_with_bundle(&chain, epoch, &other_bundle));
+
+        // Flipping 1 bit in Schnorr half OR ML-DSA-65 half fails.
+        let mut bad_schnorr = receipt.clone();
+        bad_schnorr.signature[1] ^= 0x01;
+        assert!(!bad_schnorr.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        let mut bad_mldsa = receipt.clone();
+        bad_mldsa.signature[100] ^= 0x01;
+        assert!(!bad_mldsa.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        // Truncated or classical-only signature fails.
+        let mut truncated = receipt.clone();
+        truncated.signature.truncate(64);
+        assert!(!truncated.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        let mut classical_sig = receipt.clone();
+        classical_sig.signature = ed_kp.sign(receipt.signing_message().as_bytes()).to_bytes();
+        assert!(!classical_sig.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        // Tampering any signed field fails.
+        let mut bad_kind = receipt.clone();
+        bad_kind.traffic_kind = RelayTrafficKind::SealConsensus;
+        assert!(!bad_kind.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        let mut bad_pkt = receipt.clone();
+        bad_pkt.packet_digest = pkt(9, 99);
+        assert!(!bad_pkt.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        let mut bad_relay = receipt.clone();
+        bad_relay.relay_node = Address::from_bytes([0xbb; 32]);
+        assert!(!bad_relay.verify_with_bundle(&chain, epoch, &rx_bundle));
+
+        let mut bad_receiver = receipt.clone();
+        bad_receiver.receiver_node = other_kp.address();
+        assert!(!bad_receiver.verify_with_bundle(&chain, epoch, &other_bundle));
+    }
+
+    #[test]
+    fn compute_receipt_root_is_order_independent_deduplicating_and_domain_bound() {
+        let chain = test_chain("xcr-test-root", 0x55);
+        let epoch = EpochId(3);
+        let relay = Address::from_bytes([0xcc; 32]);
+        let other_relay = Address::from_bytes([0xdd; 32]);
+        let mut rx = hybrid_keypair(0x05);
+
+        assert_eq!(compute_receipt_root(epoch, relay, &[]), Hash32::ZERO);
+
+        let r1 = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::FastPayment,
+            pkt(1, 1),
+            &mut rx,
+        )
+        .unwrap();
+        let r2 = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::PoolSpend,
+            pkt(1, 2),
+            &mut rx,
+        )
+        .unwrap();
+        let r3 = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::SealConsensus,
+            pkt(1, 3),
+            &mut rx,
+        )
+        .unwrap();
+
+        let root_a = compute_receipt_root(epoch, relay, &[r1.clone(), r2.clone(), r3.clone()]);
+        let root_b = compute_receipt_root(epoch, relay, &[r3.clone(), r1.clone(), r2.clone()]);
+        let root_dup = compute_receipt_root(
+            epoch,
+            relay,
+            &[r2.clone(), r1.clone(), r2.clone(), r3.clone(), r1.clone()],
+        );
+        assert_ne!(root_a, Hash32::ZERO);
+        assert_eq!(root_a, root_b);
+        assert_eq!(root_a, root_dup);
+
+        // Domain-bound to epoch, relay_node, and signature bytes.
+        assert_ne!(
+            root_a,
+            compute_receipt_root(EpochId(4), relay, &[r1.clone(), r2.clone(), r3.clone()])
+        );
+        assert_ne!(
+            root_a,
+            compute_receipt_root(epoch, other_relay, &[r1.clone(), r2.clone(), r3.clone()])
+        );
+        let mut r1_mut = r1;
+        r1_mut.signature[1] ^= 0x80;
+        assert_ne!(
+            root_a,
+            compute_receipt_root(epoch, relay, &[r1_mut, r2, r3])
+        );
+    }
+
+    #[test]
+    fn score_relay_receipts_enforces_sybil_eligibility_dedup_pair_cap_and_min_distinct_peers() {
+        let chain = test_chain("xcr-test-score", 0x77);
+        let wrong_chain = test_chain("xcr-wrong-net", 0x77);
+        let epoch = EpochId(12);
+
+        // 5 eligible CPU miners + 2 non-mining Sybils.
+        let mut miners: Vec<Keypair> = (1u8..=5).map(hybrid_keypair).collect();
+        let mut sybils: Vec<Keypair> = (50u8..=51).map(hybrid_keypair).collect();
+
+        let mut eligible: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
+        for kp in &miners {
+            eligible.insert(kp.address(), kp.hybrid_key_bundle().unwrap().clone());
+        }
+
+        let relay_sybil_only = Address::from_bytes([0xa1; 32]);
+        let relay_one_peer = Address::from_bytes([0xa2; 32]);
+        let relay_two_peer_cartel = Address::from_bytes([0xa3; 32]);
+        let relay_honest_3 = Address::from_bytes([0xa4; 32]);
+        let relay_capped_4 = Address::from_bytes([0xa5; 32]);
+
+        let mut receipts = Vec::new();
+
+        // 1. Non-mining Sybils issue valid hybrid receipts to `relay_sybil_only` -> must score 0.
+        for (i, syb) in sybils.iter_mut().enumerate() {
+            for p in 0..5u64 {
+                receipts.push(
+                    SignedRelayReceipt::sign_with_hybrid(
+                        chain,
+                        epoch,
+                        relay_sybil_only,
+                        RelayTrafficKind::FastPayment,
+                        pkt(10 + i as u8, p),
+                        syb,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+
+        // 2. Single eligible peer sends 20 receipts to `relay_one_peer` -> fails min_distinct_peers >= 2.
+        for p in 0..20u64 {
+            receipts.push(
+                SignedRelayReceipt::sign_with_hybrid(
+                    chain,
+                    epoch,
+                    relay_one_peer,
+                    RelayTrafficKind::FastPayment,
+                    pkt(20, p),
+                    &mut miners[0],
+                )
+                .unwrap(),
+            );
+        }
+
+        // 3. Two colluding eligible peers send 20 receipts each to `relay_two_peer_cartel`:
+        //    earns 0 under Mainnet (min_distinct_peers = 3), capped at 32 under Devnet (= 2).
+        for (m, miner) in miners.iter_mut().enumerate().take(2) {
+            for p in 0..20u64 {
+                receipts.push(
+                    SignedRelayReceipt::sign_with_hybrid(
+                        chain,
+                        epoch,
+                        relay_two_peer_cartel,
+                        RelayTrafficKind::PoolSpend,
+                        pkt(30 + m as u8, p),
+                        miner,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+
+        // 4. Honest relay across 3 distinct peers:
+        //    - peer 0: forged receipt BEFORE honest receipt (must not poison dedup!) + duplicate
+        //      hedged signature of same packet (must count once!) + 4 more distinct packets => 5
+        //    - peer 1: 10 distinct packets + wrong-epoch & wrong-chain receipts (ignored) => 10
+        //    - peer 2: 20 distinct packets (capped at 16) => 16
+        //    Total expected = 5 + 10 + 16 = 31.
+        let honest_first = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_honest_3,
+            RelayTrafficKind::ContractOp,
+            pkt(40, 0),
+            &mut miners[0],
+        )
+        .unwrap();
+        let mut forged_first = honest_first.clone();
+        forged_first.signature[1] ^= 0xff;
+        let dup_hedged = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_honest_3,
+            RelayTrafficKind::ContractOp,
+            pkt(40, 0),
+            &mut miners[0],
+        )
+        .unwrap();
+        assert_ne!(honest_first.signature, dup_hedged.signature);
+        receipts.push(forged_first);
+        receipts.push(honest_first);
+        receipts.push(dup_hedged);
+        for p in 1..5u64 {
+            receipts.push(
+                SignedRelayReceipt::sign_with_hybrid(
+                    chain,
+                    epoch,
+                    relay_honest_3,
+                    RelayTrafficKind::ContractOp,
+                    pkt(40, p),
+                    &mut miners[0],
+                )
+                .unwrap(),
+            );
+        }
+        // Wrong epoch & wrong chain for peer 1 (must be ignored).
+        receipts.push(
+            SignedRelayReceipt::sign_with_hybrid(
+                chain,
+                EpochId(epoch.0 + 1),
+                relay_honest_3,
+                RelayTrafficKind::FastPayment,
+                pkt(41, 999),
+                &mut miners[1],
+            )
+            .unwrap(),
+        );
+        receipts.push(
+            SignedRelayReceipt::sign_with_hybrid(
+                wrong_chain,
+                epoch,
+                relay_honest_3,
+                RelayTrafficKind::FastPayment,
+                pkt(41, 998),
+                &mut miners[1],
+            )
+            .unwrap(),
+        );
+        for p in 0..10u64 {
+            receipts.push(
+                SignedRelayReceipt::sign_with_hybrid(
+                    chain,
+                    epoch,
+                    relay_honest_3,
+                    RelayTrafficKind::SealConsensus,
+                    pkt(41, p),
+                    &mut miners[1],
+                )
+                .unwrap(),
+            );
+        }
+        for p in 0..20u64 {
+            receipts.push(
+                SignedRelayReceipt::sign_with_hybrid(
+                    chain,
+                    epoch,
+                    relay_honest_3,
+                    RelayTrafficKind::FastPayment,
+                    pkt(42, p),
+                    &mut miners[2],
+                )
+                .unwrap(),
+            );
+        }
+
+        // 5. Honest relay across 4 distinct peers each sending 18 packets -> 4 * 16 = 64.
+        for (m, miner) in miners.iter_mut().enumerate().skip(1).take(4) {
+            for p in 0..18u64 {
+                receipts.push(
+                    SignedRelayReceipt::sign_with_hybrid(
+                        chain,
+                        epoch,
+                        relay_capped_4,
+                        RelayTrafficKind::FastPayment,
+                        pkt(50 + m as u8, p),
+                        miner,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+
+        // 6. Self-signed receipt by miner 0 -> must score 0.
+        let mut self_rcpt = SignedRelayReceipt {
+            chain,
+            epoch,
+            relay_node: miners[0].address(),
+            receiver_node: miners[0].address(),
+            traffic_kind: RelayTrafficKind::FastPayment,
+            packet_digest: pkt(60, 0),
+            signature: Vec::new(),
+        };
+        let sm = self_rcpt.signing_message();
+        self_rcpt.signature = miners[0].sign(sm.as_bytes()).to_bytes();
+        receipts.push(self_rcpt);
+
+        // Mainnet scoring (min_distinct_peers = 3):
+        let mainnet_scores = score_relay_receipts(
+            &chain,
+            epoch,
+            &receipts,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            MIN_DISTINCT_RELAY_PEERS_MAINNET,
+        );
+        assert!(!mainnet_scores.contains_key(&relay_sybil_only));
+        assert!(!mainnet_scores.contains_key(&relay_one_peer));
+        assert!(!mainnet_scores.contains_key(&relay_two_peer_cartel));
+        assert!(!mainnet_scores.contains_key(&miners[0].address()));
+        assert_eq!(mainnet_scores.get(&relay_honest_3), Some(&31));
+        assert_eq!(mainnet_scores.get(&relay_capped_4), Some(&64));
+        assert_eq!(mainnet_scores.len(), 2);
+
+        // Devnet scoring (min_distinct_peers = 2): 2-peer relay qualifies (capped at 2*16 = 32),
+        // 1-peer and Sybil-only still score 0.
+        let devnet_scores = score_relay_receipts(
+            &chain,
+            epoch,
+            &receipts,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            MIN_DISTINCT_RELAY_PEERS_DEVNET,
+        );
+        assert!(!devnet_scores.contains_key(&relay_sybil_only));
+        assert!(!devnet_scores.contains_key(&relay_one_peer));
+        assert_eq!(devnet_scores.get(&relay_two_peer_cartel), Some(&32));
+        assert_eq!(devnet_scores.get(&relay_honest_3), Some(&31));
+        assert_eq!(devnet_scores.get(&relay_capped_4), Some(&64));
+
+        // Zero pair_cap yields empty map.
+        assert!(score_relay_receipts(&chain, epoch, &receipts, &eligible, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn sqrt_diminishing_returns_4x_and_9x_ratios() {
+        let base = 16u128;
+        let w1 = forwarding_weight(base);
+        let w4 = forwarding_weight(base * 4);
+        let w9 = forwarding_weight(base * 9);
+        assert_eq!(w1, 4);
+        assert_eq!(w4, w1 * 2); // 4x credit => 2x weight
+        assert_eq!(w9, w1 * 3); // 9x credit => 3x weight
+
+        // Pool of 600 bits split across weights 1 : 2 : 3 => 100 : 200 : 300.
+        let pays = split_forwarding_pool(600, &[base, base * 4, base * 9]);
+        assert_eq!(pays, vec![100, 200, 300]);
+    }
+
+    #[test]
+    fn forwarding_phi_canonical_bytes_round_trip_bit_exactly() {
+        let genesis = ForwardingPhi::genesis();
+        let g_bytes = genesis.to_bytes();
+        assert_eq!(g_bytes.len(), FORWARDING_PHI_BYTES);
+        assert_eq!(ForwardingPhi::from_bytes(&g_bytes), Some(genesis));
+
+        let custom = ForwardingPhi {
+            phi_bps: 0x1234,
+            floor_bps: 0x00ab,
+            ceiling_bps: 0x1388,
+            target_ms: 0x0102_0304_0506_0708,
+            epochs_at_floor: 0x1112_1314_1516_1718,
+            epochs_at_ceiling: 0x2122_2324_2526_2728,
+            day_epochs: 0x059f,
+            day_slow: 0x02bc,
+            day_fast: 0x01a3,
+        };
+        let bytes = custom.to_bytes();
+        assert_eq!(ForwardingPhi::from_bytes(&bytes), Some(custom));
+
+        let extreme = ForwardingPhi {
+            phi_bps: u16::MAX,
+            floor_bps: u16::MAX,
+            ceiling_bps: u16::MAX,
+            target_ms: u64::MAX,
+            epochs_at_floor: u64::MAX,
+            epochs_at_ceiling: u64::MAX,
+            day_epochs: u16::MAX,
+            day_slow: u16::MAX,
+            day_fast: u16::MAX,
+        };
+        assert_eq!(
+            ForwardingPhi::from_bytes(&extreme.to_bytes()),
+            Some(extreme)
+        );
+
+        assert_eq!(ForwardingPhi::from_bytes(&[]), None);
+        assert_eq!(
+            ForwardingPhi::from_bytes(&bytes[..FORWARDING_PHI_BYTES - 1]),
+            None
+        );
+        let mut too_long = bytes.to_vec();
+        too_long.push(0);
+        assert_eq!(ForwardingPhi::from_bytes(&too_long), None);
     }
 }

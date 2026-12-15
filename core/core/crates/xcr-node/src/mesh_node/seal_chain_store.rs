@@ -78,9 +78,9 @@ pub(super) struct SealChainStore {
     /// Hybrid validator key bundles of every committee the kept seals elect, so their
     /// certificates and handovers can be checked again by anyone this node hands them to.
     pub(super) bundles: BTreeMap<Address, HybridKeyBundle>,
-    /// The root this node attested for the state it held right after the last seal (zero if
-    /// unknown).
-    last_root: Hash32,
+    /// The commitment this node attested for the state it held right after the last seal
+    /// (`V1_256(Hash32::ZERO)` if unknown).
+    last_commitment: xcr_primitives::StateCommitment,
 }
 
 /// One link as a sync item: the same bytes it travels in.
@@ -249,7 +249,7 @@ impl SealChainStore {
             links: BTreeMap::new(),
             handovers: BTreeMap::new(),
             bundles: BTreeMap::new(),
-            last_root: Hash32::ZERO,
+            last_commitment: xcr_primitives::StateCommitment::v1(Hash32::ZERO),
         };
         let bytes = match fs::read(&store.path) {
             Ok(b) => b,
@@ -291,10 +291,10 @@ impl SealChainStore {
         if bytes.len() != kept || bytes.is_empty() {
             let _ = store.rewrite();
         }
-        if let Some((epoch, root)) = load_last_root(data_dir)
+        if let Some((epoch, commitment)) = load_last_commitment(data_dir)
             && store.last().is_some_and(|l| l.header.epoch == epoch)
         {
-            store.last_root = root;
+            store.last_commitment = commitment;
         }
         Ok(store)
     }
@@ -373,10 +373,97 @@ impl SealChainStore {
         self.last().map_or(Hash32::ZERO, |link| link.seal_id(chain))
     }
 
-    /// The root this node attested for the state it held right after the last seal (zero if
-    /// unknown).
+    /// The 256-bit root projection this node attested for the state it held right after the last
+    /// seal (zero if unknown).
     pub(super) fn last_root(&self) -> Hash32 {
-        self.last_root
+        snapshot_server::commitment_root_prefix(&self.last_commitment)
+    }
+
+    /// The versioned [`xcr_primitives::StateCommitment`] this node attested for the state it held
+    /// right after the last seal (`CLAIM-SAFE-14`).
+    pub(super) fn last_commitment(&self) -> xcr_primitives::StateCommitment {
+        self.last_commitment
+    }
+
+    /// Reconstructs the [`xcr_consensus::bft_median_clock::ConsensusClock`] and latest certified
+    /// median-time-past (`prev_cert_mtp_unix`) from the kept links in this chain (`CLAIM-SAFE-10b`).
+    pub(super) fn reconstruct_consensus_clock(
+        &self,
+        fallback_last_seal_time_unix: u64,
+        active_epoch: EpochId,
+        epoch_interval: Duration,
+    ) -> (xcr_consensus::bft_median_clock::ConsensusClock, Option<u64>) {
+        if self.links.is_empty() {
+            let mut clk =
+                xcr_consensus::bft_median_clock::ConsensusClock::new(fallback_last_seal_time_unix);
+            if active_epoch.0 > 0 {
+                clk.last_epoch = EpochId(active_epoch.0 - 1);
+            }
+            return (clk, None);
+        }
+        let interval_ms = seal_agreement::epoch_interval_ms(epoch_interval);
+        let floor_secs = xcr_epoch_kernel::seal::seal_time_floor_secs(interval_ms);
+        let cap_secs = xcr_epoch_kernel::seal::seal_time_cap_secs(interval_ms);
+        let mut clk = xcr_consensus::bft_median_clock::ConsensusClock::new(0);
+        let mut prev_cert_mtp: Option<u64> = None;
+        let mut prev_link: Option<&SealLink> = None;
+
+        for link in self.links.values() {
+            let mut updated_from_cert = false;
+            if let SealProof::Certified(cert) = &link.proof
+                && let Some(prev) = prev_link
+                && prev.header.epoch.0.checked_add(1) == Some(link.header.epoch.0)
+            {
+                let comm = prev.elected_committee();
+                let samples: Vec<xcr_consensus::bft_median_clock::ValidatorTimeSample> = cert
+                    .precommits
+                    .iter()
+                    .filter_map(|p| {
+                        let reported_unix = p.reported_unix?;
+                        let member = comm.get_member(&p.validator)?;
+                        Some(xcr_consensus::bft_median_clock::ValidatorTimeSample {
+                            validator: p.validator,
+                            weight: member.weight,
+                            reported_unix,
+                        })
+                    })
+                    .collect();
+                if !samples.is_empty() {
+                    if clk.current_mtp_unix == 0 {
+                        if let Some(raw_mtp) = xcr_consensus::bft_median_clock::weighted_median_unix(
+                            &samples,
+                            u128::from(comm.quorum_threshold()),
+                        ) {
+                            clk = xcr_consensus::bft_median_clock::ConsensusClock {
+                                current_mtp_unix: raw_mtp,
+                                last_epoch: link.header.epoch,
+                            };
+                            prev_cert_mtp = Some(raw_mtp);
+                            updated_from_cert = true;
+                        }
+                    } else if let Some(mtp) = clk.advance_from_quorum_bounded(
+                        link.header.epoch,
+                        &samples,
+                        u128::from(comm.quorum_threshold()),
+                        floor_secs,
+                        cap_secs,
+                    ) {
+                        prev_cert_mtp = Some(mtp);
+                        updated_from_cert = true;
+                    }
+                }
+            }
+            if !updated_from_cert {
+                prev_cert_mtp = None;
+                clk.current_mtp_unix = clk.current_mtp_unix.max(link.header.time_unix);
+                clk.last_epoch = link.header.epoch;
+            }
+            prev_link = Some(link);
+        }
+        if prev_cert_mtp.is_none() && fallback_last_seal_time_unix > clk.current_mtp_unix {
+            clk.current_mtp_unix = fallback_last_seal_time_unix;
+        }
+        (clk, prev_cert_mtp)
     }
 
     /// The handover to the checkpoint seal of `epoch`, if this node holds it.
@@ -395,7 +482,15 @@ impl SealChainStore {
         let mut cur = 0u64;
         while cur + interval <= at.0 {
             let next_cp = cur + interval;
-            if let Some(handover) = self.handovers.get(&next_cp) {
+            // CLAIM-SAFE-10b: Keep `at` and `at - 1` as `Certified` whenever retained so synced
+            // joiners always have `prev_cert` (precommit clock samples) + `prev_committee`.
+            let can_handover = next_cp < at.0.saturating_sub(1)
+                || !(cur + 1..=next_cp).all(|e| {
+                    self.links
+                        .get(&e)
+                        .is_some_and(|l| !matches!(l.proof, SealProof::Handover(_)))
+                });
+            if can_handover && let Some(handover) = self.handovers.get(&next_cp) {
                 let mut link = self.links.get(&next_cp)?.clone();
                 link.proof = SealProof::Handover(handover.clone());
                 out.push(link);
@@ -456,7 +551,7 @@ impl SealChainStore {
             self.bundles.insert(bundle_address(&bundle), bundle);
         }
         self.links.insert(link.header.epoch.0, link);
-        self.last_root = Hash32::ZERO;
+        self.last_commitment = xcr_primitives::StateCommitment::v1(Hash32::ZERO);
         self.prune();
         Ok(())
     }
@@ -596,13 +691,13 @@ impl SealChainStore {
     }
 
     /// Replaces the chain with `links` (checked by the caller from a point this node trusted)
-    /// once the node adopted the state taken right after the last of them, whose attested root
-    /// is `root`.
+    /// once the node adopted the state taken right after the last of them, whose attested
+    /// commitment is `commitment`.
     pub(super) fn adopt(
         &mut self,
         data_dir: &Path,
         links: Vec<SealLink>,
-        root: Hash32,
+        commitment: xcr_primitives::StateCommitment,
         bundles: &BTreeMap<Address, HybridKeyBundle>,
     ) -> io::Result<()> {
         // Seals this node kept from before that the chain skips stay: they are its own.
@@ -622,16 +717,20 @@ impl SealChainStore {
         }
         self.rewrite()?;
         self.prune();
-        self.note_root(data_dir, root);
+        self.note_commitment(data_dir, commitment);
         Ok(())
     }
 
-    /// Notes the root this node attested for the state it held right after applying the last
-    /// seal, on disk, so a restarted validator still attests it.
-    pub(super) fn note_root(&mut self, data_dir: &Path, root: Hash32) {
-        self.last_root = root;
+    /// Notes the commitment this node attested for the state it held right after applying the last
+    /// seal, on disk, so a restarted validator still attests it (`CLAIM-SAFE-14`).
+    pub(super) fn note_commitment(
+        &mut self,
+        data_dir: &Path,
+        commitment: xcr_primitives::StateCommitment,
+    ) {
+        self.last_commitment = commitment;
         if let Some(link) = self.last() {
-            save_last_root(data_dir, link.header.epoch, root);
+            save_last_commitment(data_dir, link.header.epoch, commitment);
         }
     }
 
@@ -666,22 +765,47 @@ impl SealChainStore {
 
 const LAST_ROOT_FILE: &str = "seal_chain_root.bin";
 
-fn save_last_root(data_dir: &Path, epoch: EpochId, root: Hash32) {
-    let mut out = Vec::with_capacity(40);
-    out.extend_from_slice(&epoch.0.to_le_bytes());
-    out.extend_from_slice(root.as_bytes());
+/// Persists `commitment` to `seal_chain_root.bin`:
+/// - `V1_256(h)`: legacy 40-byte layout `epoch (8B) || hash32 (32B)`;
+/// - `V2_384`: self-identifying 57-byte layout `epoch (8B) || tag=2 (1B) || digest (48B)`;
+/// - `V3_512`: self-identifying 73-byte layout `epoch (8B) || tag=3 (1B) || digest (64B)`.
+fn save_last_commitment(
+    data_dir: &Path,
+    epoch: EpochId,
+    commitment: xcr_primitives::StateCommitment,
+) {
+    let out = match commitment {
+        xcr_primitives::StateCommitment::V1_256(root) => {
+            let mut buf = Vec::with_capacity(40);
+            buf.extend_from_slice(&epoch.0.to_le_bytes());
+            buf.extend_from_slice(root.as_bytes());
+            buf
+        }
+        wide => {
+            let sc = wide.to_bytes();
+            let mut buf = Vec::with_capacity(8 + sc.len());
+            buf.extend_from_slice(&epoch.0.to_le_bytes());
+            buf.extend_from_slice(&sc);
+            buf
+        }
+    };
     let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(LAST_ROOT_FILE), &out);
 }
 
-fn load_last_root(data_dir: &Path) -> Option<(EpochId, Hash32)> {
+fn load_last_commitment(data_dir: &Path) -> Option<(EpochId, xcr_primitives::StateCommitment)> {
     let bytes = fs::read(data_dir.join(LAST_ROOT_FILE)).ok()?;
-    if bytes.len() != 40 {
-        return None;
+    let epoch = EpochId(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?));
+    match bytes.len() {
+        40 => Some((
+            epoch,
+            xcr_primitives::StateCommitment::v1(Hash32::from_bytes(bytes[8..].try_into().ok()?)),
+        )),
+        57 | 73 => {
+            let sc = xcr_primitives::StateCommitment::from_bytes(&bytes[8..])?;
+            (!matches!(sc, xcr_primitives::StateCommitment::V1_256(_))).then_some((epoch, sc))
+        }
+        _ => None,
     }
-    Some((
-        EpochId(u64::from_le_bytes(bytes[..8].try_into().ok()?)),
-        Hash32::from_bytes(bytes[8..].try_into().ok()?),
-    ))
 }
 
 /// The address of the validator whose hybrid key bundle this is.

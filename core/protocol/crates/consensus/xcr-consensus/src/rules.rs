@@ -47,7 +47,7 @@
 //! release that first changes them.
 
 use xcr_ponc::PoncVmConfig;
-use xcr_primitives::{BITS_PER_CREDIT, EpochId, MIN_BASE_FEE_BITS};
+use xcr_primitives::{BITS_PER_CREDIT, DigestWidth, EpochId, MIN_BASE_FEE_BITS};
 
 use crate::{MAX_COMMITTEE_MEMBERS, NetworkProfile};
 
@@ -205,6 +205,24 @@ pub struct ProtocolRules {
     /// State-hygiene, namespace Dutch-decay, DEX minimum-liquidity, empty-account archival, and
     /// early-cancellation bond retention rules (`docs/SELF_REGULATION.md` `SR-09`..`SR-15`, `SR-19`).
     pub state_hygiene: StateHygieneRules,
+    /// Whether verified `EdgeRelay` forwarding shares and receipt-backed forwarding-pool splits
+    /// (`ForwardingPhi`) are active (`CLAIM-MINE-02`). `false` at genesis on every network
+    /// (`CLAIM-GEN-01`); activated later via a signalled rule entry.
+    pub edge_relay_rewards: bool,
+    /// Whether quorum-certified 3-round BFT DAG wave ordering (`DagOrderCertificate`) is active
+    /// for shared contract operations (`CLAIM-CONS-01`).
+    pub certified_bft_dag_ordering: bool,
+    /// Whether epoch seals compute and record the smoothed verified work-per-credit EMA rate
+    /// (`WorkPerCreditEma`, `CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+    pub records_work_rate: bool,
+    /// Whether seal certificates require signed validator clock samples (`reported_unix`) and
+    /// `judge_seal` anchors seal timestamps to the prior committee's certified median-time-past
+    /// (`CLAIM-SAFE-10b`).
+    pub median_seal_clock: bool,
+    /// Cryptographic digest width of ledger state commitments attested in seal precommits
+    /// (`CLAIM-SAFE-14`). `DigestWidth::Bits256` at genesis on every network (`CLAIM-GEN-02`);
+    /// widens cleanly to `Bits384` or `Bits512` through a later rule entry.
+    pub state_commitment_width: DigestWidth,
 }
 
 impl ProtocolRules {
@@ -548,6 +566,11 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     cohort_committee_rotation: false,
     launch_equal_seat_epochs: 0,
     state_hygiene: StateHygieneRules::OFF,
+    edge_relay_rewards: false,
+    certified_bft_dag_ordering: false,
+    records_work_rate: false,
+    median_seal_clock: false,
+    state_commitment_width: DigestWidth::Bits256,
 };
 
 /// Genesis default seal-lane capacity (`ProtocolRules::seal_lane_capacity`).
@@ -603,6 +626,11 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         cohort_committee_rotation: true,
         launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
         state_hygiene: StateHygieneRules::MAINNET,
+        edge_relay_rewards: false,
+        certified_bft_dag_ordering: true,
+        records_work_rate: true,
+        median_seal_clock: true,
+        state_commitment_width: DigestWidth::Bits256,
         ..V1_BASE
     },
 }];
@@ -635,6 +663,11 @@ static TESTNET_TABLE: &[RuleEntry] = &[
             elastic_fee_rooms: true,
             cohort_committee_rotation: true,
             state_hygiene: StateHygieneRules::MAINNET,
+            edge_relay_rewards: false,
+            certified_bft_dag_ordering: true,
+            records_work_rate: true,
+            median_seal_clock: true,
+            state_commitment_width: DigestWidth::Bits256,
             ..V1_BASE
         },
     },
@@ -652,6 +685,11 @@ static DEVNET_TABLE: &[RuleEntry] = &[RuleEntry {
         records_release_handover: true,
         seal_time_cap: true,
         fast_pool_spends: true,
+        edge_relay_rewards: false,
+        certified_bft_dag_ordering: true,
+        records_work_rate: true,
+        median_seal_clock: true,
+        state_commitment_width: DigestWidth::Bits256,
         ..V1_BASE
     },
 }];
@@ -1364,6 +1402,11 @@ mod tests {
                 cohort_committee_rotation: true,
                 launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
                 state_hygiene: StateHygieneRules::MAINNET,
+                edge_relay_rewards: false,
+                certified_bft_dag_ordering: true,
+                records_work_rate: true,
+                median_seal_clock: true,
+                state_commitment_width: DigestWidth::Bits256,
             }
         );
         assert_eq!(main.seal_lane_capacity, 256);
@@ -1423,6 +1466,11 @@ mod tests {
                     cohort_committee_rotation: false,
                     launch_equal_seat_epochs: 0,
                     state_hygiene: StateHygieneRules::OFF,
+                    edge_relay_rewards: false,
+                    certified_bft_dag_ordering: net == NetworkProfile::LocalDevnet,
+                    records_work_rate: net == NetworkProfile::LocalDevnet,
+                    median_seal_clock: net == NetworkProfile::LocalDevnet,
+                    state_commitment_width: DigestWidth::Bits256,
                     ..main
                 }
             );
@@ -1466,6 +1514,54 @@ mod tests {
         );
         assert!(!before.pool_note_eras && after.pool_note_eras);
         assert!(!before.seal_time_cap && after.seal_time_cap);
+        assert!(!before.certified_bft_dag_ordering && after.certified_bft_dag_ordering);
+        assert!(!before.records_work_rate && after.records_work_rate);
+        assert!(!before.median_seal_clock && after.median_seal_clock);
+        assert!(!before.edge_relay_rewards && !after.edge_relay_rewards);
+        assert_eq!(
+            (before.state_commitment_width, after.state_commitment_width),
+            (DigestWidth::Bits256, DigestWidth::Bits256)
+        );
+    }
+
+    #[test]
+    fn batch_1b_rules_preserve_genesis_guards_and_widen_cleanly_via_schedule() {
+        for net in ALL {
+            let s = RuleSchedule::for_network(net);
+            for entry in s.entries() {
+                // CLAIM-GEN-01 & CLAIM-GEN-02: shipped tables keep edge_relay_rewards off and 256-bit commitments.
+                assert!(!entry.rules.edge_relay_rewards, "{net:?}");
+                assert_eq!(
+                    entry.rules.state_commitment_width,
+                    DigestWidth::Bits256,
+                    "{net:?}"
+                );
+            }
+        }
+        let s = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(5), |r| {
+                r.edge_relay_rewards = true;
+                r.state_commitment_width = DigestWidth::Bits384;
+            })
+            .unwrap()
+            .with_local_test_activation(EpochId(10), |r| {
+                r.state_commitment_width = DigestWidth::Bits512;
+            })
+            .unwrap();
+        assert!(!s.rules_at(EpochId(4)).edge_relay_rewards);
+        assert_eq!(
+            s.rules_at(EpochId(4)).state_commitment_width,
+            DigestWidth::Bits256
+        );
+        assert!(s.rules_at(EpochId(5)).edge_relay_rewards);
+        assert_eq!(
+            s.rules_at(EpochId(5)).state_commitment_width,
+            DigestWidth::Bits384
+        );
+        assert_eq!(
+            s.rules_at(EpochId(10)).state_commitment_width,
+            DigestWidth::Bits512
+        );
     }
 
     /// Proves CLAIM-PRIV-04: shielded-pool deposits are closed on Mainnet at genesis and in
@@ -1523,6 +1619,11 @@ mod tests {
                 elastic_fee_rooms: true,
                 cohort_committee_rotation: true,
                 state_hygiene: StateHygieneRules::MAINNET,
+                edge_relay_rewards: false,
+                certified_bft_dag_ordering: true,
+                records_work_rate: true,
+                median_seal_clock: true,
+                state_commitment_width: DigestWidth::Bits256,
                 ..*before
             }
         );

@@ -706,6 +706,8 @@ fn sign_vote(kp: &mut Keypair, kind: SealVoteKind, seal: Option<&Hash32>) -> Sea
         state_root: state,
         validator: kp.address(),
         signature: kp.sign(message.as_bytes()).to_bytes(),
+        reported_unix: None,
+        wide_state_commitment: None,
     }
 }
 
@@ -802,6 +804,7 @@ fn seal_votes() -> Result<String, String> {
             state_root: precommit.state_root,
             signature: precommit.signature.clone(),
             reported_unix: None,
+            wide_state_commitment: None,
         }],
     };
     yes(
@@ -902,6 +905,7 @@ fn seal_votes() -> Result<String, String> {
         locked: Some((2, seal)),
         valid: Some((2, seal)),
         signed: BTreeMap::from([((1, SealVoteKind::Precommit), Some(other))]),
+        signed_metadata: BTreeMap::new(),
     };
     let bytes = safety.encode();
     yes(

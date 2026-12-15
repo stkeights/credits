@@ -964,6 +964,36 @@ pub enum NodeRpcRequest {
     GetRecurringMandates {
         address: Address,
     },
+    /// Reads the sealed work-per-credit EMA rate and latest epoch totals (read-only,
+    /// `CLAIM-SAFE-06`, `tag 235`), answered with [`NodeRpcResponse::WorkCreditRate`].
+    GetWorkCreditRate,
+    /// Reads the active epoch's versioned state commitment envelope (read-only, `CLAIM-SAFE-14`,
+    /// `tag 236`), answered with [`NodeRpcResponse::StateCommitmentInfo`].
+    GetStateCommitment,
+    /// Reads the active epoch's elastic fee market lane floors (read-only, `CLAIM-SAFE-05`,
+    /// `tag 237`), answered with [`NodeRpcResponse::FeeMarketInfo`].
+    GetFeeMarket,
+    /// Reads published signed transport locator records for `node` or all known peers (read-only,
+    /// `CLAIM-SAFE-07b`, `tag 238`), answered with [`NodeRpcResponse::TransportLocators`].
+    GetTransportLocators {
+        node: Option<Address>,
+    },
+    /// Submits a cross-zone locality bridge burn/claim commitment (mutation/admin,
+    /// `CLAIM-SAFE-07b`, `tag 239`), answered with [`NodeRpcResponse::LocalityBridgeStatus`].
+    SubmitLocalityBridgeCommit {
+        source_zone_id: u32,
+        target_zone_id: u32,
+        source_epoch: EpochId,
+        burned_on_source: Amount,
+        claimable_on_target: Amount,
+        stark_state_root: Hash32,
+        target_locator_bytes: Vec<u8>,
+    },
+    /// Queries delivery status of a locality bridge commitment by its nullifier (read-only,
+    /// `CLAIM-SAFE-07b`, `tag 240`), answered with [`NodeRpcResponse::LocalityBridgeStatus`].
+    GetLocalityBridgeStatus {
+        nullifier: Hash32,
+    },
 }
 
 /// `(mandate_id, payer, payee, max_amount_per_period, period_secs, expires_unix, undo_window_secs, deposit_bond, last_pulled_period, escrowed_pull: (pull_id, amount, pulled_at_unix), closed)`.
@@ -1380,5 +1410,37 @@ pub enum NodeRpcResponse {
     RecurringMandateList {
         now_unix: u64,
         mandates: Vec<RecurringMandateWireRecord>,
+    },
+    /// Sealed work-per-credit EMA rate and latest epoch totals (`CLAIM-SAFE-06`, `tag 142`).
+    WorkCreditRate {
+        epoch: EpochId,
+        work_per_credit_micros_ema: u64,
+        last_verified_work: u64,
+        last_distributed_bits: u64,
+    },
+    /// Versioned cryptographic state commitment envelope (`CLAIM-SAFE-14`, `tag 143`).
+    StateCommitmentInfo {
+        epoch: EpochId,
+        commitment_bytes: Vec<u8>,
+    },
+    /// Elastic fee market lane floors for the active epoch (`CLAIM-SAFE-05`, `tag 144`).
+    FeeMarketInfo {
+        epoch: EpochId,
+        elastic_active: bool,
+        fast_pay_min_fee_bits: u64,
+        contract_min_fee_bits: u64,
+        pool_min_fee_bits: u64,
+    },
+    /// Signed transport locator records published by mesh peers (`CLAIM-SAFE-07b`, `tag 145`).
+    TransportLocators {
+        records: Vec<Vec<u8>>,
+    },
+    /// Locality bridge commitment submission / delivery status (`CLAIM-SAFE-07b`, `tag 146`).
+    LocalityBridgeStatus {
+        accepted: bool,
+        nullifier: Hash32,
+        pending_outbox: u32,
+        delivered_count: u32,
+        message: String,
     },
 }

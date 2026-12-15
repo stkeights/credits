@@ -45,6 +45,23 @@ impl NodeState {
         let now_step = Instant::now();
         self.flush_private_relay(now_step);
         self.flush_gossip_sketches(now_step);
+        for evt in self.alt_transports.poll_inbound() {
+            if let alt_transports::AltInboundEvent::PeerLocatorRecord {
+                record_bytes,
+                newly_updated: true,
+                ..
+            } = evt
+                && !self.sessions.is_empty()
+            {
+                broadcast_reliable(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    &mut self.gossip_outbox,
+                    None,
+                    &P2pMessage::AnnounceTransportLocators { record_bytes },
+                );
+            }
+        }
 
         self.flush_log()?;
 
@@ -312,6 +329,12 @@ impl NodeState {
                                 request_id: wait_req_id,
                                 tx_id: tx.id,
                             });
+                            self.maybe_issue_relay_ack(
+                                wait_peer,
+                                xcr_ponc::RelayTrafficKind::FastPayment,
+                                1,
+                                &tx.id,
+                            );
                         }
                         self.vote_queue_since.get_or_insert_with(Instant::now);
                     }
@@ -361,7 +384,9 @@ impl NodeState {
             self.last_maintenance = Instant::now();
             self.flush_private_relay(self.last_maintenance);
             self.flush_gossip_sketches(self.last_maintenance);
-            if self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix {
+            if !self.rules.rules_at(self.active_epoch).median_seal_clock
+                && self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix
+            {
                 self.consensus_clock.current_mtp_unix = self.seal.last_seal_time_unix;
                 self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
                 self.last_epoch_difficulty_q8 = None;
@@ -373,6 +398,8 @@ impl NodeState {
             self.check_peer_versions();
             self.dial_peers()?;
             self.drive_sync()?;
+            self.tend_relay_rewards();
+            self.drive_bft_dag();
             self.mine_and_seal()?;
             self.tend_handovers()?;
             self.gossip_peers()?;
@@ -605,7 +632,13 @@ impl NodeState {
             && last_prog.elapsed() >= Duration::from_millis(2_000)
         {
             // Try the next peer; initial sync only gives up (below) once no untried peer is left.
-            self.failed_sync_peers.insert(stalled_peer, Instant::now());
+            // During live catch-up under transient jitter, rotate away briefly instead of locking
+            // out all peers for 120s (invalid/uncertified sync streams still get the full 120s ban).
+            if self.awaiting_initial_sync {
+                self.failed_sync_peers.insert(stalled_peer, Instant::now());
+            } else {
+                self.back_off_sync_peer(stalled_peer, Duration::from_secs(5));
+            }
             self.wan_sync = InFlightWanSync::default();
         }
         if self.awaiting_initial_sync {

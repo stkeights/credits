@@ -61,30 +61,42 @@ pub struct EpochSettlement {
     pub payouts: Vec<(Address, Amount, u64)>, // (worker, XCR earned, verified weight)
 }
 
+/// Epoch settlement together with the separate forwarding-pool payout breakdown.
+/// Keeps [`EpochSettlement`] fields unchanged while exposing exact per-relay payouts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardingSettlement {
+    pub settlement: EpochSettlement,
+    pub work_pool_paid: Amount,
+    pub forwarding_pool_paid: Amount,
+    pub relay_payouts: BTreeMap<Address, Amount>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkerShareIndex {
     total_weight: u64,
     cpu_and_relay_weight: u64,
     zk_weight: u64,
-    relay_weight: u64,
     cpu_indices: Vec<usize>,
     zk_indices: Vec<usize>,
+    relay_indices: Vec<usize>,
 }
 
 impl WorkerShareIndex {
     #[inline]
     fn recompute_total_weight(&mut self, shares: &[ComputeShare]) {
-        let mut cpu_rel = self.relay_weight;
+        // PoNC compute weight strictly excludes `EdgeRelay` shares so relay receipts
+        // never inflate PoNC work-pool shares or quorum committee election weight.
+        let mut cpu = 0u64;
         for &idx in &self.cpu_indices {
-            cpu_rel = cpu_rel.saturating_add(shares[idx].verified_weight);
+            cpu = cpu.saturating_add(shares[idx].verified_weight);
         }
         let mut zk = 0u64;
         for &idx in &self.zk_indices {
             zk = zk.saturating_add(shares[idx].verified_weight);
         }
-        self.cpu_and_relay_weight = cpu_rel;
+        self.cpu_and_relay_weight = cpu;
         self.zk_weight = zk;
-        self.total_weight = cpu_rel.saturating_add(zk);
+        self.total_weight = cpu.saturating_add(zk);
     }
 }
 
@@ -105,6 +117,7 @@ pub struct EpochShareDag {
     pub max_zk_share_bps: u16,
     pub vm_config: PoncVmConfig,
     pub allow_recursive_zk: bool,
+    pub allow_edge_relay: bool,
     shares: Vec<ComputeShare>,
     /// Maps `share.id -> (share_vec_index, child_ref_count)` for `O(log S)` duplicate/parent checks.
     id_index: BTreeMap<Hash32, (usize, usize)>,
@@ -147,6 +160,7 @@ impl EpochShareDag {
             max_zk_share_bps: 10_000,
             vm_config,
             allow_recursive_zk: false,
+            allow_edge_relay: crate::forwarding_pay::edge_relay_accepted(),
             shares: Vec::new(),
             id_index: BTreeMap::new(),
             retired_ids: BTreeSet::new(),
@@ -158,6 +172,13 @@ impl EpochShareDag {
     /// Configures whether `RecursiveZkState` work proofs are accepted in this epoch.
     pub const fn with_recursive_zk(mut self, allow_recursive_zk: bool) -> Self {
         self.allow_recursive_zk = allow_recursive_zk;
+        self
+    }
+
+    /// Configures whether `EdgeRelay` receipt-root shares are accepted into this epoch's Share-DAG.
+    /// Defaults to [`crate::edge_relay_accepted`] (`false` at genesis).
+    pub const fn with_edge_relay(mut self, allow_edge_relay: bool) -> Self {
+        self.allow_edge_relay = allow_edge_relay;
         self
     }
 
@@ -318,7 +339,15 @@ impl EpochShareDag {
                     return Err(ShareError::UnboundReward);
                 }
                 Self::check_share_id(share, receipt_root)?;
-                return crate::refuse_edge_relay();
+                if !self.allow_edge_relay {
+                    return crate::refuse_edge_relay();
+                }
+                if share.verified_weight != 0 {
+                    return Err(ShareError::InvalidWeight {
+                        claimed: share.verified_weight,
+                        max_allowed: 0,
+                    });
+                }
             }
         }
         Ok(())
@@ -408,7 +437,15 @@ impl EpochShareDag {
                     return Err(ShareError::UnboundReward);
                 }
                 Self::check_share_id(share, receipt_root)?;
-                return crate::refuse_edge_relay();
+                if !self.allow_edge_relay {
+                    return crate::refuse_edge_relay();
+                }
+                if share.verified_weight != 0 {
+                    return Err(ShareError::InvalidWeight {
+                        claimed: share.verified_weight,
+                        max_allowed: 0,
+                    });
+                }
             }
         }
         Ok(())
@@ -468,6 +505,7 @@ impl EpochShareDag {
         let new_id = new_share.id;
         let new_is_cpu = matches!(new_share.work, WorkProof::CpuVm { .. });
         let new_is_zk = matches!(new_share.work, WorkProof::RecursiveZkState { .. });
+        let new_is_relay = matches!(new_share.work, WorkProof::EdgeRelay { .. });
         let nonce_key = Self::work_nonce_key(&new_share);
         let old_share = core::mem::replace(&mut self.shares[replace_idx], new_share);
         let old_author = old_share.author;
@@ -498,12 +536,15 @@ impl EpochShareDag {
                     WorkProof::RecursiveZkState { .. } => {
                         old_entry.zk_indices.retain(|&idx| idx != replace_idx);
                     }
-                    WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => {}
+                    WorkProof::EdgeRelay { .. } => {
+                        old_entry.relay_indices.retain(|&idx| idx != replace_idx);
+                    }
+                    WorkProof::EarnOnlyCpu { .. } => {}
                 }
                 old_entry.recompute_total_weight(&self.shares);
                 remove_old = old_entry.cpu_indices.is_empty()
                     && old_entry.zk_indices.is_empty()
-                    && old_entry.relay_weight == 0;
+                    && old_entry.relay_indices.is_empty();
             }
             if remove_old {
                 self.worker_index.remove(&old_author);
@@ -513,6 +554,8 @@ impl EpochShareDag {
                 new_entry.cpu_indices.push(replace_idx);
             } else if new_is_zk {
                 new_entry.zk_indices.push(replace_idx);
+            } else if new_is_relay {
+                new_entry.relay_indices.push(replace_idx);
             }
             new_entry.recompute_total_weight(&self.shares);
         } else if let Some(worker_entry) = self.worker_index.get_mut(&new_author) {
@@ -559,9 +602,8 @@ impl EpochShareDag {
             WorkProof::EarnOnlyCpu { .. } => {}
             WorkProof::RecursiveZkState { .. } => worker_entry.zk_indices.push(idx),
             WorkProof::EdgeRelay { .. } => {
-                worker_entry.relay_weight = worker_entry
-                    .relay_weight
-                    .saturating_add(share.verified_weight);
+                // Bind the receipt-root share in the DAG without adding any PoNC compute weight.
+                worker_entry.relay_indices.push(idx);
             }
         }
         self.shares.push(share);
@@ -586,10 +628,7 @@ impl EpochShareDag {
             WorkProof::CpuVm { nonce, .. } => (0u8, *nonce),
             WorkProof::EarnOnlyCpu { .. } => return Err(ShareError::EarnOnlyRefused),
             WorkProof::RecursiveZkState { .. } => return self.upsert_best_zk_share(share),
-            WorkProof::EdgeRelay { .. } => {
-                crate::refuse_edge_relay()?;
-                unreachable!("refuse_edge_relay always errs while EdgeRelay is gated off");
-            }
+            WorkProof::EdgeRelay { .. } => return self.upsert_best_edge_relay_share(share),
         };
         if self.id_index.contains_key(&share.id)
             || self.retired_ids.contains(&share.id)
@@ -751,6 +790,78 @@ impl EpochShareDag {
         Ok(true)
     }
 
+    /// Retains at most 1 highest-packet-count `EdgeRelay` commitment share per `author` in this
+    /// epoch when `allow_edge_relay` is enabled, upgrading in-place only when childless (`CONS-01`).
+    /// Never adds any PoNC compute or committee election weight.
+    pub fn upsert_best_edge_relay_share(
+        &mut self,
+        share: ComputeShare,
+    ) -> Result<bool, ShareError> {
+        if share.epoch != self.epoch {
+            return Err(ShareError::WrongEpoch {
+                expected: self.epoch,
+                actual: share.epoch,
+            });
+        }
+        let relayed_packets = match &share.work {
+            WorkProof::EdgeRelay {
+                relayed_packets, ..
+            } => {
+                if !self.allow_edge_relay {
+                    crate::refuse_edge_relay()?;
+                    unreachable!("refuse_edge_relay always errs while EdgeRelay is gated off");
+                }
+                *relayed_packets
+            }
+            _ => return Err(ShareError::EdgeRelayDisabled),
+        };
+        if relayed_packets == 0 {
+            return Err(ShareError::InvalidDigest);
+        }
+        if self.id_index.contains_key(&share.id) || self.retired_ids.contains(&share.id) {
+            return Ok(false);
+        }
+        let existing_idx = self
+            .worker_index
+            .get(&share.author)
+            .and_then(|w| w.relay_indices.first().copied());
+        let Some(idx) = existing_idx else {
+            self.submit_share(share)?;
+            return Ok(true);
+        };
+        if !self.share_is_evictable_by(idx, &share) {
+            return Ok(false);
+        }
+        let prev_packets = match self.shares[idx].work {
+            WorkProof::EdgeRelay {
+                relayed_packets, ..
+            } => relayed_packets,
+            _ => 0,
+        };
+        if relayed_packets <= prev_packets {
+            return Ok(false);
+        }
+        self.validate_parents(&share.parents)?;
+        self.validate_work(&share)?;
+        self.replace_share_at(idx, share);
+        Ok(true)
+    }
+
+    /// Returns `(author, relayed_packets, receipt_root)` for every `EdgeRelay` commitment share
+    /// currently in this epoch's Share-DAG.
+    pub fn edge_relay_commitments(&self) -> Vec<(Address, u32, Hash32)> {
+        self.shares
+            .iter()
+            .filter_map(|s| match s.work {
+                WorkProof::EdgeRelay {
+                    relayed_packets,
+                    receipt_root,
+                } => Some((s.author, relayed_packets, receipt_root)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Returns the sum of `verified_weight` currently credited to `author` in this epoch.
     pub fn worker_weight(&self, author: &Address) -> u64 {
         self.worker_index
@@ -827,13 +938,158 @@ impl EpochShareDag {
         self.settle_split(split, endurance_drip)
     }
 
-    fn settle_split(&self, split: FeeSplit, endurance_drip: Amount) -> EpochSettlement {
+    /// Settles an epoch with a pre-computed [`FeeSplit`], `endurance_drip`, and separate
+    /// forwarding-pool distribution at `phi_bps` over verified `relay_credits`.
+    ///
+    /// - When `phi_bps == 0` or no relay has positive √-credit weight, delegates directly to the
+    ///   work-only settlement path so inactive epochs are bit-for-bit identical.
+    /// - When active and PoNC compute work is present, splits total distributable bits into
+    ///   `(forwarding_pool_bits, work_pool_bits)` via [`crate::split_reward_pools`] (hard-capped
+    ///   at 50% for forwarding), pays `work_pool_bits` by PoNC compute weight, pays
+    ///   `forwarding_pool_bits` by `⌊√credit⌋` weight across relays, and merges relay payouts into
+    ///   `settlement.payouts` WITHOUT altering any address's PoNC `work_weight` (relay-only nodes
+    ///   carry `work_weight = 0`, so they never gain quorum committee election weight).
+    /// - Conserves total distributable bits to the single bit:
+    ///   `sum(payouts) == minted_emission + worker_fee_pool + endurance_drip`.
+    pub fn settle_split_with_forwarding(
+        &self,
+        split: FeeSplit,
+        endurance_drip: Amount,
+        phi_bps: u16,
+        relay_credits: &BTreeMap<Address, u128>,
+    ) -> EpochSettlement {
+        self.settle_split_with_forwarding_breakdown(split, endurance_drip, phi_bps, relay_credits)
+            .settlement
+    }
+
+    /// Same as [`Self::settle_split_with_forwarding`], also returning the exact work-pool total,
+    /// forwarding-pool total, and per-relay payout breakdown.
+    pub fn settle_split_with_forwarding_breakdown(
+        &self,
+        split: FeeSplit,
+        endurance_drip: Amount,
+        phi_bps: u16,
+        relay_credits: &BTreeMap<Address, u128>,
+    ) -> ForwardingSettlement {
+        let relay_entries: Vec<(Address, u128, u64)> = if phi_bps > 0 {
+            relay_credits
+                .iter()
+                .filter_map(|(&addr, &credit)| {
+                    let w = crate::forwarding_pay::forwarding_weight(credit);
+                    (w > 0).then_some((addr, credit, w))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total_relay_weight: u128 = relay_entries.iter().map(|&(_, _, w)| u128::from(w)).sum();
+
+        if phi_bps == 0 || total_relay_weight == 0 {
+            let settlement = self.settle_split(split, endurance_drip);
+            let work_pool_paid = Amount::from_bits(
+                settlement
+                    .payouts
+                    .iter()
+                    .map(|(_, amt, _)| amt.bits())
+                    .sum(),
+            );
+            return ForwardingSettlement {
+                settlement,
+                work_pool_paid,
+                forwarding_pool_paid: Amount::ZERO,
+                relay_payouts: BTreeMap::new(),
+            };
+        }
+
+        let effective_weights = self.effective_work_weights();
+        let total_work_weight: u128 = effective_weights.iter().map(|&(_, w)| u128::from(w)).sum();
+        if total_work_weight == 0 {
+            let settlement = self.settle_split(split, endurance_drip);
+            return ForwardingSettlement {
+                settlement,
+                work_pool_paid: Amount::ZERO,
+                forwarding_pool_paid: Amount::ZERO,
+                relay_payouts: BTreeMap::new(),
+            };
+        }
+
         let minted_emission = Self::phase1_epoch_emission(self.epoch);
         let distributable_bits = minted_emission
             .saturating_add(split.worker_reward)
             .saturating_add(endurance_drip)
             .bits();
+        let (forwarding_pool_bits, work_pool_bits) =
+            crate::forwarding_pay::split_reward_pools(distributable_bits, phi_bps);
 
+        let mut work_allocated: u64 = 0;
+        let mut work_payouts: Vec<(Address, Amount, u64)> =
+            Vec::with_capacity(effective_weights.len());
+        for (addr, w) in effective_weights {
+            let share_bits = ((work_pool_bits as u128 * (w as u128)) / total_work_weight) as u64;
+            work_allocated += share_bits;
+            work_payouts.push((addr, Amount::from_bits(share_bits), w));
+        }
+        let work_remainder = work_pool_bits.saturating_sub(work_allocated);
+        if work_remainder > 0
+            && let Some(top) = work_payouts.iter_mut().max_by_key(|(_, _, w)| *w)
+        {
+            top.1 = top.1.saturating_add(Amount::from_bits(work_remainder));
+        }
+
+        let credit_slice: Vec<u128> = relay_entries.iter().map(|&(_, credit, _)| credit).collect();
+        let mut raw_fwd_bits =
+            crate::forwarding_pay::split_forwarding_pool(forwarding_pool_bits, &credit_slice);
+        let fwd_allocated: u64 = raw_fwd_bits.iter().copied().sum();
+        let fwd_remainder = forwarding_pool_bits.saturating_sub(fwd_allocated);
+        if fwd_remainder > 0
+            && let Some((top_idx, _)) = relay_entries
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &(_, _, w))| w)
+        {
+            raw_fwd_bits[top_idx] = raw_fwd_bits[top_idx].saturating_add(fwd_remainder);
+        }
+
+        let mut merged: BTreeMap<Address, (Amount, u64)> = BTreeMap::new();
+        for (addr, amt, work_w) in work_payouts {
+            merged.insert(addr, (amt, work_w));
+        }
+        let mut relay_payouts: BTreeMap<Address, Amount> = BTreeMap::new();
+        for ((addr, _, _), bits) in relay_entries.into_iter().zip(raw_fwd_bits) {
+            if bits == 0 {
+                continue;
+            }
+            let fwd_amt = Amount::from_bits(bits);
+            relay_payouts.insert(addr, fwd_amt);
+            merged
+                .entry(addr)
+                .and_modify(|(amt, _work_w)| {
+                    *amt = amt.saturating_add(fwd_amt);
+                })
+                .or_insert((fwd_amt, 0));
+        }
+        let payouts: Vec<(Address, Amount, u64)> = merged
+            .into_iter()
+            .map(|(addr, (amt, work_w))| (addr, amt, work_w))
+            .collect();
+
+        ForwardingSettlement {
+            settlement: EpochSettlement {
+                epoch: self.epoch,
+                minted_emission,
+                worker_fee_pool: split.worker_reward,
+                endurance_drip,
+                endurance_deposited: split.endurance_deposit,
+                burned_fees: split.burned,
+                payouts,
+            },
+            work_pool_paid: Amount::from_bits(work_pool_bits),
+            forwarding_pool_paid: Amount::from_bits(forwarding_pool_bits),
+            relay_payouts,
+        }
+    }
+
+    fn effective_work_weights(&self) -> Vec<(Address, u64)> {
         // `worker_index` (`BTreeMap<Address, WorkerShareIndex>`) is already keyed in canonical `Address` order!
         // Apply `max_zk_share_bps` work-class quota when both CPU and ZK shares participate so
         // specialized datacenter provers can never crowd consumer `CpuVm` laptops out of committees:
@@ -884,8 +1140,7 @@ impl EpochShareDag {
             _ => BTreeSet::new(),
         };
 
-        let effective_weights: Vec<(Address, u64)> = self
-            .worker_index
+        self.worker_index
             .iter()
             .filter_map(|(&addr, entry)| {
                 let eff_zk = match zk_cap_opt {
@@ -905,7 +1160,17 @@ impl EpochShareDag {
                 let w = entry.cpu_and_relay_weight.saturating_add(eff_zk);
                 (w > 0).then_some((addr, w))
             })
-            .collect();
+            .collect()
+    }
+
+    fn settle_split(&self, split: FeeSplit, endurance_drip: Amount) -> EpochSettlement {
+        let minted_emission = Self::phase1_epoch_emission(self.epoch);
+        let distributable_bits = minted_emission
+            .saturating_add(split.worker_reward)
+            .saturating_add(endurance_drip)
+            .bits();
+
+        let effective_weights = self.effective_work_weights();
 
         let total_weight: u128 = effective_weights.iter().map(|&(_, w)| w as u128).sum();
         if total_weight == 0 {

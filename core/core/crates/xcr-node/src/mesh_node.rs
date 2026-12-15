@@ -104,7 +104,9 @@ use xcr_wal_store::{PersistentLedger, StoredAccount, WalRecord};
 use crate::build_light_account_proof;
 use crate::genesis_unlock::{GenesisProofVerdict, GenesisUnlock, judge_genesis_proof};
 
+mod alt_transports;
 mod anchors;
+mod bft_dag_ordering;
 mod client_rpc;
 mod commits;
 mod contract_ops;
@@ -138,6 +140,7 @@ mod ponc_miner;
 mod pool_spend_handlers;
 mod pool_spends;
 mod rate_limits;
+mod relay_rewards;
 mod seal_agreement;
 mod seal_apply;
 mod seal_chain_store;
@@ -158,6 +161,7 @@ mod sync_handlers;
 mod tick;
 mod vote_batch_signer;
 
+use alt_transports::AltTransportManager;
 use anchors::*;
 use client_rpc::*;
 use commits::*;
@@ -190,9 +194,9 @@ fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// What a served catch-up snapshot is: the seal it was taken right after, its state root and
-/// the length of the chain handed with it.
-type SyncSnapshotKey = (EpochId, Hash32, usize);
+/// What a served catch-up snapshot is: the seal it was taken right after, its versioned state
+/// commitment and the length of the chain handed with it.
+type SyncSnapshotKey = (EpochId, xcr_primitives::StateCommitment, usize);
 
 /// Everything the mesh node's event loop works on, owned by the loop (`NodeState::step`).
 struct NodeState {
@@ -200,8 +204,11 @@ struct NodeState {
     active_epoch_seed: Hash32,
     actual_bind: SocketAddr,
     admin_token: xcr_secrets::ZeroizingSeed,
+    alt_transports: AltTransportManager,
     awaiting_initial_sync: bool,
     beacon_file: PathBuf,
+    /// Three-round pipelined BFT DAG ordering coordinator for shared contract state (`CLAIM-CONS-01`).
+    bft_dag: bft_dag_ordering::BftDagCoordinator,
     bg_gpu_zk_pool: BackgroundGpuZkPool,
     bg_ponc_pool: BackgroundPoncPool,
     boot_instant: Instant,
@@ -296,6 +303,8 @@ struct NodeState {
     pool_book: PoolSpendBook,
     /// Single-hop outbound peer forwarding with `350 ms` fallback broadcast (`dandelion_relay.rs`).
     private_relay: dandelion_relay::PrivateRelay,
+    /// Epoch-scoped verified forwarding/relay receipts and confirmation latency book (`CLAIM-MINE-02`).
+    relay_book: relay_rewards::RelayBook,
     reserved_seal_accounts: Option<BTreeSet<Address>>,
     /// The protocol rules this release defines for the network, looked up by epoch.
     rules: RuleSchedule,
@@ -407,8 +416,22 @@ impl NodeState {
     }
 
     /// Local proposed `seal_time_unix` kept strictly monotonic above `consensus_clock.current_mtp_unix`
-    /// (`>= current_mtp_unix + 1`, `SR-21`) and within the active `seal_time_cap` window.
+    /// (`>= current_mtp_unix + 1`, `SR-21`) and within the active `seal_time_cap` window. When
+    /// `median_seal_clock` is active and a prior certified median exists (`CLAIM-SAFE-10b`),
+    /// anchors directly to `proposed_seal_time(prev_cert_mtp_unix, last_seal_time_unix, cap)`.
     pub(super) fn next_proposed_seal_time(&self) -> u64 {
+        let cap = self
+            .seal_time_cap_epoch()
+            .map(seal_agreement::epoch_interval_ms);
+        if self.rules.rules_at(self.active_epoch).median_seal_clock
+            && let Some(mtp) = self.seal.prev_cert_mtp_unix
+        {
+            return xcr_epoch_kernel::seal::proposed_seal_time(
+                mtp,
+                self.seal.last_seal_time_unix,
+                cap,
+            );
+        }
         let now = current_unix_secs();
         let effective_now = if self.consensus_clock.current_mtp_unix > 0 {
             let mtp_floor = self.consensus_clock.current_mtp_unix.saturating_add(1);
@@ -426,8 +449,7 @@ impl NodeState {
         xcr_epoch_kernel::seal::proposed_seal_time(
             effective_now,
             self.seal.last_seal_time_unix,
-            self.seal_time_cap_epoch()
-                .map(seal_agreement::epoch_interval_ms),
+            cap,
         )
     }
 }
@@ -450,6 +472,8 @@ mod edge_case_snapshot_tests;
 mod epoch_state_tests;
 #[cfg(test)]
 mod fee_conservation_tests;
+#[cfg(test)]
+mod fee_floor_wiring_tests;
 #[cfg(test)]
 mod frames_tests;
 #[cfg(test)]
@@ -481,6 +505,8 @@ mod share_work_tests;
 #[cfg(test)]
 mod stale_limit_rescue_tests;
 #[cfg(test)]
+mod state_commitment_tests;
+#[cfg(test)]
 mod stealth_page_tests;
 #[cfg(test)]
 mod supply_line_tests;
@@ -490,3 +516,5 @@ mod sync_snapshot_tests;
 mod tally_tests;
 #[cfg(test)]
 mod vote_tests;
+#[cfg(test)]
+mod work_credit_tests;

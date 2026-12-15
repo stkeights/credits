@@ -382,6 +382,62 @@ impl ComputeShare {
             )
     }
 
+    /// Returns `true` iff `self` is a well-formed `WorkProof::EdgeRelay` share whose `id` equals
+    /// the canonical domain-separated hash over `(epoch, author, parents, receipt_root, 0)` with
+    /// non-zero `relayed_packets`, non-zero `receipt_root`, zero `signal_bits`, and `reward == None`.
+    pub fn has_canonical_edge_relay_id(&self) -> bool {
+        let WorkProof::EdgeRelay {
+            relayed_packets,
+            receipt_root,
+        } = &self.work
+        else {
+            return false;
+        };
+        if *relayed_packets == 0
+            || *receipt_root == Hash32::ZERO
+            || self.signal_bits != 0
+            || self.reward.is_some()
+        {
+            return false;
+        }
+        self.id == compute_share_id(self.epoch, &self.author, &self.parents, receipt_root, 0)
+    }
+
+    /// Returns `true` iff [`Self::has_canonical_id`] holds, or (when `allow_edge_relay` is true)
+    /// [`Self::has_canonical_edge_relay_id`] holds.
+    pub fn has_canonical_id_allowing_edge_relay(&self, allow_edge_relay: bool) -> bool {
+        self.has_canonical_id() || (allow_edge_relay && self.has_canonical_edge_relay_id())
+    }
+
+    /// Constructs a canonical `WorkProof::EdgeRelay` share binding `receipt_root` into the
+    /// Share-DAG with `verified_weight = 0` (relay shares never carry PoNC compute or committee
+    /// election weight). Returns `None` if `relayed_packets == 0` or `receipt_root == Hash32::ZERO`.
+    pub fn new_edge_relay_share(
+        epoch: EpochId,
+        author: Address,
+        parents: Vec<Hash32>,
+        relayed_packets: u32,
+        receipt_root: Hash32,
+    ) -> Option<Self> {
+        if relayed_packets == 0 || receipt_root == Hash32::ZERO {
+            return None;
+        }
+        let id = compute_share_id(epoch, &author, &parents, &receipt_root, 0);
+        Some(Self {
+            id,
+            epoch,
+            author,
+            parents,
+            work: WorkProof::EdgeRelay {
+                relayed_packets,
+                receipt_root,
+            },
+            verified_weight: 0,
+            signal_bits: 0,
+            reward: None,
+        })
+    }
+
     /// Mines a valid `CpuVm` share paying `reward` (see [`ComputeShare::reward`]) and meeting
     /// `min_zero_bits` difficulty for a laptop/desktop node.
     #[allow(clippy::too_many_arguments)]

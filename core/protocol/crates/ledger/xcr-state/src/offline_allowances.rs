@@ -1156,7 +1156,7 @@ mod tests {
         );
         assert_eq!(balance(&ledger, owner), Amount::from_bits(400));
         assert_eq!(balance(&ledger, recipient), Amount::from_bits(100));
-        assert!(ledger.accounts.get(&stranger).is_none());
+        assert!(!ledger.accounts.contains_key(&stranger));
         assert!(ledger.total_burned.is_zero());
         assert_eq!(ledger.circulating_supply, Amount::from_bits(10_000));
     }
@@ -1318,10 +1318,9 @@ mod tests {
         assert_eq!(balance(&ledger, recipient), Amount::from_bits(400));
         assert_eq!(balance(&ledger, owner), Amount::from_bits(700));
         assert!(
-            ledger
+            !ledger
                 .accounts
-                .get(&Address::from_bytes([0x44; 32]))
-                .is_none()
+                .contains_key(&Address::from_bytes([0x44; 32]))
         );
         assert_eq!(ledger.total_burned, Amount::from_bits(5));
         assert_eq!(ledger.circulating_supply, Amount::from_bits(9_995));
@@ -1339,10 +1338,9 @@ mod tests {
             false,
         );
         assert!(
-            ledger
+            !ledger
                 .offline_allowances
-                .get(&Hash32::from_bytes([0x88; 32]))
-                .is_none()
+                .contains_key(&Hash32::from_bytes([0x88; 32]))
         );
         assert_eq!(balance(&ledger, owner), Amount::from_bits(700));
         assert_eq!(ledger.total_burned, Amount::from_bits(5));

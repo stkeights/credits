@@ -123,9 +123,16 @@ pub struct SealVote {
     pub state_root: Hash32,
     pub validator: Address,
     pub signature: Vec<u8>,
+    /// Optional validator wall-clock sample for BFT median seal clock (`CLAIM-SAFE-10b`).
+    pub reported_unix: Option<u64>,
+    /// Optional wide state commitment (`V2_384` or `V3_512`) for `CLAIM-SAFE-14`.
+    /// Must be `None` for 256-bit V1 commitments (`Some(StateCommitment::V1_256(_))` is rejected).
+    pub wide_state_commitment: Option<StateCommitment>,
 }
 
 impl SealVote {
+    /// Legacy V2 32-byte signing digest (for votes without `reported_unix` or
+    /// `wide_state_commitment`).
     pub fn signing_message(&self, chain: &ChainDomain) -> Hash32 {
         seal_vote_message(
             chain,
@@ -137,19 +144,42 @@ impl SealVote {
         )
     }
 
-    /// The validator's weight if it is a member of `committee` and signed this vote.
-    pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
-        if committee.epoch != self.epoch {
-            return None;
-        }
-        verify_member_signature(
-            committee,
-            &self.validator,
-            &self.signing_message(chain),
-            &self.signature,
+    /// Canonical signing bytes covering V2 (32B) or V3 (32B/48B/64B) vote payloads.
+    pub fn signing_bytes(&self, chain: &ChainDomain) -> Vec<u8> {
+        seal_vote_signing_bytes(
+            chain,
+            self.epoch,
+            self.round,
+            self.kind,
+            self.seal_id,
+            self.state_root,
+            self.reported_unix,
+            self.wide_state_commitment,
         )
     }
 
+    /// Whether this vote's optional clock sample and state-commitment width match the active rules.
+    pub fn matches_policy(&self, require_clock_samples: bool, expected_width: DigestWidth) -> bool {
+        ext_matches_policy(
+            self.reported_unix,
+            self.wide_state_commitment,
+            require_clock_samples,
+            expected_width,
+        )
+    }
+
+    /// The validator's weight if it is a member of `committee` and signed this vote.
+    pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
+        if committee.epoch != self.epoch
+            || matches!(self.wide_state_commitment, Some(StateCommitment::V1_256(_)))
+        {
+            return None;
+        }
+        let message = self.signing_bytes(chain);
+        verify_member_signature_bytes(committee, &self.validator, &message, &self.signature)
+    }
+
+    /// Plain V1 wire layout (byte-identical when `reported_unix` and `wide_state_commitment` are `None`):
     /// `epoch (8) ‖ round (4) ‖ kind (1) ‖ has seal id (1) ‖ seal id (32) ‖ state root (32) ‖
     /// validator (32) ‖ signature length (2) ‖ signature`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
@@ -183,23 +213,56 @@ impl SealVote {
             state_root,
             validator,
             signature,
+            reported_unix: None,
+            wide_state_commitment: None,
         })
+    }
+
+    /// Extended V2 wire layout (P2P tag 67 `SealVoteV2`): V1 body followed by bitmask `flags`
+    /// (`0x00..=0x03`), optional `reported_unix (8)` when `flags & 0x01 != 0`, and optional
+    /// `wide_state_commitment` (`49`B tag 2 or `65`B tag 3) when `flags & 0x02 != 0`.
+    pub fn encode_extended_into(&self, out: &mut Vec<u8>) {
+        self.encode_into(out);
+        encode_ext_tail(self.reported_unix, self.wide_state_commitment, out);
+    }
+
+    pub fn encoded_extended_len(&self) -> usize {
+        self.encoded_len() + ext_tail_len(self.reported_unix, self.wide_state_commitment)
+    }
+
+    pub fn decode_extended_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let mut vote = Self::decode_from(bytes, pos)?;
+        let (reported_unix, wide_state_commitment) = decode_ext_tail(bytes, pos)?;
+        vote.reported_unix = reported_unix;
+        vote.wide_state_commitment = wide_state_commitment;
+        Some(vote)
     }
 }
 
-/// One member's precommit inside a [`SealCertificate`]: its signature, and the state root it
-/// signed with ([`SealVote::state_root`]).
-///
-/// `reported_unix` reserves the median [`crate::ConsensusClock`] certificate field (freeze
-/// SHOULD S-C2). Floor+cap seal-time bounds stay Active; honest median may fill this later
-/// without a further wire-format bump. Encode always writes the flag byte (`0` = absent).
+/// One member's precommit inside a [`SealCertificate`]: its signature, the 256-bit state root it
+/// signed with ([`SealVote::state_root`]), optional median-clock sample (`CLAIM-SAFE-10b`), and
+/// optional wide (`384`/`512`-bit) state commitment (`CLAIM-SAFE-14`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealPrecommit {
     pub validator: Address,
     pub state_root: Hash32,
     pub signature: Vec<u8>,
-    /// Reserved median-clock sample. `None` until median ConsensusClock activates.
+    /// Validator wall-clock sample committed under [`VOTE_TAG_V3`] when `median_seal_clock` is active.
     pub reported_unix: Option<u64>,
+    /// Optional wide state commitment (`V2_384` or `V3_512`) committed under [`VOTE_TAG_V3`].
+    pub wide_state_commitment: Option<StateCommitment>,
+}
+
+impl SealPrecommit {
+    /// Whether this precommit's clock sample and state-commitment width match the active policy.
+    pub fn matches_policy(&self, require_clock_samples: bool, expected_width: DigestWidth) -> bool {
+        ext_matches_policy(
+            self.reported_unix,
+            self.wide_state_commitment,
+            require_clock_samples,
+            expected_width,
+        )
+    }
 }
 
 /// Proof that the epoch committee decided one seal: precommits for `seal_id` in one `round`
@@ -214,8 +277,9 @@ pub struct SealCertificate {
 
 impl SealCertificate {
     /// `true` if every precommit comes from a distinct member of `committee` (which must be the
-    /// committee of the certificate's epoch), every signature verifies, and the signers' weight
-    /// reaches [`QuorumCommittee::quorum_threshold`].
+    /// committee of the certificate's epoch), every signature verifies (under V2 when both
+    /// optional extensions are `None`, or under [`VOTE_TAG_V3`] otherwise), and the signers'
+    /// weight reaches [`QuorumCommittee::quorum_threshold`].
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         if committee.epoch != self.epoch
             || self.precommits.is_empty()
@@ -226,20 +290,25 @@ impl SealCertificate {
         let mut seen = BTreeSet::new();
         let mut weight: u128 = 0;
         for precommit in &self.precommits {
-            // M-3: Reject unsigned `reported_unix` clock samples until a versioned vote domain
-            // commits to them cryptographically.
-            if precommit.reported_unix.is_some() || !seen.insert(precommit.validator) {
+            if !seen.insert(precommit.validator)
+                || matches!(
+                    precommit.wide_state_commitment,
+                    Some(StateCommitment::V1_256(_))
+                )
+            {
                 return false;
             }
-            let message = seal_vote_message(
+            let message = seal_vote_signing_bytes(
                 chain,
                 self.epoch,
                 self.round,
                 SealVoteKind::Precommit,
-                Some(&self.seal_id),
-                &precommit.state_root,
+                Some(self.seal_id),
+                precommit.state_root,
+                precommit.reported_unix,
+                precommit.wide_state_commitment,
             );
-            match verify_member_signature(
+            match verify_member_signature_bytes(
                 committee,
                 &precommit.validator,
                 &message,
@@ -252,23 +321,93 @@ impl SealCertificate {
         weight >= u128::from(committee.quorum_threshold())
     }
 
-    /// Whether precommits in this certificate holding more than a third of `committee`'s
-    /// weight name `state_root`. Members with less than a third of the weight may be faulty,
-    /// so then at least one honest member held exactly that state when the epoch opened. Only
-    /// meaningful for a certificate that [`Self::verify`] accepts against `committee`.
-    pub fn attests_state_root(&self, committee: &QuorumCommittee, state_root: &Hash32) -> bool {
-        if *state_root == Hash32::from_bytes([0u8; 32]) {
+    /// [`Self::verify`] together with protocol-rule policy checks for median-clock samples
+    /// and state-commitment digest width.
+    pub fn verify_with_policy(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        require_clock_samples: bool,
+        expected_width: DigestWidth,
+    ) -> bool {
+        if !self.verify(chain, committee) {
+            return false;
+        }
+        self.precommits
+            .iter()
+            .all(|p| p.matches_policy(require_clock_samples, expected_width))
+    }
+
+    /// Computes the committee-weighted median Unix timestamp across this certificate's precommit
+    /// clock samples using the same deduplicating `u128` weighted-median rule as
+    /// [`crate::ConsensusClock`]. Returns `None` unless distinct sampled members of `committee`
+    /// reach [`QuorumCommittee::quorum_threshold`].
+    pub fn weighted_median_unix(&self, committee: &QuorumCommittee) -> Option<u64> {
+        if committee.epoch != self.epoch {
+            return None;
+        }
+        let mut samples = Vec::with_capacity(self.precommits.len());
+        for p in &self.precommits {
+            let Some(ts) = p.reported_unix else {
+                continue;
+            };
+            let Some(member) = committee.get_member(&p.validator) else {
+                continue;
+            };
+            samples.push(crate::ValidatorTimeSample {
+                validator: p.validator,
+                weight: member.weight,
+                reported_unix: ts,
+            });
+        }
+        crate::bft_median_clock::weighted_median_unix(
+            &samples,
+            u128::from(committee.quorum_threshold()),
+        )
+    }
+
+    /// Whether precommits in this certificate holding more than a third of `committee`'s weight
+    /// attest `commitment`.
+    ///
+    /// - For [`StateCommitment::V1_256(h)`]: checks `wide_state_commitment.is_none() && p.state_root == *h`
+    ///   (and `!commitment.is_zero()`).
+    /// - For [`StateCommitment::V2_384`] / [`StateCommitment::V3_512`]: checks
+    ///   `p.wide_state_commitment == Some(*commitment)` (and `!commitment.is_zero()`).
+    pub fn attests_state_commitment(
+        &self,
+        committee: &QuorumCommittee,
+        commitment: &StateCommitment,
+    ) -> bool {
+        if commitment.is_zero() {
             return false;
         }
         let mut seen = BTreeSet::new();
         let weight: u128 = self
             .precommits
             .iter()
-            .filter(|p| p.state_root == *state_root && seen.insert(p.validator))
+            .filter(|p| {
+                let matches = match commitment {
+                    StateCommitment::V1_256(h) => {
+                        p.wide_state_commitment.is_none() && p.state_root == *h
+                    }
+                    StateCommitment::V2_384(_) | StateCommitment::V3_512(_) => {
+                        p.wide_state_commitment == Some(*commitment)
+                    }
+                };
+                matches && seen.insert(p.validator)
+            })
             .filter_map(|p| committee.get_member(&p.validator))
             .map(|m| u128::from(m.weight))
             .sum();
         weight * 3 > u128::from(committee.total_weight())
+    }
+
+    /// Whether precommits in this certificate holding more than a third of `committee`'s
+    /// weight name `state_root`. Members with less than a third of the weight may be faulty,
+    /// so then at least one honest member held exactly that state when the epoch opened. Only
+    /// meaningful for a certificate that [`Self::verify`] accepts against `committee`.
+    pub fn attests_state_root(&self, committee: &QuorumCommittee, state_root: &Hash32) -> bool {
+        self.attests_state_commitment(committee, &StateCommitment::v1(*state_root))
     }
 
     /// The members of `committee` whose precommits in this certificate verify against their
@@ -284,18 +423,25 @@ impl SealCertificate {
     ) -> BTreeMap<Address, u64> {
         let mut signers = BTreeMap::new();
         for precommit in &self.precommits {
-            if precommit.reported_unix.is_some() || signers.contains_key(&precommit.validator) {
+            if signers.contains_key(&precommit.validator)
+                || matches!(
+                    precommit.wide_state_commitment,
+                    Some(StateCommitment::V1_256(_))
+                )
+            {
                 continue;
             }
-            let message = seal_vote_message(
+            let message = seal_vote_signing_bytes(
                 chain,
                 self.epoch,
                 self.round,
                 SealVoteKind::Precommit,
-                Some(&self.seal_id),
-                &precommit.state_root,
+                Some(self.seal_id),
+                precommit.state_root,
+                precommit.reported_unix,
+                precommit.wide_state_commitment,
             );
-            if let Some(weight) = verify_member_signature(
+            if let Some(weight) = verify_member_signature_bytes(
                 committee,
                 &precommit.validator,
                 &message,
@@ -308,10 +454,12 @@ impl SealCertificate {
     }
 
     /// `epoch (8) ‖ round (4) ‖ seal id (32) ‖ count (2) ‖ precommits`, each `validator (32) ‖
-    /// state root (32) ‖ signature length (2) ‖ signature ‖ clock_flag (1) [‖ reported_unix (8)]`.
+    /// state root (32) ‖ signature length (2) ‖ signature ‖ ext_flags (1) [‖ reported_unix (8)]
+    /// [‖ wide_state_commitment (49 or 65)]`.
     ///
-    /// Always writes `clock_flag` (`0` = no sample, `1` = eight-byte unix follows). Decode
-    /// always requires the flag so a truncated certificate is never a valid shorter message.
+    /// `ext_flags` is a bitmask: `0x00` = neither (byte-identical to V1), `0x01` = `reported_unix`
+    /// follows, `0x02` = `wide_state_commitment` (`V2_384` tag 2 or `V3_512` tag 3) follows,
+    /// `0x03` = both follow in order. Any bit `> 0x03` or `V1_256` tag is rejected on decode.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
@@ -322,13 +470,7 @@ impl SealCertificate {
             out.extend_from_slice(p.state_root.as_bytes());
             out.extend_from_slice(&(p.signature.len() as u16).to_le_bytes());
             out.extend_from_slice(&p.signature);
-            match p.reported_unix {
-                Some(ts) => {
-                    out.push(1);
-                    out.extend_from_slice(&ts.to_le_bytes());
-                }
-                None => out.push(0),
-            }
+            encode_ext_tail(p.reported_unix, p.wide_state_commitment, out);
         }
     }
 
@@ -343,8 +485,7 @@ impl SealCertificate {
                     32 + 32
                         + 2
                         + p.signature.len()
-                        + 1
-                        + if p.reported_unix.is_some() { 8 } else { 0 }
+                        + ext_tail_len(p.reported_unix, p.wide_state_commitment)
                 })
                 .sum::<usize>()
     }
@@ -362,16 +503,13 @@ impl SealCertificate {
             let validator = Address::from_bytes(take_array::<32>(bytes, pos)?);
             let state_root = Hash32::from_bytes(take_array::<32>(bytes, pos)?);
             let signature = take_signature(bytes, pos)?;
-            let reported_unix = match take_u8(bytes, pos)? {
-                0 => None,
-                1 => Some(take_u64(bytes, pos)?),
-                _ => return None,
-            };
+            let (reported_unix, wide_state_commitment) = decode_ext_tail(bytes, pos)?;
             precommits.push(SealPrecommit {
                 validator,
                 state_root,
                 signature,
                 reported_unix,
+                wide_state_commitment,
             });
         }
         Some(Self {
@@ -385,6 +523,7 @@ impl SealCertificate {
 
 /// Two conflicting messages signed by one committee member for the same round: proof that the
 /// member is faulty.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SealEquivocation {
     Proposal {
@@ -416,7 +555,10 @@ impl SealEquivocation {
                     && first.round == second.round
                     && first.kind == second.kind
                     && first.validator == second.validator
-                    && (first.seal_id != second.seal_id || first.state_root != second.state_root);
+                    && (first.seal_id != second.seal_id
+                        || first.state_root != second.state_root
+                        || first.reported_unix != second.reported_unix
+                        || first.wide_state_commitment != second.wide_state_commitment);
                 (conflicting
                     && first.verify(chain, committee).is_some()
                     && second.verify(chain, committee).is_some())
@@ -424,6 +566,86 @@ impl SealEquivocation {
             }
         }
     }
+}
+
+pub(super) fn ext_matches_policy(
+    reported_unix: Option<u64>,
+    wide_state_commitment: Option<StateCommitment>,
+    require_clock_samples: bool,
+    expected_width: DigestWidth,
+) -> bool {
+    if reported_unix.is_some() != require_clock_samples {
+        return false;
+    }
+    match expected_width {
+        DigestWidth::Bits256 => wide_state_commitment.is_none(),
+        DigestWidth::Bits384 => matches!(wide_state_commitment, Some(StateCommitment::V2_384(_))),
+        DigestWidth::Bits512 => matches!(wide_state_commitment, Some(StateCommitment::V3_512(_))),
+    }
+}
+
+pub(super) fn encode_ext_tail(
+    reported_unix: Option<u64>,
+    wide_state_commitment: Option<StateCommitment>,
+    out: &mut Vec<u8>,
+) {
+    let mut flags = 0u8;
+    if reported_unix.is_some() {
+        flags |= 0x01;
+    }
+    if wide_state_commitment.is_some() {
+        flags |= 0x02;
+    }
+    out.push(flags);
+    if let Some(ts) = reported_unix {
+        out.extend_from_slice(&ts.to_le_bytes());
+    }
+    if let Some(c) = wide_state_commitment {
+        out.extend_from_slice(&c.to_bytes());
+    }
+}
+
+pub(super) fn ext_tail_len(
+    reported_unix: Option<u64>,
+    wide_state_commitment: Option<StateCommitment>,
+) -> usize {
+    1 + if reported_unix.is_some() { 8 } else { 0 }
+        + match wide_state_commitment {
+            None => 0,
+            Some(StateCommitment::V1_256(_)) => 33,
+            Some(StateCommitment::V2_384(_)) => 49,
+            Some(StateCommitment::V3_512(_)) => 65,
+        }
+}
+
+pub(super) fn decode_ext_tail(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<(Option<u64>, Option<StateCommitment>)> {
+    let flags = take_u8(bytes, pos)?;
+    if flags > 0x03 {
+        return None;
+    }
+    let reported_unix = if (flags & 0x01) != 0 {
+        Some(take_u64(bytes, pos)?)
+    } else {
+        None
+    };
+    let wide_state_commitment = if (flags & 0x02) != 0 {
+        let tag = take_u8(bytes, pos)?;
+        match tag {
+            StateCommitment::TAG_V2_384 => {
+                Some(StateCommitment::V2_384(take_array::<48>(bytes, pos)?))
+            }
+            StateCommitment::TAG_V3_512 => {
+                Some(StateCommitment::V3_512(take_array::<64>(bytes, pos)?))
+            }
+            _ => return None,
+        }
+    } else {
+        None
+    };
+    Some((reported_unix, wide_state_commitment))
 }
 
 pub(super) fn encode_optional_id(id: Option<&Hash32>, out: &mut Vec<u8>) {

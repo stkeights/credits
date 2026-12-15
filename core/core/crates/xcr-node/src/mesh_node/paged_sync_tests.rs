@@ -116,11 +116,12 @@ fn the_window_is_bounded_and_slow_pages_are_retried() {
         requested_pages(&s.requests_due(now)).is_empty(),
         "page 2 is held, not applied"
     );
+    let w = SYNC_PAGE_WINDOW as u32;
     s.accept(5, 1, 100, vec![tx_item(1)], now);
-    assert_eq!(requested_pages(&s.requests_due(now)), vec![9, 10]);
+    assert_eq!(requested_pages(&s.requests_due(now)), vec![w + 1, w + 2]);
     // Everything still outstanding is asked again once it is overdue.
     let retried = requested_pages(&s.requests_due(now + SYNC_PAGE_RETRY));
-    assert_eq!(retried, (3..=10).collect::<Vec<_>>());
+    assert_eq!(retried, (3..=w + 2).collect::<Vec<_>>());
 }
 
 /// A page further ahead than the request window is not stored, and naming `u32::MAX`
@@ -267,7 +268,7 @@ fn served_pages_cover_the_snapshot_exactly() {
 /// Meanwhile >4 MiB of unverified junk (or links missing bundles) still trips `OverLimit`.
 #[test]
 fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_limit() {
-    use xcr_consensus::{SealCertificate, SealPrecommit, SealVoteKind, seal_vote_message};
+    use xcr_consensus::{SealCertificate, SealPrecommit, SealVoteKind, seal_vote_signing_bytes};
     use xcr_epoch_kernel::seal::{
         SupplyBeforeSeal, committee_root, seal_body_digest, seal_body_digest_v2, seal_header_id,
         seal_outcome, verify_seal_shares,
@@ -370,24 +371,28 @@ fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_l
             endurance_after: outcome0.endurance_after.balance,
         };
         let seal_id = seal_header_id(&chain, &header);
-        let vote_msg = seal_vote_message(
+        let reported_unix = rules
+            .rules_at(epoch)
+            .median_seal_clock
+            .then_some(header.time_unix);
+        let vote_msg = seal_vote_signing_bytes(
             &chain,
             epoch,
             0,
             SealVoteKind::Precommit,
-            Some(&seal_id),
-            &state_root,
+            Some(seal_id),
+            state_root,
+            reported_unix,
+            None,
         );
         let precommits = validators
             .iter_mut()
             .map(|v| SealPrecommit {
                 validator: v.address(),
                 state_root,
-                signature: v
-                    .validator_keypair_mut()
-                    .sign(vote_msg.as_bytes())
-                    .to_bytes(),
-                reported_unix: None,
+                signature: v.validator_keypair_mut().sign(&vote_msg).to_bytes(),
+                reported_unix,
+                wide_state_commitment: None,
             })
             .collect();
         links.push(SealLink {

@@ -366,6 +366,7 @@ pub fn new_share_dag_with_history(
     let min_q8 = derive_epoch_difficulty_q8(r, prev_sealed);
     EpochShareDag::new(epoch, seed, r.min_cpu_zero_bits, r.ponc_vm)
         .with_recursive_zk(r.recursive_zk_fold_enabled)
+        .with_edge_relay(r.edge_relay_rewards)
         .with_min_difficulty_q8(min_q8)
         .with_max_zk_share_bps(r.max_zk_work_share_bps)
 }

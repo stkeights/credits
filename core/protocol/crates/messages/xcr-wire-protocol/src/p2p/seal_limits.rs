@@ -55,6 +55,13 @@ pub const MAX_REQUESTED_POOL_SPENDS: usize = 64;
 /// The flag on the Account count of [`SealReserves`] that says a pool-spend list follows. A seal
 /// with no list keeps exactly the bytes, and so the id, it had before lists existed.
 const POOL_LIST_FLAG: u32 = 1 << 31;
+/// The flag on the Account count of [`SealReserves`] that says a [`SealRelayRef`] follows
+/// (`CLAIM-MINE-02`).
+pub const RELAY_BUNDLE_FLAG: u32 = 1 << 30;
+/// The flag on the Account count of [`SealReserves`] that says a [`SealDagOrderRef`] follows
+/// (`CLAIM-CONS-01`).
+pub const DAG_BATCH_FLAG: u32 = 1 << 29;
+const RESERVES_FLAGS_MASK: u32 = POOL_LIST_FLAG | RELAY_BUNDLE_FLAG | DAG_BATCH_FLAG;
 
 /// Most stealth outputs one [`P2pMessage::RequestStealthFunding`] may ask about.
 pub const MAX_REQUESTED_STEALTH_FUNDING: usize = 64;
@@ -82,6 +89,15 @@ pub const MAX_REQUESTED_STEALTH_FUNDING: usize = 64;
 /// ([`SealPoolSpendList::digest`]), when the seal has one. The list itself travels in its own
 /// message ([`P2pMessage::SealPoolSpends`]): it can hold thousands of ids, more than fit beside
 /// the shares in one proposal.
+///
+/// `relay` optionally commits to the epoch's verified relay-forwarding receipt bundle and
+/// observed confirmation latency (`CLAIM-MINE-02`, bit [`RELAY_BUNDLE_FLAG`]).
+///
+/// `dag_batches` optionally commits to the epoch's linearized BFT-DAG ordered operation waves
+/// (`CLAIM-CONS-01`, bit [`DAG_BATCH_FLAG`]).
+///
+/// When `relay.is_none() && dag_batches.is_none()`, the encoded bytes are bit-for-bit identical
+/// to the V1 layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SealReserves {
     #[doc(alias = "pockets")]
@@ -89,6 +105,8 @@ pub struct SealReserves {
     pub account_nonce_pins: Vec<(Address, u64)>,
     pub stealth: Vec<(Address, Amount)>,
     pub pool: Option<SealPoolListRef>,
+    pub relay: Option<SealRelayRef>,
+    pub dag_batches: Option<SealDagOrderRef>,
 }
 
 /// A seal's pool-spend list as its reserves name it.
@@ -97,6 +115,22 @@ pub struct SealPoolListRef {
     pub digest: Hash32,
     pub spends: u32,
     pub releases: u32,
+}
+
+/// A seal's verified relay-forwarding receipt bundle commitment (`CLAIM-MINE-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealRelayRef {
+    pub receipt_bundle_digest: Hash32,
+    pub confirm_ms: u64,
+    pub relay_count: u32,
+}
+
+/// A seal's BFT-DAG ordered-batch commitment (`CLAIM-CONS-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealDagOrderRef {
+    pub digest: Hash32,
+    pub wave_count: u32,
+    pub op_count: u32,
 }
 
 /// The pool spends a seal applies (`docs/CONSENSUS_PONC.md` §4.3.1): `spends`, the ids of every
@@ -154,7 +188,23 @@ impl SealPoolSpendList {
 
 impl SealReserves {
     pub fn is_empty(&self) -> bool {
-        self.account_nonce_pins.is_empty() && self.stealth.is_empty() && self.pool.is_none()
+        self.account_nonce_pins.is_empty()
+            && self.stealth.is_empty()
+            && self.pool.is_none()
+            && self.relay.is_none()
+            && self.dag_batches.is_none()
+    }
+
+    /// Attaches a relay-forwarding bundle reference.
+    pub fn with_relay(mut self, relay: SealRelayRef) -> Self {
+        self.relay = Some(relay);
+        self
+    }
+
+    /// Attaches a BFT-DAG ordered-batch reference.
+    pub fn with_dag_batches(mut self, dag_batches: SealDagOrderRef) -> Self {
+        self.dag_batches = Some(dag_batches);
+        self
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -162,15 +212,22 @@ impl SealReserves {
             + 4
             + self.stealth.len() * 40
             + self.pool.map_or(0, |_| 40)
+            + self.relay.map_or(0, |_| 44)
+            + self.dag_batches.map_or(0, |_| 40)
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        let flag = if self.pool.is_some() {
-            POOL_LIST_FLAG
-        } else {
-            0
-        };
-        out.extend_from_slice(&(self.account_nonce_pins.len() as u32 | flag).to_le_bytes());
+        let mut flags = 0u32;
+        if self.pool.is_some() {
+            flags |= POOL_LIST_FLAG;
+        }
+        if self.relay.is_some() {
+            flags |= RELAY_BUNDLE_FLAG;
+        }
+        if self.dag_batches.is_some() {
+            flags |= DAG_BATCH_FLAG;
+        }
+        out.extend_from_slice(&(self.account_nonce_pins.len() as u32 | flags).to_le_bytes());
         for (address, payments_made) in &self.account_nonce_pins {
             out.extend_from_slice(address.as_bytes());
             out.extend_from_slice(&payments_made.to_le_bytes());
@@ -184,6 +241,16 @@ impl SealReserves {
             out.extend_from_slice(pool.digest.as_bytes());
             out.extend_from_slice(&pool.spends.to_le_bytes());
             out.extend_from_slice(&pool.releases.to_le_bytes());
+        }
+        if let Some(relay) = &self.relay {
+            out.extend_from_slice(relay.receipt_bundle_digest.as_bytes());
+            out.extend_from_slice(&relay.confirm_ms.to_le_bytes());
+            out.extend_from_slice(&relay.relay_count.to_le_bytes());
+        }
+        if let Some(dag) = &self.dag_batches {
+            out.extend_from_slice(dag.digest.as_bytes());
+            out.extend_from_slice(&dag.wave_count.to_le_bytes());
+            out.extend_from_slice(&dag.op_count.to_le_bytes());
         }
     }
 
@@ -213,11 +280,13 @@ impl SealReserves {
         }
         let first = take_u32(bytes, pos)?;
         let has_pool = first & POOL_LIST_FLAG != 0;
+        let has_relay = first & RELAY_BUNDLE_FLAG != 0;
+        let has_dag = first & DAG_BATCH_FLAG != 0;
         let accounts = list(
             bytes,
             pos,
             MAX_SEAL_RESERVED_ACCOUNTS,
-            first & !POOL_LIST_FLAG,
+            first & !RESERVES_FLAGS_MASK,
         )?;
         let stealth_count = take_u32(bytes, pos)?;
         let stealth = list(bytes, pos, MAX_SEAL_RESERVED_STEALTH, stealth_count)?
@@ -242,10 +311,39 @@ impl SealReserves {
         } else {
             None
         };
+        let relay = if has_relay {
+            let receipt_bundle_digest = Hash32::from_bytes(take32(bytes, pos)?);
+            let confirm_ms = take_u64(bytes, pos)?;
+            let relay_count = take_u32(bytes, pos)?;
+            Some(SealRelayRef {
+                receipt_bundle_digest,
+                confirm_ms,
+                relay_count,
+            })
+        } else {
+            None
+        };
+        let dag_batches = if has_dag {
+            let digest = Hash32::from_bytes(take32(bytes, pos)?);
+            let wave_count = take_u32(bytes, pos)?;
+            let op_count = take_u32(bytes, pos)?;
+            if wave_count == 0 {
+                return None;
+            }
+            Some(SealDagOrderRef {
+                digest,
+                wave_count,
+                op_count,
+            })
+        } else {
+            None
+        };
         Some(Self {
             account_nonce_pins: accounts,
             stealth,
             pool,
+            relay,
+            dag_batches,
         })
     }
 }
@@ -324,6 +422,8 @@ const _: () = assert!(
         + 8
         + (MAX_SEAL_RESERVED_ACCOUNTS + MAX_SEAL_RESERVED_STEALTH) * 40
         + 40
+        + 44
+        + 40
         + 4 * 1024
         + xcr_consensus::MAX_SEAL_SIGNATURE_BYTES
         <= crate::MAX_FRAGMENTED_PACKET_BYTES
@@ -351,3 +451,111 @@ const _: () = assert!(
 )]
 pub const MAX_SEAL_RESERVED_POCKETS: usize = MAX_SEAL_RESERVED_ACCOUNTS;
 // xcr-rename: keep-end
+
+#[cfg(test)]
+mod tail_extension_tests {
+    use super::*;
+
+    #[test]
+    fn reserves_optional_tail_combinations_round_trip_and_preserve_v1_bytes() {
+        let base_accounts = vec![(Address::from_bytes([1u8; 32]), 7)];
+        let base_stealth = vec![(Address::from_bytes([2u8; 32]), Amount::from_bits(500))];
+
+        let pool_ref = SealPoolListRef {
+            digest: Hash32::from_bytes([0xaa; 32]),
+            spends: 12,
+            releases: 3,
+        };
+        let relay_ref = SealRelayRef {
+            receipt_bundle_digest: Hash32::from_bytes([0xbb; 32]),
+            confirm_ms: 420,
+            relay_count: 9,
+        };
+        let dag_ref = SealDagOrderRef {
+            digest: Hash32::from_bytes([0xcc; 32]),
+            wave_count: 4,
+            op_count: 64,
+        };
+
+        // V1 bytes with no relay/dag tails stay exact.
+        let v1_plain = SealReserves {
+            account_nonce_pins: base_accounts.clone(),
+            stealth: base_stealth.clone(),
+            pool: None,
+            relay: None,
+            dag_batches: None,
+        };
+        let mut v1_bytes = Vec::new();
+        v1_plain.encode_into(&mut v1_bytes);
+        assert_eq!(
+            u32::from_le_bytes(v1_bytes[..4].try_into().unwrap()),
+            1u32,
+            "no high flags set when pool/relay/dag are all None"
+        );
+        assert_eq!(v1_bytes.len(), 4 + 40 + 4 + 40);
+
+        // Exercise all 8 combinations of (pool, relay, dag_batches).
+        for has_pool in [false, true] {
+            for has_relay in [false, true] {
+                for has_dag in [false, true] {
+                    let mut reserves = SealReserves {
+                        account_nonce_pins: base_accounts.clone(),
+                        stealth: base_stealth.clone(),
+                        pool: has_pool.then_some(pool_ref),
+                        relay: None,
+                        dag_batches: None,
+                    };
+                    if has_relay {
+                        reserves = reserves.with_relay(relay_ref);
+                    }
+                    if has_dag {
+                        reserves = reserves.with_dag_batches(dag_ref);
+                    }
+
+                    let mut bytes = Vec::new();
+                    reserves.encode_into(&mut bytes);
+                    assert_eq!(bytes.len(), reserves.encoded_len());
+
+                    let first_word = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(first_word & POOL_LIST_FLAG != 0, has_pool);
+                    assert_eq!(first_word & RELAY_BUNDLE_FLAG != 0, has_relay);
+                    assert_eq!(first_word & DAG_BATCH_FLAG != 0, has_dag);
+                    assert_eq!(first_word & !RESERVES_FLAGS_MASK, 1);
+
+                    let mut pos = 0;
+                    let decoded = SealReserves::decode_from(&bytes, &mut pos);
+                    assert_eq!(decoded.as_ref(), Some(&reserves));
+                    assert_eq!(pos, bytes.len());
+
+                    // Truncated by 1 byte must be rejected.
+                    assert_eq!(
+                        SealReserves::decode_from(&bytes[..bytes.len() - 1], &mut 0),
+                        None
+                    );
+                }
+            }
+        }
+
+        // Empty reserves checks include relay & dag_batches.
+        assert!(SealReserves::default().is_empty());
+        assert!(!SealReserves::default().with_relay(relay_ref).is_empty());
+        assert!(!SealReserves::default().with_dag_batches(dag_ref).is_empty());
+
+        // Zero wave_count in dag_batches is refused.
+        let mut bad_dag = Vec::new();
+        SealReserves::default()
+            .with_dag_batches(SealDagOrderRef {
+                digest: Hash32::from_bytes([0xdd; 32]),
+                wave_count: 0,
+                op_count: 0,
+            })
+            .encode_into(&mut bad_dag);
+        assert_eq!(SealReserves::decode_from(&bad_dag, &mut 0), None);
+
+        // Unknown high flag bit (e.g. 1 << 28) is refused via account count bound.
+        let mut unknown_flag = v1_bytes.clone();
+        let word = u32::from_le_bytes(unknown_flag[..4].try_into().unwrap()) | (1 << 28);
+        unknown_flag[..4].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(SealReserves::decode_from(&unknown_flag, &mut 0), None);
+    }
+}

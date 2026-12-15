@@ -313,7 +313,7 @@ impl FeatureSim {
     fn note_work_rate(&mut self, epoch: u64, paid: u64) -> Result<(), Violation> {
         let prev = self.work.rate_micros();
         let snap = MoneySnap::of(&self.economy);
-        let (work_units, distributed) = if epoch % 2 == 0 {
+        let (work_units, distributed) = if epoch.is_multiple_of(2) {
             (u128::MAX / 4, Amount::from_bits(1))
         } else {
             (1, Amount::from_bits(paid.max(1)))
@@ -382,8 +382,8 @@ impl FeatureSim {
                 "live forwarding pay was not zero while EdgeRelay is off",
             ));
         }
-        if u128::from(self.relay_genesis).saturating_mul(2) > self.fees
-            || u128::from(self.relay_cap).saturating_mul(2) > self.fees
+        if self.relay_genesis.saturating_mul(2) > self.fees
+            || self.relay_cap.saturating_mul(2) > self.fees
         {
             return Err(violation(
                 self.economy.epoch,
@@ -574,13 +574,14 @@ impl FeatureSim {
 
     fn scan_view_tag(&self, year: u64) -> Result<u128, Violation> {
         let snap = MoneySnap::of(&self.economy);
+        let expected_tag = u8::try_from((year % 255) + 1).unwrap_or(1);
         let output = StealthTransferOutput {
             to_stealth: Address::ZERO,
-            stealth_view_tag: u8::try_from((year % 255) + 1).unwrap_or(1),
+            stealth_view_tag: expected_tag,
             amount: Amount::from_bits(BITS_PER_CREDIT),
         };
         // Comparing the tag does not settle `amount`.
-        let _matched = output.stealth_view_tag == output.stealth_view_tag;
+        let _matched = output.stealth_view_tag == expected_tag;
         let _unsettled = output.amount.bits();
         self.coin_delta(&snap, "view tag")
     }

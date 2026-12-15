@@ -217,7 +217,12 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
     // Drain Alice below 1 XCR: Alice's outlier report must no longer influence the median!
     state.accounts.get_mut(&alice_addr).unwrap().state.balance = Amount::from_bits(500_000);
     let Some(Outcome::Answer(NodeRpcResponse::PoolsAndPricesSnapshot { feeds, .. })) =
-        crate::execute(&chain, &NodeRpcRequest::GetPoolsAndPrices, &state, &base_ctx)
+        crate::execute(
+            &chain,
+            &NodeRpcRequest::GetPoolsAndPrices,
+            &state,
+            &base_ctx,
+        )
     else {
         panic!("expected snapshot");
     };
@@ -226,7 +231,7 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
     // Advance clock > 24h: Bob's report is now stale, so LocalCurrencyPayment rejects.
     let stale_ctx = Ctx {
         now_unix: NOW + MAX_ORACLE_AGE_SECS + 1,
-        ..base_ctx.clone()
+        ..base_ctx
     };
     let recipient = account_keypair(&BOB).address();
     let (payer, payer_pubkey, tx_id, signature_bytes) = sign_local_currency_payment(
@@ -280,10 +285,15 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
     let fresh_ts = NOW + MAX_ORACLE_AGE_SECS + 10;
     let fresh_ctx = Ctx {
         now_unix: fresh_ts,
-        ..base_ctx.clone()
+        ..base_ctx
     };
     let carol_report = report(&chain, &carol_seed, 3_000_000, fresh_ts);
-    assert!(accepted(&run(&chain, &carol_report, &mut state, &fresh_ctx)));
+    assert!(accepted(&run(
+        &chain,
+        &carol_report,
+        &mut state,
+        &fresh_ctx
+    )));
     assert!(state.price_feeds[FEED].contains_key(&carol_kp.address()));
 
     // Verify incremental state_tree matches full recomputation after reporter eviction!

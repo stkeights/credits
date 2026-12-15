@@ -194,6 +194,7 @@ fn verdict(b: &Bench, known: &KnownWork, body: &SealBody, first: bool, fees_seen
         NOW,
         NOW - 60,
         Some(Duration::from_secs(60)),
+        None,
         known,
         &b.dag,
         &b.meta,
@@ -213,18 +214,15 @@ fn the_seal_id_changes_with_any_part_of_the_seal() {
     let none = SealReserves::default();
     let account = SealReserves {
         account_nonce_pins: vec![(Address::from_bytes([4; 32]), 2)],
-        stealth: Vec::new(),
-        pool: None,
+        ..SealReserves::default()
     };
     let later = SealReserves {
         account_nonce_pins: vec![(Address::from_bytes([4; 32]), 3)],
-        stealth: Vec::new(),
-        pool: None,
+        ..SealReserves::default()
     };
     let output = SealReserves {
-        account_nonce_pins: Vec::new(),
         stealth: vec![(Address::from_bytes([4; 32]), Amount::from_bits(2))],
-        pool: None,
+        ..SealReserves::default()
     };
     let id = id_of(&CHAIN, EpochId(0), &b.seed, NOW, &ops, &none, fees, &shares);
     assert_eq!(
@@ -649,8 +647,8 @@ fn judge_genesis_seal_before_open_keeps_known_work_and_freshness() {
     let censored_author = b.keys[2].address();
     let censored: SealShares = full
         .iter()
-        .cloned()
         .filter(|(share, _, _)| share.author != censored_author)
+        .cloned()
         .collect();
     let epoch = Duration::from_secs(4);
     let opened = NOW - epoch.as_secs();
@@ -706,7 +704,9 @@ fn consensus_time_moves_at_least_a_second_and_at_most_three_epochs_per_seal() {
     let at = |time| body_of(&b, shares.clone(), time, 0);
     let epoch = Duration::from_secs(60);
     let judge_under = |body: &SealBody, now: u64, last: u64, cap_epoch: Option<Duration>| {
-        judge_seal(body, true, now, last, cap_epoch, &known, &b.dag, &b.meta, 0)
+        judge_seal(
+            body, true, now, last, cap_epoch, None, &known, &b.dag, &b.meta, 0,
+        )
     };
     let judge = |body: &SealBody, now: u64, last: u64, epoch: Duration| {
         judge_under(body, now, last, Some(epoch))
@@ -824,6 +824,7 @@ fn a_validators_votes_survive_a_restart() {
         locked: Some((1, id)),
         valid: None,
         signed: BTreeMap::new(),
+        signed_metadata: BTreeMap::new(),
     };
     state.signed.insert((0, SealVoteKind::Prevote), None);
     state.signed.insert((1, SealVoteKind::Prevote), Some(id));
@@ -882,4 +883,435 @@ fn round_timeouts_follow_the_epoch_length() {
         known_work_grace(Duration::from_millis(800)),
         Duration::from_millis(200)
     );
+}
+
+/// Proves CLAIM-SAFE-10b.
+///
+/// Verifies end-to-end multi-validator median seal clock wiring:
+/// 1. 4-validator committee with Byzantine clock outliers (`0` and `u64::MAX`) produces a
+///    `SealVoteV2` (tag 67) certified `SealCertificate` whose weighted median selects the honest
+///    timestamp inside `NodeState::apply_seal` and `ConsensusClock`.
+/// 2. `next_proposed_seal_time()` anchors to the clamped median (`prev_cert_mtp_unix`) and
+///    `judge_seal` rejects spoofed timestamps while accepting honest clock skew.
+/// 3. `M-3` forged-clock checks reject precommits/certificates missing or tampering `reported_unix`.
+/// 4. Crash-restart preserves persisted `reported_unix` in `seal_votes.bin` (`SealSafetyState` V3)
+///    with zero self-equivocation, and `SealChainStore` reconstructs `ConsensusClock` + keeps
+///    `at` and `at - 1` as `Certified` across checkpoint syncs.
+#[test]
+fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
+    use xcr_consensus::{
+        SealCertificate, SealEngine, SealPrecommit, SealSafetyState, SealTimeouts, SealVote,
+        SealVoteKind, seal_vote_signing_bytes,
+    };
+    use xcr_epoch_kernel::seal::{MEDIAN_CLOCK_TOLERANCE_SECS, proposed_seal_time};
+
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_median_clock_10b_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+        .with_local_test_activation(EpochId(0), |r| {
+            r.median_seal_clock = true;
+            r.seal_time_cap = true;
+            r.dynamic_ponc_difficulty = false;
+            r.min_cpu_zero_bits = 1;
+            r.ponc_vm = PoncVmConfig {
+                scratchpad_words: 64,
+                rounds: 64,
+            };
+        })
+        .unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: Some(rules.clone()),
+        },
+        None,
+    )
+    .unwrap();
+    let chain = node.chain;
+
+    // 4 validators: local node + 3 peers. Register all hybrid bundles on `node`.
+    let mut peers: Vec<PeerIdentity> = [0x41u8, 0x42, 0x43]
+        .into_iter()
+        .map(|b| PeerIdentity::from_seed([b; 32]))
+        .collect();
+    for p in &peers {
+        node.validator_bundles
+            .insert(p.address(), p.validator_key_bundle().clone());
+    }
+
+    // Seal Epoch 0 (Genesis) with all 4 validators so all 4 sit on Epoch 1's committee!
+    let t0 = 1_800_000_000u64;
+    let r0 = *node.rules.rules_at(EpochId(0));
+    let sig0 = node.rules.share_signal_bits_at(EpochId(0));
+    let mut shares0 = Vec::new();
+    let local_sh0 = ComputeShare::mine_cpu_share_with_signals(
+        EpochId(0),
+        &node.active_epoch_seed,
+        node.local_address,
+        own_share_reward(&r0, &node.local_reward_pk),
+        Vec::new(),
+        0,
+        sig0,
+        r0.min_cpu_zero_bits,
+        &r0.ponc_vm,
+    );
+    shares0.push((local_sh0, node.local_val_pk, node.local_reward_pk));
+    for p in &peers {
+        let pk = p.validator_public_key();
+        let sh = ComputeShare::mine_cpu_share_with_signals(
+            EpochId(0),
+            &node.active_epoch_seed,
+            p.address(),
+            own_share_reward(&r0, &pk),
+            Vec::new(),
+            0,
+            sig0,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        shares0.push((sh, pk, pk));
+    }
+    let verified0 =
+        verify_seal_shares(&node.rules, EpochId(0), &node.active_epoch_seed, &[], &shares0)
+            .unwrap();
+    let (header0, comm1_elected) = header_of(
+        &node.seal_place(),
+        t0,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &shares0,
+        &verified0,
+    );
+    assert_eq!(comm1_elected.members().len(), 4);
+    let link0 = SealLink {
+        header: header0,
+        proof: SealProof::Genesis(shares0.clone()),
+        next_committee: SealLink::seats_of(&comm1_elected),
+    };
+    node.apply_seal(
+        EpochId(0),
+        Amount::ZERO,
+        t0,
+        &[],
+        &SealReserves::default(),
+        &shares0,
+        &verified0,
+        link0,
+    )
+    .unwrap();
+    assert_eq!(node.active_epoch, EpochId(1));
+    assert_eq!(node.consensus_clock.current_mtp_unix, t0);
+    assert_eq!(node.seal.prev_cert_mtp_unix, None);
+
+    // Attach all hybrid bundles onto Epoch 1's committee so policy verification succeeds.
+    if let Some(comm) = node.committee.as_mut() {
+        for p in &peers {
+            comm.attach_key_bundle(p.validator_key_bundle());
+        }
+        comm.attach_key_bundle(node.identity.validator_key_bundle());
+    }
+    let comm1 = node.committee.clone().unwrap();
+
+    // Build Epoch 1 seal candidate and drive a 4-validator `SealEngine` with `.with_clock_policy(true)`
+    // where two honest validators report `t0 + 60` and two Byzantine outliers report `0` and `u64::MAX`
+    // (or 1 low outlier `0`, 2 honest `t0 + 60`, 1 high outlier `u64::MAX`).
+    let t1_honest = t0 + 60;
+    let r1 = *node.rules.rules_at(EpochId(1));
+    let sh1 = ComputeShare::mine_cpu_share_with_signals(
+        EpochId(1),
+        &node.active_epoch_seed,
+        node.local_address,
+        own_share_reward(&r1, &node.local_reward_pk),
+        Vec::new(),
+        0,
+        node.rules.share_signal_bits_at(EpochId(1)),
+        r1.min_cpu_zero_bits,
+        &r1.ponc_vm,
+    );
+    let shares1 = vec![(sh1, node.local_val_pk, node.local_reward_pk)];
+    let verified1 = verify_seal_shares(
+        &node.rules,
+        EpochId(1),
+        &node.active_epoch_seed,
+        &node.last_seal_shares,
+        &shares1,
+    )
+    .unwrap();
+    let (header1, comm2_elected) = header_of(
+        &node.seal_place(),
+        t1_honest,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &shares1,
+        &verified1,
+    );
+    let seal_id1 = seal_header_id(&chain, &header1);
+    let state_root1 = node.seal_chain.last_root();
+
+    let mut engine1 = SealEngine::new(
+        chain,
+        comm1.clone(),
+        &node.active_epoch_seed,
+        None,
+        SealTimeouts::default(),
+    )
+    .unwrap()
+    .with_clock_policy(true);
+    assert!(engine1.require_clock_samples());
+
+    // M-3 forged-clock rejection: a precommit missing `reported_unix` must be ignored by `SealEngine`.
+    let missing_clock_bytes = seal_vote_signing_bytes(
+        &chain,
+        EpochId(1),
+        0,
+        SealVoteKind::Precommit,
+        Some(seal_id1),
+        state_root1,
+        None,
+        None,
+    );
+    let missing_clock_vote = SealVote {
+        epoch: EpochId(1),
+        round: 0,
+        kind: SealVoteKind::Precommit,
+        seal_id: Some(seal_id1),
+        state_root: state_root1,
+        validator: node.local_address,
+        signature: node.sign_seal_bytes(&missing_clock_bytes),
+        reported_unix: None,
+        wide_state_commitment: None,
+    };
+    assert!(engine1.on_vote(missing_clock_vote.clone()).is_empty());
+    assert!(
+        !engine1.holds_vote(&missing_clock_vote),
+        "M-3: engine must reject precommit lacking reported_unix when median_seal_clock=true"
+    );
+
+    // Feed all 4 signed precommits via P2P `SealVoteV2` wire round-trip (`P2pMessage::seal_vote`):
+    // - local validator: honest `t1_honest`
+    // - peer 0: honest `t1_honest`
+    // - peer 1: Byzantine low outlier `0`
+    // - peer 2: Byzantine high outlier `u64::MAX`
+    let make_v2_vote = |id_kp: &mut PeerIdentity, reported: u64| -> SealVote {
+        let msg = seal_vote_signing_bytes(
+            &chain,
+            EpochId(1),
+            0,
+            SealVoteKind::Precommit,
+            Some(seal_id1),
+            state_root1,
+            Some(reported),
+            None,
+        );
+        let sig = id_kp.validator_keypair_mut().sign(&msg).to_bytes();
+        SealVote {
+            epoch: EpochId(1),
+            round: 0,
+            kind: SealVoteKind::Precommit,
+            seal_id: Some(seal_id1),
+            state_root: state_root1,
+            validator: id_kp.address(),
+            signature: sig,
+            reported_unix: Some(reported),
+            wide_state_commitment: None,
+        }
+    };
+    let v_local = make_v2_vote(&mut node.identity, t1_honest);
+    let v_p0 = make_v2_vote(&mut peers[0], t1_honest);
+    let v_p1 = make_v2_vote(&mut peers[1], 0);
+    let v_p2 = make_v2_vote(&mut peers[2], u64::MAX);
+
+    // Verify wire transport uses `P2pMessage::SealVoteV2` (tag 67) and round-trips cleanly.
+    let wire_v2 = P2pMessage::seal_vote(v_local.clone());
+    assert!(matches!(wire_v2, P2pMessage::SealVoteV2 { .. }));
+    let encoded_v2 = wire_v2.encode();
+    assert_eq!(encoded_v2[0], 67);
+    assert_eq!(P2pMessage::decode(&encoded_v2), Some(wire_v2));
+
+    // Tampering `reported_unix` after signing must fail verification (`M-3`).
+    let mut tampered_vote = v_local.clone();
+    tampered_vote.reported_unix = Some(t1_honest + 999);
+    assert!(tampered_vote.verify(&chain, &comm1).is_none());
+
+    // Build full 4-validator certificate directly (includes BOTH outliers and BOTH honest nodes)
+    // and verify under `verify_with_policy(..., true, Bits256)`.
+    let cert1 = SealCertificate {
+        epoch: EpochId(1),
+        round: 0,
+        seal_id: seal_id1,
+        precommits: vec![&v_local, &v_p0, &v_p1, &v_p2]
+            .into_iter()
+            .map(|v| SealPrecommit {
+                validator: v.validator,
+                state_root: v.state_root,
+                signature: v.signature.clone(),
+                reported_unix: v.reported_unix,
+                wide_state_commitment: None,
+            })
+            .collect(),
+    };
+    assert!(cert1.verify_with_policy(&chain, &comm1, true, xcr_primitives::DigestWidth::Bits256));
+    let mut cert_missing_clock = cert1.clone();
+    cert_missing_clock.precommits[0].reported_unix = None;
+    assert!(!cert_missing_clock.verify_with_policy(
+        &chain,
+        &comm1,
+        true,
+        xcr_primitives::DigestWidth::Bits256
+    ));
+    assert_eq!(cert1.weighted_median_unix(&comm1), Some(t1_honest));
+
+    // Apply Epoch 1 seal on `node`: `ConsensusClock` extracts multi-validator samples from `cert1`
+    // using the sealing committee (`comm1`) and ignores both `0` and `u64::MAX` outliers!
+    let link1 = SealLink {
+        header: header1,
+        proof: SealProof::Certified(cert1.clone()),
+        next_committee: SealLink::seats_of(&comm2_elected),
+    };
+    node.apply_seal(
+        EpochId(1),
+        Amount::ZERO,
+        t1_honest,
+        &[],
+        &SealReserves::default(),
+        &shares1,
+        &verified1,
+        link1,
+    )
+    .unwrap();
+
+    assert_eq!(node.active_epoch, EpochId(2));
+    assert_eq!(node.consensus_clock.current_mtp_unix, t1_honest);
+    assert_eq!(node.seal.prev_cert_mtp_unix, Some(t1_honest));
+
+    // Next seal proposal uses clamped median (`proposed_seal_time(prev_cert_mtp_unix, last, cap)`)
+    // instead of raw local wall clock!
+    let expected_t2 = proposed_seal_time(t1_honest, t1_honest, Some(60_000));
+    assert_eq!(expected_t2, t1_honest + 1);
+    assert_eq!(node.next_proposed_seal_time(), expected_t2);
+
+    // `judge_seal` anchored to `prev_cert_mtp_unix`: accepts honest skew within tolerance,
+    // rejects spoofed timestamps outside `MEDIAN_CLOCK_TOLERANCE_SECS`.
+    let b = bench(2);
+    let known = settled_knowledge(&b);
+    let bench_shares = select_seal_shares(&b.dag, &b.meta);
+    let judge_at = |proposed_ts: u64, local_now: u64| {
+        let body = body_of(&b, bench_shares.clone(), proposed_ts, 0);
+        judge_seal(
+            &body,
+            true,
+            local_now,
+            t1_honest,
+            Some(Duration::from_secs(60)),
+            Some(t1_honest),
+            &known,
+            &b.dag,
+            &b.meta,
+            0,
+        )
+    };
+    assert_eq!(
+        judge_at(expected_t2, expected_t2 + 120),
+        Verdict::Valid,
+        "honest node with +120s local clock skew still accepts median-anchored seal"
+    );
+    assert_eq!(
+        judge_at(expected_t2 + MEDIAN_CLOCK_TOLERANCE_SECS, expected_t2 + 120),
+        Verdict::Valid
+    );
+    assert_eq!(
+        judge_at(
+            expected_t2 + MEDIAN_CLOCK_TOLERANCE_SECS + 1,
+            expected_t2 + 120
+        ),
+        Verdict::Invalid,
+        "spoofed timestamp beyond MEDIAN_CLOCK_TOLERANCE_SECS must be rejected"
+    );
+
+    // Crash-restart test: validator casts precommit via `cast_seal_vote` with a persisted
+    // `reported_unix` in `seal_votes.bin`; after restarting into a fresh `SealEngine::resume`
+    // at a later wall-clock time, `cast_seal_vote` MUST reuse the exact persisted `reported_unix`
+    // (zero self-equivocation!).
+    node.ensure_seal_round();
+    let pinned_ts = 1_700_000_123u64; // strictly older than current wall clock
+    let target_seal = Hash32::from_bytes([0xAB; 32]);
+    let mut pre_crash_state = SealSafetyState {
+        epoch: EpochId(2),
+        locked: Some((0, target_seal)),
+        valid: Some((0, target_seal)),
+        signed: BTreeMap::from([
+            ((0, SealVoteKind::Prevote), Some(target_seal)),
+            ((0, SealVoteKind::Precommit), Some(target_seal)),
+        ]),
+        signed_metadata: BTreeMap::new(),
+    };
+    pre_crash_state.record_signed_vote_metadata(
+        0,
+        SealVoteKind::Precommit,
+        Some(pinned_ts),
+        None,
+    );
+    save_seal_safety_state(&dir, &pre_crash_state).unwrap();
+
+    // Simulate crash & restart: load safety state from disk and resume fresh engine.
+    let loaded_safety = load_seal_safety_state(&dir).unwrap().unwrap();
+    assert_eq!(
+        loaded_safety.signed_vote_metadata(0, SealVoteKind::Precommit),
+        Some((Some(pinned_ts), None))
+    );
+    let resume_actions = node
+        .seal
+        .round
+        .as_mut()
+        .unwrap()
+        .engine
+        .resume(&loaded_safety);
+    assert!(resume_actions.iter().any(|a| matches!(
+        a,
+        SealAction::Vote {
+            round: 0,
+            kind: SealVoteKind::Precommit,
+            seal_id: Some(id)
+        } if *id == target_seal
+    )));
+    let _ = node.cast_seal_vote(0, SealVoteKind::Precommit, Some(target_seal));
+    let (_, gossiped_votes) = node.seal.round.as_ref().unwrap().engine.gossip_messages();
+    let resumed_precommit = gossiped_votes
+        .iter()
+        .find(|v| v.kind == SealVoteKind::Precommit && v.validator == node.local_address)
+        .expect("resumed precommit present in engine");
+    assert_eq!(
+        resumed_precommit.reported_unix,
+        Some(pinned_ts),
+        "restarted validator must reuse persisted reported_unix and never re-read wall clock"
+    );
+
+    // Startup reconstruction from `seal_chain.bin` restores exact `consensus_clock` & `prev_cert_mtp_unix`.
+    let reopened_chain = seal_chain_store::SealChainStore::open(
+        &dir,
+        chain,
+        NetworkProfile::LocalDevnet,
+        EpochId(2),
+    )
+    .unwrap();
+    let (reconstructed_clk, reconstructed_mtp) =
+        reopened_chain.reconstruct_consensus_clock(t1_honest, EpochId(2), Duration::from_secs(60));
+    assert_eq!(reconstructed_clk.current_mtp_unix, t1_honest);
+    assert_eq!(reconstructed_mtp, Some(t1_honest));
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
 }

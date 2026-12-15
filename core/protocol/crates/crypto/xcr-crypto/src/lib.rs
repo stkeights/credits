@@ -88,7 +88,10 @@ pub use argon2::{
 };
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
-pub use domain_hash::{chain_domain_hash, domain_hash};
+pub use domain_hash::{
+    chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512, domain_hash, domain_hash_384,
+    domain_hash_512,
+};
 pub use domain_inventory::{ACTIVE as DOMAIN_INVENTORY_ACTIVE, RESERVED_SUCCESSORS};
 pub use edwards25519::{EdwardsPoint, PrecomputedPointTable, Scalar};
 pub use fors::{
@@ -126,9 +129,9 @@ pub use sha256::{SHA256_IV, Sha256, sha256, sha256_compress_words};
 pub use signing_keys::{Keypair, PublicKey, Signature, SignatureScheme};
 pub use stealth::{
     MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_MEMO_BYTES, STEALTH_KEM_CT_BYTES,
-    STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES,
-    STEALTH_URI_MAX_LEN, STEALTH_VIEW_KEY_BYTES, StealthKeypair, StealthMetaAddress, StealthOutput,
-    StealthViewKey, compute_view_tag, decrypt_stealth_memo, derive_stealth_output,
+    STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES, STEALTH_URI_MAX_LEN,
+    STEALTH_VIEW_KEY_BYTES, StealthKeypair, StealthMetaAddress, StealthOutput, StealthViewKey,
+    compute_view_tag, decrypt_stealth_memo, derive_stealth_output,
     derive_stealth_output_with_memo_key, matches_view_tag, one_time_address_for,
     open_legacy_stealth_memo_v1, open_stealth_memo, parse_stealth_short_code, seal_stealth_memo,
     stealth_address_id, verify_stealth_claim,

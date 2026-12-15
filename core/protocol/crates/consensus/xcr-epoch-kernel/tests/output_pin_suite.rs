@@ -41,9 +41,7 @@ use xcr_consensus::{
     MAINNET_MAX_ZK_WORK_SHARE_BPS, NetworkProfile, RuleSchedule, SUPERMAJORITY_COMPUTE_BPS,
     mainnet_recursive_zk_class_is_capped, seed_delay_digests_match_pins, upgrade_weight_pin_vector,
 };
-use xcr_crypto::{
-    DOMAIN_INVENTORY_ACTIVE, HYBRID_SPEND_AUTH_POLICY, RESERVED_SUCCESSORS,
-};
+use xcr_crypto::{DOMAIN_INVENTORY_ACTIVE, HYBRID_SPEND_AUTH_POLICY, RESERVED_SUCCESSORS};
 use xcr_epoch_kernel::consensus_edge_quorum_threshold;
 use xcr_epoch_kernel::consensus_edges_pin_vector;
 use xcr_epoch_kernel::money::epoch_emission;
@@ -53,7 +51,7 @@ use xcr_ponc::{
     forwarding_weight, pin_state, refuse_edge_relay,
 };
 use xcr_primitives::{
-    Amount, BITS_PER_CREDIT, EpochId, FeeSplit, Hash32, LaneFeeMarket, StateCommitment,
+    Amount, BITS_PER_CREDIT, DigestWidth, EpochId, FeeSplit, Hash32, LaneFeeMarket, StateCommitment,
 };
 
 #[test]
@@ -66,7 +64,10 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     assert!(rules.elastic_fee_rooms);
     assert_eq!(rules.seal_lane_capacity, DEFAULT_SEAL_LANE_CAPACITY);
     assert_eq!(rules.shielded_lane_capacity, DEFAULT_SHIELDED_LANE_CAPACITY);
-    assert_eq!(rules.fast_path_lane_capacity, DEFAULT_FAST_PATH_LANE_CAPACITY);
+    assert_eq!(
+        rules.fast_path_lane_capacity,
+        DEFAULT_FAST_PATH_LANE_CAPACITY
+    );
     assert_eq!(DEFAULT_SEAL_LANE_CAPACITY, 256);
     assert_eq!(DEFAULT_SHIELDED_LANE_CAPACITY, 3_072);
     assert_eq!(LaneFeeMarket::SEAL_LANE_CAPACITY, 256);
@@ -82,8 +83,13 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     assert_eq!(HOLDER_SNAPSHOT_EPOCHS, 43_200);
 
     // --- Forwarding ---
-    assert!(FORWARDING_PAY_SIMS_GREEN);
-    assert!(!EDGE_RELAY_ACTIVATED);
+    const { assert!(FORWARDING_PAY_SIMS_GREEN) };
+    const { assert!(!EDGE_RELAY_ACTIVATED) };
+    assert!(!rules.edge_relay_rewards);
+    assert_eq!(rules.state_commitment_width, DigestWidth::Bits256);
+    assert!(rules.certified_bft_dag_ordering);
+    assert!(rules.records_work_rate);
+    assert!(rules.median_seal_clock);
     assert!(refuse_edge_relay().is_err());
     assert_eq!(PHI_HARD_CAP_BPS, 5_000);
     assert_eq!(forwarding_weight(10_000), 100);

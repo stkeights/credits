@@ -50,11 +50,15 @@ pub(super) type SyncedSealBody = (
 
 #[derive(Default)]
 pub(super) struct InFlightWanSync {
-    /// The digest of the state items received so far, in order ([`SnapshotDigest`]); taken
-    /// when the last page is in.
-    pub(super) items_digest: Option<SnapshotDigest>,
-    /// [`Self::items_digest`] once every page is in.
+    /// The digest of the state items received so far, in order ([`MultiWidthSnapshotDigest`]);
+    /// taken when the last page is in.
+    pub(super) items_digest: Option<MultiWidthSnapshotDigest>,
+    /// 256-bit V1 [`Self::items_digest`] once every page is in.
     pub(super) digest: Hash32,
+    /// 384-bit V2 [`Self::items_digest`] once every page is in (`CLAIM-SAFE-14`).
+    pub(super) digest_384: Option<[u8; 48]>,
+    /// 512-bit V3 [`Self::items_digest`] once every page is in (`CLAIM-SAFE-14`).
+    pub(super) digest_512: Option<[u8; 64]>,
     pub(super) peer: Option<SocketAddr>,
     /// The source peer's snapshot being paged through; 0 until its first page arrives.
     pub(super) snapshot_id: u64,
@@ -249,11 +253,30 @@ impl InFlightWanSync {
         }
         if self.next_apply >= self.total_pages {
             if let Some(digest) = self.items_digest.take() {
-                self.digest = digest.finish();
+                let (d256, d384, d512) = digest.finish();
+                self.digest = d256;
+                self.digest_384 = Some(d384);
+                self.digest_512 = Some(d512);
             }
             SyncProgress::Complete
         } else {
             SyncProgress::Progress
+        }
+    }
+
+    /// Returns the finished items digest matching `width` (`CLAIM-SAFE-14`).
+    pub(super) fn items_digest_for_width(
+        &self,
+        width: xcr_primitives::DigestWidth,
+    ) -> SnapshotItemsDigest {
+        match width {
+            xcr_primitives::DigestWidth::Bits256 => SnapshotItemsDigest::Bits256(self.digest),
+            xcr_primitives::DigestWidth::Bits384 => {
+                SnapshotItemsDigest::Bits384(self.digest_384.unwrap_or([0u8; 48]))
+            }
+            xcr_primitives::DigestWidth::Bits512 => {
+                SnapshotItemsDigest::Bits512(self.digest_512.unwrap_or([0u8; 64]))
+            }
         }
     }
 
@@ -430,7 +453,9 @@ impl InFlightWanSync {
 
     /// Adds one page's items to the state being gathered.
     pub(super) fn absorb(&mut self, items: Vec<SyncItem>) {
-        let digest = self.items_digest.get_or_insert_with(SnapshotDigest::new);
+        let digest = self
+            .items_digest
+            .get_or_insert_with(MultiWidthSnapshotDigest::new);
         for item in items {
             let item_len = item.framed_len();
             if SnapshotDigest::covers(&item) || matches!(item, SyncItem::KeyBundle { .. }) {
@@ -591,7 +616,10 @@ pub(super) enum SyncProgress {
 
 /// Catch-up pages a joiner keeps in flight at once (each up to `MAX_SYNC_PAGE_BYTES`).
 /// A page further than this ahead of the next page to apply is not stored.
-pub(super) const SYNC_PAGE_WINDOW: usize = 8;
+/// Pages asked for at once while syncing from a peer. Strictly below `MAX_PENDING_PER_PEER` (`8`)
+/// in `xcr-p2p` so in-flight multi-fragment `SyncChunkResponse` pages never collide with
+/// concurrent `SealVote` / `SealProposal` / `GossipShare` fragments under jitter.
+pub(super) const SYNC_PAGE_WINDOW: usize = 4;
 /// Most pages one catch-up snapshot may name. The peer chooses the count, and the
 /// certificate check runs only after the last page; `u32::MAX` would keep the joiner
 /// applying pages until it runs out of memory. A full page holds about 1,500 of the

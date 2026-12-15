@@ -66,6 +66,8 @@ pub struct LedgerState {
     pub seal_clock: Option<crate::account_spending::SealClock>,
     pub state_tree: RadixMerkleSet,
     pub cached_state_root: OnceLock<(StateRootCacheKey, Hash32)>,
+    pub cached_state_commitment_384: OnceLock<(StateRootCacheKey, [u8; 48])>,
+    pub cached_state_commitment_512: OnceLock<(StateRootCacheKey, [u8; 64])>,
     pub accounts_total_bits: u128,
     pub stealth_utxos_total_bits: u128,
     pub locked_contracts_total_bits: u128,
@@ -121,6 +123,14 @@ pub struct LedgerState {
     /// Unreplenished balance (in bits) of cold-archived Accounts available to offset `O = min(B, M)`
     /// when `S_live < L` (`docs/SELF_REGULATION.md` `SR-07`).
     pub unreplenished_archived_bits: u64,
+    /// Verified-work-per-credit EMA in micros (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+    pub work_per_credit_micros_ema: u64,
+    /// Verified work settled in the most recent epoch (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+    pub last_epoch_verified_work: u64,
+    /// Bits distributed in the most recent epoch (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+    pub last_epoch_distributed_bits: u64,
+    /// Canonical 36-byte `ForwardingPhi::to_bytes()` payload (`CLAIM-MINE-02`), `None` while unset.
+    pub forwarding_phi_bytes: Option<[u8; 36]>,
     pub liquidity_pools: BTreeMap<Hash32, StoredLiquidityPool>,
     pub amm_lp_shares: BTreeMap<(Address, Hash32), u64>,
     pub price_feeds: BTreeMap<String, BTreeMap<Address, (u64, u64)>>,
@@ -180,6 +190,8 @@ impl LedgerState {
             seal_clock: None,
             state_tree: RadixMerkleSet::new(),
             cached_state_root: OnceLock::new(),
+            cached_state_commitment_384: OnceLock::new(),
+            cached_state_commitment_512: OnceLock::new(),
             accounts_total_bits: 0,
             stealth_utxos_total_bits: 0,
             locked_contracts_total_bits: 0,
@@ -219,6 +231,10 @@ impl LedgerState {
             holder_tally: crate::HolderTallyState::default(),
             trailing_fee_ems_bits: 0,
             unreplenished_archived_bits: 0,
+            work_per_credit_micros_ema: 0,
+            last_epoch_verified_work: 0,
+            last_epoch_distributed_bits: 0,
+            forwarding_phi_bytes: None,
             liquidity_pools: BTreeMap::new(),
             amm_lp_shares: BTreeMap::new(),
             price_feeds: BTreeMap::new(),
@@ -282,6 +298,74 @@ impl LedgerState {
                 trailing_fee_ems_bits: self.trailing_fee_ems_bits,
                 unreplenished_archived_bits: self.unreplenished_archived_bits,
             });
+        }
+    }
+
+    /// State-root leaf for `(work_per_credit_micros_ema, last_epoch_verified_work,
+    /// last_epoch_distributed_bits)`, omitted when all three are `0` so pre-activation
+    /// networks keep bit-identical roots.
+    #[inline]
+    pub fn work_rate_leaf(&self) -> Option<Hash32> {
+        Self::work_rate_leaf_of(
+            self.work_per_credit_micros_ema,
+            self.last_epoch_verified_work,
+            self.last_epoch_distributed_bits,
+        )
+    }
+
+    #[inline]
+    pub fn work_rate_leaf_of(
+        work_per_credit_micros_ema: u64,
+        last_epoch_verified_work: u64,
+        last_epoch_distributed_bits: u64,
+    ) -> Option<Hash32> {
+        if work_per_credit_micros_ema == 0
+            && last_epoch_verified_work == 0
+            && last_epoch_distributed_bits == 0
+        {
+            None
+        } else {
+            Some(xcr_crypto::domain_hash(
+                "XCR.STATE.WORK_RATE.V1",
+                &[
+                    &work_per_credit_micros_ema.to_le_bytes(),
+                    &last_epoch_verified_work.to_le_bytes(),
+                    &last_epoch_distributed_bits.to_le_bytes(),
+                ],
+            ))
+        }
+    }
+
+    /// Appends a [`crate::WalRecord::SetWorkRate`] snapshot record when any field is non-zero.
+    pub fn push_work_rate_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if self.work_per_credit_micros_ema != 0
+            || self.last_epoch_verified_work != 0
+            || self.last_epoch_distributed_bits != 0
+        {
+            out.push(crate::WalRecord::SetWorkRate {
+                work_per_credit_micros_ema: self.work_per_credit_micros_ema,
+                last_verified_work: self.last_epoch_verified_work,
+                last_distributed_bits: self.last_epoch_distributed_bits,
+            });
+        }
+    }
+
+    /// State-root leaf for `forwarding_phi_bytes`, omitted when `None` so inactive networks
+    /// keep bit-identical state roots.
+    #[inline]
+    pub fn forwarding_phi_leaf(&self) -> Option<Hash32> {
+        Self::forwarding_phi_leaf_of(self.forwarding_phi_bytes.as_ref())
+    }
+
+    #[inline]
+    pub fn forwarding_phi_leaf_of(phi_bytes: Option<&[u8; 36]>) -> Option<Hash32> {
+        phi_bytes.map(|bytes| xcr_crypto::domain_hash("XCR.STATE.FORWARDING_PHI.V1", &[bytes]))
+    }
+
+    /// Appends a [`crate::WalRecord::SetForwardingPhi`] snapshot record when set.
+    pub fn push_forwarding_phi_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if let Some(phi_bytes) = self.forwarding_phi_bytes {
+            out.push(crate::WalRecord::SetForwardingPhi { phi_bytes });
         }
     }
 }

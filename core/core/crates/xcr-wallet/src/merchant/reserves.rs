@@ -165,7 +165,7 @@ pub fn check_reserves(
         ok: false,
         label: report.label.clone(),
         as_of_unix: report.as_of_unix,
-        entries: report.leaves.len(),
+        entries: report.entry_count(),
         asset_total: report.asset_total().unwrap_or(Amount::ZERO),
         asset_total_now: Amount::ZERO,
         addresses: report

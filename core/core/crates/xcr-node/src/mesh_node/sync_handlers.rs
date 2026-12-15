@@ -37,8 +37,9 @@
 use super::*;
 use xcr_epoch_kernel::seal::seal_body_digest_after_apply;
 use xcr_epoch_kernel::seal_chain::{
-    ChainRejected, ChainTip, backs_rival_genesis, check_certified_snapshot,
+    ChainRejected, ChainTip, backs_rival_genesis, check_certified_snapshot_commitment,
 };
+use xcr_primitives::StateCommitment;
 
 impl NodeState {
     pub(super) fn on_sync_chunk_request(
@@ -55,7 +56,7 @@ impl NodeState {
         // Only a snapshot whose root the next seal's certificate attests is served: a joiner
         // adopts nothing else. A node that has none yet says so with an empty answer, and the
         // joiner asks again a little later.
-        let Some((at, root, items)) = self.attested_seal_snapshot() else {
+        let Some((at, commitment, items)) = self.attested_seal_snapshot() else {
             let not_ready = P2pMessage::SyncChunkResponse {
                 snapshot_id: 0,
                 page: 0,
@@ -74,7 +75,7 @@ impl NodeState {
         let served = self.sync_snapshots.serve(
             snapshot_id,
             Instant::now(),
-            || (at, root, chain_key),
+            || (at, commitment, chain_key),
             || {
                 let mut all = Vec::with_capacity(links.len() + items.len() + 32);
                 let mut emitted = BTreeSet::new();
@@ -109,9 +110,9 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// The newest snapshot this node keeps whose root the certificate of the next seal attests:
-    /// the epoch of the seal it was taken after, its root and its items.
-    fn attested_seal_snapshot(&self) -> Option<(EpochId, Hash32, Arc<Vec<SyncItem>>)> {
+    /// The newest snapshot this node keeps whose commitment the certificate of the next seal
+    /// attests: the epoch of the seal it was taken after, its commitment and its items.
+    fn attested_seal_snapshot(&self) -> Option<(EpochId, StateCommitment, Arc<Vec<SyncItem>>)> {
         self.seal_snapshots.iter().rev().find_map(|snapshot| {
             let next = self.seal_chain.get(EpochId(snapshot.epoch.0 + 1))?;
             let at = self.seal_chain.get(snapshot.epoch)?;
@@ -119,26 +120,26 @@ impl NodeState {
                 return None;
             };
             certificate
-                .attests_state_root(&at.elected_committee(), &snapshot.root)
-                .then(|| (snapshot.epoch, snapshot.root, snapshot.items()))
+                .attests_state_commitment(&at.elected_committee(), &snapshot.commitment)
+                .then(|| (snapshot.epoch, snapshot.commitment, snapshot.items()))
         })
     }
 
     /// Keeps the ledger as it stands right after the seal of `epoch` (just applied, with these
     /// contents), to serve joiners once the next seal's certificate attests it, and returns the
-    /// root this node's precommits attest: the ledger's state root `ledger_root` together with
-    /// every other value the snapshot carries ([`attested_snapshot_root`]).
+    /// commitment this node's precommits attest: `ledger_commitment` together with every other
+    /// value the snapshot carries ([`attested_snapshot_commitment`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pin_seal_snapshot(
         &mut self,
         epoch: EpochId,
-        ledger_root: Hash32,
+        ledger_commitment: StateCommitment,
         time_unix: u64,
         ops: &[Hash32],
         reserves: &SealReserves,
         settled_fees: Amount,
         shares: &[(ComputeShare, PublicKey, PublicKey)],
-    ) -> Hash32 {
+    ) -> StateCommitment {
         let body = SyncItem::SealBody {
             epoch,
             ops: ops.to_vec(),
@@ -147,7 +148,9 @@ impl NodeState {
             shares: shares.to_vec(),
         };
         // Digest first without materializing O(|nullifiers|+|txs|) SyncItems.
-        let items_digest = digest_seal_snapshot(
+        let width = ledger_commitment.digest_width();
+        let items_digest = digest_seal_snapshot_for_width(
+            width,
             self.active_epoch,
             self.active_epoch_seed,
             &self.endurance_pool,
@@ -156,10 +159,10 @@ impl NodeState {
             &self.ledger,
             &body,
         );
-        let root = attested_snapshot_root(&ledger_root, &items_digest);
+        let commitment = attested_snapshot_commitment(&ledger_commitment, &items_digest);
         self.seal_snapshots.push_back(build_seal_snapshot(
             epoch,
-            root,
+            commitment,
             self.active_epoch,
             self.active_epoch_seed,
             &self.endurance_pool,
@@ -179,7 +182,7 @@ impl NodeState {
         if let Some(pinned) = self.seal_snapshots.back() {
             self.seal_snapshot_writer.save(pinned, &self.seal_snapshots);
         }
-        root
+        commitment
     }
 
     pub(super) fn on_sync_chunk_response(
@@ -334,7 +337,7 @@ impl NodeState {
     }
 
     /// Keeps catch-up from `peer` from starting again for `wait`.
-    fn back_off_sync_peer(&mut self, peer: SocketAddr, wait: Duration) {
+    pub(super) fn back_off_sync_peer(&mut self, peer: SocketAddr, wait: Duration) {
         let quarantine = Duration::from_secs(120);
         let since = Instant::now()
             .checked_sub(quarantine.saturating_sub(wait))
@@ -489,6 +492,12 @@ impl NodeState {
         else {
             return Err(SyncRefused::Invalid("no seal contents"));
         };
+        let attesting_epoch = finished
+            .links
+            .last()
+            .map_or(finished.active_epoch, |l| l.header.epoch);
+        let expected_width = self.rules.rules_at(attesting_epoch).state_commitment_width;
+        let items_digest = finished.items_digest_for_width(expected_width);
 
         // Stage the peer's state into a temporary WAL and compute its root BEFORE touching
         // `self.ledger` (`credit.wal`).
@@ -530,9 +539,9 @@ impl NodeState {
             staged.flush_wal()?;
             Ok(staged)
         })();
-        let (staged_root, staged_fee_year_bits) = match stage_result {
+        let (staged_commitment, staged_fee_year_bits) = match stage_result {
             Ok(staged) => (
-                attested_snapshot_root(&staged.state_merkle_root(), &finished.digest),
+                attested_snapshot_commitment(&staged.state_commitment(expected_width), &items_digest),
                 staged.trailing_fee_ems_bits,
             ),
             Err(e) => {
@@ -541,14 +550,14 @@ impl NodeState {
                 return Err(SyncRefused::Invalid("state that does not import"));
             }
         };
-        let checked = check_certified_snapshot(
+        let checked = check_certified_snapshot_commitment(
             &self.chain,
             &self.rules,
             self.cfg.min_quorum_peers,
             &trusted,
             &finished.links,
             &finished.validator_bundles,
-            &staged_root,
+            &staged_commitment,
         )
         .and_then(|(at, _)| {
             let link = finished
@@ -592,7 +601,7 @@ impl NodeState {
         if let Err(e) = self.seal_chain.adopt(
             &self.cfg.data_dir,
             links,
-            staged_root,
+            staged_commitment,
             &finished.validator_bundles,
         ) {
             eprintln!("[sync] could not record the chain of seals ({e})");
@@ -631,6 +640,11 @@ impl NodeState {
         }
         save_last_seal_shares(&self.cfg.data_dir, body_epoch, at.time_unix, &body_shares);
         self.seal.reset_after_sync(at.time_unix);
+        let (reconstructed_clock, reconstructed_prev_mtp) = self
+            .seal_chain
+            .reconstruct_consensus_clock(at.time_unix, at.next_epoch, self.cfg.epoch_interval);
+        self.consensus_clock = reconstructed_clock;
+        self.seal.prev_cert_mtp_unix = reconstructed_prev_mtp;
         self.seal_snapshots.clear();
         self.seal_snapshot_writer.clear();
         self.prune_payment_guards();
@@ -653,6 +667,15 @@ impl NodeState {
                 .or_insert_with(|| bundle.clone());
         }
         self.active_epoch = at.next_epoch;
+        let r_next = self.rules.rules_at(self.active_epoch);
+        self.fee_rooms.reconfigure_for_rules(
+            r_next.min_base_fee_bits,
+            r_next.elastic_fee_rooms,
+            r_next.fast_path_lane_capacity as usize,
+            r_next.seal_lane_capacity as usize,
+            r_next.shielded_lane_capacity as usize,
+        );
+        self.epoch_start_tx_count = self.ledger.finalized_txs.len();
         self.active_epoch_seed = at.next_epoch_seed;
         self.endurance_pool.balance = at.endurance;
         // The fees paid since the last seal that the next one may settle: part of the attested
@@ -688,6 +711,10 @@ impl NodeState {
         self.share_meta.clear();
         self.has_mined_current_epoch = false;
         self.refresh_reward_pubkey();
+        self.relay_book.reset_for_epoch(self.active_epoch);
+        self.relay_book.seed_peer_reward_addrs(&self.last_seal_shares);
+        self.bft_dag.reset_for_epoch(self.active_epoch);
+        self.reconcile_held_contract_ops_after_sync();
         self.epoch_started_at = Instant::now();
         Ok(())
     }
@@ -745,8 +772,8 @@ mod tests {
             body: vec![9],
         };
         assert!(!sync_page_carries_state(&[]));
-        assert!(!sync_page_carries_state(&[unknown.clone()]));
-        assert!(sync_page_carries_state(&[state.clone()]));
+        assert!(!sync_page_carries_state(std::slice::from_ref(&unknown)));
+        assert!(sync_page_carries_state(std::slice::from_ref(&state)));
         assert!(sync_page_carries_state(&[unknown.clone(), state.clone()]));
         assert!(!sync_page_advances_stall(true, false));
         assert!(!sync_page_advances_stall(false, true));

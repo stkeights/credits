@@ -39,12 +39,13 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use xcr_primitives::{Address, EpochId, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32, StateCommitment};
 
 use crate::{
-    BatchVote, BitcoinGenesisChainProof, InclusionProof, QuorumCertificate, SealCertificate,
-    SealPrecommit, SealProposal, SealSafetyState, SealVote, SealVoteKind,
-    bitcoin_next_work_required, compact_from_bitcoin_target, expand_bitcoin_compact_target,
+    BatchVote, BitcoinGenesisChainProof, DagOrderCertificate, DagOrderVote, DagSafetyState,
+    InclusionProof, QuorumCertificate, SealCertificate, SealPrecommit, SealProposal,
+    SealSafetyState, SealVote, SealVoteKind, bitcoin_next_work_required,
+    compact_from_bitcoin_target, expand_bitcoin_compact_target,
 };
 
 /// xorshift64*: deterministic, so a failure can be found again.
@@ -163,6 +164,8 @@ fn hostile_seal_messages_never_panic() {
         state_root: id(6),
         validator: Address::from_bytes([4; 32]),
         signature: vec![5; 65],
+        reported_unix: None,
+        wide_state_commitment: None,
     };
     let certificate = SealCertificate {
         epoch: EpochId(9),
@@ -174,6 +177,7 @@ fn hostile_seal_messages_never_panic() {
                 state_root: id(i),
                 signature: vec![i; 65],
                 reported_unix: None,
+                wide_state_commitment: None,
             })
             .collect(),
     };
@@ -213,6 +217,69 @@ fn hostile_seal_messages_never_panic() {
         "safety state",
         hostile(&mut rng, &bytes, 5_000),
         SealSafetyState::decode,
+    );
+
+    // Extended V3 vote, certificate, safety state, and DAG order certificate/safety codecs.
+    let ext_vote = SealVote {
+        reported_unix: Some(1_800_000_000),
+        wide_state_commitment: Some(StateCommitment::V2_384([0x38; 48])),
+        ..vote(Some(id(7)))
+    };
+    let mut ext_vote_bytes = Vec::new();
+    ext_vote.encode_extended_into(&mut ext_vote_bytes);
+    let decode_ext = decode_all(SealVote::decode_extended_from);
+    assert_eq!(decode_ext(&ext_vote_bytes), Some(ext_vote));
+    assert_never_panics(
+        "extended seal vote",
+        hostile(&mut rng, &ext_vote_bytes, 3_000),
+        decode_ext,
+    );
+
+    let dag_vote = DagOrderVote {
+        epoch: EpochId(9),
+        wave: 4,
+        anchor_id: id(1),
+        batch_digest: id(2),
+        validator: Address::from_bytes([3; 32]),
+        signature: vec![7; 65],
+    };
+    let dag_vote_bytes = dag_vote.to_bytes();
+    assert_eq!(DagOrderVote::from_bytes(&dag_vote_bytes), Some(dag_vote));
+    assert_never_panics(
+        "dag order vote",
+        hostile(&mut rng, &dag_vote_bytes, 3_000),
+        DagOrderVote::from_bytes,
+    );
+
+    let dag_cert = DagOrderCertificate {
+        epoch: EpochId(9),
+        wave: 4,
+        anchor_id: id(1),
+        batch_digest: id(2),
+        votes: (0..3)
+            .map(|i| (Address::from_bytes([i + 1; 32]), vec![i + 1; 65]))
+            .collect(),
+    };
+    let dag_cert_bytes = dag_cert.to_bytes();
+    assert_eq!(
+        DagOrderCertificate::from_bytes(&dag_cert_bytes),
+        Some(dag_cert)
+    );
+    assert_never_panics(
+        "dag order certificate",
+        hostile(&mut rng, &dag_cert_bytes, 3_000),
+        DagOrderCertificate::from_bytes,
+    );
+
+    let mut dag_safety = DagSafetyState::new(EpochId(9));
+    dag_safety.record_authored_round(3, id(1));
+    dag_safety.record_order_vote(1, id(2), id(3));
+    let dag_safety_bytes = dag_safety.encode();
+    assert_eq!(DagSafetyState::decode(&dag_safety_bytes), Some(dag_safety));
+    assert_never_panics(
+        "dag safety state",
+        hostile(&mut rng, &dag_safety_bytes, 3_000),
+        DagSafetyState::decode,
     );
 }
 

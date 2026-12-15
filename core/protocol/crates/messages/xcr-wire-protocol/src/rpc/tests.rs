@@ -593,3 +593,178 @@ mod recurring_mandate_wire_tests {
         assert_eq!(NodeRpcResponse::decode(&resp_bytes), Some(resp));
     }
 }
+
+mod stage1_rpc_wire_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_requests_235_to_240_and_responses_142_to_146_round_trip_and_bound() {
+        let requests = [
+            (NodeRpcRequest::GetWorkCreditRate, 235u8),
+            (NodeRpcRequest::GetStateCommitment, 236),
+            (NodeRpcRequest::GetFeeMarket, 237),
+            (NodeRpcRequest::GetTransportLocators { node: None }, 238),
+            (
+                NodeRpcRequest::GetTransportLocators {
+                    node: Some(Address::from_bytes([0x12; 32])),
+                },
+                238,
+            ),
+            (
+                NodeRpcRequest::SubmitLocalityBridgeCommit {
+                    source_zone_id: 1,
+                    target_zone_id: 2,
+                    source_epoch: EpochId(99),
+                    burned_on_source: Amount::from_bits(5_000_000),
+                    claimable_on_target: Amount::from_bits(5_000_000),
+                    stark_state_root: Hash32::from_bytes([0xab; 32]),
+                    target_locator_bytes: vec![0xcd; MAX_LOCALITY_TARGET_LOCATOR_BYTES],
+                },
+                239,
+            ),
+            (
+                NodeRpcRequest::GetLocalityBridgeStatus {
+                    nullifier: Hash32::from_bytes([0xef; 32]),
+                },
+                240,
+            ),
+        ];
+
+        for (req, tag) in requests {
+            let bytes = req.encode();
+            assert_eq!(bytes[0], tag);
+            assert_eq!(bytes.len(), req.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&bytes), Some(req.clone()));
+            assert!(NodeRpcRequest::decode(&bytes[..bytes.len() - 1]).is_none());
+
+            // Must also work cleanly inside `WithCookie` and `WithAdminToken`.
+            let cookie = NodeRpcRequest::WithCookie {
+                cookie: [1, 2, 3, 4, 5, 6, 7, 8],
+                inner: Box::new(req.clone()),
+            };
+            assert_eq!(NodeRpcRequest::decode(&cookie.encode()), Some(cookie));
+            let admin = NodeRpcRequest::WithAdminToken {
+                token: [9; 32],
+                inner: Box::new(req),
+            };
+            assert_eq!(NodeRpcRequest::decode(&admin.encode()), Some(admin));
+        }
+
+        // SubmitLocalityBridgeCommit rejects empty or oversized target_locator_bytes.
+        for bad_len in [0, MAX_LOCALITY_TARGET_LOCATOR_BYTES + 1] {
+            let bad = NodeRpcRequest::SubmitLocalityBridgeCommit {
+                source_zone_id: 1,
+                target_zone_id: 2,
+                source_epoch: EpochId(1),
+                burned_on_source: Amount::from_bits(1),
+                claimable_on_target: Amount::from_bits(1),
+                stark_state_root: Hash32::ZERO,
+                target_locator_bytes: vec![1; bad_len],
+            };
+            let mut raw = Vec::new();
+            bad.encode_into(&mut raw);
+            assert_eq!(NodeRpcRequest::decode(&raw), None);
+        }
+
+        let responses = [
+            (
+                NodeRpcResponse::WorkCreditRate {
+                    epoch: EpochId(50),
+                    work_per_credit_micros_ema: 1_234_567,
+                    last_verified_work: 900_000,
+                    last_distributed_bits: 100_000_000,
+                },
+                142u8,
+            ),
+            (
+                NodeRpcResponse::StateCommitmentInfo {
+                    epoch: EpochId(50),
+                    commitment_bytes: vec![2; 49],
+                },
+                143,
+            ),
+            (
+                NodeRpcResponse::FeeMarketInfo {
+                    epoch: EpochId(50),
+                    elastic_active: true,
+                    fast_pay_min_fee_bits: 10,
+                    contract_min_fee_bits: 20,
+                    pool_min_fee_bits: 40,
+                },
+                144,
+            ),
+            (
+                NodeRpcResponse::TransportLocators {
+                    records: vec![
+                        vec![0xaa; 64],
+                        vec![0xbb; MAX_TRANSPORT_LOCATOR_RECORD_BYTES],
+                    ],
+                },
+                145,
+            ),
+            (
+                NodeRpcResponse::LocalityBridgeStatus {
+                    accepted: true,
+                    nullifier: Hash32::from_bytes([0xef; 32]),
+                    pending_outbox: 2,
+                    delivered_count: 17,
+                    message: "bridge commit queued".to_owned(),
+                },
+                146,
+            ),
+        ];
+
+        for (resp, tag) in responses {
+            let bytes = resp.encode();
+            assert_eq!(bytes[0], tag);
+            assert_eq!(bytes.len(), resp.encoded_size_hint());
+            assert_eq!(NodeRpcResponse::decode(&bytes), Some(resp));
+            assert!(NodeRpcResponse::decode(&bytes[..bytes.len() - 1]).is_none());
+        }
+
+        // StateCommitmentInfo rejects empty or >128 bytes.
+        for bad_len in [0, MAX_STATE_COMMITMENT_WIRE_BYTES + 1] {
+            let mut raw = Vec::new();
+            NodeRpcResponse::StateCommitmentInfo {
+                epoch: EpochId(1),
+                commitment_bytes: vec![1; bad_len],
+            }
+            .encode_into(&mut raw);
+            assert_eq!(NodeRpcResponse::decode(&raw), None);
+        }
+
+        // TransportLocators rejects >32 records, empty record, or >2048B record.
+        let mut too_many = Vec::new();
+        NodeRpcResponse::TransportLocators {
+            records: vec![vec![1]; MAX_TRANSPORT_LOCATORS_REPLY + 1],
+        }
+        .encode_into(&mut too_many);
+        assert_eq!(NodeRpcResponse::decode(&too_many), None);
+
+        let mut empty_rec = Vec::new();
+        NodeRpcResponse::TransportLocators {
+            records: vec![Vec::new()],
+        }
+        .encode_into(&mut empty_rec);
+        assert_eq!(NodeRpcResponse::decode(&empty_rec), None);
+
+        let mut over_rec = Vec::new();
+        NodeRpcResponse::TransportLocators {
+            records: vec![vec![1; MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1]],
+        }
+        .encode_into(&mut over_rec);
+        assert_eq!(NodeRpcResponse::decode(&over_rec), None);
+
+        // LocalityBridgeStatus rejects message > 256 bytes.
+        let mut over_msg = Vec::new();
+        NodeRpcResponse::LocalityBridgeStatus {
+            accepted: false,
+            nullifier: Hash32::ZERO,
+            pending_outbox: 0,
+            delivered_count: 0,
+            message: "x".repeat(MAX_LOCALITY_STATUS_MESSAGE_BYTES + 1),
+        }
+        .encode_into(&mut over_msg);
+        assert_eq!(NodeRpcResponse::decode(&over_msg), None);
+    }
+}

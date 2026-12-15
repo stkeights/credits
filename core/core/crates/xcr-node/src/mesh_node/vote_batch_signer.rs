@@ -146,7 +146,8 @@ pub(super) fn verify_certified_commit(
 }
 
 /// Counts one verified vote towards `pending_votes[request_id]` and, once the quorum is reached,
-/// applies the transaction, broadcasts it with its certificate, and answers the client.
+/// applies the transaction, broadcasts it with its certificate, and answers the client. Returns
+/// the measured confirmation latency in milliseconds when the quorum just completed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_vote(
     request_id: u64,
@@ -164,12 +165,12 @@ pub(super) fn record_vote(
     endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     rules: &RuleSchedule,
-) -> io::Result<()> {
+) -> io::Result<Option<u16>> {
     let (Some(comm), Some(pending)) = (committee, pending_votes.get_mut(&request_id)) else {
-        return Ok(());
+        return Ok(None);
     };
     if comm.epoch != epoch || pending.tx.id != tx_id {
-        return Ok(());
+        return Ok(None);
     }
     pending.keep_votes_of(comm.epoch);
     if pending
@@ -177,15 +178,15 @@ pub(super) fn record_vote(
         .iter()
         .any(|(v, _)| v.validator == vote.validator)
     {
-        return Ok(());
+        return Ok(None);
     }
     let Some(weight) = vote.verify(chain, comm, &tx_id, Some(vote_cache)) else {
-        return Ok(());
+        return Ok(None);
     };
     pending.votes.push((vote, weight));
     pending.signed_weight = pending.signed_weight.saturating_add(weight);
     if pending.signed_weight < comm.quorum_threshold() {
-        return Ok(());
+        return Ok(None);
     }
 
     let completed = pending_votes
@@ -229,5 +230,5 @@ pub(super) fn record_vote(
     if NodeState::is_real_client(completed.client_addr) {
         let _ = send_rpc_reply(endpoint, completed.client_addr, &client_reply);
     }
-    Ok(())
+    Ok(Some(rtt_ms))
 }

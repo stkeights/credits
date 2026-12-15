@@ -7,7 +7,9 @@ use xcr_primitives::{EpochId, Hash32, MIN_BASE_FEE_BITS, StateCommitment};
 /// CLAIM-GEN-01
 #[test]
 fn relay_rewards_stay_unpaid_at_genesis() {
-    assert!(!EDGE_RELAY_ACTIVATED);
+    const {
+        assert!(!EDGE_RELAY_ACTIVATED);
+    }
     assert!(!edge_relay_accepted());
 }
 
@@ -23,5 +25,7 @@ fn the_genesis_minimum_base_fee_stays_above_one_bit() {
     let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let genesis = schedule.rules_at(EpochId(0));
     assert_eq!(genesis.min_base_fee_bits, MIN_BASE_FEE_BITS);
-    assert!(MIN_BASE_FEE_BITS > FEE_FLOOR_MIN_BITS);
+    const {
+        assert!(MIN_BASE_FEE_BITS > FEE_FLOOR_MIN_BITS);
+    }
 }

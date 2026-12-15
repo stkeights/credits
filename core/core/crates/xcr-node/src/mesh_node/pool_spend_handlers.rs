@@ -50,6 +50,7 @@ pub(super) struct PendingPoolSpend {
     pub(super) client: Option<SocketAddr>,
     pub(super) votes: Vec<(BatchVote, u64)>,
     pub(super) signed_weight: u64,
+    pub(super) started_at: Instant,
 }
 
 /// Most pool spends one node collects votes for at once.
@@ -199,6 +200,7 @@ impl NodeState {
                 client: Some(src),
                 votes: Vec::new(),
                 signed_weight: 0,
+                started_at: Instant::now(),
             },
         );
         broadcast_encrypted(
@@ -296,6 +298,12 @@ impl NodeState {
                 self.finish_verified_rpc_pool_spend(client, &spend)?;
             }
             for (peer, req_id) in pending.p2p_waiters {
+                self.maybe_issue_relay_ack(
+                    peer,
+                    xcr_ponc::RelayTrafficKind::PoolSpend,
+                    3,
+                    &spend.id,
+                );
                 if req_id != 0 {
                     let _ = self.vote_pool_spend(Some(peer), req_id, &spend)?;
                 }
@@ -516,6 +524,8 @@ impl NodeState {
         let Some(done) = self.pending_pool_votes.remove(&request_id) else {
             return;
         };
+        let rtt_ms = (done.started_at.elapsed().as_millis() as u64).max(1);
+        self.relay_book.record_confirm_ms(rtt_ms);
         let certificate = QuorumCertificate::minimal(epoch, done.votes, threshold);
         self.pool_book.certify(done.spend_id, certificate.clone());
         broadcast_encrypted(
@@ -646,6 +656,7 @@ impl NodeState {
         if !verified || !self.pool_book.certify(tx_id, certificate.clone()) {
             return Ok(Flow::Continue);
         }
+        self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::PoolSpend, 4, &tx_id);
         broadcast_encrypted(
             &mut self.endpoint,
             &mut self.sessions,

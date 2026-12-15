@@ -341,6 +341,12 @@ pub fn to_svg(title: &str, rows: &[YearRow]) -> String {
 mod all_features;
 pub use all_features::{AllFeaturesYearRow, run_all_features};
 
+mod forwarding_pay_sim;
+pub use forwarding_pay_sim::{
+    DAYS_PER_YEAR, ForwardingRegime, ForwardingSimSummary, ForwardingYearRow, ROSTER_LEN,
+    RelayRosterSummary, capped_relay_credit, run_forwarding_sim,
+};
+
 mod release_probe;
 pub use release_probe::release_probe;
 

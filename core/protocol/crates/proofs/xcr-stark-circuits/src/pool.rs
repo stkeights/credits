@@ -115,9 +115,9 @@ pub use note_tree::{
 };
 pub use notes::{
     CM_DOMAIN, EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_VALUE, NF_DOMAIN, Note,
-    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, create_note, digest_bytes, digest_from_bytes,
-    global_position, note_commitment, note_view_tag, nullifier, nullifier_domain,
-    nullifier_in_era,
+    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, cheap_kex_view_tag, create_note, digest_bytes,
+    digest_from_bytes, global_position, note_commitment, note_view_tag, nullifier,
+    nullifier_domain, nullifier_in_era,
 };
 #[allow(deprecated)]
 pub use notes::{

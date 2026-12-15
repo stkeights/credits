@@ -220,6 +220,7 @@ dependencies = [
  "xcr-primitives",
  "xcr-release",
  "xcr-sdk",
+ "xcr-secrets",
  "xcr-wal-store",
 ]
 
@@ -283,7 +284,9 @@ dependencies = [
  "xcr-gpu-sys",
  "xcr-node",
  "xcr-p2p",
+ "xcr-ponc",
  "xcr-primitives",
+ "xcr-wal-store",
  "xcr-wallet",
 ]
 

@@ -321,9 +321,7 @@ mod tests {
                 .bits()
                 .checked_add(lifecycle.endurance_pool.balance.bits())
                 .and_then(|s| s.checked_add(r1.total_burned.bits())),
-            Some(
-                r0.settlement.minted_emission.bits() + r1.settlement.minted_emission.bits()
-            )
+            Some(r0.settlement.minted_emission.bits() + r1.settlement.minted_emission.bits())
         );
         assert!(matches!(
             r1.active_phase,

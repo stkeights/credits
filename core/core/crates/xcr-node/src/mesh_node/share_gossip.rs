@@ -77,6 +77,15 @@ impl NodeState {
                     reward_pubkey,
                 )
             {
+                if matches!(share.work, WorkProof::EdgeRelay { .. }) {
+                    self.relay_book
+                        .note_relay_share_key(share.author, author_pubkey);
+                } else {
+                    self.relay_book
+                        .note_peer_reward_addr(share.author, reward_pubkey);
+                }
+                self.relay_book
+                    .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
                 self.broadcast_share_gossip(
                     Some(src),
                     &P2pMessage::GossipShare {
@@ -361,7 +370,9 @@ impl NodeState {
                     h.attach_key_bundle(&bundle);
                 }
                 self.seal_chain.learn_bundle(&bundle);
+                self.bft_dag.attach_key_bundle(&bundle);
                 self.validator_bundles.insert(addr, bundle.clone());
+                self.retry_pending_relay_bundles();
                 if known {
                     broadcast_encrypted(
                         &mut self.endpoint,

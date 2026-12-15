@@ -135,6 +135,8 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_SET_SIGNAL_TALLY
         || tag == crate::wal_record::TAG_SET_HOLDER_TALLY
         || tag == crate::wal_record::TAG_UPSERT_RECURRING_MANDATE
+        || tag == crate::wal_record::TAG_SET_WORK_RATE
+        || tag == crate::wal_record::TAG_SET_FORWARDING_PHI
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

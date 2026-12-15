@@ -73,10 +73,7 @@ fn workspace_src_roots() -> Vec<PathBuf> {
 fn domain_inventory_entries_are_unique_and_successors_are_reserved() {
     let mut seen = BTreeSet::new();
     for d in all_listed() {
-        assert!(
-            seen.insert(d),
-            "domain inventory lists {d} more than once"
-        );
+        assert!(seen.insert(d), "domain inventory lists {d} more than once");
     }
     for d in ACTIVE {
         assert!(
@@ -86,10 +83,20 @@ fn domain_inventory_entries_are_unique_and_successors_are_reserved() {
     }
     assert!(ACTIVE.contains(&"XCR.MESH.SEAL.V6"));
     assert!(ACTIVE.contains(&"XCR.STORAGE.STATE_ROOT.V3"));
+    assert!(ACTIVE.contains(&"XCR.STORAGE.STATE_ROOT.V4"));
+    assert!(ACTIVE.contains(&"XCR.CONSENSUS.SEAL_VOTE.V2"));
+    assert!(ACTIVE.contains(&"XCR.CONSENSUS.SEAL_VOTE.V3"));
+    assert!(ACTIVE.contains(&"XCR.STATE.WORK_RATE.V1"));
+    assert!(ACTIVE.contains(&"XCR.RELAY.RECEIPT.V1"));
+    assert!(ACTIVE.contains(&"XCR.RELAY.RECEIPT_ROOT.V1"));
+    assert!(ACTIVE.contains(&"XCR.BFTDAG.BATCH.V1"));
+    assert!(ACTIVE.contains(&"XCR.BFTDAG.CERT.V1"));
+    assert!(ACTIVE.contains(&"XCR.NET.ALT_LINK.V1"));
     assert!(ACTIVE.contains(&"XCR.HYBRID.ACCOUNT.V1"));
     assert_eq!(HYBRID_ML_DSA_CONTEXT, b"XCR.HYBRID.ACCOUNT.V1");
     assert!(RESERVED_SUCCESSORS.contains(&"XCR.MESH.SEAL.V7"));
-    assert!(RESERVED_SUCCESSORS.contains(&"XCR.STORAGE.STATE_ROOT.V4"));
+    assert!(RESERVED_SUCCESSORS.contains(&"XCR.STORAGE.STATE_ROOT.V5"));
+    assert!(RESERVED_SUCCESSORS.contains(&"XCR.CONSENSUS.SEAL_VOTE.V4"));
     assert!(RESERVED_SUCCESSORS.contains(&"XCR.HYBRID.ACCOUNT.V2"));
 }
 
@@ -149,7 +156,10 @@ fn long_lived_digests_wrap_as_v1_state_commitment_envelopes() {
     );
 
     // Hybrid account context and key-bundle tag are inventory-active; digest is V1 payload.
-    let bundle = domain_hash("XCR.HYBRID.KEY_BUNDLE.V1", &[&[4u8], &[0u8; 32], &[0u8; 32]]);
+    let bundle = domain_hash(
+        "XCR.HYBRID.KEY_BUNDLE.V1",
+        &[&[4u8], &[0u8; 32], &[0u8; 32]],
+    );
     assert_ne!(bundle, Hash32::ZERO);
     assert_eq!(
         StateCommitment::from(bundle).to_bytes()[0],

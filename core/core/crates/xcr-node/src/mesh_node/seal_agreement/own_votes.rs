@@ -52,7 +52,17 @@ impl NodeState {
         let fresh = match reuse {
             Some(_) => None,
             None => {
-                let shares = select_seal_shares(&self.share_dag, &self.share_meta);
+                if self.rules.rules_at(epoch).edge_relay_rewards {
+                    self.maybe_publish_local_relay_bundle(true);
+                    self.relay_book
+                        .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
+                }
+                let mut shares = select_seal_shares(&self.share_dag, &self.share_meta);
+                let relay_ref = self
+                    .rules
+                    .rules_at(epoch)
+                    .edge_relay_rewards
+                    .then(|| self.prepare_seal_relay_ref(epoch, &mut shares));
                 // The clock, kept strictly monotonic above `consensus_clock.current_mtp_unix`
                 // (`SR-21`) and within the floor and cap from the last seal (§4.2.4): after a halt
                 // the seal is dated at the cap and consensus time catches up seal by seal.
@@ -77,7 +87,10 @@ impl NodeState {
                     return Vec::new();
                 }
                 let settled_fees = Amount::from_bits(self.unsettled_fee_bits.max(0) as u64);
+                self.bft_dag.begin_seal(epoch);
                 let (ops, mut reserves) = self.choose_seal_ops_at(time_unix);
+                reserves.relay = relay_ref;
+                reserves.dag_batches = self.prepare_seal_dag_order_ref(epoch);
                 // Every pool spend this node holds for the epoch, its own votes first
                 // (`docs/CONSENSUS_PONC.md` §4.3.1). Proposing is voting: from now on it votes
                 // for no more pool spends of this epoch.
@@ -246,9 +259,11 @@ impl NodeState {
         seal_id: Option<Hash32>,
     ) -> Vec<SealAction> {
         let epoch = self.active_epoch;
+        let rules_now = *self.rules.rules_at(epoch);
+        self.bft_dag.begin_seal(epoch);
         // A member that votes on the seal votes for no more pool spends of the epoch, and that
         // is on disk first (`docs/CONSENSUS_PONC.md` §4.3.1).
-        if self.rules.rules_at(epoch).fast_pool_spends
+        if rules_now.fast_pool_spends
             && let Err(e) = self.pool_book.begin_seal(epoch)
         {
             eprintln!(
@@ -259,24 +274,69 @@ impl NodeState {
         }
         // This validator attests the state it held right after the seal that opened the epoch.
         let state_root = self.seal_chain.last_root();
-        let Some(state) = self.seal.round.as_ref() else {
-            return Vec::new();
-        };
-        if let Err(e) = save_seal_safety_state(&self.cfg.data_dir, &state.engine.safety_state()) {
-            eprintln!(
-                "[seal] not voting in epoch {}: the vote could not be saved ({e})",
-                epoch.0
+        let last_commitment = self.seal_chain.last_commitment();
+        let (reported_unix, wide_state_commitment) = {
+            let Some(state) = self.seal.round.as_mut() else {
+                return Vec::new();
+            };
+            let persisted = state
+                .engine
+                .signed_vote_metadata(round, kind)
+                .unwrap_or((None, None));
+            let reported_unix = if kind == SealVoteKind::Precommit && rules_now.median_seal_clock {
+                persisted.0.or_else(|| Some(current_unix_secs()))
+            } else {
+                None
+            };
+            let wide_state_commitment = if kind == SealVoteKind::Precommit
+                && rules_now.state_commitment_width != xcr_primitives::DigestWidth::Bits256
+            {
+                persisted.1.or_else(|| {
+                    if last_commitment.digest_width() == rules_now.state_commitment_width {
+                        Some(last_commitment)
+                    } else {
+                        Some(match rules_now.state_commitment_width {
+                            xcr_primitives::DigestWidth::Bits384 => {
+                                xcr_primitives::StateCommitment::V2_384([0u8; 48])
+                            }
+                            xcr_primitives::DigestWidth::Bits512 => {
+                                xcr_primitives::StateCommitment::V3_512([0u8; 64])
+                            }
+                            xcr_primitives::DigestWidth::Bits256 => unreachable!(),
+                        })
+                    }
+                })
+            } else {
+                None
+            };
+            state.engine.record_signed_vote_metadata(
+                round,
+                kind,
+                reported_unix,
+                wide_state_commitment,
             );
-            return Vec::new();
-        }
-        let signature = self.sign_seal_message(&seal_vote_message(
+            if let Err(e) =
+                save_seal_safety_state(&self.cfg.data_dir, &state.engine.safety_state())
+            {
+                eprintln!(
+                    "[seal] not voting in epoch {}: the vote could not be saved ({e})",
+                    epoch.0
+                );
+                return Vec::new();
+            }
+            (reported_unix, wide_state_commitment)
+        };
+        let signing_bytes = xcr_consensus::seal_vote_signing_bytes(
             &self.chain,
             epoch,
             round,
             kind,
-            seal_id.as_ref(),
-            &state_root,
-        ));
+            seal_id,
+            state_root,
+            reported_unix,
+            wide_state_commitment,
+        );
+        let signature = self.sign_seal_bytes(&signing_bytes);
         let vote = SealVote {
             epoch,
             round,
@@ -285,12 +345,14 @@ impl NodeState {
             state_root,
             validator: self.local_address,
             signature,
+            reported_unix,
+            wide_state_commitment,
         };
         broadcast_encrypted(
             &mut self.endpoint,
             &mut self.sessions,
             None,
-            &P2pMessage::SealVote { vote: vote.clone() },
+            &P2pMessage::seal_vote(vote.clone()),
         );
         self.seal
             .round
@@ -344,6 +406,14 @@ impl NodeState {
                     }
                 }
             }
+        }
+        if self.need_relay_bundles_for_decided_seal(
+            certificate.epoch,
+            &body.verified,
+            &body.reserves,
+            from,
+        ) {
+            held_back = true;
         }
         if !held_back {
             let check = check_reserves(&body.reserves, &self.ledger);

@@ -60,7 +60,9 @@ impl NodeState {
             .saturating_sub(self.epoch_start_tx_count) as u32;
         let mining_active =
             !self.standby_locked && !self.awaiting_initial_sync && self.wan_sync.peer.is_none();
-        if self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix {
+        if !self.rules.rules_at(self.active_epoch).median_seal_clock
+            && self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix
+        {
             self.consensus_clock.current_mtp_unix = self.seal.last_seal_time_unix;
             self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
             self.last_epoch_difficulty_q8 = None;

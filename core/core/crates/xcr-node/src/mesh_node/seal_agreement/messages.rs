@@ -52,8 +52,10 @@ impl NodeState {
         if !state.started || proposal.round > state.engine.round() {
             return Ok(());
         }
+        type RelayCommitment = (Address, u32, Hash32);
         let mut reserve_check = None;
-        let mut candidate_body: Option<(Vec<Hash32>, SealReserves, u64)> = None;
+        let mut candidate_body: Option<(Vec<Hash32>, SealReserves, u64, Vec<RelayCommitment>)> =
+            None;
         let base_verdict = if state.rejected.contains(&proposal.seal_id) {
             Verdict::Invalid
         } else if let Some(body) = state.bodies.get(&proposal.seal_id) {
@@ -70,20 +72,31 @@ impl NodeState {
                     reserve_check = Some(check);
                     Verdict::AwaitingReserves
                 } else {
+                    let prev_cert_mtp = self
+                        .rules
+                        .rules_at(self.active_epoch)
+                        .median_seal_clock
+                        .then_some(self.seal.prev_cert_mtp_unix)
+                        .flatten();
                     let judged = judge_seal(
                         body,
                         proposal.valid_round.is_none(),
                         now_unix,
                         self.seal.last_seal_time_unix,
                         self.seal_time_cap_epoch(),
+                        prev_cert_mtp,
                         &self.seal.known_work,
                         &self.share_dag,
                         &self.share_meta,
                         self.unsettled_fee_bits,
                     );
                     if judged == Verdict::Valid {
-                        candidate_body =
-                            Some((body.ops.clone(), body.reserves.clone(), body.time_unix));
+                        candidate_body = Some((
+                            body.ops.clone(),
+                            body.reserves.clone(),
+                            body.time_unix,
+                            body.verified.dag.edge_relay_commitments(),
+                        ));
                     }
                     judged
                 }
@@ -95,9 +108,24 @@ impl NodeState {
         // `NODE-02`: Execute `judge_seal` AND canonical `SealReserves` verification BEFORE
         // touching `pool_book.begin_seal` or `bind_to_seal` (`SealReserves` Account freezes)!
         let verdict = match (base_verdict, candidate_body) {
-            (Verdict::Valid, Some((ops, reserves, seal_time_unix))) => {
+            (Verdict::Valid, Some((ops, reserves, seal_time_unix, relay_commitments))) => {
                 if !self.verify_canonical_seal_reserves(&ops, &reserves, seal_time_unix) {
                     Verdict::Invalid
+                } else if let Some(relay_verdict) = self.judge_seal_relay_commitments(
+                    self.active_epoch,
+                    &relay_commitments,
+                    &reserves,
+                    from,
+                ) {
+                    relay_verdict
+                } else if let Some(dag_verdict) = self.judge_seal_dag_order(
+                    self.active_epoch,
+                    &ops,
+                    &reserves,
+                    seal_time_unix,
+                    from,
+                ) {
+                    dag_verdict
                 } else if let Some(pool_verdict) = self.judge_seal_pool_spends(&reserves, from) {
                     pool_verdict
                 } else {
@@ -386,7 +414,7 @@ impl NodeState {
         src: SocketAddr,
         msg: P2pMessage,
     ) -> io::Result<Flow> {
-        let P2pMessage::SealVote { vote } = msg else {
+        let (P2pMessage::SealVote { vote } | P2pMessage::SealVoteV2 { vote }) = msg else {
             unreachable!("dispatched by message type")
         };
         if self.standby_locked || self.wan_sync.peer.is_some() {
@@ -414,8 +442,26 @@ impl NodeState {
             (actions, stored)
         };
         if stored {
+            let vote_digest = domain_hash(
+                "XCR.SEAL.VOTE.RELAY.V1",
+                &[
+                    &vote.epoch.0.to_le_bytes(),
+                    &vote.round.to_le_bytes(),
+                    &[vote.kind as u8],
+                    vote.validator.as_bytes(),
+                    vote.seal_id
+                        .as_ref()
+                        .map_or(&[0u8; 32][..], |h| h.as_bytes().as_slice()),
+                ],
+            );
+            self.maybe_issue_relay_ack(
+                src,
+                xcr_ponc::RelayTrafficKind::SealConsensus,
+                6,
+                &vote_digest,
+            );
             // New here, so pass it on: votes must reach every member.
-            self.relay_seal(Some(src), &P2pMessage::SealVote { vote });
+            self.relay_seal(Some(src), &P2pMessage::seal_vote(vote));
         }
         self.run_seal_actions(actions, Some(src))?;
         Ok(Flow::Continue)
@@ -441,13 +487,21 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         self.ensure_seal_round();
-        if self
-            .seal
-            .round
-            .as_ref()
-            .is_some_and(|round| certificate.verify(&self.chain, round.engine.committee()))
-        {
+        if self.seal.round.as_ref().is_some_and(|round| {
+            certificate.verify_with_policy(
+                &self.chain,
+                round.engine.committee(),
+                round.engine.require_clock_samples(),
+                round.engine.commitment_width(),
+            )
+        }) {
             self.note_proven_behind(certificate.epoch, src);
+            self.maybe_issue_relay_ack(
+                src,
+                xcr_ponc::RelayTrafficKind::SealConsensus,
+                7,
+                &certificate.seal_id,
+            );
         } else if self.holds_provisional_genesis() {
             // A decision this node's committee did not make: the seal may follow another
             // Epoch 0 than this node's.

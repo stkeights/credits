@@ -269,6 +269,9 @@ mod tests {
         // Maximum legitimate stealth meta-address (1,248 bytes) still parses cleanly.
         let max_stealth = vec![0x5au8; crate::stealth::STEALTH_META_ADDRESS_BYTES];
         let encoded = format_private_address(&max_stealth);
-        assert_eq!(parse_address_text(WORD_PRIVATE, &encoded), Some(max_stealth));
+        assert_eq!(
+            parse_address_text(WORD_PRIVATE, &encoded),
+            Some(max_stealth)
+        );
     }
 }

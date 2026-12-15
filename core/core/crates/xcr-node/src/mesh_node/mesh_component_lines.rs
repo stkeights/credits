@@ -9,7 +9,9 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("mesh probe folder: {e}"))?;
 
+    lines.push(alt_transports_line(&dir));
     lines.push(anchors_line());
+    lines.push(bft_dag_ordering::release_probe_line());
     lines.push(client_rpc_line());
     lines.push(commits_line(&dir)?);
     lines.push(contract_ops_line());
@@ -34,6 +36,7 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
     lines.push(pool_handlers_line());
     lines.push(pool_spends_line());
     lines.push(rate_limits_line());
+    lines.push(relay_rewards::release_probe_line());
     lines.push(seal_agreement_line());
     lines.push(seal_apply_line(&dir)?);
     lines.push(seal_chain_line());
@@ -49,6 +52,17 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
 
     let _ = fs::remove_dir_all(&dir);
     Ok(lines)
+}
+
+fn alt_transports_line(dir: &Path) -> String {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9_730));
+    let mgr = AltTransportManager::load_for_node(dir, Address::from_bytes([0x11; 32]), addr);
+    format!(
+        "mesh.alt_transports has_alt={} pending={} delivered={}",
+        mgr.has_alt_drivers(),
+        mgr.pending_outbox_count(),
+        mgr.delivered_bridge_count()
+    )
 }
 
 fn anchors_line() -> String {

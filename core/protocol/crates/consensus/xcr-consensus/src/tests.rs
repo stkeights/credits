@@ -1027,3 +1027,218 @@ fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto()
     );
     assert_ne!(vetoed.rules_at(EpochId(100)).min_base_fee_bits, 999);
 }
+
+#[test]
+fn bft_dag_wave_leader_causal_cone_linearization_quorum_cert_and_safety_state() {
+    let chain = ChainDomain::new("xcr-bft-dag-cert-test", Hash32::from_bytes([0x42; 32]));
+    let epoch = EpochId(3);
+    let epoch_seed = Hash32::from_bytes([0x77; 32]);
+
+    // 4 hybrid validators with distinct compute weights so wave_leader exercises weighted selection.
+    let mut kps: Vec<Keypair> = (1u8..=4)
+        .map(|i| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [i + 0x20; 32]))
+        .collect();
+    let weights = [100u64, 150, 200, 150]; // total = 600, quorum = 401
+    let members: Vec<QuorumMember> = kps
+        .iter()
+        .zip(weights)
+        .map(|(kp, weight)| QuorumMember {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            weight,
+            wan_rtt_ms: 80,
+        })
+        .collect();
+    let mut committee = QuorumCommittee::new(epoch, members);
+    for kp in &kps {
+        assert!(committee.attach_key_bundle(kp.hybrid_key_bundle().expect("hybrid")));
+    }
+
+    // 1. Deterministic wave leader selection.
+    let empty_comm = QuorumCommittee::new(epoch, Vec::new());
+    assert_eq!(wave_leader(&empty_comm, epoch_seed, 0), None);
+    let leader_w0 = wave_leader(&committee, epoch_seed, 0).expect("wave 0 leader");
+    assert_eq!(wave_leader(&committee, epoch_seed, 0), Some(leader_w0));
+    assert!(committee.get_member(&leader_w0).is_some());
+    // Different waves select across members deterministically.
+    let leader_set: BTreeSet<Address> = (0..32u64)
+        .filter_map(|w| wave_leader(&committee, epoch_seed, w))
+        .collect();
+    assert!(leader_set.len() >= 3);
+
+    // 2. Build 3 rounds (rounds 0, 1, 2) with overlapping op IDs so wave 0 commits!
+    let op_a = Hash32::from_bytes([0xa1; 32]);
+    let op_b = Hash32::from_bytes([0xb2; 32]);
+    let op_c = Hash32::from_bytes([0xc3; 32]);
+    let op_d = Hash32::from_bytes([0xd4; 32]);
+
+    let r0: Vec<DagVertex> = vec![
+        DagVertex::sign(chain, epoch, 0, &mut kps[0], vec![], vec![op_a, op_b]).unwrap(),
+        DagVertex::sign(chain, epoch, 0, &mut kps[1], vec![], vec![op_b, op_c]).unwrap(),
+        DagVertex::sign(chain, epoch, 0, &mut kps[2], vec![], vec![op_c, op_d]).unwrap(),
+        DagVertex::sign(chain, epoch, 0, &mut kps[3], vec![], vec![op_d, op_a]).unwrap(),
+    ];
+    let r0_ids: Vec<Hash32> = r0.iter().map(|v| v.id).collect();
+    let r1: Vec<DagVertex> = (0..4)
+        .map(|i| DagVertex::sign(chain, epoch, 1, &mut kps[i], r0_ids.clone(), vec![]).unwrap())
+        .collect();
+    let r1_ids: Vec<Hash32> = r1.iter().map(|v| v.id).collect();
+    let r2: Vec<DagVertex> = (0..4)
+        .map(|i| DagVertex::sign(chain, epoch, 2, &mut kps[i], r1_ids.clone(), vec![]).unwrap())
+        .collect();
+
+    // Feed identical vertices to two engines in OPPOSING insertion orders!
+    let mut dag_fwd = BftDagEngine::new(committee.clone(), chain);
+    let mut dag_rev = BftDagEngine::new(committee.clone(), chain);
+    for v in r0.iter().chain(r1.iter()).chain(r2.iter()) {
+        assert!(dag_fwd.insert_vertex(v.clone()));
+    }
+    for v in r0
+        .iter()
+        .rev()
+        .chain(r1.iter().rev())
+        .chain(r2.iter().rev())
+    {
+        assert!(dag_rev.insert_vertex(v.clone()));
+    }
+
+    let wave_fwd = dag_fwd
+        .linearize_committed_wave(epoch_seed, 0, 100)
+        .expect("wave 0 commits");
+    let wave_rev = dag_rev
+        .linearize_committed_wave(epoch_seed, 0, 100)
+        .expect("wave 0 commits in reverse order");
+    assert_eq!(wave_fwd, wave_rev);
+    assert_eq!(wave_fwd.epoch, epoch);
+    assert_eq!(wave_fwd.wave, 0);
+    assert_eq!(
+        wave_fwd.batch_digest,
+        CommittedDagWave::compute_batch_digest(epoch, 0, wave_fwd.anchor_id, &wave_fwd.ordered_ops)
+    );
+    // Re-linearizing wave 0 returns None (idempotent / monotonic).
+    assert!(
+        dag_fwd
+            .linearize_committed_wave(epoch_seed, 0, 100)
+            .is_none()
+    );
+    // Unique ops only (`op_a..op_d` appear at most once in the leader's cone).
+    let unique_ops: BTreeSet<Hash32> = wave_fwd.ordered_ops.iter().copied().collect();
+    assert_eq!(unique_ops.len(), wave_fwd.ordered_ops.len());
+    assert_eq!(wave_fwd.ordered_ops.len(), 2); // Round-0 anchor has no parents -> only its own 2 ops!
+
+    // Advance to Wave 1 (rounds 3, 4, 5): round 3 anchor pulls in the remaining uncommitted
+    // round-0..=2 vertices and deduplicates ops already ordered in wave 0!
+    let r2_ids: Vec<Hash32> = r2.iter().map(|v| v.id).collect();
+    let op_e = Hash32::from_bytes([0xe5; 32]);
+    let r3: Vec<DagVertex> = (0..4)
+        .map(|i| {
+            DagVertex::sign(
+                chain,
+                epoch,
+                3,
+                &mut kps[i],
+                r2_ids.clone(),
+                vec![op_e, op_a],
+            )
+            .unwrap()
+        })
+        .collect();
+    let r3_ids: Vec<Hash32> = r3.iter().map(|v| v.id).collect();
+    let r4: Vec<DagVertex> = (0..4)
+        .map(|i| DagVertex::sign(chain, epoch, 4, &mut kps[i], r3_ids.clone(), vec![]).unwrap())
+        .collect();
+    let r4_ids: Vec<Hash32> = r4.iter().map(|v| v.id).collect();
+    let r5: Vec<DagVertex> = (0..4)
+        .map(|i| DagVertex::sign(chain, epoch, 5, &mut kps[i], r4_ids.clone(), vec![]).unwrap())
+        .collect();
+    for v in r3.iter().chain(r4.iter()).chain(r5.iter()) {
+        assert!(dag_fwd.insert_vertex(v.clone()));
+    }
+    for v in r3
+        .iter()
+        .rev()
+        .chain(r4.iter().rev())
+        .chain(r5.iter().rev())
+    {
+        assert!(dag_rev.insert_vertex(v.clone()));
+    }
+    let wave1_fwd = dag_fwd
+        .linearize_committed_wave(epoch_seed, 1, 100)
+        .expect("wave 1 commits");
+    let wave1_rev = dag_rev
+        .linearize_committed_wave(epoch_seed, 1, 100)
+        .expect("wave 1 commits identically under reverse arrival");
+    assert_eq!(wave1_fwd, wave1_rev);
+    // Every op from wave 0 is excluded from wave 1; all remaining 3 unique ops appear once.
+    for op in &wave_fwd.ordered_ops {
+        assert!(!wave1_fwd.ordered_ops.contains(op));
+    }
+    assert_eq!(wave1_fwd.ordered_ops.len(), 3);
+    assert!(wave1_fwd.ordered_ops.contains(&op_e));
+
+    // 3. DagOrderVote & DagOrderCertificate verification with hybrid keys (`>= 2f+1`).
+    let sign_order_vote = |kp: &mut Keypair, w: &CommittedDagWave| -> DagOrderVote {
+        let msg = dag_order_vote_message(&chain, w.epoch, w.wave, w.anchor_id, w.batch_digest);
+        DagOrderVote {
+            epoch: w.epoch,
+            wave: w.wave,
+            anchor_id: w.anchor_id,
+            batch_digest: w.batch_digest,
+            validator: kp.address(),
+            signature: kp.sign(msg.as_bytes()).to_bytes(),
+        }
+    };
+    let votes: Vec<DagOrderVote> = kps
+        .iter_mut()
+        .map(|kp| sign_order_vote(kp, &wave1_fwd))
+        .collect();
+    for (v, &w) in votes.iter().zip(&weights) {
+        assert_eq!(v.verify(&chain, &committee), Some(w));
+        assert_eq!(DagOrderVote::from_bytes(&v.to_bytes()), Some(v.clone()));
+    }
+
+    // Quorum of `[kps[1], kps[2], kps[3]]` = 150 + 200 + 150 = 500 >= 401 -> valid cert!
+    let cert = DagOrderCertificate::from_votes(&chain, &committee, &votes[1..])
+        .expect("quorum cert builds");
+    assert!(cert.verify(&chain, &committee));
+    let wire = cert.to_bytes();
+    assert_eq!(wire.len(), cert.encoded_len());
+    assert_eq!(DagOrderCertificate::from_bytes(&wire), Some(cert.clone()));
+    assert!(DagOrderCertificate::from_bytes(&wire[..wire.len() - 1]).is_none());
+
+    // Below quorum (`[kps[0], kps[1]]` = 250 < 401) -> rejected!
+    assert!(DagOrderCertificate::from_votes(&chain, &committee, &votes[..2]).is_none());
+    let short_cert = DagOrderCertificate {
+        votes: cert.votes[..2].to_vec(),
+        ..cert.clone()
+    };
+    assert!(!short_cert.verify(&chain, &committee));
+
+    // Duplicate signer -> rejected!
+    let mut dup_cert = short_cert.clone();
+    dup_cert.votes.push(dup_cert.votes[0].clone());
+    assert!(!dup_cert.verify(&chain, &committee));
+
+    // Wrong chain or tampered batch_digest -> rejected!
+    let other_chain = ChainDomain::new("xcr-other-dag", Hash32::ZERO);
+    assert!(!cert.verify(&other_chain, &committee));
+    let mut tampered = cert.clone();
+    tampered.batch_digest = Hash32::from_bytes([0xff; 32]);
+    assert!(!tampered.verify(&chain, &committee));
+
+    // 4. DagSafetyState anti-equivocation + round-trip.
+    let mut safety = DagSafetyState::new(epoch);
+    assert!(safety.record_authored_round(0, r0[0].id));
+    assert!(safety.record_authored_round(0, r0[0].id)); // idempotent
+    assert!(!safety.record_authored_round(0, r0[1].id)); // conflicting vertex refused!
+    assert!(safety.record_order_vote(1, wave1_fwd.anchor_id, wave1_fwd.batch_digest));
+    assert!(safety.record_order_vote(1, wave1_fwd.anchor_id, wave1_fwd.batch_digest));
+    assert!(!safety.record_order_vote(1, wave1_fwd.anchor_id, Hash32::from_bytes([0xee; 32])));
+
+    let encoded = safety.encode();
+    assert_eq!(DagSafetyState::decode(&encoded), Some(safety));
+    assert!(DagSafetyState::decode(&encoded[..encoded.len() - 1]).is_none());
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(DagSafetyState::decode(&trailing).is_none());
+}
