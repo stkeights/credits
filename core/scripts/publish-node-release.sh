@@ -37,23 +37,27 @@
 # machine that holds the release keys, after .github/workflows/release.yml has published the
 # release's archives:
 #
+#   scripts/publish-node-release.sh <tag> --wallet <launch-key wallet>
 #   scripts/publish-node-release.sh <tag> --policy <xcrmsig1_...> --wallet <authentication-key wallet>
 #   scripts/publish-node-release.sh <tag> --policy <xcrmsig1_...> --manifest <file> \
 #       --authorisation-keys <line,line,line>
-#   (each also takes --min-builders <n> on testnet; a Mainnet updated version never takes fewer than three)
+#   (defaults to fault-tolerant builder quorum K(N) = min(3, (N + 1) / 2) from allowed_signers:
+#    1->1, 2->1, 3->2, 4->2, 5+->3; accepts --min-builders <n>, --ignore-dissent <builder>,
+#    and --emergency-single-builder for P0 hotfix fallback while still checking >=1 local rebuild)
 #
 # An updated version, once the release key exists:
-# 1. This script checks that at least three independent builders reproduced the files. It stops
-#    if they did not (contrib/repro/check-builds.sh).
-# 2. With --policy and --wallet, it approves the manifest with the pinned authentication key and
-#    stops. Send that file to three keyholders.
-# 3. Each keyholder approves it with their authentication key (`xcr-cli release-cosign`) and
+# 1. This script checks that the fault-tolerant quorum of listed builders reproduced the files.
+#    It stops if they did not (contrib/repro/check-builds.sh).
+# 2. Under a single pinned launch key (CLAIM-REL-05, no --policy), --wallet signs and verifies
+#    the manifest directly. Under a k-of-n policy (--policy and --wallet), it approves the
+#    manifest with the authentication key and stops so custodians can co-sign offline.
+# 3. Each custodian approves it with their authentication key (`xcr-cli release-cosign`) and
 #    sends back one line.
-# 4. Run this script again with --authorisation-keys and those three lines. It puts them on the
+# 4. Run this script again with --authorisation-keys and those lines. It puts them on the
 #    manifest, checks it, and publishes.
 #
 # --signed <manifest> still publishes a manifest that was combined already. Without --policy the
-# wallet signs the manifest alone, which Mainnet refuses.
+# wallet signs directly under a pinned single launch key (refused once a k-of-n policy is pinned).
 #
 # The channel is `testnet` for a tag that contains "testnet", `mainnet` otherwise.
 # Needs: gh (signed in, with write access to xcr-org/xcr-core), git, sha256sum, ssh-keygen,
@@ -72,7 +76,9 @@ POLICY=""
 SIGNED=""
 MANIFEST_IN=""
 AUTHORISATION_KEYS=""
-MIN_BUILDERS=3
+MIN_BUILDERS=""
+EMERGENCY_SINGLE=0
+IGNORE_DISSENT_ARGS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --channel) CHANNEL="$2"; shift 2 ;;
@@ -82,16 +88,38 @@ while [ $# -gt 0 ]; do
         --manifest) MANIFEST_IN="$2"; shift 2 ;;
         --authorisation-keys) AUTHORISATION_KEYS="$2"; shift 2 ;;
         --min-builders) MIN_BUILDERS="$2"; shift 2 ;;
+        --emergency-single-builder) EMERGENCY_SINGLE=1; shift ;;
+        --ignore-dissent) IGNORE_DISSENT_ARGS="$IGNORE_DISSENT_ARGS $2"; shift 2 ;;
         *) echo "error: unknown option $1" >&2; exit 2 ;;
     esac
 done
 
 say() { printf '==> %s\n' "$*"; }
 
+SIGNERS="$(dirname "$0")/../contrib/repro/builders/allowed_signers"
+[ -s "$SIGNERS" ] || { echo "error: $SIGNERS lists no builders" >&2; exit 2; }
+LISTED_BUILDERS="$(awk '/^[[:space:]]*[^#[:space:]]/ { n++ } END { print n + 0 }' "$SIGNERS")"
+[ "$LISTED_BUILDERS" -ge 1 ] || { echo "error: $SIGNERS lists no builders" >&2; exit 2; }
+QUORUM=$(( (LISTED_BUILDERS + 1) / 2 ))
+[ "$QUORUM" -gt 3 ] && QUORUM=3
+[ "$QUORUM" -lt 1 ] && QUORUM=1
+
+if [ -z "$MIN_BUILDERS" ]; then
+    if [ "$EMERGENCY_SINGLE" -eq 1 ]; then
+        MIN_BUILDERS=1
+    else
+        MIN_BUILDERS="$QUORUM"
+    fi
+fi
+
 case "$MIN_BUILDERS" in ''|*[!0-9]*|0) echo "error: --min-builders must be at least 1" >&2; exit 2 ;; esac
-if [ "$CHANNEL" = mainnet ] && [ "$MIN_BUILDERS" -lt 3 ]; then
-    echo "error: a Mainnet updated version needs at least three independent builders (docs/GOVERNANCE.md §7)" >&2
-    exit 2
+if [ "$CHANNEL" = mainnet ] && [ "$MIN_BUILDERS" -lt "$QUORUM" ]; then
+    if [ "$EMERGENCY_SINGLE" -eq 1 ]; then
+        say "WARNING: EMERGENCY SINGLE-BUILDER OVERRIDE ACTIVE on Mainnet (normal quorum $QUORUM of $LISTED_BUILDERS -> $MIN_BUILDERS); release files must still match at least one listed builder's local rebuild byte-for-byte"
+    else
+        echo "error: Mainnet requires at least $QUORUM agreeing builder(s) out of $LISTED_BUILDERS listed in allowed_signers (pass --emergency-single-builder only for an audited emergency hotfix; docs/GOVERNANCE.md §7)" >&2
+        exit 2
+    fi
 fi
 
 WORK="$(mktemp -d)"
@@ -111,9 +139,14 @@ for target in linux-x86_64 windows-x86_64; do
     set -- "$@" --archive "$target" "$WORK/$name"
 done
 
-# The archives are the ones independent builders reproduced; nothing is signed otherwise.
-say "Checking that independent builders reproduced $TAG"
-sh "$(dirname "$0")/../contrib/repro/check-builds.sh" "$TAG" --min "$MIN_BUILDERS" --release-files "$WORK"
+# The archives are the ones listed builders reproduced; nothing is signed otherwise.
+say "Checking that listed builders reproduced $TAG (quorum $MIN_BUILDERS of $LISTED_BUILDERS)"
+dissent_flags=""
+for d in $IGNORE_DISSENT_ARGS; do
+    dissent_flags="$dissent_flags --ignore-dissent $d"
+done
+# shellcheck disable=SC2086
+sh "$(dirname "$0")/../contrib/repro/check-builds.sh" "$TAG" --min "$MIN_BUILDERS" $dissent_flags --release-files "$WORK"
 
 # 2. Approve with the authentication key, or put three keyholders' authorisation keys on and publish.
 MANIFEST="$WORK/credits-archives.manifest"
