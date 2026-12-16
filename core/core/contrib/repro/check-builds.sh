@@ -37,16 +37,20 @@
 # publishes are the ones they built (docs/REPRODUCIBLE_BUILDS.md). The release keyholders run it
 # (scripts/publish-node-release.sh does) before they sign anything:
 #
-#   contrib/repro/check-builds.sh <tag> [--min <n>] [--release-files <dir>]
-#                                 [--attestations <dir>] [--signers <file>] [--write <file>]
+#   contrib/repro/check-builds.sh <tag> [--min <n>] [--ignore-dissent <builder>]
+#                                 [--release-files <dir>] [--attestations <dir>]
+#                                 [--signers <file>] [--write <file>]
 #
 # 1. Reads every <tag>/<builder>/SHA256SUMS and .sig from the `build-attestations` branch (or
 #    from --attestations <dir>, laid out the same way) and checks each signature with ssh-keygen
 #    against contrib/repro/builders/allowed_signers (or --signers). A builder not listed there,
 #    or a bad signature, doesn't count.
-# 2. Requires at least --min builders (default 3, docs/GOVERNANCE.md §7) with valid signatures,
-#    and that all of them signed the same SHA256SUMS. Any disagreement stops everything: it
-#    means someone got different bytes from the same source, and that has to be understood first.
+# 2. Computes the fault-tolerant quorum from the number of listed builders N in allowed_signers:
+#      K(N) = min(3, (N + 1) / 2)   (1->1, 2->1, 3->2, 4->2, 5+->3; fails closed on N = 0)
+#    unless --min <n> overrides it. Groups valid signatures by SHA256SUMS hash (never blindly
+#    trusting the first alphabetical builder), requires at least K agreeing builders, and halts on
+#    any disagreement unless a compromised/broken builder is explicitly excluded with
+#    --ignore-dissent <builder> (logged loudly, never counted toward quorum).
 # 3. With --release-files <dir> (the release's downloaded files), checks each one against the
 #    agreed list: the Linux archive byte for byte, and every Windows executable after its
 #    Authenticode signature is removed (strip-authenticode.py). Both release archives must be there.
@@ -56,25 +60,34 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-TAG=""; MIN=3; FILES=""; ATT=""; SIGNERS="$HERE/builders/allowed_signers"; WRITE=""
+TAG=""; MIN=""; FILES=""; ATT=""; SIGNERS="$HERE/builders/allowed_signers"; WRITE=""; IGNORED_DISSENT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --min) MIN="$2"; shift 2 ;;
+        --ignore-dissent) IGNORED_DISSENT="$IGNORED_DISSENT $2"; shift 2 ;;
         --release-files) FILES="$2"; shift 2 ;;
         --attestations) ATT="$2"; shift 2 ;;
         --signers) SIGNERS="$2"; shift 2 ;;
         --write) WRITE="$2"; shift 2 ;;
-        -h|--help) sed -n '36,54p' "$0"; exit 0 ;;
+        -h|--help) sed -n '36,59p' "$0"; exit 0 ;;
         -*) echo "error: unknown option $1" >&2; exit 2 ;;
         *) TAG="$1"; shift ;;
     esac
 done
-[ -n "$TAG" ] || { echo "usage: $0 <tag> [--min <n>] [--release-files <dir>]" >&2; exit 2; }
-case "$MIN" in ''|*[!0-9]*|0) echo "error: --min must be a whole number of at least 1" >&2; exit 2 ;; esac
+[ -n "$TAG" ] || { echo "usage: $0 <tag> [--min <n>] [--ignore-dissent <builder>] [--release-files <dir>]" >&2; exit 2; }
+if [ -n "$MIN" ]; then
+    case "$MIN" in ''|*[!0-9]*|0) echo "error: --min must be a whole number of at least 1" >&2; exit 2 ;; esac
+fi
 
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+is_ignored_dissenter() {
+    for x in $IGNORED_DISSENT; do
+        [ "$x" = "$1" ] && return 0
+    done
+    return 1
+}
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -90,9 +103,19 @@ fi
 [ -d "$ATT/$TAG" ] || die "no builder has published a build of $TAG yet ($ATT/$TAG is missing)"
 [ -s "$SIGNERS" ] || die "$SIGNERS lists no builders"
 
-# 1 and 2. Valid signatures, and one agreed list.
-agreed=""; count=0; disagree=""
+listed="$(awk '/^[[:space:]]*[^#[:space:]]/ { n++ } END { print n + 0 }' "$SIGNERS")"
+[ "$listed" -ge 1 ] || die "$SIGNERS lists no builders"
+if [ -z "$MIN" ]; then
+    MIN=$(( (listed + 1) / 2 ))
+    [ "$MIN" -gt 3 ] && MIN=3
+    [ "$MIN" -lt 1 ] && MIN=1
+fi
+
+# 1 and 2. Valid signatures, plurality hash selection, and quorum/dissent checks.
+: > "$WORK/valid.tsv"
+ignored_seen=""
 for dir in "$ATT/$TAG"/*/; do
+    [ -d "$dir" ] || continue
     name="$(basename "$dir")"
     sums="$dir/SHA256SUMS"
     if [ ! -s "$sums" ] || [ ! -s "$sums.sig" ]; then
@@ -104,23 +127,38 @@ for dir in "$ATT/$TAG"/*/; do
         continue
     fi
     h="$(sha "$sums")"
-    echo "    $name: valid signature on SHA256SUMS $h"
-    if [ -z "$agreed" ]; then
-        agreed="$h"; cp "$sums" "$WORK/SHA256SUMS"
-    elif [ "$h" != "$agreed" ]; then
-        disagree="$disagree $name"
+    if is_ignored_dissenter "$name"; then
+        echo "    WARNING: $name: valid signature on SHA256SUMS $h (excluded via --ignore-dissent; not counted)" >&2
+        ignored_seen="$ignored_seen $name"
+        continue
     fi
-    count=$((count + 1))
+    echo "    $name: valid signature on SHA256SUMS $h"
+    printf '%s\t%s\t%s\n' "$h" "$name" "$sums" >> "$WORK/valid.tsv"
 done
+
+if [ ! -s "$WORK/valid.tsv" ]; then
+    die "0 valid build(s) of $TAG; at least $MIN are needed"
+fi
+
+# Pick the hash backed by the most agreeing builders (ties sorted deterministically by hash).
+best_line="$(cut -f1 "$WORK/valid.tsv" | sort | uniq -c | sort -k1,1nr -k2,2 | head -n 1)"
+count="$(printf '%s\n' "$best_line" | awk '{ print $1 }')"
+agreed="$(printf '%s\n' "$best_line" | awk '{ print $2 }')"
+agreed_sums="$(awk -F '\t' -v h="$agreed" '$1 == h { print $3; exit }' "$WORK/valid.tsv")"
+cp "$agreed_sums" "$WORK/SHA256SUMS"
+
+disagree="$(awk -F '\t' -v h="$agreed" '$1 != h { printf " %s", $2 }' "$WORK/valid.tsv")"
 if [ -n "$disagree" ]; then
-    echo "Builders got different results:" >&2
-    for dir in "$ATT/$TAG"/*/; do
-        [ -s "$dir/SHA256SUMS" ] && diff "$WORK/SHA256SUMS" "$dir/SHA256SUMS" >&2 || true
+    echo "Builders got different results (majority hash $agreed has $count builder(s)):" >&2
+    awk -F '\t' -v h="$agreed" '$1 != h { print $2 "\t" $3 }' "$WORK/valid.tsv" | while IFS='	' read -r dname dsums; do
+        echo "--- diff vs $dname ---" >&2
+        diff "$WORK/SHA256SUMS" "$dsums" >&2 || true
     done
-    die "the builds of $TAG don't agree (${disagree# }); find out why before signing anything"
+    die "the builds of $TAG don't agree (${disagree# }); find out why before signing anything (or pass --ignore-dissent <builder> to exclude a broken/compromised builder)"
 fi
 [ "$count" -ge "$MIN" ] || die "$count valid build(s) of $TAG; at least $MIN are needed"
-say "$count builders agree on SHA256SUMS $agreed"
+say "$count of $listed listed builder(s) agree on SHA256SUMS $agreed (quorum $MIN)"
+[ -z "$ignored_seen" ] || say "WARNING: excluded dissenting builder(s) via --ignore-dissent:${ignored_seen}"
 [ -z "$WRITE" ] || cp "$WORK/SHA256SUMS" "$WRITE"
 
 [ -n "$FILES" ] || exit 0

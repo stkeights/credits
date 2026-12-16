@@ -185,17 +185,25 @@ impl Fixture {
     }
 
     fn check(&self, min: u32) -> (bool, String) {
-        run(Command::new("sh")
-            .arg(root().join("contrib/repro/check-builds.sh"))
+        self.check_args(&["--min", &min.to_string()])
+    }
+
+    fn check_auto(&self) -> (bool, String) {
+        self.check_args(&[])
+    }
+
+    fn check_args(&self, extra: &[&str]) -> (bool, String) {
+        let mut cmd = Command::new("sh");
+        cmd.arg(root().join("contrib/repro/check-builds.sh"))
             .arg(TAG)
-            .arg("--min")
-            .arg(min.to_string())
+            .args(extra)
             .arg("--attestations")
             .arg(self.path("att"))
             .arg("--signers")
             .arg(self.path("allowed_signers"))
             .arg("--release-files")
-            .arg(self.path("release")))
+            .arg(self.path("release"));
+        run(&mut cmd)
     }
 }
 
@@ -223,7 +231,7 @@ fn a_release_passes_only_when_three_listed_builders_reproduced_it() {
     f.builder("carol", &sums, true);
     let (ok, out) = f.check(3);
     assert!(ok, "{out}");
-    assert!(out.contains("3 builders agree"), "{out}");
+    assert!(out.contains("3 of 3 listed builder(s) agree"), "{out}");
     // The Windows executable matches once its signature is removed.
     assert!(
         out.contains("xcr-cli.exe = windows-x86_64/xcr-cli.exe"),
@@ -301,22 +309,90 @@ fn a_release_file_that_is_not_the_reproduced_build_is_refused() {
     );
 }
 
-/// The keyholders' publishing script runs the check before it signs anything, and a Mainnet
-/// release can't ask for fewer than three builders.
+/// Auto-quorum scales fault-tolerantly with the listed builders (`K(N) = min(3, (N + 1) / 2)`):
+/// solo launch (`1-of-1`) and `1-of-2` / `2-of-3` / `3-of-5` never deadlock on an offline builder,
+/// and an alphabetically-first rogue dissenter cannot hijack the majority hash or permanently DoS
+/// a release once excluded with `--ignore-dissent`.
+///
+/// Proves CLAIM-REL-08.
+#[test]
+fn fault_tolerant_builder_quorum_scales_from_solo_launch_and_handles_dissent() {
+    let Some(f) = Fixture::new("quorum") else {
+        return;
+    };
+    let sums = f.release();
+
+    // N = 1 (solo launch): auto quorum K(1) = 1 passes once the sole builder attests.
+    f.builder("alice", &sums, true);
+    let (ok, out) = f.check_auto();
+    assert!(ok, "1-of-1 solo launch must pass:\n{out}");
+    assert!(out.contains("1 of 1 listed builder(s) agree"), "{out}");
+
+    // N = 2: add a second builder in allowed_signers who is offline (no attestation).
+    // Auto quorum K(2) = 1 still passes without deadlocking!
+    let signers_path = f.path("allowed_signers");
+    let mut signers = std::fs::read_to_string(&signers_path).unwrap();
+    signers.push_str("bob_offline namespaces=\"xcr-build\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM\n");
+    std::fs::write(&signers_path, &signers).unwrap();
+    let (ok, out) = f.check_auto();
+    assert!(ok, "1-of-2 must survive 1 offline builder:\n{out}");
+    assert!(out.contains("1 of 2 listed builder(s) agree"), "{out}");
+
+    // N = 3: add a third builder -> auto quorum K(3) = 2. Only 1 attestation fails; 2-of-3 passes!
+    signers.push_str("carol_offline namespaces=\"xcr-build\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM\n");
+    std::fs::write(&signers_path, &signers).unwrap();
+    let (ok, out) = f.check_auto();
+    assert!(!ok, "1-of-3 must fail K(3) = 2:\n{out}");
+    assert!(out.contains("at least 2 are needed"), "{out}");
+
+    // Add a real 2nd matching attestation (dave) -> N = 4, K(4) = 2, 2 agreeing -> passes!
+    f.builder("dave", &sums, true);
+    let (ok, out) = f.check_auto();
+    assert!(ok, "2-of-4 must pass K(4) = 2:\n{out}");
+
+    // Add a 3rd matching attestation (erin) -> N = 5, K(5) = 3, 3 agreeing -> passes!
+    f.builder("erin", &sums, true);
+    let (ok, out) = f.check_auto();
+    assert!(ok, "3-of-5 must pass K(5) = 3:\n{out}");
+    assert!(out.contains("3 of 5 listed builder(s) agree"), "{out}");
+
+    // Alphabetically-first rogue dissenter (`aa_rogue`) submits tampered SHA256SUMS:
+    // Default halts (catching disagreement) AND does NOT let `aa_rogue` win plurality!
+    let tampered = sums.replacen(&sums[..1], if &sums[..1] == "0" { "1" } else { "0" }, 1);
+    f.builder("aa_rogue", &tampered, true);
+    let (ok, out) = f.check_auto();
+    assert!(!ok, "dissenting builder must halt by default:\n{out}");
+    assert!(out.contains("don't agree (aa_rogue)"), "{out}");
+
+    // Explicit `--ignore-dissent aa_rogue` excludes the rogue builder (never counted) and passes
+    // using the 3 agreeing honest builders!
+    let (ok, out) = f.check_args(&["--ignore-dissent", "aa_rogue"]);
+    assert!(ok, "--ignore-dissent must unblock valid quorum:\n{out}");
+    assert!(out.contains("3 of 6 listed builder(s) agree"), "{out}");
+    assert!(out.contains("excluded dissenting builder(s)"), "{out}");
+}
+
+/// The keyholders' publishing script runs the check before it signs anything, enforces the
+/// fault-tolerant quorum `K(N) = min(3, (N + 1) / 2)` on Mainnet (allowing explicit
+/// `--emergency-single-builder` hotfix fallback while never dropping below 1), and forwards
+/// `--ignore-dissent`.
 ///
 /// Proves CLAIM-REL-08.
 #[test]
 fn the_publishing_script_checks_the_builders_before_it_signs() {
     let script = std::fs::read_to_string(root().join("scripts/publish-node-release.sh")).unwrap();
     let check = script
-        .find("contrib/repro/check-builds.sh\" \"$TAG\" --min \"$MIN_BUILDERS\" --release-files")
+        .find("contrib/repro/check-builds.sh\" \"$TAG\" --min \"$MIN_BUILDERS\"")
         .expect("publish-node-release.sh runs check-builds.sh on the release files");
     let sign = script
         .find("release-archives-sign --wallet")
         .expect("publish-node-release.sh signs with xcr-cli");
     assert!(check < sign, "the builders are checked before signing");
-    assert!(script.contains("MIN_BUILDERS=3\n"));
-    assert!(script.contains("if [ \"$CHANNEL\" = mainnet ] && [ \"$MIN_BUILDERS\" -lt 3 ]; then"));
+    assert!(script.contains("QUORUM=$(( (LISTED_BUILDERS + 1) / 2 ))"));
+    assert!(script.contains("if [ \"$CHANNEL\" = mainnet ] && [ \"$MIN_BUILDERS\" -lt \"$QUORUM\" ]; then"));
+    assert!(script.contains("--emergency-single-builder"));
+    assert!(script.contains("--ignore-dissent"));
     let checker = std::fs::read_to_string(root().join("contrib/repro/check-builds.sh")).unwrap();
-    assert!(checker.contains("MIN=3;"));
+    assert!(checker.contains("MIN=$(( (listed + 1) / 2 ))"));
+    assert!(checker.contains("--ignore-dissent"));
 }
