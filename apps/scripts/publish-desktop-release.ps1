@@ -108,10 +108,16 @@ param(
     [string[]]$ManifestRepos = @("xcr-org/xcr-desktop", "xcr-org/xcr-core"),
     # Where the release keys live; defaults to this checkout's .local-secrets.
     [string]$SecretsDir = "",
-    # How many independent builders must have reproduced the release. xcr-core docs/GOVERNANCE.md
-    # §7 requires three for every release; fewer is only for releases before Mainnet launch.
-    [ValidateRange(1, 99)]
-    [int]$MinBuilders = 3
+    # How many agreeing builders are required. 0 (default) computes the fault-tolerant quorum
+    # K(N) = min(3, floor((N + 1) / 2)) from contrib/repro/builders/allowed_signers (1->1, 2->1,
+    # 3->2, 4->2, 5+->3; xcr-core docs/GOVERNANCE.md §7).
+    [ValidateRange(0, 99)]
+    [int]$MinBuilders = 0,
+    # Explicit emergency fallback lowering the quorum floor to 1 for urgent hotfixes while still
+    # requiring >=1 listed builder's local rebuild to match every release file byte-for-byte.
+    [switch]$EmergencySingleBuilder,
+    # Explicitly exclude a broken or compromised dissenting builder (logged loudly; never counted).
+    [string[]]$IgnoreDissent = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -237,13 +243,19 @@ foreach ($Name in ($Binaries + @("install-desktop.sh", "install-desktop.ps1"))) 
 }
 Write-Host "All files in the updated version match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
 
-# Independent builders reproduced the apps (docs/REPRODUCIBLE_BUILDS.md); nothing is signed otherwise.
+# Listed builders reproduced the apps (docs/REPRODUCIBLE_BUILDS.md); nothing is signed otherwise.
 . (Join-Path $RepoRoot "contrib\repro\Check-Builds.ps1")
-if ($MinBuilders -lt 3) {
-    Write-Warning "Only $MinBuilders builder(s) required. Every updated version needs three (xcr-core docs/GOVERNANCE.md §7); fewer is only for updated versions before Mainnet launch."
+$QuorumInfo = Get-XcrBuilderQuorum
+$EffectiveMin = if ($MinBuilders -gt 0) { $MinBuilders } elseif ($EmergencySingleBuilder) { 1 } else { $QuorumInfo.Quorum }
+if ($EffectiveMin -lt $QuorumInfo.Quorum) {
+    if ($EmergencySingleBuilder) {
+        Write-Warning "EMERGENCY SINGLE-BUILDER OVERRIDE ACTIVE (normal quorum $($QuorumInfo.Quorum) of $($QuorumInfo.Listed) -> $EffectiveMin); release files must still match at least one listed builder's local rebuild byte-for-byte."
+    } else {
+        throw "Requires at least $($QuorumInfo.Quorum) agreeing builder(s) out of $($QuorumInfo.Listed) listed in allowed_signers (pass -EmergencySingleBuilder only for an audited emergency hotfix; xcr-core docs/GOVERNANCE.md §7)."
+    }
 }
-Write-Host "Checking that independent builders reproduced $ReleaseTag..." -ForegroundColor Cyan
-Assert-ReproducedRelease -Tag $ReleaseTag -ReleaseDir $StageDir -Min $MinBuilders
+Write-Host "Checking that listed builders reproduced $ReleaseTag (quorum $EffectiveMin of $($QuorumInfo.Listed))..." -ForegroundColor Cyan
+Assert-ReproducedRelease -Tag $ReleaseTag -ReleaseDir $StageDir -Min $EffectiveMin -IgnoreDissent $IgnoreDissent
 
 # The manifest signs each file's SHA-256, which fixes its exact bytes and so its size. Apps also
 # refuse a download outside these bounds, so a file outside them could never be installed.

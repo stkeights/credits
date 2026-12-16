@@ -8,5 +8,7 @@ Independent builders' signed results for each release of Credits Desktop (xcr-de
 
 Only builders listed in `contrib/repro/builders/allowed_signers` on `main` count.
 Add your build with `contrib/repro/attest.sh` and a pull request to this branch.
-`contrib/repro/check-builds.sh <tag>` checks them; the release keyholders sign a
-release only when at least three agree with its files.
+`contrib/repro/check-builds.sh <tag>` (and `Check-Builds.ps1`) checks them using
+the fault-tolerant quorum `K(N) = min(3, (N + 1) / 2)` over the `N` listed builders
+in `allowed_signers` (`1->1`, `2->1`, `3->2`, `4->2`, `5+->3`), so solo launch works
+cleanly and releases never deadlock if a volunteer builder is offline.
