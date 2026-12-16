@@ -130,9 +130,9 @@ mod wallet_move;
 
 pub use command::Command;
 pub use external::external_network;
-pub use swaps::{MAX_CROSS_CHAIN_TIMELOCK_SECS, safe_taker_timelock_secs};
 use poller::Poller;
 use shared::{Books, apply_identity, fee, mutate, network_error, now_secs, read, receipt, toast};
+pub use swaps::{MAX_CROSS_CHAIN_TIMELOCK_SECS, safe_taker_timelock_secs};
 
 type Shared = Arc<Mutex<Arc<Snapshot>>>;
 /// The unlocked wallet: its master seed and the seed for the network in use

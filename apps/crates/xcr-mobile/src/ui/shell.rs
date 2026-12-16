@@ -126,8 +126,8 @@ impl MobileApp {
         // A payment link from a tag, the camera app or another app, once the wallet is unlocked.
         self.show_held_link(&snap);
         // Estate cards are kept only while their screen shows them.
-        let estate_shown = cur_route == Some(Route::Safeguards)
-            && self.safety.section == safety::Section::Estate;
+        let estate_shown =
+            cur_route == Some(Route::Safeguards) && self.safety.section == safety::Section::Estate;
         safety::forget_estate_unless_shown(&snap, estate_shown, &self.ctrl, &mut self.safety);
 
         // The screen is being recorded, mirrored or shown on another display (iOS): draw a

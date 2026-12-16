@@ -93,8 +93,7 @@ pub const MAKER_WARN_SECS: u64 = 2 * MAKER_CLTV_DELTA_SECS;
 /// Minimum invoice lifetime in minutes accepted by [`lock_expiry`] (`(INVOICE_MARGIN_SECS + MIN_LOCK_SECS) / 60`).
 pub const MIN_INVOICE_LIFETIME_MINS: u64 = (INVOICE_MARGIN_SECS + MIN_LOCK_SECS) / 60;
 const _: () = assert!(
-    MIN_INVOICE_LIFETIME_MINS == 75
-        && (INVOICE_MARGIN_SECS + MIN_LOCK_SECS).is_multiple_of(60)
+    MIN_INVOICE_LIFETIME_MINS == 75 && (INVOICE_MARGIN_SECS + MIN_LOCK_SECS).is_multiple_of(60)
 );
 /// The longest invoice description shown.
 pub const DESCRIPTION_CHARS: usize = 120;

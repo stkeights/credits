@@ -258,9 +258,7 @@ impl fmt::Debug for Command {
                 .finish(),
             Self::Unlock { .. } => f.write_str("Unlock { passcode: <redacted> }"),
             Self::UnlockWithBiometric => f.write_str("UnlockWithBiometric"),
-            Self::EnableBiometric { .. } => {
-                f.write_str("EnableBiometric { passcode: <redacted> }")
-            }
+            Self::EnableBiometric { .. } => f.write_str("EnableBiometric { passcode: <redacted> }"),
             Self::DisableBiometric => f.write_str("DisableBiometric"),
             Self::Lock => f.write_str("Lock"),
             Self::ConfirmBackup => f.write_str("ConfirmBackup"),
@@ -274,7 +272,9 @@ impl fmt::Debug for Command {
             Self::SetHideFigures(v) => f.debug_tuple("SetHideFigures").field(v).finish(),
             Self::SetNetwork(n) => f.debug_tuple("SetNetwork").field(n).finish(),
             Self::Refresh => f.write_str("Refresh"),
-            Self::AddNode { address } => f.debug_struct("AddNode").field("address", address).finish(),
+            Self::AddNode { address } => {
+                f.debug_struct("AddNode").field("address", address).finish()
+            }
             Self::HomeNode(c) => f.debug_tuple("HomeNode").field(c).finish(),
             Self::Lightning(c) => f.debug_tuple("Lightning").field(c).finish(),
             Self::DismissToast => f.write_str("DismissToast"),
@@ -344,9 +344,10 @@ impl fmt::Debug for Command {
                 .field("price_bits", price_bits)
                 .field("immediate_or_cancel", immediate_or_cancel)
                 .finish(),
-            Self::CancelOrder { order_id } => {
-                f.debug_struct("CancelOrder").field("order_id", order_id).finish()
-            }
+            Self::CancelOrder { order_id } => f
+                .debug_struct("CancelOrder")
+                .field("order_id", order_id)
+                .finish(),
             Self::AddLiquidity {
                 ticker, xcr, units, ..
             } => f

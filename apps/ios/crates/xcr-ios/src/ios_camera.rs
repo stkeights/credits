@@ -287,11 +287,7 @@ unsafe fn camera_permission(media: &NSString, stop: &mpsc::Receiver<()>) -> Resu
     let (tx, rx) = mpsc::channel::<bool>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let block = RcBlock::new(move |granted: Bool| {
-        if let Some(tx) = tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(tx) = tx.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = tx.send(granted.as_bool());
         }
     });

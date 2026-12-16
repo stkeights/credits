@@ -279,7 +279,11 @@ fn coin_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
                     snap.show(off.xcr_amount),
                     rail_name(&off.counter_asset)
                 ),
-                if counter_lock.is_ok() { "Take" } else { "Unsafe" },
+                if counter_lock.is_ok() {
+                    "Take"
+                } else {
+                    "Unsafe"
+                },
                 None,
             );
             if resp.clicked()

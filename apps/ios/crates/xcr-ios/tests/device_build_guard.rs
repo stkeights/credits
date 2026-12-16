@@ -156,7 +156,7 @@ fn the_app_has_no_debug_overrides_or_demo_mode() {
     }
     for (file, line) in code() {
         // The one environment read: `HOME`, which on iOS is the app's sandbox container.
-        let home = file == "ios.rs" && line == r#"std::env::var_os("HOME")"#;
+        let home = file == "ios.rs" && line == r#"let dir = std::env::var_os("HOME")"#;
         assert!(
             !line.contains("XCR_MOBILE_") && (home || !line.contains("env::var")),
             "{file}: the iOS app must not read overrides from the environment: {line}"
