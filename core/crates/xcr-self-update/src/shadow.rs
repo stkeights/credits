@@ -75,7 +75,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Option<Str
     let mut total = 0usize;
     loop {
         let avail = match reader.fill_buf() {
-            Ok(b) if b.is_empty() => {
+            Ok([]) => {
                 if total == 0 {
                     return None;
                 }

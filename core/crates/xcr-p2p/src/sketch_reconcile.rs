@@ -87,10 +87,9 @@ pub fn siphash24(k0: u64, k1: u64, msg: &[u8]) -> u64 {
     let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
     let mut v3 = k1 ^ 0x7465_6462_7974_6573;
 
-    let chunks = msg.chunks_exact(8);
-    let rem = chunks.remainder();
+    let (chunks, rem) = msg.as_chunks::<8>();
     for chunk in chunks {
-        let m = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        let m = u64::from_le_bytes(*chunk);
         v3 ^= m;
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);

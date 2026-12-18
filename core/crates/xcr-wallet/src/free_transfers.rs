@@ -52,9 +52,11 @@ use xcr_sdk::{FREE_TRANSFER_MIN_BALANCE_BITS, FREE_TRANSFERS_PER_DAY, sign_free_
 /// intent signs AT MOST ONE `FreeDailyTransfer` slot, preventing a malicious RPC from silently
 /// accepting slot 0, returning `accepted: false`, and tricking the wallet into signing slots 1
 /// and 2 for a 3×–4× silent over-spend.
-static FREE_SLOT_CURSORS: OnceLock<Mutex<BTreeMap<(Hash32, Address, u64), u8>>> = OnceLock::new();
+type FreeSlotCursorMap = BTreeMap<(Hash32, Address, u64), u8>;
 
-fn slot_cursors() -> &'static Mutex<BTreeMap<(Hash32, Address, u64), u8>> {
+static FREE_SLOT_CURSORS: OnceLock<Mutex<FreeSlotCursorMap>> = OnceLock::new();
+
+fn slot_cursors() -> &'static Mutex<FreeSlotCursorMap> {
     FREE_SLOT_CURSORS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
