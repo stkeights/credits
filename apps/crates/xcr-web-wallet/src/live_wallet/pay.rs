@@ -39,8 +39,8 @@ use std::time::Duration;
 
 use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
-    Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
-    zeroize_bytes,
+    Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash,
+    seal_stealth_memo, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Amount, FeeSplit, Transaction, TransactionKind};
@@ -89,7 +89,9 @@ fn split_legacy_batch_leg(leg: &str) -> Option<(String, String, String)> {
 }
 
 /// Parses a strict JSON array of payment legs: `[{"to":"...","amount":"1.50","memo":"..."}, ...]`.
-pub(super) fn parse_pay_multi_json_array(raw: &str) -> Result<Vec<(String, String, String)>, String> {
+pub(super) fn parse_pay_multi_json_array(
+    raw: &str,
+) -> Result<Vec<(String, String, String)>, String> {
     let s = raw.trim();
     if !xcr_http_kit::is_valid_json(s) {
         return Err("malformed JSON batch payload".into());
@@ -423,7 +425,8 @@ impl LiveWalletGateway {
 
     pub(super) fn handle_pay_multi(&mut self, batch_raw: &str, body_raw: &str) -> String {
         if self.unlocked_seed.is_none() {
-            return r#"{"ok":false,"error":"wallet is locked — enter passphrase first"}"#.to_owned();
+            return r#"{"ok":false,"error":"wallet is locked — enter passphrase first"}"#
+                .to_owned();
         }
         let trimmed_body = body_raw.trim();
         let parsed_legs: Vec<(String, String, String)> = if trimmed_body.starts_with('[') {
@@ -445,11 +448,7 @@ impl LiveWalletGateway {
                 String::new()
             };
             let mut out = Vec::new();
-            for raw_leg in source
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            for raw_leg in source.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let Some(parsed) = split_legacy_batch_leg(raw_leg) else {
                     return format!(
                         r#"{{"ok":false,"error":"invalid leg {}: nothing was sent"}}"#,
@@ -552,7 +551,9 @@ mod tests {
             xcr_consensus::NetworkProfile::LocalDevnet,
         )
         .unwrap();
-        let valid_uri = xcr_sdk::stealth_keypair(&[0x33; 32]).meta_address().to_uri();
+        let valid_uri = xcr_sdk::stealth_keypair(&[0x33; 32])
+            .meta_address()
+            .to_uri();
         // Leg 1 is valid, leg 2 has an invalid amount — must reject before sending leg 1!
         let json = format!(
             r#"[{{"to":"{valid_uri}","amount":"1.00","memo":"ok"}},{{"to":"{valid_uri}","amount":"bad","memo":"oops"}}]"#

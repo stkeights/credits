@@ -274,7 +274,8 @@ impl LiveWalletGateway {
             return fail("This shop covers fees for payments of 0.01 XCR or more.");
         }
         let now = now_unix();
-        let out = match xcr_wallet::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
+        let out = match xcr_wallet::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr)
+        {
             Ok(msg) => {
                 let memo = if req.invoice.is_empty() {
                     String::from("fee covered")

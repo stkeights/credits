@@ -118,8 +118,14 @@ mod tests {
             parse_amount_or_chips("amount=2.50", 100),
             Amount::from_chips(250)
         );
-        assert_eq!(parse_amount_or_chips("chips=18446744073709551615", 100), None);
-        assert_eq!(parse_amount_or_chips("chips=99999999999999999999999", 100), None);
+        assert_eq!(
+            parse_amount_or_chips("chips=18446744073709551615", 100),
+            None
+        );
+        assert_eq!(
+            parse_amount_or_chips("chips=99999999999999999999999", 100),
+            None
+        );
         assert_eq!(parse_amount_or_chips("amount=notanumber", 100), None);
         assert_eq!(parse_explicit_amount_or_chips(""), Ok(None));
     }

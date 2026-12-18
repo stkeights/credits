@@ -643,7 +643,9 @@ pub fn serve_live_wallet_gateway_with_options(
                     None => (
                         "400 Bad Request",
                         "application/json",
-                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
                     ),
                 }
             }
@@ -689,7 +691,8 @@ pub fn serve_live_wallet_gateway_with_options(
                 }
             }
             ("POST", "/api/shamir/combine") => {
-                if query_param(query, "shares").is_some() || query_param(query, "password").is_some()
+                if query_param(query, "shares").is_some()
+                    || query_param(query, "password").is_some()
                 {
                     (
                         "400 Bad Request",
@@ -790,7 +793,9 @@ pub fn serve_live_wallet_gateway_with_options(
                     None => (
                         "400 Bad Request",
                         "application/json",
-                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
                     ),
                 }
             }
@@ -807,7 +812,9 @@ pub fn serve_live_wallet_gateway_with_options(
                     None => (
                         "400 Bad Request",
                         "application/json",
-                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
                     ),
                 }
             }
@@ -824,7 +831,9 @@ pub fn serve_live_wallet_gateway_with_options(
                     None => (
                         "400 Bad Request",
                         "application/json",
-                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
                     ),
                 }
             }
@@ -851,7 +860,9 @@ pub fn serve_live_wallet_gateway_with_options(
                     None => (
                         "400 Bad Request",
                         "application/json",
-                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
                     ),
                 }
             }
@@ -868,7 +879,9 @@ pub fn serve_live_wallet_gateway_with_options(
                     None => (
                         "400 Bad Request",
                         "application/json",
-                        Cow::Borrowed(r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#),
+                        Cow::Borrowed(
+                            r#"{"ok":false,"error":"invalid or overflowing XCR amount"}"#,
+                        ),
                     ),
                 }
             }

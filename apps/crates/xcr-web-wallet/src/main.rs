@@ -22,7 +22,17 @@ fn is_safe_browser_target(target: &str) -> bool {
                 || b == 0x7f
                 || matches!(
                     b,
-                    b'|' | b'&' | b';' | b'<' | b'>' | b'^' | b'%' | b'!' | b'$' | b'`' | b'"' | b'\''
+                    b'|' | b'&'
+                        | b';'
+                        | b'<'
+                        | b'>'
+                        | b'^'
+                        | b'%'
+                        | b'!'
+                        | b'$'
+                        | b'`'
+                        | b'"'
+                        | b'\''
                 )
         })
 }
@@ -448,7 +458,9 @@ mod tests {
     #[test]
     fn browser_launcher_rejects_shell_metacharacters() {
         assert!(is_safe_browser_target("http://127.0.0.1:8080/login"));
-        assert!(is_safe_browser_target(r"C:\Users\alice\.xcr\wallet.token.html"));
+        assert!(is_safe_browser_target(
+            r"C:\Users\alice\.xcr\wallet.token.html"
+        ));
         for bad in [
             "",
             "http://127.0.0.1:8080/login&calc.exe",

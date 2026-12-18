@@ -95,9 +95,8 @@ impl GatewayRuntime {
                 3,
                 &vm_cfg,
             );
-            dag0.submit_share(sh).map_err(|e| {
-                io::Error::other(format!("genesis PoNC share rejected: {e:?}"))
-            })?;
+            dag0.submit_share(sh)
+                .map_err(|e| io::Error::other(format!("genesis PoNC share rejected: {e:?}")))?;
         }
         let r0 = lifecycle.advance_epoch(&dag0, Amount::ZERO, 5_000, &dir);
 
@@ -403,10 +402,7 @@ impl GatewayRuntime {
         let tree = AuthenticatedStateTree::build(leaves);
         let root = tree.root();
         let Some((leaf, branch)) = tree.prove(&self.wallet.account_address()) else {
-            return format!(
-                r#"{{"verified":false,"proof_bytes":0,"root":"{}"}}"#,
-                root
-            );
+            return format!(r#"{{"verified":false,"proof_bytes":0,"root":"{}"}}"#, root);
         };
         let ok = branch.verify(&leaf, &root);
         let bytes = branch.to_bytes().len();

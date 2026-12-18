@@ -240,10 +240,11 @@ pub fn serve_gateway_with_token(
                         let memo = query_param(query, "memo")
                             .map(percent_decode)
                             .unwrap_or_default();
-                        let req = PaymentRequestUri::new(rt.merchant.stealth_meta_address().to_uri())
-                            .with_amount(amount)
-                            .with_invoice(inv.clone())
-                            .with_memo(memo);
+                        let req =
+                            PaymentRequestUri::new(rt.merchant.stealth_meta_address().to_uri())
+                                .with_amount(amount)
+                                .with_invoice(inv.clone())
+                                .with_memo(memo);
                         (
                             "200 OK",
                             "application/json",
