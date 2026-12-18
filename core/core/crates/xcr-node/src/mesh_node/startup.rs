@@ -85,6 +85,22 @@ pub fn run_mesh_peer_with_reward_pubkey(
     reward_pubkey_override: Option<PublicKey>,
 ) -> io::Result<()> {
     let mut node = build_mesh_node_state(cfg, reward_pubkey_override)?;
+    // A lone development daemon (`LocalDevnet`, no peers) seals Epoch 0 before answering its
+    // first RPC request so callers never observe an unsealed Epoch 0 under heavy CPU load.
+    if node.cfg.network == NetworkProfile::LocalDevnet
+        && node.cfg.min_quorum_peers <= 1
+        && node.cfg.seed_peers.is_empty()
+        && node.active_epoch == EpochId(0)
+    {
+        let preseal_deadline = Instant::now() + Duration::from_secs(10);
+        while node.active_epoch == EpochId(0) && Instant::now() < preseal_deadline {
+            node.drain_verified_work()?;
+            let _ = node.maintenance()?;
+            if node.active_epoch == EpochId(0) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     // The boot guard stays until this process has sealed, or has stayed up for one epoch.
     // Clearing it at process start let a binary that dies in the mesh loop stay installed.
     let boot_epoch = node.active_epoch;

@@ -288,7 +288,9 @@ mod tests {
         let reply = encode_cookie_reply([1; 8], [2; 8]);
         assert_eq!(reply.len(), 20);
         assert_eq!(reply.len(), COOKIE_REPLY_LEN);
-        assert!(COOKIE_REPLY_LEN < PREAUTH_ZERO_RECEIVE_COOKIE_MAX);
+        const {
+            assert!(COOKIE_REPLY_LEN < PREAUTH_ZERO_RECEIVE_COOKIE_MAX);
+        }
         assert_eq!(&reply[..4], &COOKIE_REPLY_MAGIC);
         assert_eq!(&reply[4..12], &[1; 8]);
         assert_eq!(&reply[12..], &[2; 8]);

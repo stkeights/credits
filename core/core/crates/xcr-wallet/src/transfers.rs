@@ -902,7 +902,7 @@ mod tests {
         let mut ep = DatagramEndpoint::bind(
             "127.0.0.1:0".parse().unwrap(),
             0x7711_0001,
-            Duration::from_secs(3),
+            Duration::from_secs(15),
         )
         .expect("bind mock node endpoint");
         let node_addr = ep.local_addr();

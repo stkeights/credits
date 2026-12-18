@@ -251,9 +251,9 @@ impl MandateCliCommand {
                         "--wallet" => wallet_path = PathBuf::from(val),
                         "--undo-secs" => {
                             if cmd != "mandate-create" {
-                                return Err(format!(
-                                    "--undo-secs is only supported by mandate-create"
-                                ));
+                                return Err(
+                                    "--undo-secs is only supported by mandate-create".to_string()
+                                );
                             }
                             let secs: u64 = val
                                 .parse()
