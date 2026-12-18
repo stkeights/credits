@@ -85,6 +85,21 @@ pub const MAINNET_SEED_NODES: &[&str] = &[
 pub const BOOTSTRAP_INTRODUCER_HINTS_TESTNET: &[&str] = TESTNET_SEED_NODES;
 pub const BOOTSTRAP_INTRODUCER_HINTS_MAINNET: &[&str] = MAINNET_SEED_NODES;
 
+/// Decentralized DNS seed hostnames for Testnet first-contact peer discovery (`port 9501`).
+/// Tried BEFORE hardcoded IP fallback hints so fresh installs spread across live community peers.
+pub const TESTNET_DNS_SEEDS: &[&str] = &[
+    "testnet-seed.xcr-credits.org:9501",
+    "testnet-seed.xcr-credits.net:9501",
+];
+
+/// Decentralized DNS seed hostnames for Mainnet first-contact peer discovery (`port 9500`).
+/// Tried BEFORE hardcoded IP fallback hints so fresh installs spread across live community peers.
+pub const MAINNET_DNS_SEEDS: &[&str] = &[
+    "seed.xcr-credits.org:9500",
+    "dnsseed.xcr-credits.net:9500",
+    "seed.xcr-credits.com:9500",
+];
+
 /// Domain-separated network profiles isolating Testnet/Devnet test coins from Mainnet `XCR`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkProfile {
@@ -94,7 +109,17 @@ pub enum NetworkProfile {
 }
 
 impl NetworkProfile {
-    /// Public seed nodes for this network; a local devnet has none.
+    /// DNS seed hostnames for this network (tried first on cold boot); a local devnet has none.
+    pub const fn dns_seeds(self) -> &'static [&'static str] {
+        match self {
+            Self::Mainnet => MAINNET_DNS_SEEDS,
+            Self::TestnetBeta => TESTNET_DNS_SEEDS,
+            Self::LocalDevnet => &[],
+        }
+    }
+
+    /// Fallback IP introducer hints for this network (used only if DNS seeds and saved peers
+    /// yield no reachable peers); a local devnet has none.
     pub const fn seed_nodes(self) -> &'static [&'static str] {
         match self {
             Self::Mainnet => MAINNET_SEED_NODES,
