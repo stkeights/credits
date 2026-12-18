@@ -624,7 +624,9 @@ mod tests {
         let current = policy(2, &[1, 2, 3]);
         let root = ReleaseAuthority::threshold(classical(7), &current).unwrap();
         // Same members, same classical key -> refused at draft time.
-        assert!(ReleasePolicyRotation::draft(root, classical(7), current.clone(), "noop").is_none());
+        assert!(
+            ReleasePolicyRotation::draft(root, classical(7), current.clone(), "noop").is_none()
+        );
         // Same members, rotated classical key -> accepted once group-change threshold signs.
         let mut rotation = ReleasePolicyRotation::draft(
             root,

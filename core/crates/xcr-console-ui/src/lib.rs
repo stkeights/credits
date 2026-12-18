@@ -309,9 +309,21 @@ mod tests {
             },
         );
         let plain = canvas.render_full(Mode::Plain, None);
-        assert!(plain.contains("1. alpha"), "row 1 clipped on 80x24:\n{plain}");
-        assert!(plain.contains("19. sierra"), "col 4 clipped on 80x24:\n{plain}");
-        assert!(plain.contains("6. foxtrot"), "row 6 clipped on 80x24:\n{plain}");
-        assert!(plain.contains("24. xray"), "word 24 clipped on 80x24:\n{plain}");
+        assert!(
+            plain.contains("1. alpha"),
+            "row 1 clipped on 80x24:\n{plain}"
+        );
+        assert!(
+            plain.contains("19. sierra"),
+            "col 4 clipped on 80x24:\n{plain}"
+        );
+        assert!(
+            plain.contains("6. foxtrot"),
+            "row 6 clipped on 80x24:\n{plain}"
+        );
+        assert!(
+            plain.contains("24. xray"),
+            "word 24 clipped on 80x24:\n{plain}"
+        );
     }
 }

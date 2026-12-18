@@ -22,9 +22,9 @@ pub(crate) fn rpc_call_bounded_patience(
     max_wait: Duration,
 ) -> io::Result<NodeRpcResponse> {
     let local_bind: SocketAddr = match node_addr {
-        SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0"
-            .parse()
-            .expect("loopback ipv4 socket address"),
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+            "127.0.0.1:0".parse().expect("loopback ipv4 socket address")
+        }
         SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("any ipv4 socket address"),
         SocketAddr::V6(v6) if v6.ip().is_loopback() => {
             "[::1]:0".parse().expect("loopback ipv6 socket address")
@@ -95,8 +95,8 @@ pub(crate) fn rpc_call_bounded_patience(
                         return Ok(decoded);
                     }
                     let remain = deadline.saturating_duration_since(now);
-                    let wait = Duration::from_millis(u64::from(retry_after_ms).clamp(25, 250))
-                        .min(remain);
+                    let wait =
+                        Duration::from_millis(u64::from(retry_after_ms).clamp(25, 250)).min(remain);
                     pending = Some(decoded);
                     if wait.is_zero() {
                         return Ok(pending.expect("set above"));

@@ -519,14 +519,7 @@ pub fn cli_send_compact_fast_payment(
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    cli_send_compact_fast_payment_with_memo(
-        wallet_path,
-        recipient_tag,
-        amount,
-        fee,
-        "",
-        node_addr,
-    )
+    cli_send_compact_fast_payment_with_memo(wallet_path, recipient_tag, amount, fee, "", node_addr)
 }
 
 /// Builds a signed 1-RTT compact zero-range-proof `FastTransfer` (`0`-byte proof, saving `672 B`
@@ -1023,12 +1016,18 @@ mod tests {
         let err = reconcile_uri_amount(Some(uri_amt), explicit_amt).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         // Matching amounts, URI-only (explicit=0), or explicit-only (uri=None/0) all succeed.
-        assert_eq!(reconcile_uri_amount(Some(uri_amt), uri_amt).unwrap(), uri_amt);
+        assert_eq!(
+            reconcile_uri_amount(Some(uri_amt), uri_amt).unwrap(),
+            uri_amt
+        );
         assert_eq!(
             reconcile_uri_amount(Some(uri_amt), Amount::ZERO).unwrap(),
             uri_amt
         );
-        assert_eq!(reconcile_uri_amount(None, explicit_amt).unwrap(), explicit_amt);
+        assert_eq!(
+            reconcile_uri_amount(None, explicit_amt).unwrap(),
+            explicit_amt
+        );
         assert_eq!(
             reconcile_uri_amount(Some(Amount::ZERO), explicit_amt).unwrap(),
             explicit_amt

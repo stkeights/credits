@@ -278,9 +278,7 @@ mod h3_tests {
     use xcr_primitives::{AccountState, Amount, EpochId, Hash32};
 
     use super::contract_debits;
-    use crate::{
-        LedgerState, StoredHtlc, StoredLegacyState, StoredOfflineAllowance, WalRecord,
-    };
+    use crate::{LedgerState, StoredHtlc, StoredLegacyState, StoredOfflineAllowance, WalRecord};
 
     #[test]
     fn refused_records_do_not_charge_daily_spent_or_touch_legacy_liveness_and_debits_deduplicate() {
@@ -358,7 +356,10 @@ mod h3_tests {
             },
             true,
         );
-        assert_eq!(state.accounts[&alice].state.balance, Amount::from_bits(1_000));
+        assert_eq!(
+            state.accounts[&alice].state.balance,
+            Amount::from_bits(1_000)
+        );
         assert_eq!(state.accounts[&alice].state.daily_spent, Amount::ZERO);
         assert_eq!(state.legacy_states[&alice].last_active_epoch, 1);
 
@@ -386,7 +387,10 @@ mod h3_tests {
             },
             true,
         );
-        assert_eq!(state.accounts[&alice].state.balance, Amount::from_bits(1_000));
+        assert_eq!(
+            state.accounts[&alice].state.balance,
+            Amount::from_bits(1_000)
+        );
         assert_eq!(state.accounts[&alice].state.daily_spent, Amount::ZERO);
         assert_eq!(state.legacy_states[&alice].last_active_epoch, 1);
     }

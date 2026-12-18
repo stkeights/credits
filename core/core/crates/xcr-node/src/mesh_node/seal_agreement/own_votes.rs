@@ -315,8 +315,7 @@ impl NodeState {
                 reported_unix,
                 wide_state_commitment,
             );
-            if let Err(e) =
-                save_seal_safety_state(&self.cfg.data_dir, &state.engine.safety_state())
+            if let Err(e) = save_seal_safety_state(&self.cfg.data_dir, &state.engine.safety_state())
             {
                 eprintln!(
                     "[seal] not voting in epoch {}: the vote could not be saved ({e})",

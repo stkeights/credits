@@ -84,8 +84,8 @@ use xcr_crypto::{
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, VaultCancelWire};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::silent_sos::{
-    AlertState, GuardianBook, GuardianPack, KitOpenError, SosAlert, SosGuardian, SosKit, SosMessage,
-    SosReason, SosVerdict, Ward, sos_courier_seed,
+    AlertState, GuardianBook, GuardianPack, KitOpenError, SosAlert, SosGuardian, SosKit,
+    SosMessage, SosReason, SosVerdict, Ward, sos_courier_seed,
 };
 use xcr_sdk::{
     EncryptedActivityLog, SOS_KIT_FILE_LEN, is_paired_wallet_bytes, open_paired_wallet,
@@ -1429,10 +1429,18 @@ mod tests {
             err.contains("unreadable"),
             "enrol must refuse unreadable kits: {err}"
         );
-        assert_eq!(fs::read(&kit_path).unwrap(), before, "file must be untouched");
+        assert_eq!(
+            fs::read(&kit_path).unwrap(),
+            before,
+            "file must be untouched"
+        );
         // ensure_cover must also leave wrong-sized damage alone.
         ensure_cover(&kit_path);
-        assert_eq!(fs::read(&kit_path).unwrap(), before, "cover must not overwrite");
+        assert_eq!(
+            fs::read(&kit_path).unwrap(),
+            before,
+            "cover must not overwrite"
+        );
 
         // Cover bytes are WrongKey (not Missing): enrol may replace them with a sealed kit.
         fs::remove_file(&kit_path).unwrap();
@@ -1450,10 +1458,7 @@ mod tests {
             1_800_000_000,
         )
         .unwrap();
-        assert!(matches!(
-            classify_kit(&kit_path, &decoy),
-            KitOpen::Open(_)
-        ));
+        assert!(matches!(classify_kit(&kit_path, &decoy), KitOpen::Open(_)));
         assert_eq!(classify_kit(&kit_path, &other), KitOpen::WrongKey);
         assert!(kit(&kit_path, &decoy).unwrap().guardians.len() == 1);
         assert!(kit(&kit_path, &other).unwrap().guardians.is_empty());

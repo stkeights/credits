@@ -241,8 +241,14 @@ fn presigned_cold_heartbeat_batch_enforces_schedule_7_day_window_and_monotonic_e
     //    refused, and future months cannot be burned early by an attacker holding the batch file:
     let too_early = EpochId(batch[0].target_epoch.0 - HEARTBEAT_FUTURE_SLACK_EPOCHS - 1);
     assert_rejected_with(
-        execute_at_epoch(&chain, &presigned_to_request(&batch[0]), &state, &ctx, too_early)
-            .unwrap(),
+        execute_at_epoch(
+            &chain,
+            &presigned_to_request(&batch[0]),
+            &state,
+            &ctx,
+            too_early,
+        )
+        .unwrap(),
         "HeartbeatPing epoch outside active window",
     );
     assert_rejected_with(

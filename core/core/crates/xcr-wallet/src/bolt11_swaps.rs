@@ -387,7 +387,9 @@ impl LndRestBackend {
             ));
         }
         let mac = macaroon_hex.into().trim().to_ascii_lowercase();
-        if mac.is_empty() || !mac.len().is_multiple_of(2) || !mac.bytes().all(|b| b.is_ascii_hexdigit())
+        if mac.is_empty()
+            || !mac.len().is_multiple_of(2)
+            || !mac.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -401,23 +403,17 @@ impl LndRestBackend {
         })
     }
 
-    fn rest_json(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&str>,
-    ) -> io::Result<(u16, String)> {
+    fn rest_json(&self, method: &str, path: &str, body: Option<&str>) -> io::Result<(u16, String)> {
         if path.contains([' ', '\r', '\n']) || !path.starts_with('/') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "malformed LND REST path",
             ));
         }
-        let sock = self
-            .host_port
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "could not resolve LND host"))?;
+        let sock =
+            self.host_port.to_socket_addrs()?.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "could not resolve LND host")
+            })?;
         let mut stream = TcpStream::connect_timeout(&sock, self.timeout)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
@@ -450,7 +446,9 @@ impl LndRestBackend {
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed LND HTTP status"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "malformed LND HTTP status")
+            })?;
         let chunked = head.lines().any(|l| {
             l.to_ascii_lowercase()
                 .replace(' ', "")
@@ -1648,10 +1646,10 @@ pub fn run_swap_maker_responder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_file::save_wallet_seed;
     use std::fs;
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
     use xcr_sdk::http_client::http_request;
-    use crate::wallet_file::save_wallet_seed;
 
     fn base64_encode_32(bytes: &[u8; 32]) -> String {
         const TABLE: &[u8; 64] =
@@ -1659,7 +1657,8 @@ mod tests {
         let mut out = String::with_capacity(44);
         let mut i = 0;
         while i + 3 <= 32 {
-            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+            let n =
+                ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
             out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
             out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
             out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
@@ -1725,14 +1724,20 @@ mod tests {
             engine.quote_xcr_to_ln(190_000),
             Err("quote exceeds remaining swap-maker XCR inventory")
         );
-        assert!(engine
-            .quote_ln_to_xcr(Amount::from_credits(180).unwrap())
-            .is_ok());
+        assert!(
+            engine
+                .quote_ln_to_xcr(Amount::from_credits(180).unwrap())
+                .is_ok()
+        );
 
         // Spread above 2500 bps is rejected:
         let mut bad_cfg = engine.config.clone();
         bad_cfg.min_spread_bps = 2_501;
-        assert!(SwapMakerEngine::new(bad_cfg).quote_xcr_to_ln(1_000).is_err());
+        assert!(
+            SwapMakerEngine::new(bad_cfg)
+                .quote_xcr_to_ln(1_000)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1839,9 +1844,12 @@ mod tests {
             write_json_http_response(&mut stream, 200, "OK", &body).unwrap();
         });
 
-        let mut bad_lnd =
-            LndRestBackend::new(bad_lnd_addr.to_string(), "deadbeef0102", Duration::from_secs(3))
-                .unwrap();
+        let mut bad_lnd = LndRestBackend::new(
+            bad_lnd_addr.to_string(),
+            "deadbeef0102",
+            Duration::from_secs(3),
+        )
+        .unwrap();
         let pre_err = bad_lnd.pay_bolt11_invoice(&bolt11, 25).unwrap_err();
         assert_eq!(pre_err.kind(), io::ErrorKind::InvalidData);
         assert!(pre_err.to_string().contains("SECURITY ALERT"));
@@ -1922,9 +1930,12 @@ mod tests {
             }
         });
 
-        let mut good_lnd =
-            LndRestBackend::new(good_lnd_addr.to_string(), "cafebabe", Duration::from_secs(3))
-                .unwrap();
+        let mut good_lnd = LndRestBackend::new(
+            good_lnd_addr.to_string(),
+            "cafebabe",
+            Duration::from_secs(3),
+        )
+        .unwrap();
         let mut engine = SwapMakerEngine::new(SwapMakerConfig {
             node_addr,
             sats_per_xcr: 1_000,
@@ -1969,8 +1980,14 @@ mod tests {
                 node_addr: "127.0.0.1:9400".parse().unwrap(),
             });
             let mut backend = LoopbackSelfCustodyLnBackend::new([0x77; 32]);
-            serve_swap_maker_http_listener(&listener, &wallet_bg, &mut engine, &mut backend, Some(3))
-                .unwrap()
+            serve_swap_maker_http_listener(
+                &listener,
+                &wallet_bg,
+                &mut engine,
+                &mut backend,
+                Some(3),
+            )
+            .unwrap()
         });
 
         // 1. GET /quote?dir=xcr_to_ln&sats=100000 -> 100.500000 XCR (100500000 bits)

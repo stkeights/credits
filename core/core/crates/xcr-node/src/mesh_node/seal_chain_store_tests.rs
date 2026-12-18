@@ -266,7 +266,10 @@ fn seal_chain_open_fails_closed_on_unreadable_path() {
         Err(e) => e,
     };
     assert_ne!(err.kind(), io::ErrorKind::NotFound);
-    assert!(path.is_dir(), "must not rewrite an unreadable path into a file");
+    assert!(
+        path.is_dir(),
+        "must not rewrite an unreadable path into a file"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -389,7 +389,11 @@ fn the_publishing_script_checks_the_builders_before_it_signs() {
         .expect("publish-node-release.sh signs with xcr-cli");
     assert!(check < sign, "the builders are checked before signing");
     assert!(script.contains("QUORUM=$(( (LISTED_BUILDERS + 1) / 2 ))"));
-    assert!(script.contains("if [ \"$CHANNEL\" = mainnet ] && [ \"$MIN_BUILDERS\" -lt \"$QUORUM\" ]; then"));
+    assert!(
+        script.contains(
+            "if [ \"$CHANNEL\" = mainnet ] && [ \"$MIN_BUILDERS\" -lt \"$QUORUM\" ]; then"
+        )
+    );
     assert!(script.contains("--emergency-single-builder"));
     assert!(script.contains("--ignore-dissent"));
     let checker = std::fs::read_to_string(root().join("contrib/repro/check-builds.sh")).unwrap();

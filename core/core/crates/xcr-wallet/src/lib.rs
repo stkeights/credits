@@ -70,7 +70,6 @@ pub mod handles;
 pub mod held_payments;
 mod helpers;
 pub mod htlc;
-pub mod swap_schedule;
 pub mod inheritance;
 pub mod invoices;
 pub mod key_change;
@@ -99,6 +98,7 @@ pub mod session_keys;
 pub mod silent_sos;
 pub mod stealth;
 pub mod subscriptions;
+pub mod swap_schedule;
 pub mod tokens;
 pub mod trading;
 pub mod transfers;
@@ -236,7 +236,6 @@ pub use handle_onboarding::*;
 pub use handles::*;
 pub use held_payments::*;
 pub use htlc::*;
-pub use swap_schedule::{CounterLock, SwapChain, refuse_unsafe_counter_lock};
 pub use inheritance::{
     PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC, cli_export_presigned_heartbeats,
     cli_submit_due_presigned_heartbeat, decode_presigned_heartbeat_schedule,
@@ -260,6 +259,7 @@ pub use safe_send::*;
 pub use session_keys::*;
 pub use stealth::*;
 pub use subscriptions::*;
+pub use swap_schedule::{CounterLock, SwapChain, refuse_unsafe_counter_lock};
 pub use tokens::{
     cli_issue_token, cli_issue_token_with_seed, cli_list_tokens, cli_send_token,
     cli_send_token_with_seed,

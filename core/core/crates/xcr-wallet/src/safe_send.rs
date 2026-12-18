@@ -138,20 +138,20 @@ pub fn cli_send_to_recipient_with_seed(
             else {
                 return Err(SafeSendError::Rejected(format!("{h} isn't registered")));
             };
-            crate::handles::check_or_record_seed_handle_tofu_pin(seed, &canon, &owner, &stealth_uri)
-                .map_err(|e| SafeSendError::Rejected(e.to_string()))?;
+            crate::handles::check_or_record_seed_handle_tofu_pin(
+                seed,
+                &canon,
+                &owner,
+                &stealth_uri,
+            )
+            .map_err(|e| SafeSendError::Rejected(e.to_string()))?;
 
             let free_ineligible =
                 free_transfer_ineligible_before_signing(seed, amount, now_unix, node_addr)
                     .map_err(SafeSendError::Network)?;
             if free_ineligible.is_none() {
                 match send_single_free_transfer_to_address(
-                    seed,
-                    h,
-                    owner,
-                    amount,
-                    now_unix,
-                    node_addr,
+                    seed, h, owner, amount, now_unix, node_addr,
                 )
                 .map_err(SafeSendError::Network)?
                 {

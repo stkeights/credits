@@ -565,13 +565,9 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
                 })?;
-            let mut raw_uri = positionals
-                .get(1)
-                .cloned()
-                .or(viewing_uri)
-                .ok_or_else(|| {
-                    String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
-                })?;
+            let mut raw_uri = positionals.get(1).cloned().or(viewing_uri).ok_or_else(|| {
+                String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
+            })?;
             if raw_uri == "-" {
                 raw_uri = input
                     .resolve_secret_arg("xcrwatch1", "-")
@@ -699,7 +695,9 @@ pub(crate) fn cmd_export_watch_key(opts: &CliOpts) {
 #[allow(dead_code)]
 pub(crate) fn cmd_import_watch_key(opts: &CliOpts) {
     let Some(ref watch_file) = opts.out_path else {
-        fail("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...> (or --out <watch_file> --viewing-key <xcrwatch1:...>)");
+        fail(
+            "usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...> (or --out <watch_file> --viewing-key <xcrwatch1:...>)",
+        );
     };
     let uri = if !opts.viewing_key.trim().is_empty() {
         opts.viewing_key.as_str()
@@ -731,7 +729,9 @@ pub(crate) fn cmd_watch_balance(opts: &CliOpts) {
 #[allow(dead_code)]
 pub(crate) fn cmd_watch_tax_export(opts: &CliOpts) {
     let Some(ref csv_path) = opts.out_path else {
-        fail("usage: xcr-cli watch-tax-export <watch_file> <out.csv> (or --wallet <watch_file> --out <out.csv>)");
+        fail(
+            "usage: xcr-cli watch-tax-export <watch_file> <out.csv> (or --wallet <watch_file> --out <out.csv>)",
+        );
     };
     match cli_watch_export_tax_csv(opts.wallet_path.path(), csv_path, opts.node_addr) {
         Ok(rows) => println!(

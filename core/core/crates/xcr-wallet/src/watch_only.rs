@@ -78,10 +78,7 @@ pub fn cli_export_watch_descriptor(
 }
 
 /// In-memory seed variant of [`cli_export_watch_descriptor`].
-pub fn cli_export_watch_descriptor_with_seed(
-    seed: &[u8; 32],
-    handle_hint: Option<&str>,
-) -> String {
+pub fn cli_export_watch_descriptor_with_seed(seed: &[u8; 32], handle_hint: Option<&str>) -> String {
     WatchOnlyDescriptor::from_master_seed(seed, handle_hint).encode_uri()
 }
 
@@ -323,7 +320,13 @@ pub fn cli_watch_audit_report(
 pub fn sanitize_watch_csv_cell(s: &str) -> String {
     let single_line: String = s
         .chars()
-        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = single_line.trim();
     if trimmed.is_empty() {
@@ -405,11 +408,11 @@ pub fn cli_watch_export_tax_csv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_file::save_wallet_seed;
     use std::time::Duration;
     use xcr_crypto::{derive_stealth_output_with_memo_key, seal_stealth_memo};
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
     use xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
-    use crate::wallet_file::save_wallet_seed;
 
     #[test]
     fn watch_tax_csv_sanitizes_formula_injection_and_commas() {

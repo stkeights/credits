@@ -103,8 +103,7 @@ impl WatchOnlyDescriptor {
         };
         let handle_bytes = clean_handle.as_deref().map_or(&[][..], str::as_bytes);
 
-        let mut payload =
-            Vec::with_capacity(FIXED_HEADER_LEN + handle_bytes.len() + CHECKSUM_LEN);
+        let mut payload = Vec::with_capacity(FIXED_HEADER_LEN + handle_bytes.len() + CHECKSUM_LEN);
         payload.push(WATCH_ONLY_URI_VERSION);
         payload.extend_from_slice(self.account_address.as_bytes());
         payload.extend_from_slice(&pubkey_to_bytes33(&self.account_pubkey));
@@ -137,9 +136,8 @@ impl WatchOnlyDescriptor {
         if hex_body.is_empty() {
             return Err("Empty `xcrwatch1:...` watch-only descriptor.".to_owned());
         }
-        let mut raw = hex_decode(hex_body).ok_or_else(|| {
-            "Malformed hex in `xcrwatch1:...` watch-only descriptor.".to_owned()
-        })?;
+        let mut raw = hex_decode(hex_body)
+            .ok_or_else(|| "Malformed hex in `xcrwatch1:...` watch-only descriptor.".to_owned())?;
         let parsed = Self::decode_raw_bytes(&raw);
         zeroize_vec(&mut raw);
         parsed
@@ -193,9 +191,8 @@ impl WatchOnlyDescriptor {
         let handle = if handle_len == 0 {
             None
         } else {
-            let raw_handle = core::str::from_utf8(&raw[195..195 + handle_len]).map_err(|_| {
-                "Watch-only descriptor handle is not valid UTF-8.".to_owned()
-            })?;
+            let raw_handle = core::str::from_utf8(&raw[195..195 + handle_len])
+                .map_err(|_| "Watch-only descriptor handle is not valid UTF-8.".to_owned())?;
             if raw_handle.chars().any(is_unsafe_terminal_char) {
                 return Err(
                     "Watch-only descriptor handle contains unsafe control or BiDi characters."
@@ -274,9 +271,8 @@ pub fn is_profile_watch_only(layout: &Layout, profile_name: &str) -> bool {
 
 pub(crate) fn load_watch_descriptor(wallet_path: &Path) -> Result<WatchOnlyDescriptor, String> {
     let watch_path = watch_sidecar_path(wallet_path);
-    let mut raw_bytes = fs::read(&watch_path).map_err(|_| {
-        "Watch-only profile file (.watch) could not be read.".to_owned()
-    })?;
+    let mut raw_bytes = fs::read(&watch_path)
+        .map_err(|_| "Watch-only profile file (.watch) could not be read.".to_owned())?;
     let parsed = (|| -> Result<WatchOnlyDescriptor, String> {
         let text = core::str::from_utf8(&raw_bytes)
             .map_err(|_| "Watch-only profile file (.watch) is not valid UTF-8.".to_owned())?;
@@ -327,10 +323,7 @@ pub(crate) fn load_active_watch_descriptor(layout: &Layout) -> Result<WatchOnlyD
 /// Unlocks the active full wallet seed in memory, derives `(account_address, account_pubkey)` and
 /// `StealthViewKey` (matching `cli_stealth_address` & `receive_address` 100% bit-for-bit), reads
 /// any active handle hint, zeroizes all seed buffers, and returns the `xcrwatch1:...` descriptor.
-pub fn export_active_watch_descriptor(
-    layout: &Layout,
-    passphrase: &str,
-) -> Result<String, String> {
+pub fn export_active_watch_descriptor(layout: &Layout, passphrase: &str) -> Result<String, String> {
     if is_active_profile_watch_only(layout) {
         return Err(
             "Active profile is already watch-only and holds no spending seed to unlock.".to_owned(),
@@ -338,8 +331,7 @@ pub fn export_active_watch_descriptor(
     }
     let pin = ZeroizingPassphrase::new(passphrase.to_owned());
     let wallet = open_wallet_for_layout(layout, &pin)?;
-    let mut master =
-        xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?;
+    let mut master = xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?;
     let network = layout.network_profile();
     let mut net_seed = xcr_sdk::network_seed(&master, network);
     xcr_sdk::wipe_bytes(&mut master);
@@ -350,8 +342,8 @@ pub fn export_active_watch_descriptor(
     let stealth_view_key = xcr_sdk::wallet_keys::stealth_view_key(&net_seed);
     xcr_sdk::wipe_bytes(&mut net_seed);
 
-    let handle = read_claimed_handle_norm(wallet.path())
-        .or_else(|| read_pending_handle_norm(wallet.path()));
+    let handle =
+        read_claimed_handle_norm(wallet.path()).or_else(|| read_pending_handle_norm(wallet.path()));
 
     let descriptor = WatchOnlyDescriptor {
         account_address,
@@ -477,8 +469,11 @@ fn collect_watch_only_snapshot(
         stealth_bits = stealth_bits.saturating_add(item.amount.bits());
     }
     let stealth_balance = Amount::from_bits(stealth_bits);
-    let total_balance =
-        Amount::from_bits(account_balance.bits().saturating_add(stealth_balance.bits()));
+    let total_balance = Amount::from_bits(
+        account_balance
+            .bits()
+            .saturating_add(stealth_balance.bits()),
+    );
 
     Ok(TreasuryAuditSnapshot {
         profile,
@@ -592,15 +587,22 @@ pub fn watch_only_audit_lines(
         ),
     };
     lines.push(sanitize_terminal_text(&header));
-    lines.push(sanitize_terminal_text(&format!("Account:    {payable_addr}")));
+    lines.push(sanitize_terminal_text(&format!(
+        "Account:    {payable_addr}"
+    )));
     lines.push(sanitize_terminal_text(&format!("Stealth ID: {short_code}")));
 
     let acct_note = if snap.account_found {
         format_exact_xcr(snap.account_balance)
     } else {
-        format!("{} (Account not yet registered on-chain)", format_exact_xcr(Amount::ZERO))
+        format!(
+            "{} (Account not yet registered on-chain)",
+            format_exact_xcr(Amount::ZERO)
+        )
     };
-    lines.push(sanitize_terminal_text(&format!("Account balance:  {acct_note}")));
+    lines.push(sanitize_terminal_text(&format!(
+        "Account balance:  {acct_note}"
+    )));
     lines.push(sanitize_terminal_text(&format!(
         "Stealth balance:  {} ({} unspent output(s))",
         format_exact_xcr(snap.stealth_balance),
@@ -940,9 +942,8 @@ mod tests {
             derive_stealth_output_with_memo_key(&other_meta, &[0x77; 32]).unwrap();
         let other_enc_memo = seal_stealth_memo(&other_mk, "Not ours");
 
-        let mut server =
-            DatagramEndpoint::bind_loopback(0x77a7_c001, Duration::from_millis(50))
-                .expect("bind mock UDP RPC node");
+        let mut server = DatagramEndpoint::bind_loopback(0x77a7_c001, Duration::from_millis(50))
+            .expect("bind mock UDP RPC node");
         let server_addr = server.local_addr();
         // Write `bound_port` into `watch_layout.node_dir()` so `local_rpc(watch_layout)` & `balance_line` connect:
         watch_layout.ensure_dirs().unwrap();
@@ -1069,7 +1070,10 @@ mod tests {
         );
         assert!(!joined.contains("Not ours"));
         assert!(!joined.contains('\x1b'), "ANSI escape leaked:\n{joined}");
-        assert!(!joined.contains('\u{202e}'), "BiDi override leaked:\n{joined}");
+        assert!(
+            !joined.contains('\u{202e}'),
+            "BiDi override leaked:\n{joined}"
+        );
 
         let csv_path = watch_layout.root.join("treasury_audit.csv");
         let rows = export_watch_only_tax_csv(watch_layout, &csv_path, server_addr)
@@ -1106,10 +1110,8 @@ mod tests {
         let mut flipped_body_bytes =
             hex_decode(valid_uri.strip_prefix(WATCH_ONLY_URI_PREFIX).unwrap()).unwrap();
         flipped_body_bytes[10] ^= 0x01;
-        let flipped_body_uri = format!(
-            "{WATCH_ONLY_URI_PREFIX}{}",
-            hex_encode(&flipped_body_bytes)
-        );
+        let flipped_body_uri =
+            format!("{WATCH_ONLY_URI_PREFIX}{}", hex_encode(&flipped_body_bytes));
         assert!(
             WatchOnlyDescriptor::from_uri(&flipped_body_uri)
                 .unwrap_err()

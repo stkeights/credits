@@ -537,8 +537,8 @@ pub(crate) fn handle_modal_key(
                             && let Ok((text, addr)) = open_identity_label(layout, pin)
                         {
                             app.who = Identity::Open { text };
-                            let _ =
-                                cmd_tx.send(WorkerCmd::ResetWallet(Some((addr, Some(pin.clone())))));
+                            let _ = cmd_tx
+                                .send(WorkerCmd::ResetWallet(Some((addr, Some(pin.clone())))));
                         } else {
                             let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
                         }
@@ -783,7 +783,9 @@ pub(crate) fn handle_modal_key(
                     let _ = cmd_tx.send(WorkerCmd::Refresh);
                     app.modal = Some(ActiveModal::Unlock {
                         buf: String::new(),
-                        error: Some(format!("Switched to profile '{switched}'. Unlock to continue.")),
+                        error: Some(format!(
+                            "Switched to profile '{switched}'. Unlock to continue."
+                        )),
                         after: PendingWalletAction::None,
                     });
                     return;
@@ -822,7 +824,8 @@ pub(crate) fn handle_modal_key(
                 let mut phrase = buf.trim().to_owned();
                 if phrase.is_empty() {
                     *error = Some(
-                        "Paste your 24 recovery words or RS(44,36) Century Backup plate.".to_owned(),
+                        "Paste your 24 recovery words or RS(44,36) Century Backup plate."
+                            .to_owned(),
                     );
                     app.modal = Some(modal);
                     return;

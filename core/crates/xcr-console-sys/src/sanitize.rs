@@ -72,7 +72,10 @@ fn strip_terminal_sequences(raw: &str, collapse_ws: bool) -> String {
             consume_csi(&mut chars);
             continue;
         }
-        if matches!(c, '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}') {
+        if matches!(
+            c,
+            '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}'
+        ) {
             consume_string_sequence(&mut chars);
             continue;
         }

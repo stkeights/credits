@@ -235,15 +235,8 @@ impl MandateCliCommand {
                     password_stdin = true;
                     i += 1;
                 }
-                flag @ ("--node"
-                | "--wallet"
-                | "--undo-secs"
-                | "--to"
-                | "--amount"
-                | "--period-secs"
-                | "--expires-unix"
-                | "--mandate-id"
-                | "--address"
+                flag @ ("--node" | "--wallet" | "--undo-secs" | "--to" | "--amount"
+                | "--period-secs" | "--expires-unix" | "--mandate-id" | "--address"
                 | "--handle") => {
                     let val = tail
                         .get(i + 1)
@@ -258,7 +251,9 @@ impl MandateCliCommand {
                         "--wallet" => wallet_path = PathBuf::from(val),
                         "--undo-secs" => {
                             if cmd != "mandate-create" {
-                                return Err(format!("--undo-secs is only supported by mandate-create"));
+                                return Err(format!(
+                                    "--undo-secs is only supported by mandate-create"
+                                ));
                             }
                             let secs: u64 = val
                                 .parse()
@@ -297,7 +292,9 @@ impl MandateCliCommand {
         let check_mandate_hex = |s: &str| -> Result<String, String> {
             let clean = s.trim().to_ascii_lowercase();
             if hex_decode_array::<32>(&clean).is_none() {
-                return Err(String::from("mandate_id_hex must be 64 hexadecimal characters"));
+                return Err(String::from(
+                    "mandate_id_hex must be 64 hexadecimal characters",
+                ));
             }
             Ok(clean)
         };
@@ -336,12 +333,11 @@ impl MandateCliCommand {
                         "period_secs must be in {MIN_MANDATE_PERIOD_SECS}..={MAX_MANDATE_PERIOD_SECS}"
                     ));
                 }
-                let expires_unix: u64 = expires_s
-                    .parse()
-                    .ok()
-                    .filter(|&ts| ts > 0)
-                    .ok_or_else(|| {
-                        format!("expires_unix must be a positive unix timestamp (got `{expires_s}`)")
+                let expires_unix: u64 =
+                    expires_s.parse().ok().filter(|&ts| ts > 0).ok_or_else(|| {
+                        format!(
+                            "expires_unix must be a positive unix timestamp (got `{expires_s}`)"
+                        )
                     })?;
                 MandateCliAction::Create {
                     payee,
@@ -495,24 +491,25 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
         PassphraseInput::Terminal
     };
 
-    let open_checked_wallet = |require_fresh_mainnet_seed: bool| -> Result<xcr_cli::WalletFile, String> {
-        let wallet = input
-            .wallet(parsed.wallet_path.clone())
-            .map_err(|e| e.to_string())?;
-        if require_fresh_mainnet_seed
-            && xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet
-            && parsed.wallet_path.exists()
-            && let Ok(chk) = xcr_cli::cli_check_seed(&wallet)
-            && (!chk.current || chk.file_leaks_seed)
-        {
-            return Err(format!(
-                "{} was created by an earlier build whose seed or salt may be unsafe on Mainnet; migrate first with `xcr-cli move-wallet --wallet {} --new-wallet <NEW_PATH>`",
-                parsed.wallet_path.display(),
-                parsed.wallet_path.display()
-            ));
-        }
-        Ok(wallet)
-    };
+    let open_checked_wallet =
+        |require_fresh_mainnet_seed: bool| -> Result<xcr_cli::WalletFile, String> {
+            let wallet = input
+                .wallet(parsed.wallet_path.clone())
+                .map_err(|e| e.to_string())?;
+            if require_fresh_mainnet_seed
+                && xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet
+                && parsed.wallet_path.exists()
+                && let Ok(chk) = xcr_cli::cli_check_seed(&wallet)
+                && (!chk.current || chk.file_leaks_seed)
+            {
+                return Err(format!(
+                    "{} was created by an earlier build whose seed or salt may be unsafe on Mainnet; migrate first with `xcr-cli move-wallet --wallet {} --new-wallet <NEW_PATH>`",
+                    parsed.wallet_path.display(),
+                    parsed.wallet_path.display()
+                ));
+            }
+            Ok(wallet)
+        };
 
     match parsed.action {
         MandateCliAction::Create {
@@ -556,13 +553,9 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
         MandateCliAction::Undo { mandate_id_hex } => {
             let wallet = open_checked_wallet(true)?;
             let salt = random_mandate_salt("XCR.CLI.MANDATE_UNDO.V1");
-            let resp = cli_undo_recurring_mandate_pull(
-                &wallet,
-                &mandate_id_hex,
-                salt,
-                parsed.node_addr,
-            )
-            .map_err(|e| format!("mandate-undo failed: {e}"))?;
+            let resp =
+                cli_undo_recurring_mandate_pull(&wallet, &mandate_id_hex, salt, parsed.node_addr)
+                    .map_err(|e| format!("mandate-undo failed: {e}"))?;
             print_mandate_receipt("mandate-undo", "Mandate Undo", "Tx ID", resp)
         }
         MandateCliAction::Cancel { mandate_id_hex } => {

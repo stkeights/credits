@@ -42,8 +42,8 @@
 
 use super::{KeyRecord, authorised_spend_key};
 use xcr_crypto::{
-    FORS_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, PublicKey,
-    Signature, chain_domain_hash, domain_hash,
+    FORS_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature,
+    PublicKey, Signature, chain_domain_hash, domain_hash,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -265,13 +265,7 @@ pub fn sign_escape_root_replace(
         escape_sig_slot,
     );
     let sig = old.sign(tx_id.as_bytes());
-    (
-        account,
-        old_pk,
-        new_escape.root,
-        tx_id,
-        sig.to_bytes(),
-    )
+    (account, old_pk, new_escape.root, tx_id, sig.to_bytes())
 }
 
 /// The key record to store when `account` replaces its escape root, signed by the **current**

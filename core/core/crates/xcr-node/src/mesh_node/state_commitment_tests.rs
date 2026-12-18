@@ -12,9 +12,7 @@
 //! - `GetStateCommitment` RPC returning the active epoch's versioned envelope (`33B` / `49B` / `65B`).
 
 use super::*;
-use xcr_consensus::{
-    SealEngine, SealTimeouts, SealVote, SealVoteKind, seal_vote_signing_bytes,
-};
+use xcr_consensus::{SealEngine, SealTimeouts, SealVote, SealVoteKind, seal_vote_signing_bytes};
 use xcr_epoch_kernel::seal::seal_header_id;
 use xcr_epoch_kernel::seal_chain::{ChainTip, check_certified_snapshot_commitment};
 use xcr_p2p::{ChannelTag, WireFrame};

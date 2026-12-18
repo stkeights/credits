@@ -412,9 +412,8 @@ pub use wallet_notebook::{
     AlertSettings, Contact, Envelope, LimitStatus, PaidTo, Spend, WalletNotebook, month_of,
 };
 pub use watch_only::{
-    AnnouncedStealthRecord, MAX_WATCH_HANDLE_BYTES, WATCH_ONLY_CHECKSUM_TAG,
-    WATCH_ONLY_FILE_MAGIC, WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchOnlyDescriptor,
-    WatchedStealthReceipt,
+    AnnouncedStealthRecord, MAX_WATCH_HANDLE_BYTES, WATCH_ONLY_CHECKSUM_TAG, WATCH_ONLY_FILE_MAGIC,
+    WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchOnlyDescriptor, WatchedStealthReceipt,
 };
 pub use wots_leaf_store::FileLeafStore;
 pub use xcr_crypto::{
@@ -1051,8 +1050,7 @@ mod tests {
             None,
         );
         assert_ne!(
-            p1.stealth_output.one_time_address,
-            p2.stealth_output.one_time_address,
+            p1.stealth_output.one_time_address, p2.stealth_output.one_time_address,
             "fresh wallets with identical seed must produce distinct unpredictable stealth outputs"
         );
         assert_ne!(p1.commitment, p2.commitment);
@@ -1146,7 +1144,9 @@ mod tests {
             &payer_seed,
             &payee,
             Amount::from_credits(10).unwrap(),
-            MIN_MANDATE_PERIOD_SECS.max(86_400).min(MAX_MANDATE_PERIOD_SECS),
+            MIN_MANDATE_PERIOD_SECS
+                .max(86_400)
+                .min(MAX_MANDATE_PERIOD_SECS),
             1_950_000_000,
             MAX_MANDATE_UNDO_WINDOW_SECS.min(86_400),
             fee,
@@ -1155,7 +1155,12 @@ mod tests {
         .unwrap();
         assert_eq!(terms.deposit_bond.bits(), MANDATE_DEPOSIT_BOND_BITS);
         assert_eq!(create_mandate_digest(&TEST_CHAIN, &terms), mandate_id);
-        assert!(verify_mandate_sig(&terms.payer_pubkey, &terms.payer, &mandate_id, &sig));
+        assert!(verify_mandate_sig(
+            &terms.payer_pubkey,
+            &terms.payer,
+            &mandate_id,
+            &sig
+        ));
 
         let (puller, puller_pk, pull_id, pull_sig) = sign_pull_mandate(
             &TEST_CHAIN,
@@ -1187,10 +1192,22 @@ mod tests {
         let (canceller, canceller_pk, cancel_id, cancel_sig) =
             sign_undo_or_cancel_mandate(&TEST_CHAIN, &payer_seed, &mandate_id, true, fee, [5; 16]);
         assert_eq!(
-            undo_or_cancel_mandate_digest(&TEST_CHAIN, &mandate_id, true, &canceller, fee, &[5; 16]),
+            undo_or_cancel_mandate_digest(
+                &TEST_CHAIN,
+                &mandate_id,
+                true,
+                &canceller,
+                fee,
+                &[5; 16]
+            ),
             cancel_id
         );
-        assert!(verify_mandate_sig(&canceller_pk, &canceller, &cancel_id, &cancel_sig));
+        assert!(verify_mandate_sig(
+            &canceller_pk,
+            &canceller,
+            &cancel_id,
+            &cancel_sig
+        ));
     }
 
     type EphemeralStoreForTest = xcr_crypto::EphemeralLeafStore;

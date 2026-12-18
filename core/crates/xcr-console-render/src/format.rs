@@ -104,7 +104,8 @@ pub fn sparkline(values: &[f64], max_cols: usize) -> String {
         }
     }
     let span = hi - lo;
-    let valid_range = lo.is_finite() && hi.is_finite() && span.is_finite() && span.abs() >= f64::EPSILON;
+    let valid_range =
+        lo.is_finite() && hi.is_finite() && span.is_finite() && span.abs() >= f64::EPSILON;
     slice
         .iter()
         .map(|&v| {
@@ -280,9 +281,12 @@ mod tests {
         assert_eq!(sparkline(&[1.0, 2.0, 3.0, 4.0, 5.0], 3).chars().count(), 3);
         // Non-finite and extreme values never panic and stay within the 8 bar glyphs:
         assert_eq!(
-            sparkline(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1e308], 10)
-                .chars()
-                .count(),
+            sparkline(
+                &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1e308],
+                10
+            )
+            .chars()
+            .count(),
             5
         );
     }

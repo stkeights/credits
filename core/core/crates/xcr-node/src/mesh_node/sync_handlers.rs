@@ -296,7 +296,10 @@ impl NodeState {
                     }
                 }
             }
-            let local_next_epoch = self.seal_chain.tip(&self.chain, self.epoch0_seed).next_epoch;
+            let local_next_epoch = self
+                .seal_chain
+                .tip(&self.chain, self.epoch0_seed)
+                .next_epoch;
             let verified_new_link = self.wan_sync.verified_links > verified_links_before
                 && self.wan_sync.verified_matches_trusted
                 && self
@@ -541,7 +544,10 @@ impl NodeState {
         })();
         let (staged_commitment, staged_fee_year_bits) = match stage_result {
             Ok(staged) => (
-                attested_snapshot_commitment(&staged.state_commitment(expected_width), &items_digest),
+                attested_snapshot_commitment(
+                    &staged.state_commitment(expected_width),
+                    &items_digest,
+                ),
                 staged.trailing_fee_ems_bits,
             ),
             Err(e) => {
@@ -712,7 +718,8 @@ impl NodeState {
         self.has_mined_current_epoch = false;
         self.refresh_reward_pubkey();
         self.relay_book.reset_for_epoch(self.active_epoch);
-        self.relay_book.seed_peer_reward_addrs(&self.last_seal_shares);
+        self.relay_book
+            .seed_peer_reward_addrs(&self.last_seal_shares);
         self.bft_dag.reset_for_epoch(self.active_epoch);
         self.reconcile_held_contract_ops_after_sync();
         self.epoch_started_at = Instant::now();

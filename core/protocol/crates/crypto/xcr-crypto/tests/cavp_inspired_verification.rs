@@ -84,9 +84,7 @@ fn sha256_fips1804_examples_and_boundary_lengths() {
     );
 
     // Boundary lengths around the 64-byte compression block and padding edge (56 bytes).
-    for len in [
-        0usize, 1, 55, 56, 57, 63, 64, 65, 127, 128, 129, 1024, 1025,
-    ] {
+    for len in [0usize, 1, 55, 56, 57, 63, 64, 65, 127, 128, 129, 1024, 1025] {
         let msg = vec![0x5au8; len];
         let one = sha256(&msg);
         let mut hasher = xcr_crypto::Sha256::new();
@@ -117,7 +115,11 @@ fn pairwise_consistency_ml_kem_768() {
     assert!(ML_KEM_768.decapsulate(&dk, &[]).is_err());
 
     // Truncated / extended encapsulation keys are refused by encapsulate_internal.
-    assert!(ML_KEM_768.encapsulate_internal(&ek[..ek.len() - 1], &m).is_err());
+    assert!(
+        ML_KEM_768
+            .encapsulate_internal(&ek[..ek.len() - 1], &m)
+            .is_err()
+    );
     let mut long_ek = ek.clone();
     long_ek.push(0);
     assert!(ML_KEM_768.encapsulate_internal(&long_ek, &m).is_err());
@@ -304,7 +306,11 @@ fn hybrid_and_ml_kem_structural_decode_fail_closed() {
         let (ek, dk) = params.keygen_internal(&[1; 32], &[2; 32]);
         let (_ss, ct) = params.encapsulate_internal(&ek, &[3; 32]).unwrap();
         assert!(params.decapsulate(&dk, &ct[..0]).is_err());
-        assert!(params.decapsulate(&dk, &ct[..ct.len().saturating_sub(1)]).is_err());
+        assert!(
+            params
+                .decapsulate(&dk, &ct[..ct.len().saturating_sub(1)])
+                .is_err()
+        );
         let mut long_ct = ct.clone();
         long_ct.push(0);
         assert!(params.decapsulate(&dk, &long_ct).is_err());

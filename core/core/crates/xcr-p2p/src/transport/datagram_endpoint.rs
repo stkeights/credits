@@ -459,12 +459,7 @@ impl DatagramEndpoint {
         self.install_peer_frag_keys(peer, frag_key, frag_key);
     }
 
-    fn install_peer_frag_keys(
-        &mut self,
-        peer: SocketAddr,
-        tx_key: [u8; 32],
-        rx_key: [u8; 32],
-    ) {
+    fn install_peer_frag_keys(&mut self, peer: SocketAddr, tx_key: [u8; 32], rx_key: [u8; 32]) {
         let peer = canonical_peer_addr(peer);
         let now = Instant::now();
         if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
@@ -668,13 +663,9 @@ impl DatagramEndpoint {
         if wire_bytes == 0 || self.is_known_peer(&peer) {
             return true;
         }
-        if self
-            .peers
-            .get(&peer)
-            .is_some_and(|session| {
-                session.cookie_requested.is_some() || session.send_cookie.is_some()
-            })
-        {
+        if self.peers.get(&peer).is_some_and(|session| {
+            session.cookie_requested.is_some() || session.send_cookie.is_some()
+        }) {
             return true;
         }
         let Some(budget) = self.preauth_bytes.get_mut(&peer) else {
@@ -707,11 +698,7 @@ impl DatagramEndpoint {
 
     /// Sends an intentional outbound 53-byte NAT hole-punch probe (`HolePunchPlan::execute_punch`)
     /// without tripping the inbound pre-auth reply cap.
-    pub fn send_hole_punch_probe(
-        &mut self,
-        peer: SocketAddr,
-        probe: &[u8; 53],
-    ) -> io::Result<u64> {
+    pub fn send_hole_punch_probe(&mut self, peer: SocketAddr, probe: &[u8; 53]) -> io::Result<u64> {
         self.send_1rtt_raw_inner(peer, ChannelTag::P2pHandshake, probe, true)
     }
 
@@ -745,7 +732,9 @@ impl DatagramEndpoint {
             }
         } else if channel == ChannelTag::ClientRpcResponse {
             let Some(packet_len) = xq02_packet_len(payload.len()) else {
-                return Err(io::Error::other("pre-auth RPC response packet is too large"));
+                return Err(io::Error::other(
+                    "pre-auth RPC response packet is too large",
+                ));
             };
             if !self.allow_preauth_rpc_response(peer, datagrams_on_wire(packet_len)) {
                 return Err(io::Error::other(
@@ -779,11 +768,7 @@ impl DatagramEndpoint {
                     | ChannelTag::ClientRpcRequest
                     | ChannelTag::ClientRpcResponse
             )
-            && self
-                .peers
-                .get(&peer)
-                .and_then(|s| s.frag_tx_key)
-                .is_some();
+            && self.peers.get(&peer).and_then(|s| s.frag_tx_key).is_some();
 
         if use_session_frag_auth {
             let frag_key = self

@@ -38,8 +38,8 @@
 //! are outside CAVP's approved-algorithm lists. RPO KATs live in `rpo_vectors.rs`.
 
 use xcr_primitives::Hash32;
-use xcr_stark::merkle::{MerkleTree, hash_leaf, verify_path};
 use xcr_stark::StarkProof;
+use xcr_stark::merkle::{MerkleTree, hash_leaf, verify_path};
 use xcr_stark::proof::Opening;
 
 #[test]

@@ -777,9 +777,7 @@ fn parse_watch_audit_args<'a>(args: &[&'a str]) -> Result<Option<&'a str>, ()> {
 fn cli_export_watch_key() -> ExitCode {
     let layout = Layout::from_env();
     if wallet_ops::is_active_profile_watch_only(&layout) {
-        eprintln!(
-            "Active profile is already watch-only and holds no spending seed to unlock."
-        );
+        eprintln!("Active profile is already watch-only and holds no spending seed to unlock.");
         return ExitCode::from(1);
     }
     let secret = match prompt_unlock_active(&layout) {

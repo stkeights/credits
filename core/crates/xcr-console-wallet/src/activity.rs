@@ -139,7 +139,14 @@ pub(crate) fn append_history_dedup(
     {
         return;
     }
-    EncryptedActivityLog::append_and_persist(&history_path, net_seed, kind, amount, reference, memo);
+    EncryptedActivityLog::append_and_persist(
+        &history_path,
+        net_seed,
+        kind,
+        amount,
+        reference,
+        memo,
+    );
 }
 
 fn format_exact_xcr(amount: Amount) -> String {

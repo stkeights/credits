@@ -64,9 +64,9 @@ use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
 use xcr_consensus::{
     BatchVote, BitcoinGenesisChainProof, COMMITTEE_DECODE_BOUND, GENESIS_CROSSING_CONFIRMATIONS,
     InclusionProof, MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX,
-    MAX_VOTE_BATCH,
-    NetworkProfile, ProtocolRules, QuorumCertificate, QuorumCommittee, QuorumMember, RuleSchedule,
-    VerifiableGenesisBeacon, VerifiedVoteCache, VoteBatch, tx_signing_digest,
+    MAX_VOTE_BATCH, NetworkProfile, ProtocolRules, QuorumCertificate, QuorumCommittee,
+    QuorumMember, RuleSchedule, VerifiableGenesisBeacon, VerifiedVoteCache, VoteBatch,
+    tx_signing_digest,
 };
 use xcr_crypto::{
     HandshakeAuthError, HybridKeyBundle, InitiatorHandshake, Keypair, PeerIdentity, PublicKey,

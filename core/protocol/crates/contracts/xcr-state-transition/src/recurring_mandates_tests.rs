@@ -37,8 +37,7 @@
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::keys::account_keypair;
 use xcr_contracts::recurring_mandates::{
-    MANDATE_DEPOSIT_BOND_BITS, sign_create_mandate, sign_pull_mandate,
-    sign_undo_or_cancel_mandate,
+    MANDATE_DEPOSIT_BOND_BITS, sign_create_mandate, sign_pull_mandate, sign_undo_or_cancel_mandate,
 };
 use xcr_primitives::{AccountState, Amount, ChainDomain, EpochId};
 use xcr_state::{LedgerState, WalRecord};
@@ -239,7 +238,11 @@ fn recurring_mandate_full_lifecycle_pull_duplicate_reject_undo_settle_and_zero_b
         &chain, &undo_req, &mut state, &c_1h
     )));
     assert_eq!(state.locked_contracts_total_bits, bond.bits() as u128);
-    assert!(state.recurring_mandates[&mandate_id].escrowed_pull.is_none());
+    assert!(
+        state.recurring_mandates[&mandate_id]
+            .escrowed_pull
+            .is_none()
+    );
 
     // Payee still cannot re-pull period 0 after payer undid it.
     let (_, _, repull_id, repull_sig) =

@@ -974,7 +974,8 @@ fn full_scan_audit(ledger: &PersistentLedger) -> (u128, SupplyCheckReport, u32, 
         archived_accounts_total: Amount::from_bits(archived_u128.min(max_u64) as u64),
         circulating_supply: ledger.circulating_supply,
         total_burned: ledger.total_burned,
-        delta_conservation_verified: fits_u64 && total <= u128::from(ledger.circulating_supply.bits()),
+        delta_conservation_verified: fits_u64
+            && total <= u128::from(ledger.circulating_supply.bits()),
     };
     let open_sv = ledger.script_vaults.values().filter(|v| !v.spent).count() as u32;
     let max_seq = ledger
@@ -3028,9 +3029,9 @@ fn smuggled_wal_frames_inside_torn_eof_payload_are_truncated_cleanly_node_12() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-
 #[test]
-fn recurring_mandate_with_escrowed_pull_survives_compaction_and_reopen_with_exact_root_and_supply() {
+fn recurring_mandate_with_escrowed_pull_survives_compaction_and_reopen_with_exact_root_and_supply()
+{
     let _: u8 = crate::TAG_UPSERT_RECURRING_MANDATE;
     let dir = env::temp_dir().join(format!("xcr_wal_mandate_ifr18_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -3189,14 +3190,10 @@ fn recurring_mandate_with_escrowed_pull_survives_compaction_and_reopen_with_exac
     let _ = fs::remove_dir_all(&dir);
 }
 
-
 /// Unrecoverable RAID heal damage must fail [`PersistentLedger::open`], not be discarded.
 #[test]
 fn open_fails_closed_when_parity_heal_exceeds_two_bad_sectors() {
-    let dir = env::temp_dir().join(format!(
-        "xcr_wal_heal_fail_closed_{}",
-        std::process::id()
-    ));
+    let dir = env::temp_dir().join(format!("xcr_wal_heal_fail_closed_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let wal = dir.join("credit.wal");
@@ -3228,10 +3225,7 @@ fn open_fails_closed_when_parity_heal_exceeds_two_bad_sectors() {
 /// with identical `state_merkle_root()` and `state_commitment()`.
 #[test]
 fn work_rate_and_forwarding_phi_survive_compaction_reopen_and_snapshot_import() {
-    let dir = env::temp_dir().join(format!(
-        "xcr_wal_work_rate_phi_{}",
-        std::process::id()
-    ));
+    let dir = env::temp_dir().join(format!("xcr_wal_work_rate_phi_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let wal = dir.join("credit.wal");
@@ -3289,7 +3283,8 @@ fn work_rate_and_forwarding_phi_survive_compaction_reopen_and_snapshot_import() 
     // Snapshot import into a fresh WAL reconstructs the exact same state & root.
     let mut imported = PersistentLedger::open(&imported_wal).unwrap();
     for rec in snap_records {
-        let round_trip = WalRecord::from_tagged_bytes(&rec.to_tagged_bytes()).expect("tagged decode");
+        let round_trip =
+            WalRecord::from_tagged_bytes(&rec.to_tagged_bytes()).expect("tagged decode");
         imported.append_nosync(round_trip).unwrap();
     }
     imported.flush_wal().unwrap();

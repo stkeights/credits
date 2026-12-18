@@ -58,15 +58,10 @@ use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 /// Splits a single multi-payout leg `dest:amount_xcr[:memo]` without breaking on the scheme colon
 /// inside `address:...`, `address/private:...`, `address/shielded:...`, or `xcr:...` destinations.
 fn split_payout_leg(item: &str) -> (&str, &str, &str) {
-    let prefix_skip = [
-        "address/private:",
-        "address/shielded:",
-        "address:",
-        "xcr:",
-    ]
-    .iter()
-    .find_map(|prefix| item.starts_with(prefix).then_some(prefix.len()))
-    .unwrap_or(0);
+    let prefix_skip = ["address/private:", "address/shielded:", "address:", "xcr:"]
+        .iter()
+        .find_map(|prefix| item.starts_with(prefix).then_some(prefix.len()))
+        .unwrap_or(0);
     let Some(rel_sep) = item[prefix_skip..].find(':') else {
         return (item.trim(), "", "");
     };

@@ -104,9 +104,7 @@ impl NodeState {
         } else {
             self.share_dag.min_difficulty_q8.min(bounded_epoch_q8)
         };
-        if self.share_dag.shares().is_empty()
-            && self.share_dag.weight_base_q8 != bounded_epoch_q8
-        {
+        if self.share_dag.shares().is_empty() && self.share_dag.weight_base_q8 != bounded_epoch_q8 {
             self.share_dag.set_baseline_difficulty_q8(bounded_epoch_q8);
         }
         if self.share_dag.min_difficulty_q8 != active_min_q8 {

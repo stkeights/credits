@@ -11,11 +11,7 @@ use crate::palette::{Mode, Rgb, TEXT, Tone, WHITE, lerp, write_bg, write_fg};
 
 #[inline]
 pub(crate) fn safe_cell_char(ch: char) -> char {
-    if is_unsafe_terminal_char(ch) {
-        ' '
-    } else {
-        ch
-    }
+    if is_unsafe_terminal_char(ch) { ' ' } else { ch }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

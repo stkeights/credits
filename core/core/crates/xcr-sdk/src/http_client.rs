@@ -382,7 +382,9 @@ mod tests {
             );
         }
         assert!(validate_http_target_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), true).is_ok());
-        assert!(validate_http_target_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), false).is_ok());
+        assert!(
+            validate_http_target_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), false).is_ok()
+        );
 
         // Direct HTTP requests to metadata / RFC1918 IPs fail immediately with PermissionDenied.
         let err = http_request(

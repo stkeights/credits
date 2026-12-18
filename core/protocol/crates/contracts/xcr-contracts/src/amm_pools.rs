@@ -291,7 +291,10 @@ mod tests {
         let out_30 = pool_swap_out_with_fee_bps(100_000_000, 100_000, 10_000_000, 30).unwrap();
         let out_100 = pool_swap_out_with_fee_bps(100_000_000, 100_000, 10_000_000, 100).unwrap();
         assert!(out_5 > out_30 && out_30 > out_100);
-        assert_eq!(out_30, pool_swap_out(100_000_000, 100_000, 10_000_000).unwrap());
+        assert_eq!(
+            out_30,
+            pool_swap_out(100_000_000, 100_000, 10_000_000).unwrap()
+        );
         assert!(pool_swap_out_with_fee_bps(100_000_000, 100_000, 10_000_000, 25).is_none());
     }
 }

@@ -1174,7 +1174,10 @@ mod tests {
         assert!(tx_exact.is_single_owner_fast_path());
         assert!(!tx_exact.is_nonce_cancel());
         assert_eq!(tx_exact.fee(), Amount::from_bits(10));
-        assert_eq!(tx_exact.checked_output_sum(), Some(Amount::from_bits(5_000)));
+        assert_eq!(
+            tx_exact.checked_output_sum(),
+            Some(Amount::from_bits(5_000))
+        );
         assert_eq!(ann_exact.len(), 1);
         assert!(verify_direct_stealth_transfer_signature(&chain, &tx_exact));
 
@@ -1275,8 +1278,16 @@ mod tests {
             view_tag: ann_chg[1].2,
             kem_ciphertext: ann_chg[1].4.clone(),
         };
-        assert!(bob_stealth.scan_and_open_with_memo_key(&out0_cand).is_some());
-        assert!(bob_stealth.scan_and_open_with_memo_key(&out1_cand).is_none());
+        assert!(
+            bob_stealth
+                .scan_and_open_with_memo_key(&out0_cand)
+                .is_some()
+        );
+        assert!(
+            bob_stealth
+                .scan_and_open_with_memo_key(&out1_cand)
+                .is_none()
+        );
         assert!(
             alice_stealth
                 .scan_and_open_with_memo_key(&out0_cand)

@@ -118,9 +118,8 @@ pub(super) fn decode_snapshot(bytes: &[u8]) -> Option<SealSnapshot> {
     for _ in 0..count {
         items.push(SyncItem::decode_framed(body, &mut pos)?);
     }
-    (pos == body.len()).then(|| {
-        SealSnapshot::from_materialized_commitment(epoch, commitment, Arc::new(items))
-    })
+    (pos == body.len())
+        .then(|| SealSnapshot::from_materialized_commitment(epoch, commitment, Arc::new(items)))
 }
 
 /// The newest snapshots kept in `data_dir` that were taken before `active_epoch`, oldest

@@ -136,7 +136,12 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 }
 
 /// `ClosePayChannel`: pays the channel out to the payer's whole-bit voucher.
-pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, _ctx: &Ctx) -> Outcome {
+pub fn close(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    _ctx: &Ctx,
+) -> Outcome {
     let NodeRpcRequest::ClosePayChannel {
         channel_id,
         cumulative_amount,

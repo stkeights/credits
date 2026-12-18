@@ -623,11 +623,21 @@ impl BulletproofRange64 {
         let width_byte = [bit_width as u8];
         secrets.alpha = Scalar::hash_from_parts(
             "XCR.BP.ALPHA.V1",
-            &[entropy_seed, &v_bytes, &width_byte, secrets.gamma.as_bytes()],
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                secrets.gamma.as_bytes(),
+            ],
         );
         secrets.rho = Scalar::hash_from_parts(
             "XCR.BP.RHO.V1",
-            &[entropy_seed, &v_bytes, &width_byte, secrets.gamma.as_bytes()],
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                secrets.gamma.as_bytes(),
+            ],
         );
 
         let mut a_pt = EdwardsPoint::mul_pedersen_h_ct(&secrets.alpha);
@@ -1429,11 +1439,21 @@ mod tests {
         let width_byte = [bit_width as u8];
         let alpha = Scalar::hash_from_parts(
             "XCR.BP.ALPHA.V1",
-            &[entropy_seed, &v_bytes, &width_byte, gamma_blinding.as_bytes()],
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                gamma_blinding.as_bytes(),
+            ],
         );
         let rho = Scalar::hash_from_parts(
             "XCR.BP.RHO.V1",
-            &[entropy_seed, &v_bytes, &width_byte, gamma_blinding.as_bytes()],
+            &[
+                entropy_seed,
+                &v_bytes,
+                &width_byte,
+                gamma_blinding.as_bytes(),
+            ],
         );
 
         let mut a_pt = b_blind_table.mul_ct(&alpha);
@@ -2029,8 +2049,10 @@ mod tests {
 
         // Blinding derivation binds `bit_width` so reusing `entropy_seed` across widths produces
         // distinct blinding commitments:
-        let (_, p8) = BulletproofRange64::prove(Amount::from_bits(42), gamma, 8, &[0x61; 32]).unwrap();
-        let (_, p64) = BulletproofRange64::prove(Amount::from_bits(42), gamma, 64, &[0x61; 32]).unwrap();
+        let (_, p8) =
+            BulletproofRange64::prove(Amount::from_bits(42), gamma, 8, &[0x61; 32]).unwrap();
+        let (_, p64) =
+            BulletproofRange64::prove(Amount::from_bits(42), gamma, 64, &[0x61; 32]).unwrap();
         assert_ne!(p8.a_commit, p64.a_commit);
         assert_ne!(p8.s_commit, p64.s_commit);
     }

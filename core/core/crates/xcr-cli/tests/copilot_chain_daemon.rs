@@ -482,7 +482,11 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     assert_eq!(balance(frank, node), f4 + (2_000_000 - 1_234_567));
     // Remaining 3,000,000 bits stay escrowed throughout the 3-day grace period.
     assert_eq!(balance(erin, node), e4);
-    let out = cli(&erin_w, node, &["channel-reclaim", "--channel-id", &channel]);
+    let out = cli(
+        &erin_w,
+        node,
+        &["channel-reclaim", "--channel-id", &channel],
+    );
     assert!(out.contains("grace period"), "{out}");
     assert_eq!(balance(erin, node), e4);
 

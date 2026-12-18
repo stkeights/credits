@@ -140,7 +140,8 @@ fn consider_split(
         if dx == 0 {
             continue;
         }
-        let Some((dy, updated_pool)) = eval_pool_leg(&active[idx].1, active[idx].0, is_buy_asset, dx)
+        let Some((dy, updated_pool)) =
+            eval_pool_leg(&active[idx].1, active[idx].0, is_buy_asset, dx)
         else {
             return;
         };
@@ -158,8 +159,8 @@ fn consider_split(
     if dy_total == 0 || legs.is_empty() {
         return;
     }
-    let strictly_better =
-        dy_total > best.0 || (dy_total == best.0 && !best.2.is_empty() && legs.len() < best.2.len());
+    let strictly_better = dy_total > best.0
+        || (dy_total == best.0 && !best.2.is_empty() && legs.len() < best.2.len());
     if strictly_better {
         *best = (dy_total, *alloc, legs);
     }

@@ -286,15 +286,19 @@ fn dual_stack_bridge_connects_ipv4_only_and_ipv6_only_peers() {
     assert!(a.bind.is_ipv6() && !a.bind.ip().is_unspecified());
 
     // D bridges both peers simultaneously: E as plain IPv4 (no `::ffff:`) and A as native IPv6.
-    wait_until("dual-stack bridge D to connect both E (IPv4) and A (IPv6)", 30, || {
-        let d_peers = peers_of(&d);
-        let e_peers = peers_of(&e);
-        let a_peers = peers_of(&a);
-        d_peers.contains(&e.bind)
-            && d_peers.contains(&a.bind)
-            && e_peers.contains(&d_v4)
-            && a_peers.contains(&d_v6)
-    });
+    wait_until(
+        "dual-stack bridge D to connect both E (IPv4) and A (IPv6)",
+        30,
+        || {
+            let d_peers = peers_of(&d);
+            let e_peers = peers_of(&e);
+            let a_peers = peers_of(&a);
+            d_peers.contains(&e.bind)
+                && d_peers.contains(&a.bind)
+                && e_peers.contains(&d_v4)
+                && a_peers.contains(&d_v6)
+        },
+    );
 
     let d_peers = peers_of(&d);
     assert!(

@@ -197,7 +197,8 @@ mod tests {
                         active_miners: 1,
                         peers_seen_24h: 1,
                     };
-                    let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &reply.encode());
+                    let _ =
+                        server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &reply.encode());
                 }
             }
         });

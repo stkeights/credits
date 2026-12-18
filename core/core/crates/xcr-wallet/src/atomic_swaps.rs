@@ -513,7 +513,9 @@ pub fn claimable_htlcs_checked<'a>(
             }
             secrets
                 .iter()
-                .find(|s| s.hashlock == h.hashlock && verify_htlc_preimage(&s.preimage, &h.hashlock))
+                .find(|s| {
+                    s.hashlock == h.hashlock && verify_htlc_preimage(&s.preimage, &h.hashlock)
+                })
                 .map(|s| (h, s.preimage))
         })
         .collect()
@@ -544,7 +546,9 @@ pub fn claimable_htlcs<'a>(
             }
             secrets
                 .iter()
-                .find(|s| s.hashlock == h.hashlock && verify_htlc_preimage(&s.preimage, &h.hashlock))
+                .find(|s| {
+                    s.hashlock == h.hashlock && verify_htlc_preimage(&s.preimage, &h.hashlock)
+                })
                 .map(|s| (h, s.preimage))
         })
         .collect()
@@ -598,9 +602,7 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(
-            claimable_htlcs(std::slice::from_ref(&dust_htlc), &me, &loaded_secrets).is_empty()
-        );
+        assert!(claimable_htlcs(std::slice::from_ref(&dust_htlc), &me, &loaded_secrets).is_empty());
 
         // Wrong network must also be refused even with full amount!
         assert!(

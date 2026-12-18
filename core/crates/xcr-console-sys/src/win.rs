@@ -163,10 +163,9 @@ pub(crate) fn snapshot_initial_console() {
             let orig_in_cp = GetConsoleCP();
             let handle = GetStdHandle(STD_OUTPUT_HANDLE);
             let mut mode: u32 = 0;
-            let orig_out_mode = (handle != 0
-                && handle != -1
-                && GetConsoleMode(handle, &raw mut mode) != 0)
-                .then_some(mode);
+            let orig_out_mode =
+                (handle != 0 && handle != -1 && GetConsoleMode(handle, &raw mut mode) != 0)
+                    .then_some(mode);
             InitialConsole {
                 orig_out_cp,
                 orig_in_cp,

@@ -705,7 +705,10 @@ fn forged_and_colluding_relay_receipts_and_throttling_cannot_steal_rewards() {
         )
         .expect("throttled payment answered");
     assert!(
-        matches!(pay_resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+        matches!(
+            pay_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
         "honest payment under throttling failed: {pay_resp:?}"
     );
     net.wait_for_sealed_epochs(&all, 2, WAIT);

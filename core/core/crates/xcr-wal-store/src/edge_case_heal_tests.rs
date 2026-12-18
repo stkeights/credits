@@ -10,10 +10,7 @@ use std::fs;
 use std::io;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = env::temp_dir().join(format!(
-        "xcr_edge_heal_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = env::temp_dir().join(format!("xcr_edge_heal_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

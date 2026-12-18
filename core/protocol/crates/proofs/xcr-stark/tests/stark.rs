@@ -416,21 +416,33 @@ fn zk_padding_covers_shifted_evaluations_and_verifier_rejects_oversized_openings
     // Oversized trace opening is rejected before serialization.
     let mut bad_trace = proof.clone();
     bad_trace.trace.values.push(Fp::ZERO);
-    assert_eq!(verify(&air, &bad_trace, &PARAMS), Err(VerifyError::BadOpening));
+    assert_eq!(
+        verify(&air, &bad_trace, &PARAMS),
+        Err(VerifyError::BadOpening)
+    );
 
     // Oversized composition opening is rejected before serialization.
     let mut bad_comp = proof.clone();
     bad_comp.composition.values.push(xcr_stark::Fp3::ZERO);
-    assert_eq!(verify(&air, &bad_comp, &PARAMS), Err(VerifyError::BadOpening));
+    assert_eq!(
+        verify(&air, &bad_comp, &PARAMS),
+        Err(VerifyError::BadOpening)
+    );
 
     // Oversized FRI layer opening is rejected before serialization.
     if !proof.fri.is_empty() {
         let mut bad_fri = proof.clone();
         bad_fri.fri[0].values.push(xcr_stark::Fp3::ZERO);
-        assert_eq!(verify(&air, &bad_fri, &PARAMS), Err(VerifyError::BadOpening));
+        assert_eq!(
+            verify(&air, &bad_fri, &PARAMS),
+            Err(VerifyError::BadOpening)
+        );
 
         let mut short_fri = proof;
         short_fri.fri.pop();
-        assert_eq!(verify(&air, &short_fri, &PARAMS), Err(VerifyError::BadOpening));
+        assert_eq!(
+            verify(&air, &short_fri, &PARAMS),
+            Err(VerifyError::BadOpening)
+        );
     }
 }

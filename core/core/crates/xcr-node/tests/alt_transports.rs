@@ -224,8 +224,7 @@ fn submit_bridge_commit_rpc(
         },
         None => inner,
     };
-    match rpc_call(node.bind, &req, Duration::from_secs(3))
-        .expect("SubmitLocalityBridgeCommit RPC")
+    match rpc_call(node.bind, &req, Duration::from_secs(3)).expect("SubmitLocalityBridgeCommit RPC")
     {
         NodeRpcResponse::LocalityBridgeStatus {
             accepted,
@@ -358,10 +357,14 @@ fn overlay_pubkey_locator_announcement_and_payload_delivery() {
     assert!(accepted);
     assert_eq!(nullifier, commit.bridge_nullifier());
 
-    wait_until("Node B to accept overlay-delivered bridge commit", 15, || {
-        bridge_status_rpc(&node_b, nullifier)
-            .is_some_and(|(ok, n, _, del, _)| ok && n == nullifier && del >= 1)
-    });
+    wait_until(
+        "Node B to accept overlay-delivered bridge commit",
+        15,
+        || {
+            bridge_status_rpc(&node_b, nullifier)
+                .is_some_and(|(ok, n, _, del, _)| ok && n == nullifier && del >= 1)
+        },
+    );
 
     drop((node_a, node_b));
     let _ = fs::remove_dir_all(&base);

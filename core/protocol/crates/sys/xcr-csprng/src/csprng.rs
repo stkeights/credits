@@ -106,11 +106,8 @@ mod imp {
     use std::io;
 
     unsafe extern "C" {
-        fn getrandom(
-            buf: *mut core::ffi::c_void,
-            buflen: usize,
-            flags: core::ffi::c_uint,
-        ) -> isize;
+        fn getrandom(buf: *mut core::ffi::c_void, buflen: usize, flags: core::ffi::c_uint)
+        -> isize;
     }
 
     pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {

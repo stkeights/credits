@@ -682,8 +682,11 @@ impl ReservesReport {
         }
 
         let tree_root_bytes = digest_bytes(&set.tree.root);
-        let mut pq_seed =
-            domain_hash("XCR.RESERVES.SURPLUS_SEED.V2", &[&entropy, &tree_root_bytes]).0;
+        let mut pq_seed = domain_hash(
+            "XCR.RESERVES.SURPLUS_SEED.V2",
+            &[&entropy, &tree_root_bytes],
+        )
+        .0;
         let pq_res = prove_pq_solvency(&set.tree, asset_total.bits(), &pq_seed);
         xcr_secrets::wipe_bytes(&mut pq_seed);
         let pq_proof = pq_res.map_err(|_| ReservesError::BadSurplusProof)?;
@@ -1283,12 +1286,21 @@ mod tests {
         let (r, set) = report(0, xcr(50), xcr(20));
         let mut v2_bytes = r.to_bytes();
         v2_bytes[0] = 2;
-        assert_eq!(ReservesReport::from_bytes(&v2_bytes), Err(ReservesError::Malformed));
+        assert_eq!(
+            ReservesReport::from_bytes(&v2_bytes),
+            Err(ReservesError::Malformed)
+        );
         v2_bytes[0] = 1;
-        assert_eq!(ReservesReport::from_bytes(&v2_bytes), Err(ReservesError::Malformed));
+        assert_eq!(
+            ReservesReport::from_bytes(&v2_bytes),
+            Err(ReservesError::Malformed)
+        );
 
         let v2_text = format!("{RESERVES_REPORT_PREFIX}{}", hex_encode(&v2_bytes));
-        assert_eq!(ReservesReport::from_text(&v2_text), Err(ReservesError::Malformed));
+        assert_eq!(
+            ReservesReport::from_text(&v2_text),
+            Err(ReservesError::Malformed)
+        );
 
         let mut v1_entry_raw = hex_decode(
             set.entries[0]
@@ -1372,9 +1384,14 @@ mod tests {
             customer_id: "ghost@example".into(),
             balance: Amount::ZERO,
         }];
-        let dummy_set =
-            commit_liabilities("Insolvent Exchange", 1_800_000_000, &dummy_books, 0, [5; 32])
-                .unwrap();
+        let dummy_set = commit_liabilities(
+            "Insolvent Exchange",
+            1_800_000_000,
+            &dummy_books,
+            0,
+            [5; 32],
+        )
+        .unwrap();
         let dummy_pq = prove_pq_solvency(&dummy_set.tree, tiny_assets.bits(), &[6; 32]).unwrap();
 
         // Case 1: splice `real_set.tree.root` onto `dummy_pq` and sign the challenge honestly.
@@ -1406,15 +1423,21 @@ mod tests {
             surplus_proof: spliced_pq.to_bytes(),
         };
         assert_eq!(
-            verify_reserves(&crate::TEST_CHAIN, &forged_spliced, &mut |_| Ok(tiny_assets)),
+            verify_reserves(&crate::TEST_CHAIN, &forged_spliced, &mut |_| Ok(
+                tiny_assets
+            )),
             Err(ReservesError::BadSurplusProof)
         );
 
         // Case 2: publish the dummy 0-XCR report unchanged. Every real customer's entry is
         // rejected because it is not included in the signed zero-sum root.
-        let dummy_report =
-            ReservesReport::build(&crate::TEST_CHAIN, &dummy_set, &[(HOT, tiny_assets)], [6; 32])
-                .unwrap();
+        let dummy_report = ReservesReport::build(
+            &crate::TEST_CHAIN,
+            &dummy_set,
+            &[(HOT, tiny_assets)],
+            [6; 32],
+        )
+        .unwrap();
         verify_reserves(&crate::TEST_CHAIN, &dummy_report, &mut |_| Ok(tiny_assets)).unwrap();
         assert_eq!(
             check_entry(
@@ -1432,7 +1455,8 @@ mod tests {
         check_entry(&good, &good_set.entries[0], "alice@example", xcr(40)).unwrap();
         let pq_entry = good_set.pq_entry_for_customer(0).unwrap();
         assert!(
-            pq_entry.verify_against_root(&good.solvency_proof().unwrap().statement.customer_tree_root)
+            pq_entry
+                .verify_against_root(&good.solvency_proof().unwrap().statement.customer_tree_root)
         );
         let dbg = format!("{:?}", good_set.entries[0]);
         assert!(!dbg.contains("alice@example"));

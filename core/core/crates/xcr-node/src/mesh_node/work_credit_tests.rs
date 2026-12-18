@@ -14,10 +14,7 @@ use xcr_epoch_kernel::seal::seal_header_id;
 use xcr_p2p::{ChannelTag, WireFrame};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_work_credit_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr_work_credit_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -203,7 +200,10 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
     let ema_0 = node.ledger.work_per_credit_micros_ema;
     let work_0 = node.ledger.last_epoch_verified_work;
     let dist_0 = node.ledger.last_epoch_distributed_bits;
-    assert!(ema_0 > 0, "EMA must be populated after sealing with records_work_rate=true");
+    assert!(
+        ema_0 > 0,
+        "EMA must be populated after sealing with records_work_rate=true"
+    );
     assert!(work_0 > 0, "verified work must be recorded");
     assert!(dist_0 > 0, "distributed bits must be recorded");
 

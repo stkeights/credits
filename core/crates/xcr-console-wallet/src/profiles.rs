@@ -43,10 +43,7 @@ pub(crate) fn profile_wallet_path(layout: &Layout, slug: &str) -> PathBuf {
     if slug == DEFAULT_PROFILE {
         layout.root.join("wallet.xcr")
     } else {
-        layout
-            .root
-            .join(WALLETS_DIR)
-            .join(format!("{slug}.wallet"))
+        layout.root.join(WALLETS_DIR).join(format!("{slug}.wallet"))
     }
 }
 

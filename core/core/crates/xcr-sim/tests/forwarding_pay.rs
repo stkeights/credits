@@ -93,12 +93,7 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
     );
 
     // Hard 50% cap clamp holds for any out-of-range phi_bps passed into split_reward_pools.
-    for bad_phi in [
-        PHI_HARD_CAP_BPS,
-        PHI_HARD_CAP_BPS + 1,
-        10_000,
-        u16::MAX,
-    ] {
+    for bad_phi in [PHI_HARD_CAP_BPS, PHI_HARD_CAP_BPS + 1, 10_000, u16::MAX] {
         let (fwd, work) = split_reward_pools(1_000_001, bad_phi);
         assert_eq!(fwd + work, 1_000_001);
         assert!(u128::from(fwd) * 2 <= 1_000_001);

@@ -248,8 +248,10 @@ pub fn create_profile_wallet(
     if let Some(ref norm) = normalized_handle {
         save_pending_handle(&path, norm)?;
         if !had_any_wallet && reward_target_unclaimed(layout) {
-            let keys =
-                ZeroizingSeed::new(xcr_sdk::network_seed(seed.as_bytes(), layout.network_profile()));
+            let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
+                seed.as_bytes(),
+                layout.network_profile(),
+            ));
             let pk = xcr_sdk::account_keypair(keys.as_bytes()).public_key();
             let _ = write_pay_to_with_owner(layout, &slug, &pk);
         }
@@ -318,8 +320,8 @@ pub fn receive_address(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<Rec
                 Duration::from_millis(1_200),
             );
         }
-        let handle =
-            read_wallet_handle_display(&active_wallet_path(layout)).or_else(|| desc.display_handle());
+        let handle = read_wallet_handle_display(&active_wallet_path(layout))
+            .or_else(|| desc.display_handle());
         return Ok(ReceiveInfo {
             address,
             stealth,
@@ -529,10 +531,8 @@ pub fn send_payment(
                 } => {
                     if let Ok(master) = xcr_wallet::load_master_seed(&wallet) {
                         let master = ZeroizingSeed::new(master);
-                        let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
-                            master.as_bytes(),
-                            network,
-                        ));
+                        let keys =
+                            ZeroizingSeed::new(xcr_sdk::network_seed(master.as_bytes(), network));
                         append_history_dedup(
                             wallet.path(),
                             network,
@@ -792,10 +792,8 @@ pub fn sweep_node_wallet(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<S
     xcr_sdk::wipe_bytes(&mut seed_arr);
 
     let network = layout.network_profile();
-    let node_net_seed =
-        ZeroizingSeed::new(xcr_sdk::network_seed(node_master.as_bytes(), network));
-    let user_net_seed =
-        ZeroizingSeed::new(xcr_sdk::network_seed(user_master.as_bytes(), network));
+    let node_net_seed = ZeroizingSeed::new(xcr_sdk::network_seed(node_master.as_bytes(), network));
+    let user_net_seed = ZeroizingSeed::new(xcr_sdk::network_seed(user_master.as_bytes(), network));
 
     if node_net_seed.as_bytes() == user_net_seed.as_bytes() {
         return Err("node.wallet already holds the same seed as the active wallet.".to_owned());
@@ -1025,9 +1023,14 @@ fn scan_and_auto_claim_stealth(
     let mut latest_balance = None;
 
     for (one_time_address, utxo_amt, ephemeral_pub, view_tag, enc_memo, kem_ct) in &outputs {
-        let Some((mut stealth_tweak, dec_memo)) =
-            match_stealth_record(&stealth_kp, one_time_address, ephemeral_pub, *view_tag, enc_memo, kem_ct)
-        else {
+        let Some((mut stealth_tweak, dec_memo)) = match_stealth_record(
+            &stealth_kp,
+            one_time_address,
+            ephemeral_pub,
+            *view_tag,
+            enc_memo,
+            kem_ct,
+        ) else {
             continue;
         };
 
@@ -1200,10 +1203,8 @@ fn register_account(
         daily_limit: daily,
         signature,
     };
-    let response =
-        rpc_call_bounded_patience(addr, &request, Duration::from_millis(1_500)).map_err(|e| {
-            e.to_string()
-        })?;
+    let response = rpc_call_bounded_patience(addr, &request, Duration::from_millis(1_500))
+        .map_err(|e| e.to_string())?;
     Ok(registration_note(response))
 }
 
@@ -1600,7 +1601,10 @@ mod tests {
         let ok_words = verify_backup_dry_run(layout, Some(&active_pin), &active.words).unwrap();
         assert_eq!(ok_words.matches_active, Some(true));
         assert_eq!(ok_words.derived_address, active.address);
-        assert_eq!(Some(ok_words.short_code.as_str()), active.short_code.as_deref());
+        assert_eq!(
+            Some(ok_words.short_code.as_str()),
+            active.short_code.as_deref()
+        );
 
         // 1b. Matching numbered 24-word recovery card & `RS(44,36)` Century Backup plate:
         let ok_card = verify_backup_dry_run(layout, Some(&active_pin), &active.card).unwrap();
@@ -1679,7 +1683,10 @@ mod tests {
         assert!(line.contains("Flat White Receipt"), "line={line}");
         assert!(!line.contains('\x1b'), "ANSI escape leaked: {line:?}");
         assert!(!line.contains('\u{202e}'), "BiDi control leaked: {line:?}");
-        assert!(!line.chars().any(char::is_control), "control char leaked: {line:?}");
+        assert!(
+            !line.chars().any(char::is_control),
+            "control char leaked: {line:?}"
+        );
     }
 
     #[test]
@@ -1689,7 +1696,10 @@ mod tests {
 
         let pin = ZeroizingPassphrase::new("sweep-passphrase1".to_owned());
         // No user wallet yet:
-        assert_eq!(sweep_node_wallet(layout, &pin).unwrap_err(), "No wallet yet.");
+        assert_eq!(
+            sweep_node_wallet(layout, &pin).unwrap_err(),
+            "No wallet yet."
+        );
 
         create_wallet(layout, "sweep-passphrase1", false).unwrap();
 
@@ -1699,7 +1709,11 @@ mod tests {
 
         // Wrong PIN rejected before reading `node.wallet`:
         let wrong_pin = ZeroizingPassphrase::new("wrong-passphrase".to_owned());
-        assert!(sweep_node_wallet(layout, &wrong_pin).unwrap_err().contains("PIN"));
+        assert!(
+            sweep_node_wallet(layout, &wrong_pin)
+                .unwrap_err()
+                .contains("PIN")
+        );
 
         // Corrupt `node.wallet` header rejected cleanly:
         fs::write(layout.node_dir().join("node.wallet"), b"BADMAGIC1234").unwrap();

@@ -191,11 +191,10 @@ pub fn complete_device_pairing_into_profile(
             seed.as_bytes(),
             layout.network_profile(),
         ));
-        let address =
-            xcr_crypto::format_payable_address(&xcr_sdk::account_keypair(keys.as_bytes()).address());
-        return Ok(format!(
-            "Paired wallet profile @{norm}.xcr ({address})."
-        ));
+        let address = xcr_crypto::format_payable_address(
+            &xcr_sdk::account_keypair(keys.as_bytes()).address(),
+        );
+        return Ok(format!("Paired wallet profile @{norm}.xcr ({address})."));
     }
     let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
         seed.as_bytes(),
@@ -234,9 +233,9 @@ pub fn send_direct_stealth_payment(
     })
     .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
     match resp {
-        xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
-            Ok("Sent privately via 1-RTT direct stealth spend (no public Account link).".to_owned())
-        }
+        xcr_p2p::NodeRpcResponse::FastPayReceipt { accepted: true, .. } => Ok(
+            "Sent privately via 1-RTT direct stealth spend (no public Account link).".to_owned(),
+        ),
         xcr_p2p::NodeRpcResponse::FastPayReceipt {
             accepted: false,
             message,
@@ -366,7 +365,10 @@ mod tests {
             .expect("bob profile");
         let bob_pin = ZeroizingPassphrase::new("bob-secret-8888".to_owned());
         let hijack = set_reward_split_policy(&layout, &bob_pin, "@bob.xcr=100");
-        assert!(hijack.is_err(), "guest profile must not overwrite owner policy");
+        assert!(
+            hijack.is_err(),
+            "guest profile must not overwrite owner policy"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -405,13 +407,9 @@ mod tests {
             .is_err()
         );
 
-        let bundle = approve_device_pairing_for_active_wallet(
-            &src_layout,
-            &src_pin,
-            &req_uri,
-            six_words,
-        )
-        .expect("approve PQ pairing");
+        let bundle =
+            approve_device_pairing_for_active_wallet(&src_layout, &src_pin, &req_uri, six_words)
+                .expect("approve PQ pairing");
 
         let paired_msg = complete_device_pairing_into_profile(
             &dst_layout,

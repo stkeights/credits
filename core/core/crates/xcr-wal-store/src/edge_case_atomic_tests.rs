@@ -11,10 +11,7 @@ use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_primitives::{AccountState, Address, Amount, Hash32};
 
 fn temp_wal(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = env::temp_dir().join(format!(
-        "xcr_edge_atomic_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = env::temp_dir().join(format!("xcr_edge_atomic_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let wal = dir.join("credit.wal");

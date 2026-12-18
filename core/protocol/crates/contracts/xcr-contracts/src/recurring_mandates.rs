@@ -287,8 +287,14 @@ mod tests {
             &create_sig,
         ));
 
-        let (puller, puller_pk, pull_id, pull_sig) =
-            sign_pull_mandate(&crate::TEST_CHAIN, &payee_seed, &mandate_id, cap, fee, [8; 16]);
+        let (puller, puller_pk, pull_id, pull_sig) = sign_pull_mandate(
+            &crate::TEST_CHAIN,
+            &payee_seed,
+            &mandate_id,
+            cap,
+            fee,
+            [8; 16],
+        );
         assert_eq!(puller, payee);
         assert!(verify_mandate_sig(&puller_pk, &puller, &pull_id, &pull_sig));
 
@@ -331,65 +337,75 @@ mod tests {
         let cap = Amount::from_bits(1_000);
         let fee = Amount::from_bits(10);
 
-        assert!(sign_create_mandate(
-            &crate::TEST_CHAIN,
-            &seed,
-            &other,
-            Amount::ZERO,
-            MIN_MANDATE_PERIOD_SECS,
-            1_900_000_000,
-            0,
-            fee,
-            [1; 16],
-        )
-        .is_err());
-        assert!(sign_create_mandate(
-            &crate::TEST_CHAIN,
-            &seed,
-            &other,
-            cap,
-            MIN_MANDATE_PERIOD_SECS - 1,
-            1_900_000_000,
-            0,
-            fee,
-            [1; 16],
-        )
-        .is_err());
-        assert!(sign_create_mandate(
-            &crate::TEST_CHAIN,
-            &seed,
-            &other,
-            cap,
-            MAX_MANDATE_PERIOD_SECS + 1,
-            1_900_000_000,
-            0,
-            fee,
-            [1; 16],
-        )
-        .is_err());
-        assert!(sign_create_mandate(
-            &crate::TEST_CHAIN,
-            &seed,
-            &other,
-            cap,
-            MIN_MANDATE_PERIOD_SECS,
-            1_900_000_000,
-            MAX_MANDATE_UNDO_WINDOW_SECS + 1,
-            fee,
-            [1; 16],
-        )
-        .is_err());
-        assert!(sign_create_mandate(
-            &crate::TEST_CHAIN,
-            &seed,
-            &self_addr,
-            cap,
-            MIN_MANDATE_PERIOD_SECS,
-            1_900_000_000,
-            0,
-            fee,
-            [1; 16],
-        )
-        .is_err());
+        assert!(
+            sign_create_mandate(
+                &crate::TEST_CHAIN,
+                &seed,
+                &other,
+                Amount::ZERO,
+                MIN_MANDATE_PERIOD_SECS,
+                1_900_000_000,
+                0,
+                fee,
+                [1; 16],
+            )
+            .is_err()
+        );
+        assert!(
+            sign_create_mandate(
+                &crate::TEST_CHAIN,
+                &seed,
+                &other,
+                cap,
+                MIN_MANDATE_PERIOD_SECS - 1,
+                1_900_000_000,
+                0,
+                fee,
+                [1; 16],
+            )
+            .is_err()
+        );
+        assert!(
+            sign_create_mandate(
+                &crate::TEST_CHAIN,
+                &seed,
+                &other,
+                cap,
+                MAX_MANDATE_PERIOD_SECS + 1,
+                1_900_000_000,
+                0,
+                fee,
+                [1; 16],
+            )
+            .is_err()
+        );
+        assert!(
+            sign_create_mandate(
+                &crate::TEST_CHAIN,
+                &seed,
+                &other,
+                cap,
+                MIN_MANDATE_PERIOD_SECS,
+                1_900_000_000,
+                MAX_MANDATE_UNDO_WINDOW_SECS + 1,
+                fee,
+                [1; 16],
+            )
+            .is_err()
+        );
+        assert!(
+            sign_create_mandate(
+                &crate::TEST_CHAIN,
+                &seed,
+                &self_addr,
+                cap,
+                MIN_MANDATE_PERIOD_SECS,
+                1_900_000_000,
+                0,
+                fee,
+                [1; 16],
+            )
+            .is_err()
+        );
     }
 }

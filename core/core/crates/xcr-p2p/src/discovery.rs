@@ -55,9 +55,9 @@ use std::time::{Duration, Instant};
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
 use xcr_primitives::Address;
 
+use crate::DatagramEndpoint;
 use crate::kademlia_table::PeerDescriptor;
 use crate::nat_detector::{NatDetector, NatTopology};
-use crate::DatagramEndpoint;
 
 /// Seconds per UTC day (`86,400`), rotating the global Mainline DHT rendezvous topic every 24 hours.
 pub const SECONDS_PER_UTC_DAY: u64 = 86_400;

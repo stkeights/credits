@@ -232,11 +232,8 @@ impl SosKit {
             return Err(KitOpenError::WrongKey);
         }
         let res = (|| {
-            let len = u32::from_le_bytes(
-                body[..4]
-                    .try_into()
-                    .map_err(|_| KitOpenError::Malformed)?,
-            ) as usize;
+            let len = u32::from_le_bytes(body[..4].try_into().map_err(|_| KitOpenError::Malformed)?)
+                as usize;
             let Some(plain) = body.get(4..4usize.checked_add(len).ok_or(KitOpenError::Malformed)?)
             else {
                 return Err(KitOpenError::Malformed);

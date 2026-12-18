@@ -523,7 +523,9 @@ fn close_refuses_to_burn_owed_payout_when_recipient_missing_and_onboard_sets_cur
     let to_bob = pay(&terms, 1, 0, 10, &BOB);
     let to_carol = pay(&terms, 1, 0, 10, &CAROL);
     let to_dave = pay(&terms, 2, 10, 5, &DAVE);
-    assert!(accepted(&run(&mut l, &claim_req(&to_bob, None), NOW + 100).0));
+    assert!(accepted(
+        &run(&mut l, &claim_req(&to_bob, None), NOW + 100).0
+    ));
     assert!(accepted(
         &run(&mut l, &claim_req(&to_carol, None), NOW + 100).0
     ));
@@ -560,7 +562,11 @@ fn close_refuses_to_burn_owed_payout_when_recipient_missing_and_onboard_sets_cur
         allowance_id: terms.id(&chain()),
     };
     let (resp, mutated) = run(&mut l, &close, terms.closes_from_unix());
-    assert!(!accepted(&resp) && !mutated, "must refuse: {}", message(&resp));
+    assert!(
+        !accepted(&resp) && !mutated,
+        "must refuse: {}",
+        message(&resp)
+    );
     assert!(
         !l.offline_allowances[&terms.id(&chain())].closed,
         "allowance must remain open until missing recipient is revived"

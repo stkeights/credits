@@ -53,9 +53,7 @@ pub(super) fn prune_spent_stealth_entries(
 /// network has no floor. A floor that turns on at a later fixed epoch does not cover the
 /// settlements before it.
 fn legacy_supply_floor_rule(schedule: &RuleSchedule) -> (u16, u64) {
-    let late = schedule
-        .rules_at(EpochId(u64::MAX))
-        .legacy_supply_floor_bps;
+    let late = schedule.rules_at(EpochId(u64::MAX)).legacy_supply_floor_bps;
     if late == 0 {
         return (0, 0);
     }
@@ -246,9 +244,7 @@ pub(super) fn build_mesh_node_state(
     // opened — including after a burn has taken circulating supply back to zero. A seal past
     // the ledger was not committed with it and is dropped when the chain is opened.
     if settled
-        && let Some(sealed) = retained_seal_epochs(&cfg.data_dir)
-            .into_iter()
-            .max()
+        && let Some(sealed) = retained_seal_epochs(&cfg.data_dir).into_iter().max()
         && sealed == ledger.latest_epoch.0
     {
         active_epoch = EpochId(sealed.saturating_add(1));

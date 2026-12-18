@@ -185,8 +185,9 @@ impl NodeState {
     fn remember_probe_source(&mut self, src: SocketAddr, payload: &[u8]) {
         const HOLE_PUNCH_PLAN_TTL: Duration = Duration::from_secs(15);
         let now = Instant::now();
-        self.pending_hole_punch_plans
-            .retain(|_, (_, created)| now.saturating_duration_since(*created) < HOLE_PUNCH_PLAN_TTL);
+        self.pending_hole_punch_plans.retain(|_, (_, created)| {
+            now.saturating_duration_since(*created) < HOLE_PUNCH_PLAN_TTL
+        });
         let canon_src = xcr_p2p::canonical_peer_addr(src);
         let Some((plan, _)) = self.pending_hole_punch_plans.get(&canon_src).copied() else {
             return;
@@ -725,8 +726,9 @@ impl NodeState {
         let now = Instant::now();
         // H-7: Per-peer rate limit on `on_hole_punch_rendezvous` to prevent probe reflection spam.
         let canon_src = xcr_p2p::canonical_peer_addr(src);
-        self.hole_punch_rendezvous_limits
-            .retain(|_, (since, _)| now.saturating_duration_since(*since) < Duration::from_secs(60));
+        self.hole_punch_rendezvous_limits.retain(|_, (since, _)| {
+            now.saturating_duration_since(*since) < Duration::from_secs(60)
+        });
         if !self.hole_punch_rendezvous_limits.contains_key(&canon_src)
             && self.hole_punch_rendezvous_limits.len() >= MAX_RENDEZVOUS_RATE_ENTRIES
             && let Some(oldest) = self

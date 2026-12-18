@@ -367,8 +367,7 @@ impl WatchOnlyDescriptor {
                     "watch-only file must contain exactly one xcrwatch1: descriptor line",
                 ));
             }
-            Self::decode_uri(uri_line)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            Self::decode_uri(uri_line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         })();
         xcr_secrets::wipe_vec(&mut raw);
         res
@@ -556,8 +555,12 @@ mod tests {
         let bystander_meta = crate::stealth_keypair(&bystander_seed).meta_address();
 
         // Descriptor carries zero master seed bytes and zero hybrid spend secret bytes:
-        let raw_uri_bytes =
-            hex_decode(desc.encode_uri().strip_prefix(WATCH_ONLY_URI_PREFIX).unwrap()).unwrap();
+        let raw_uri_bytes = hex_decode(
+            desc.encode_uri()
+                .strip_prefix(WATCH_ONLY_URI_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
         assert!(
             !raw_uri_bytes
                 .windows(32)
@@ -635,8 +638,11 @@ mod tests {
             &fake_sig,
         ));
         // Only the full `StealthKeypair` can produce a valid claim signature:
-        let real_sig =
-            full_stealth_kp.sign_claim(&crate::TEST_CHAIN, &out1.one_time_address, &desc.account_address);
+        let real_sig = full_stealth_kp.sign_claim(
+            &crate::TEST_CHAIN,
+            &out1.one_time_address,
+            &desc.account_address,
+        );
         assert!(verify_stealth_claim(
             &crate::TEST_CHAIN,
             &out1.one_time_address,

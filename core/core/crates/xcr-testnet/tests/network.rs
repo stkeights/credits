@@ -561,18 +561,18 @@ fn submit_and_await_contract_op(
     let resp = xcr_p2p::rpc_call(addr, req, xcr_p2p::CONTRACT_SEAL_PATIENCE)
         .expect("node answers contract op");
     match resp {
-        NodeRpcResponse::ContractPending { op_id, .. } => {
-            wait_for("contract op receipt after seal", WAIT, || {
-                match xcr_p2p::rpc_call(
-                    addr,
-                    &xcr_p2p::NodeRpcRequest::GetContractReceipt { op_id },
-                    Duration::from_secs(2),
-                ) {
-                    Ok(NodeRpcResponse::ContractPending { .. }) | Err(_) => None,
-                    Ok(final_resp) => Some(final_resp),
-                }
-            })
-        }
+        NodeRpcResponse::ContractPending { op_id, .. } => wait_for(
+            "contract op receipt after seal",
+            WAIT,
+            || match xcr_p2p::rpc_call(
+                addr,
+                &xcr_p2p::NodeRpcRequest::GetContractReceipt { op_id },
+                Duration::from_secs(2),
+            ) {
+                Ok(NodeRpcResponse::ContractPending { .. }) | Err(_) => None,
+                Ok(final_resp) => Some(final_resp),
+            },
+        ),
         other => other,
     }
 }
@@ -714,8 +714,8 @@ fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
                 .map(|a| u128::from(a.bits()))
                 .sum();
             let total_held = accounts_sum.saturating_add(stealth_sum);
-            let max_allowed = u128::from(ledger.circulating_supply.bits())
-                .saturating_add(devnet_grants_bits);
+            let max_allowed =
+                u128::from(ledger.circulating_supply.bits()).saturating_add(devnet_grants_bits);
             assert!(
                 total_held <= max_allowed,
                 "balances exceed circulating supply + devnet grants: held={total_held} max={max_allowed} (circ={})",
@@ -733,10 +733,8 @@ fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
         "forwarding rewards exceeded 50% hard cap: relay={total_relay_bits} total={total_mining_bits}"
     );
     let phi = expected_phi.expect("phi observed");
-    let phi_ceiling_share = total_mining_bits
-        .saturating_mul(u128::from(phi.ceiling_bps))
-        / 10_000
-        + 10_000; // small rounding margin across epochs
+    let phi_ceiling_share =
+        total_mining_bits.saturating_mul(u128::from(phi.ceiling_bps)) / 10_000 + 10_000; // small rounding margin across epochs
     assert!(
         total_relay_bits <= phi_ceiling_share,
         "forwarding rewards exceeded thermostat ceiling: relay={total_relay_bits} cap={phi_ceiling_share}"
@@ -774,13 +772,7 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
 
     // 1. Issue a shared fungible token `DAGX`.
     let issue = xcr_contracts::tokens::TokenIssue::sign_new(
-        &chain,
-        &lp.seed,
-        "DAGX",
-        1_000_000,
-        2,
-        fee,
-        [0x11; 16],
+        &chain, &lp.seed, "DAGX", 1_000_000, 2, fee, [0x11; 16],
     )
     .expect("sign token issuance");
     let asset_id = issue.asset_id;
@@ -799,7 +791,10 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
         },
     );
     assert!(
-        matches!(issue_resp, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            issue_resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "token issuance refused: {issue_resp:?}"
     );
     net.wait_for_agreement(&all, WAIT);
@@ -832,7 +827,10 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
         },
     );
     assert!(
-        matches!(lp_resp, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            lp_resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "pool liquidity refused: {lp_resp:?}"
     );
     net.wait_for_agreement(&all, WAIT);
@@ -840,17 +838,18 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
     // 3. Submit two competing shared-state swaps touching the exact same pool to DIFFERENT nodes
     //    in opposing order under network jitter, right after an epoch seal so both enter the same
     //    epoch's BFT DAG waves.
-    let (ta_addr, ta_pk, ta_tx_id, ta_sig) = xcr_contracts::smart_order_router::sign_best_price_swap(
-        &chain,
-        &trader_a.seed,
-        &asset_id,
-        true,
-        xcr(2).bits(),
-        1,
-        fee,
-        [0x33; 16],
-    )
-    .expect("sign swap A");
+    let (ta_addr, ta_pk, ta_tx_id, ta_sig) =
+        xcr_contracts::smart_order_router::sign_best_price_swap(
+            &chain,
+            &trader_a.seed,
+            &asset_id,
+            true,
+            xcr(2).bits(),
+            1,
+            fee,
+            [0x33; 16],
+        )
+        .expect("sign swap A");
     let swap_a = xcr_p2p::NodeRpcRequest::BestPriceSwap {
         tx_id: ta_tx_id,
         trader: ta_addr,
@@ -864,17 +863,18 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
         signature_bytes: ta_sig,
     };
 
-    let (tb_addr, tb_pk, tb_tx_id, tb_sig) = xcr_contracts::smart_order_router::sign_best_price_swap(
-        &chain,
-        &trader_b.seed,
-        &asset_id,
-        true,
-        xcr(2).bits(),
-        1,
-        fee,
-        [0x44; 16],
-    )
-    .expect("sign swap B");
+    let (tb_addr, tb_pk, tb_tx_id, tb_sig) =
+        xcr_contracts::smart_order_router::sign_best_price_swap(
+            &chain,
+            &trader_b.seed,
+            &asset_id,
+            true,
+            xcr(2).bits(),
+            1,
+            fee,
+            [0x44; 16],
+        )
+        .expect("sign swap B");
     let swap_b = xcr_p2p::NodeRpcRequest::BestPriceSwap {
         tx_id: tb_tx_id,
         trader: tb_addr,
@@ -894,14 +894,23 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
     let (resp_a, resp_b) = std::thread::scope(|s| {
         let a = s.spawn(|| submit_and_await_contract_op(net.addr(0), &swap_a));
         let b = s.spawn(|| submit_and_await_contract_op(net.addr(6), &swap_b));
-        (a.join().expect("swap A thread"), b.join().expect("swap B thread"))
+        (
+            a.join().expect("swap A thread"),
+            b.join().expect("swap B thread"),
+        )
     });
     assert!(
-        matches!(resp_a, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            resp_a,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "swap A refused: {resp_a:?}"
     );
     assert!(
-        matches!(resp_b, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            resp_b,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "swap B refused: {resp_b:?}"
     );
 
@@ -972,19 +981,46 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
     );
     let ta_tokens_0 = token_bal_on(trader_a.address, 0);
     let tb_tokens_0 = token_bal_on(trader_b.address, 0);
-    assert!(ta_tokens_0 > 0 && tb_tokens_0 > 0, "both traders received DAGX: a={ta_tokens_0} b={tb_tokens_0}");
+    assert!(
+        ta_tokens_0 > 0 && tb_tokens_0 > 0,
+        "both traders received DAGX: a={ta_tokens_0} b={tb_tokens_0}"
+    );
     assert_ne!(
         ta_tokens_0, tb_tokens_0,
         "identical constant-product buys must produce strictly different outputs depending on DAG order (proving order mattered): a={ta_tokens_0} b={tb_tokens_0}"
     );
 
-    let ta_xcr_0 = net.balance(&trader_a.address, 0).expect("trader_a XCR balance");
-    let tb_xcr_0 = net.balance(&trader_b.address, 0).expect("trader_b XCR balance");
+    let ta_xcr_0 = net
+        .balance(&trader_a.address, 0)
+        .expect("trader_a XCR balance");
+    let tb_xcr_0 = net
+        .balance(&trader_b.address, 0)
+        .expect("trader_b XCR balance");
     for &i in &all {
-        assert_eq!(pool_on(i), (pool_xcr_0, pool_asset_0), "node {i} pool reserves diverged");
-        assert_eq!(token_bal_on(trader_a.address, i), ta_tokens_0, "node {i} trader_a tokens diverged");
-        assert_eq!(token_bal_on(trader_b.address, i), tb_tokens_0, "node {i} trader_b tokens diverged");
-        assert_eq!(net.balance(&trader_a.address, i), Some(ta_xcr_0), "node {i} trader_a XCR diverged");
-        assert_eq!(net.balance(&trader_b.address, i), Some(tb_xcr_0), "node {i} trader_b XCR diverged");
+        assert_eq!(
+            pool_on(i),
+            (pool_xcr_0, pool_asset_0),
+            "node {i} pool reserves diverged"
+        );
+        assert_eq!(
+            token_bal_on(trader_a.address, i),
+            ta_tokens_0,
+            "node {i} trader_a tokens diverged"
+        );
+        assert_eq!(
+            token_bal_on(trader_b.address, i),
+            tb_tokens_0,
+            "node {i} trader_b tokens diverged"
+        );
+        assert_eq!(
+            net.balance(&trader_a.address, i),
+            Some(ta_xcr_0),
+            "node {i} trader_a XCR diverged"
+        );
+        assert_eq!(
+            net.balance(&trader_b.address, i),
+            Some(tb_xcr_0),
+            "node {i} trader_b XCR diverged"
+        );
     }
 }

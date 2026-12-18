@@ -59,11 +59,9 @@ pub fn verify_backup_dry_run(
         return Err(PIN_REFUSED.to_owned());
     }
 
-    let active_seed = xcr_wallet::load_wallet_seed_with_password(
-        &path,
-        pin.map(ZeroizingPassphrase::as_str),
-    )
-    .map_err(|_| PIN_REFUSED.to_owned())?;
+    let active_seed =
+        xcr_wallet::load_wallet_seed_with_password(&path, pin.map(ZeroizingPassphrase::as_str))
+            .map_err(|_| PIN_REFUSED.to_owned())?;
     let active_keys = ZeroizingSeed::new(xcr_sdk::network_seed(active_seed.as_bytes(), network));
     let active_address = xcr_crypto::format_payable_address(
         &xcr_sdk::account_keypair(active_keys.as_bytes()).address(),
@@ -124,13 +122,15 @@ fn decode_backup_seed_in_memory(raw: &str) -> Result<ZeroizingSeed, String> {
             && !trimmed.bytes().any(|b| b.is_ascii_alphabetic());
 
     if looks_like_century {
-        Err(xcr_sdk::recover_century_backup(trimmed)
-            .err()
-            .map_or_else(|| "Invalid Century Backup plate.".to_owned(), |e| e.to_string()))
+        Err(xcr_sdk::recover_century_backup(trimmed).err().map_or_else(
+            || "Invalid Century Backup plate.".to_owned(),
+            |e| e.to_string(),
+        ))
     } else {
-        Err(xcr_sdk::decode_mnemonic_24(trimmed)
-            .err()
-            .map_or_else(|| "Invalid 24-word recovery phrase.".to_owned(), |e| e.to_string()))
+        Err(xcr_sdk::decode_mnemonic_24(trimmed).err().map_or_else(
+            || "Invalid 24-word recovery phrase.".to_owned(),
+            |e| e.to_string(),
+        ))
     }
 }
 

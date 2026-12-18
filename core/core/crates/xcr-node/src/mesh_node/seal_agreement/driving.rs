@@ -195,7 +195,9 @@ impl NodeState {
             elapsed >= gossip_every && (!socket_busy || elapsed >= gossip_every.saturating_mul(2))
         });
         if gossip_due {
-            let targets = self.seal_mesh_is_wide().then(|| self.seal_relay_targets(None));
+            let targets = self
+                .seal_mesh_is_wide()
+                .then(|| self.seal_relay_targets(None));
             let messages = if let Some(round) = self.seal.round.as_mut() {
                 round.last_gossip = now;
                 let (proposal, votes) = round.engine.gossip_messages();
@@ -426,7 +428,8 @@ impl NodeState {
         self.epoch_start_tx_count = self.ledger.finalized_txs.len();
         self.on_post_epoch_sealed(epoch);
         self.relay_book.reset_for_epoch(self.active_epoch);
-        self.relay_book.seed_peer_reward_addrs(&self.last_seal_shares);
+        self.relay_book
+            .seed_peer_reward_addrs(&self.last_seal_shares);
         self.bft_dag.reset_for_epoch(self.active_epoch);
         debug_assert!(
             self.committee
@@ -438,7 +441,10 @@ impl NodeState {
         // The state this node holds right after the seal, before any payment of the new epoch:
         // its precommits in the next seal (`self.active_epoch`) attest this commitment, and
         // joiners are served this state once that seal's certificate does (`CLAIM-SAFE-14`).
-        let next_width = self.rules.rules_at(self.active_epoch).state_commitment_width;
+        let next_width = self
+            .rules
+            .rules_at(self.active_epoch)
+            .state_commitment_width;
         let ledger_commitment = self.ledger.state_commitment(next_width);
         let commitment = self.pin_seal_snapshot(
             epoch,

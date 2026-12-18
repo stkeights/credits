@@ -493,10 +493,8 @@ fn a_seal_that_omits_a_certified_spend_is_refused_and_the_spend_still_applies() 
 
 #[test]
 fn corrupt_pool_spend_votes_file_fails_closed() {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_pool_spend_corrupt_h5_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("xcr_pool_spend_corrupt_h5_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     // Fresh directory with no votes file opens cleanly.

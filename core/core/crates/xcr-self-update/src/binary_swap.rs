@@ -324,10 +324,7 @@ pub(super) fn create_unique_staging_exe(
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        format!(
-            "could not allocate staging file inside {}",
-            dir.display()
-        ),
+        format!("could not allocate staging file inside {}", dir.display()),
     ))
 }
 

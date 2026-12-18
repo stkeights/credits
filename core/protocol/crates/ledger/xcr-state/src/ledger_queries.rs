@@ -95,7 +95,7 @@ impl LedgerState {
         SupplyCheckReport {
             accounts_total: Amount::from_bits(self.accounts_total_bits.min(max_u64) as u64),
             stealth_utxos_total: Amount::from_bits(
-                self.stealth_utxos_total_bits.min(max_u64) as u64,
+                self.stealth_utxos_total_bits.min(max_u64) as u64
             ),
             locked_contracts_total: Amount::from_bits(
                 self.locked_contracts_total_bits.min(max_u64) as u64,

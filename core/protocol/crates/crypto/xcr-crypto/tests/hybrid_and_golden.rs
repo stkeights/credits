@@ -119,9 +119,7 @@ fn golden_hybrid_and_vectors_verify_and_classical_only_does_not_authorize() {
 
     // Schnorr-only half of the golden (ML-DSA zeroed) fails AND verify.
     let Signature::Hybrid {
-        sig64,
-        key_bundle,
-        ..
+        sig64, key_bundle, ..
     } = published.clone()
     else {
         panic!("expected hybrid published signature");
@@ -138,5 +136,8 @@ fn golden_hybrid_and_vectors_verify_and_classical_only_does_not_authorize() {
     );
 
     // Commitment pin is the address-forming hash, not ZERO.
-    assert_ne!(Hash32::from_bytes(PINNED_COMMITMENT.try_into().unwrap()), Hash32::ZERO);
+    assert_ne!(
+        Hash32::from_bytes(PINNED_COMMITMENT.try_into().unwrap()),
+        Hash32::ZERO
+    );
 }

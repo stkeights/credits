@@ -262,8 +262,7 @@ impl PreauthByteCount {
         let Some(sum) = self.sent.checked_add(outgoing) else {
             return false;
         };
-        let factor = if kind == PreauthSend::RpcResponse && outgoing <= PREAUTH_TINY_RPC_PROBE_MAX
-        {
+        let factor = if kind == PreauthSend::RpcResponse && outgoing <= PREAUTH_TINY_RPC_PROBE_MAX {
             PREAUTH_TINY_RPC_PROBE_AMPLIFICATION
         } else {
             PREAUTH_AMPLIFICATION

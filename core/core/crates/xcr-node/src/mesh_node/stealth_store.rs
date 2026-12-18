@@ -188,10 +188,7 @@ pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8
 
 /// Rewrites `stealth_directory.bin` atomically via `replace_file_durably` with only live entries
 /// (`H-6`), reclaiming space left by evictions or duplicate records.
-pub(crate) fn compact_stealth_directory(
-    data_dir: &Path,
-    directory: &BTreeMap<Hash32, Vec<u8>>,
-) {
+pub(crate) fn compact_stealth_directory(data_dir: &Path, directory: &BTreeMap<Hash32, Vec<u8>>) {
     let mut buf = Vec::with_capacity(directory.len().saturating_mul(STEALTH_META_ADDRESS_BYTES));
     for meta in directory.values() {
         if meta.len() == STEALTH_META_ADDRESS_BYTES {
@@ -306,8 +303,7 @@ pub(super) fn append_stealth_memo(
     one_time_address: &Address,
     encrypted_memo: &[u8],
 ) {
-    if encrypted_memo.is_empty()
-        || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+    if encrypted_memo.is_empty() || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
     {
         return;
     }
