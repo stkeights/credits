@@ -65,7 +65,7 @@ use std::time::Duration;
 
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PeerBook};
 
-use super::{ActiveNetworkMode, MAINNET_SEEDS, PollerRpcPool, TESTNET_SEEDS};
+use super::{ActiveNetworkMode, PollerRpcPool};
 
 /// Holds the port of Desktop's own node for one network while it runs.
 pub(crate) type PortSlot = Arc<Mutex<Option<u16>>>;
@@ -136,11 +136,11 @@ fn choose_endpoint(
 static PEER_BOOKS: OnceLock<[Mutex<PeerBook>; 2]> = OnceLock::new();
 
 fn built_in(mode: ActiveNetworkMode) -> Vec<SocketAddr> {
-    let seeds = match mode {
-        ActiveNetworkMode::PracticeTestnet => TESTNET_SEEDS,
-        ActiveNetworkMode::MainnetLiveOrStandby => MAINNET_SEEDS,
+    let network = match mode {
+        ActiveNetworkMode::PracticeTestnet => xcr_consensus::NetworkProfile::TestnetBeta,
+        ActiveNetworkMode::MainnetLiveOrStandby => xcr_consensus::NetworkProfile::Mainnet,
     };
-    seeds.iter().filter_map(|s| s.parse().ok()).collect()
+    xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(1_500))
 }
 
 fn make_books(app_dir: Option<&Path>) -> [Mutex<PeerBook>; 2] {
@@ -402,8 +402,8 @@ mod tests {
     fn no_own_node_means_the_fallback_per_network() {
         assert_eq!(choose_endpoint(T, None, None), fallback_rpc_endpoint(T));
         assert_eq!(choose_endpoint(M, None, None), fallback_rpc_endpoint(M));
-        assert_eq!(fallback_rpc_endpoint(T), TESTNET_SEEDS[0].parse().unwrap());
-        assert_eq!(fallback_rpc_endpoint(M), MAINNET_SEEDS[0].parse().unwrap());
+        assert_eq!(fallback_rpc_endpoint(T).port(), 9501);
+        assert_eq!(fallback_rpc_endpoint(M).port(), 9500);
         assert_ne!(fallback_rpc_endpoint(T), fallback_rpc_endpoint(M));
     }
 

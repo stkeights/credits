@@ -45,7 +45,7 @@ use xcr_crypto::PublicKey;
 use xcr_node::{MeshPeerConfig, run_mesh_peer_with_reward_pubkey};
 
 use super::dispatch::CommandCtx;
-use super::{MAINNET_SEEDS, TESTNET_SEEDS, wallet_route};
+use super::wallet_route;
 
 /// A node that runs: its port, the wallet that started it and the key it earns for (that
 /// wallet's own, or a phone's it chose: [`super::home_node`]).
@@ -128,17 +128,13 @@ pub(super) fn ensure_node_running(
     } else {
         app_dir.join("testnet-node")
     };
-    let seeds_raw = if is_mainnet {
-        MAINNET_SEEDS
-    } else {
-        TESTNET_SEEDS
-    };
-    let seed_peers: Vec<SocketAddr> = seeds_raw.iter().filter_map(|s| s.parse().ok()).collect();
     let network = if is_mainnet {
         NetworkProfile::Mainnet
     } else {
         NetworkProfile::TestnetBeta
     };
+    let seed_peers =
+        xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(1_500));
     // The app's own node folder: one from an earlier run of the practice network is kept beside
     // it, and the node starts fresh and catches up.
     let _ = xcr_node::set_aside_refused_data_folder(&sub_dir, network);

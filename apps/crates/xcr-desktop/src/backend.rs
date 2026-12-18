@@ -149,7 +149,6 @@ pub(crate) fn guards_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 // Seed nodes have one home: `xcr_consensus`.
-use xcr_consensus::{MAINNET_SEED_NODES as MAINNET_SEEDS, TESTNET_SEED_NODES as TESTNET_SEEDS};
 
 /// The unlocked wallet: its master seed and the seed for the network in use. Every key that
 /// signs, receives or shows an address comes from the network's seed, so a payment made on the
