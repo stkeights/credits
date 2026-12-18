@@ -430,7 +430,8 @@ fn main() {
         match args[i].as_str() {
             "--testnet" => {
                 use_testnet = true;
-                node_addr = xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap();
+                node_addr =
+                    xcr_wallet::default_network_node(xcr_consensus::NetworkProfile::TestnetBeta);
                 i += 1;
             }
             // The network itself was read before this loop (`network_from_args`).
@@ -1051,10 +1052,10 @@ fn main() {
 
     if node_list.is_empty() {
         if use_testnet {
-            node_list = xcr_consensus::TESTNET_SEED_NODES
-                .iter()
-                .map(|s| s.parse().unwrap())
-                .collect();
+            node_list = xcr_p2p::resolve_network_bootstrap_peers(
+                xcr_consensus::NetworkProfile::TestnetBeta,
+                std::time::Duration::from_millis(1_500),
+            );
         } else {
             node_list.push(node_addr);
         }

@@ -405,6 +405,148 @@ pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
     found
 }
 
+/// Shuffles `addrs` in place using OS randomness so fresh installs spread across live peers
+/// instead of all dialing index `0` first.
+pub fn shuffle_addrs(addrs: &mut [SocketAddr]) {
+    if addrs.len() <= 1 {
+        return;
+    }
+    let seed = xcr_crypto::os_random_32();
+    let mut state = u64::from_le_bytes(seed[..8].try_into().unwrap())
+        ^ u64::from_le_bytes(seed[8..16].try_into().unwrap())
+        ^ 0x9e37_79b9_7f4a_7c15;
+    if state == 0 {
+        state = 0x2545_f491_4f6c_dd1d;
+    }
+    for i in (1..addrs.len()).rev() {
+        // xorshift64* mixing for unbiased index selection.
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let r = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let j = (r as usize) % (i + 1);
+        addrs.swap(i, j);
+    }
+}
+
+/// Resolves decentralized DNS seed specs and extra operator `XCR_SEED_PEERS` in parallel within
+/// `timeout`, shuffles the resolved community addresses, and appends shuffled `fallback_specs`
+/// last (deduplicated) so hardcoded IP hints are only last-resort cold-boot fallbacks.
+pub fn resolve_bootstrap_specs_bounded(
+    dns_specs: &[&str],
+    extra_specs: &[String],
+    fallback_specs: &[&str],
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let mut primary_literals = Vec::new();
+    let mut dns_jobs = Vec::new();
+    for raw in dns_specs
+        .iter()
+        .copied()
+        .chain(extra_specs.iter().map(String::as_str))
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            if !primary_literals.contains(&addr) {
+                primary_literals.push(addr);
+            }
+        } else if !dns_jobs.iter().any(|s: &String| s == trimmed) {
+            dns_jobs.push(trimmed.to_owned());
+        }
+    }
+
+    let mut dns_resolved = Vec::new();
+    if !dns_jobs.is_empty() {
+        let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
+        let pending = dns_jobs.len();
+        for (idx, host_spec) in dns_jobs.into_iter().enumerate() {
+            let worker_tx = tx.clone();
+            let _ = std::thread::spawn(move || {
+                let addrs = host_spec
+                    .to_socket_addrs()
+                    .map(Iterator::collect)
+                    .unwrap_or_default();
+                let _ = worker_tx.send((idx, addrs));
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + timeout;
+        let mut slots: Vec<Option<Vec<SocketAddr>>> = vec![None; pending];
+        let mut received = 0usize;
+        while received < pending {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok((idx, addrs)) => {
+                    if idx < slots.len() {
+                        slots[idx] = Some(addrs);
+                    }
+                    received += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        for addrs in slots.into_iter().flatten() {
+            for addr in addrs {
+                if !dns_resolved.contains(&addr) {
+                    dns_resolved.push(addr);
+                }
+            }
+        }
+    }
+
+    for addr in primary_literals {
+        if !dns_resolved.contains(&addr) {
+            dns_resolved.push(addr);
+        }
+    }
+    shuffle_addrs(&mut dns_resolved);
+
+    let mut fallbacks: Vec<SocketAddr> = fallback_specs
+        .iter()
+        .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
+        .collect();
+    shuffle_addrs(&mut fallbacks);
+
+    for addr in fallbacks {
+        if !dns_resolved.contains(&addr) {
+            dns_resolved.push(addr);
+        }
+    }
+    dns_resolved
+}
+
+/// Resolves decentralized bootstrap peers for `network`: DNS seeds first, then `XCR_SEED_PEERS`,
+/// then shuffled fallback IP hints last. Returns empty on `LocalDevnet`.
+pub fn resolve_network_bootstrap_peers(
+    network: xcr_consensus::NetworkProfile,
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    if matches!(network, xcr_consensus::NetworkProfile::LocalDevnet) {
+        return Vec::new();
+    }
+    let extra: Vec<String> = std::env::var("XCR_SEED_PEERS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    resolve_bootstrap_specs_bounded(network.dns_seeds(), &extra, network.seed_nodes(), timeout)
+}
+
 fn than_source_addr(source: Option<PeerSource>) -> SocketAddr {
     match source {
         // Don't ask the node that introduced the one being checked.

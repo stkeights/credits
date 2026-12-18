@@ -77,7 +77,8 @@ impl NodeState {
                     reward_pubkey,
                 )
             {
-                if matches!(share.work, WorkProof::EdgeRelay { .. }) {
+                let is_relay = matches!(share.work, WorkProof::EdgeRelay { .. });
+                if is_relay {
                     self.relay_book
                         .note_relay_share_key(share.author, author_pubkey);
                 } else {
@@ -86,14 +87,25 @@ impl NodeState {
                 }
                 self.relay_book
                     .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
-                self.broadcast_share_gossip(
-                    Some(src),
-                    &P2pMessage::GossipShare {
-                        share,
-                        author_pubkey,
-                        reward_pubkey,
-                    },
-                );
+                // Top-K (`MAX_EPOCH_SEAL_SHARES = 512`) gossip admission floor: once the epoch
+                // DAG holds 512+ active miners, only relay shares whose author weight makes the
+                // top-512 cutoff so sub-cutoff work stops at hop 1 (`O(log N)` gossip at scale).
+                if is_relay
+                    || author_passes_top_k_gossip_floor(
+                        &self.share_dag,
+                        &share.author,
+                        xcr_p2p::MAX_EPOCH_SEAL_SHARES,
+                    )
+                {
+                    self.broadcast_share_gossip(
+                        Some(src),
+                        &P2pMessage::GossipShare {
+                            share,
+                            author_pubkey,
+                            reward_pubkey,
+                        },
+                    );
+                }
             }
         }
         Ok(Flow::Continue)
@@ -384,5 +396,120 @@ impl NodeState {
             }
         }
         Ok(Flow::Continue)
+    }
+}
+
+/// Returns `true` when `author`'s cumulative work in `share_dag` makes the top-`cap` cutoff
+/// (`MAX_EPOCH_SEAL_SHARES = 512`), or when the DAG holds at most `cap` active authors.
+/// Used to drop sub-cutoff PoNC shares at hop 1 so large miner populations (10K–1M+) gossip in
+/// `O(log N)` instead of flooding the mesh with shares that cannot enter the seal.
+pub(super) fn author_passes_top_k_gossip_floor(
+    share_dag: &EpochShareDag,
+    author: &Address,
+    cap: usize,
+) -> bool {
+    if cap == 0 {
+        return false;
+    }
+    let author_weight = share_dag.worker_weight(author);
+    if author_weight == 0 {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    let mut weights = Vec::new();
+    for sh in share_dag.shares() {
+        if seen.insert(sh.author) {
+            let w = share_dag.worker_weight(&sh.author);
+            if w > 0 {
+                weights.push(w);
+            }
+        }
+    }
+    if weights.len() <= cap {
+        return true;
+    }
+    weights.sort_unstable_by(|a, b| b.cmp(a));
+    author_weight >= weights[cap - 1]
+}
+
+#[cfg(test)]
+mod top_k_gossip_tests {
+    use super::*;
+
+    #[test]
+    fn top_k_gossip_floor_admits_under_cap_and_drops_sub_cutoff_above_cap() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.dynamic_ponc_difficulty = false;
+                r.min_cpu_zero_bits = 1;
+                r.ponc_vm = PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .unwrap();
+        let seed = Hash32::from_bytes([0x42; 32]);
+        let mut dag = new_share_dag(&rules, EpochId(0), seed);
+        let r0 = *rules.rules_at(EpochId(0));
+
+        // Mine shares for 5 distinct authors; keep mining for authors 0..3 until their weights
+        // are strictly above author 4's weight so we can test cap = 3 deterministically.
+        let mut authors = Vec::new();
+        for i in 0u8..5 {
+            let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x10 + i; 32]);
+            let addr = kp.address();
+            let mut best = ComputeShare::mine_cpu_share_with_signals(
+                EpochId(0),
+                &seed,
+                addr,
+                own_share_reward(&r0, &kp.public_key()),
+                Vec::new(),
+                0,
+                0,
+                1,
+                &r0.ponc_vm,
+            );
+            if i < 3 {
+                // Mine a stronger share (>= 4 leading zero bits) for the top-3 authors.
+                best = ComputeShare::mine_cpu_share_with_signals(
+                    EpochId(0),
+                    &seed,
+                    addr,
+                    own_share_reward(&r0, &kp.public_key()),
+                    Vec::new(),
+                    0,
+                    0,
+                    4,
+                    &r0.ponc_vm,
+                );
+            }
+            dag.upsert_best_cpu_share(best).unwrap();
+            authors.push(addr);
+        }
+
+        // Below cap (cap = 5): every author passes.
+        for addr in &authors {
+            assert!(author_passes_top_k_gossip_floor(&dag, addr, 5));
+        }
+
+        // With cap = 3: the 3 heaviest authors pass, and any author strictly below the 3rd-best
+        // cutoff is dropped at hop 1.
+        let mut sorted: Vec<(u64, Address)> = authors
+            .iter()
+            .map(|&a| (dag.worker_weight(&a), a))
+            .collect();
+        sorted.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let cutoff = sorted[2].0;
+        for &(w, addr) in &sorted {
+            assert_eq!(
+                author_passes_top_k_gossip_floor(&dag, &addr, 3),
+                w >= cutoff,
+                "author weight {w} vs cutoff {cutoff}"
+            );
+        }
+        assert!(
+            sorted.iter().any(|&(w, _)| w < cutoff),
+            "at least one low-work author should sit strictly below the top-3 cutoff"
+        );
     }
 }

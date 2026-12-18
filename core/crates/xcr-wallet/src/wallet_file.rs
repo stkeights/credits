@@ -375,21 +375,31 @@ pub fn cli_chain() -> xcr_primitives::ChainDomain {
 /// wallet knows nothing else.
 pub fn cli_wallet_node(wallet_path: &Path) -> SocketAddr {
     let network = cli_network();
-    let seeds: Vec<SocketAddr> = network
-        .seed_nodes()
-        .iter()
-        .filter_map(|s| s.parse().ok())
-        .collect();
     let dir = wallet_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let file = dir.join(format!("peers-{}.txt", network_file_name(network)));
-    let mut book = xcr_p2p::PeerBook::open(Some(file), &seeds);
+    // Open with saved peers first so a wallet that already knows community nodes never touches
+    // DNS seeds or hardcoded fallback hints.
+    let mut book = xcr_p2p::PeerBook::open(Some(file.clone()), &[]);
     if book.needs_introductions() {
+        let seeds = xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(1_500));
+        book = xcr_p2p::PeerBook::open(Some(file), &seeds);
         book.introduce_over_rpc(Duration::from_secs(2));
     }
     book.current(&xcr_crypto::os_random_32())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9400)))
+}
+
+/// Picks a bootstrap/community node for `network` using DNS seeds first (plus shuffled fallback
+/// hints) without hardcoding index `0`. Used by CLI commands invoked with `--testnet`/`--mainnet`
+/// before a wallet file path is known.
+pub fn default_network_node(network: NetworkProfile) -> SocketAddr {
+    let seeds = xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(1_500));
+    seeds
+        .into_iter()
+        .next()
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9400)))
 }
 

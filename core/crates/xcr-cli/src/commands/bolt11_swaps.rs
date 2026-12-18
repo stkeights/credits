@@ -233,7 +233,9 @@ impl SwapMakerCliArgs {
                 "--testnet" => {
                     use_testnet = true;
                     if !node_given {
-                        node_addr = xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap();
+                        node_addr = xcr_wallet::default_network_node(
+                            xcr_consensus::NetworkProfile::TestnetBeta,
+                        );
                     }
                     i += 1;
                 }

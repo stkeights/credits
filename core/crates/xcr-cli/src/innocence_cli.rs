@@ -122,7 +122,9 @@ impl Opts {
             let flag = args[i].as_str();
             match flag {
                 "--testnet" => {
-                    o.node = Some(xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
+                    o.node = Some(xcr_wallet::default_network_node(
+                        xcr_consensus::NetworkProfile::TestnetBeta,
+                    ));
                     i += 1;
                     continue;
                 }

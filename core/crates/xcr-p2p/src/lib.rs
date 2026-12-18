@@ -152,7 +152,10 @@ pub use transport::{
     DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, can_dial, can_dial_from, can_dial_mode,
     canonical_peer_addr, wire_peer_addr,
 };
-pub use wallet_peers::{PeerBook, PeerSource, find_nearby_nodes};
+pub use wallet_peers::{
+    PeerBook, PeerSource, find_nearby_nodes, resolve_bootstrap_specs_bounded,
+    resolve_network_bootstrap_peers,
+};
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, deprecated, unused_imports)]

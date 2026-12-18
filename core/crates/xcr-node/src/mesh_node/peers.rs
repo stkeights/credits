@@ -274,8 +274,10 @@ pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
     ) {
         return Vec::new();
     }
+    // DNS seeds first so fresh installs spread across live community peers; then any operator
+    // `XCR_SEED_PEERS`; hardcoded IP fallback hints last.
     let mut specs: Vec<String> = network
-        .seed_nodes()
+        .dns_seeds()
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
@@ -284,6 +286,11 @@ pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
             if !specs.iter().any(|existing| existing == item) {
                 specs.push(item.to_owned());
             }
+        }
+    }
+    for &fallback in network.seed_nodes() {
+        if !specs.iter().any(|existing| existing == fallback) {
+            specs.push(fallback.to_owned());
         }
     }
     specs
@@ -299,17 +306,18 @@ pub(super) fn spawn_nonblocking_seed_dns_refresh(
     let _ = thread::Builder::new()
         .name("xcr-seed-dns".to_owned())
         .spawn(move || {
-            let mut literal_or_resolved = Vec::new();
+            let mut literal_fallbacks = Vec::new();
             let mut dns_specs = Vec::new();
             for spec in specs {
                 if let Ok(addr) = spec.parse::<SocketAddr>() {
-                    if !literal_or_resolved.contains(&addr) {
-                        literal_or_resolved.push(addr);
+                    if !literal_fallbacks.contains(&addr) {
+                        literal_fallbacks.push(addr);
                     }
                 } else {
                     dns_specs.push(spec);
                 }
             }
+            let mut dns_resolved = Vec::new();
             if !dns_specs.is_empty() {
                 let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
                 let pending = dns_specs.len();
@@ -344,13 +352,22 @@ pub(super) fn spawn_nonblocking_seed_dns_refresh(
                 }
                 for addrs in slots.into_iter().flatten() {
                     for addr in addrs {
-                        if !literal_or_resolved.contains(&addr) {
-                            literal_or_resolved.push(addr);
+                        if !dns_resolved.contains(&addr) {
+                            dns_resolved.push(addr);
                         }
                     }
                 }
             }
-            let _ = outer_tx.send(literal_or_resolved);
+            // Shuffle DNS-resolved community peers and fallback IP hints independently so cold
+            // boots spread evenly across peers instead of hammering index 0.
+            xcr_p2p::wallet_peers::shuffle_addrs(&mut dns_resolved);
+            xcr_p2p::wallet_peers::shuffle_addrs(&mut literal_fallbacks);
+            for addr in literal_fallbacks {
+                if !dns_resolved.contains(&addr) {
+                    dns_resolved.push(addr);
+                }
+            }
+            let _ = outer_tx.send(dns_resolved);
         });
     outer_rx
 }
