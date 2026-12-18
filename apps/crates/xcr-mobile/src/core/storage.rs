@@ -129,7 +129,7 @@ impl Default for Settings {
         Self {
             appearance: Appearance::System,
             hide_figures: false,
-            network: Network::Testnet,
+            network: Network::default_for_now(),
             handle: String::new(),
             backup_confirmed: false,
             device_bound: false,

@@ -230,7 +230,7 @@ impl Default for Snapshot {
             backup_confirmed: false,
             appearance: Appearance::System,
             hide_figures: false,
-            network: Network::Testnet,
+            network: Network::default_for_now(),
             address: Address::default(),
             short_address: String::new(),
             full_address_hex: String::new(),

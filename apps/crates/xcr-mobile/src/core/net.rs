@@ -100,6 +100,25 @@ impl Network {
         }
     }
 
+    /// Automatic network default at `now_unix`: `Testnet` before `2027-01-01T00:00:00Z`
+    /// (`1_798_761_600`), flipping automatically to `Mainnet` at genesis with no new release.
+    pub fn default_at(now_unix: u64) -> Self {
+        let genesis = xcr_consensus::MAINNET_GENESIS_UNIX.max(1_798_761_600);
+        if now_unix >= genesis {
+            Self::Mainnet
+        } else {
+            Self::Testnet
+        }
+    }
+
+    pub fn default_for_now() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self::default_at(now)
+    }
+
     pub fn seeds(self) -> Vec<SocketAddr> {
         xcr_p2p::resolve_network_bootstrap_peers(self.profile(), Duration::from_millis(1_500))
     }
