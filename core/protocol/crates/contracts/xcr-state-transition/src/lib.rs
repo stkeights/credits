@@ -152,11 +152,7 @@ impl Ctx {
         Self {
             now_unix,
             min_fee: Amount::from_bits(rules.min_base_fee_bits),
-            legacy_supply_floor_bps: if rules.supply_line && rules.legacy_supply_floor_bps == 0 {
-                1
-            } else {
-                rules.legacy_supply_floor_bps
-            },
+            legacy_supply_floor_bps: if rules.supply_line { 1 } else { 0 },
             hybrid_accounts_only: rules.hybrid_accounts_only,
             demo_fiat_mediator_enabled: rules.demo_fiat_mediator_enabled,
             polls_enabled: rules.polls_enabled,

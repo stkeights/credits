@@ -141,7 +141,6 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         recursive_zk_fold_enabled,
         dynamic_ponc_difficulty,
         max_zk_work_share_bps,
-        legacy_supply_floor_bps,
         handle_expiry,
         stateless_guardian_keys,
         heir_claim_window_epochs,
@@ -252,7 +251,6 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
             dynamic_ponc_difficulty.to_string(),
         ),
         ("max_zk_work_share_bps", max_zk_work_share_bps.to_string()),
-        ("supply_floor_bps", legacy_supply_floor_bps.to_string()),
         ("handle_expiry.dormancy_epochs", dormancy_epochs.to_string()),
         ("handle_expiry.grace_epochs", grace_epochs.to_string()),
         (
@@ -924,16 +922,16 @@ mod tests {
             format!("{k} = {} {} {} {}", n[0], n[1], n[2], n[3])
         });
         assert!(matches!(refuse(fee), ConstitutionViolation::Differs { .. }));
-        // History rewritten: Mainnet's supply-line-only genesis floor changed away from 0.
+        // History rewritten: Mainnet's genesis min_base_fee_bits changed away from 10.
         let history = edit(
-            &|l| l.starts_with("rule mainnet 0 supply_floor_bps="),
-            &|_| "rule mainnet 0 supply_floor_bps=5000".to_owned(),
+            &|l| l.starts_with("rule mainnet 0 min_base_fee_bits="),
+            &|_| "rule mainnet 0 min_base_fee_bits=11".to_owned(),
         );
         assert!(matches!(
             refuse(history),
             ConstitutionViolation::Differs { .. }
         ));
-        // Dual-path regression: supply_line must stay true beside a zero legacy floor.
+        // Supply-line regression: supply_line must stay true at Mainnet genesis.
         let dual = edit(&|l| l.starts_with("rule mainnet 0 supply_line="), &|_| {
             "rule mainnet 0 supply_line=false".to_owned()
         });

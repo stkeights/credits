@@ -349,48 +349,6 @@ fn sorted_share_id_commitment(sorted_share_ids: &[Hash32]) -> Hash32 {
     domain_hash("XCR.MESH.SORTED_SHARE_IDS.V1", &[&bytes])
 }
 
-/// Moves any part of `settlement`'s burn that would leave circulating supply below
-/// `floor_bps` of everything issued, or that supply cannot cover, into the endurance deposit.
-fn retain_burn_above_supply_floor(
-    settlement: &mut EpochSettlement,
-    supply: &SupplyBeforeSeal,
-    floor_bps: u16,
-) {
-    if floor_bps == 0 || settlement.burned_fees.is_zero() {
-        return;
-    }
-    let circulating = u128::from(supply.circulating.bits());
-    let burned_before = u128::from(supply.burned.bits());
-    let minted = u128::from(settlement.minted_emission.bits());
-    let burn = u128::from(settlement.burned_fees.bits());
-    let Some(gross) = circulating.checked_add(minted) else {
-        return;
-    };
-    let issued_after = circulating
-        .saturating_add(burned_before)
-        .saturating_add(minted);
-    let floor = issued_after.saturating_mul(u128::from(floor_bps)) / 10_000;
-    let max_burn = gross.saturating_sub(floor).min(gross);
-    if burn <= max_burn {
-        return;
-    }
-    let allowed = max_burn.min(burn);
-    let Some(excess) = u64::try_from(burn - allowed).ok() else {
-        return;
-    };
-    let Some(allowed_bits) = u64::try_from(allowed).ok() else {
-        return;
-    };
-    let Some(pooled) = settlement
-        .endurance_deposited
-        .checked_add(Amount::from_bits(excess))
-    else {
-        return;
-    };
-    settlement.burned_fees = Amount::from_bits(allowed_bits);
-    settlement.endurance_deposited = pooled;
-}
-
 /// Computes what applying a seal for `sealing_epoch` leads to (see [`SealOutcome`]).
 pub fn seal_outcome(
     rules: &RuleSchedule,
@@ -604,7 +562,7 @@ pub fn seal_outcome_with_relay_context(
                     .unreplenished_archived_bits
                     .saturating_sub(relief_used),
             )
-        } else if r_sealing.legacy_supply_floor_bps == 0 {
+        } else {
             let drip = endurance_after.release_for_epoch();
             (
                 FeeSplit::settle_unburned(settled_fees),
@@ -612,21 +570,9 @@ pub fn seal_outcome_with_relay_context(
                 supply.trailing_fee_ems_bits,
                 supply.unreplenished_archived_bits,
             )
-        } else {
-            let drip = endurance_after.release_for_epoch();
-            (
-                FeeSplit::compute_with_legacy_supply_floor(
-                    settled_fees,
-                    supply.circulating,
-                    supply.floor(r_sealing.legacy_supply_floor_bps),
-                ),
-                drip,
-                supply.trailing_fee_ems_bits,
-                supply.unreplenished_archived_bits,
-            )
         };
 
-    let (mut settlement, relay_payout_total_bits) =
+    let (settlement, relay_payout_total_bits) =
         if r_sealing.edge_relay_rewards && !relay_credits.is_empty() {
             let fwd = verified.dag.settle_split_with_forwarding_breakdown(
                 split,
@@ -638,12 +584,6 @@ pub fn seal_outcome_with_relay_context(
         } else {
             (verified.dag.settle_epoch_with_split(split, drip), 0)
         };
-    // The supply line can otherwise burn the whole fee-burn share with no stop at the floor the
-    // schedule already advertises. The excess burn goes to the endurance pool, the same place the
-    // floor sends it, so a settlement this function returns still conserves the fee.
-    if r_sealing.legacy_supply_floor_bps != 0 {
-        retain_burn_above_supply_floor(&mut settlement, &supply, r_sealing.legacy_supply_floor_bps);
-    }
     endurance_after.deposit(settlement.endurance_deposited);
 
     let epoch_verified_work_u128: u128 = verified

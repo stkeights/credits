@@ -1062,15 +1062,11 @@ fn seal_lines() -> Result<String, String> {
         return fail("kernel.seal work of weight zero was treated as missing");
     }
 
-    // Mainnet is supply-line-only (`legacy_supply_floor_bps = 0`); LocalDevnet keeps the
+    // Mainnet is supply-line-only; LocalDevnet keeps the
     // charge-time burn path (`supply_line = false`) so both fee-split shapes stay exercised.
     let main0 = mainnet.rules_at(EpochId(0));
     let dev0 = devnet.rules_at(EpochId(0));
-    if main0.legacy_supply_floor_bps != 0
-        || !main0.supply_line
-        || dev0.supply_line
-        || dev0.legacy_supply_floor_bps != 0
-    {
+    if !main0.supply_line || dev0.supply_line {
         return fail("kernel.seal the two fee splits are not both in force");
     }
     let open = verify_seal_shares(&devnet, EpochId(0), &seed, &[], &[])

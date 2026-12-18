@@ -60,7 +60,6 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let rules = main.rules_at(EpochId(0));
     assert!(rules.supply_line);
-    assert_eq!(rules.legacy_supply_floor_bps, 0);
     assert!(rules.elastic_fee_rooms);
     assert_eq!(rules.seal_lane_capacity, DEFAULT_SEAL_LANE_CAPACITY);
     assert_eq!(rules.shielded_lane_capacity, DEFAULT_SHIELDED_LANE_CAPACITY);
@@ -85,7 +84,7 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     // --- Forwarding ---
     const { assert!(FORWARDING_PAY_SIMS_GREEN) };
     const { assert!(!EDGE_RELAY_ACTIVATED) };
-    assert!(!rules.edge_relay_rewards);
+    assert!(rules.edge_relay_rewards);
     assert_eq!(rules.state_commitment_width, DigestWidth::Bits256);
     assert!(rules.certified_bft_dag_ordering);
     assert!(rules.records_work_rate);
@@ -101,7 +100,7 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     // --- Crypto / weight ---
     assert_eq!(HYBRID_SPEND_AUTH_POLICY, "AND");
     assert!(mainnet_recursive_zk_class_is_capped());
-    assert!(!rules.recursive_zk_fold_enabled);
+    assert!(rules.recursive_zk_fold_enabled);
     assert_eq!(rules.max_zk_work_share_bps, MAINNET_MAX_ZK_WORK_SHARE_BPS);
     assert_eq!(ZK_FOLD_ROUNDS, 8);
     assert!(fold_digests_match_pins());

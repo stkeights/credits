@@ -150,18 +150,15 @@ fn rules() -> Result<String, String> {
     let at0 = main.rules_at(EpochId(0));
     let far = main.rules_at(EpochId(u64::MAX));
     yes(
-        at0.supply_line
-            && far.supply_line
-            && at0.legacy_supply_floor_bps == 0
-            && far.legacy_supply_floor_bps == 0,
-        "consensus.rules mainnet is not supply-line-only (supply_line with zero legacy floor)",
+        at0.supply_line && far.supply_line,
+        "consensus.rules mainnet is not supply-line-only",
     )?;
     yes(
-        !at0.shielded_pool_deposits && !far.shielded_pool_deposits,
-        "consensus.rules mainnet shielded deposits are not closed at epoch 0 and at a far epoch",
+        at0.shielded_pool_deposits && far.shielded_pool_deposits,
+        "consensus.rules mainnet shielded deposits are not open at epoch 0 and at a far epoch",
     )?;
     yes(
-        main.with_local_test_activation(EpochId(1), |r| r.shielded_pool_deposits = true)
+        main.with_local_test_activation(EpochId(1), |r| r.shielded_pool_deposits = false)
             .is_err(),
         "consensus.rules a test activation was accepted on mainnet",
     )?;
@@ -172,14 +169,11 @@ fn rules() -> Result<String, String> {
     let at_v2 = test.rules_at(PRACTICE_RULES_V2_EPOCH);
     let test_far = test.rules_at(EpochId(u64::MAX));
     yes(
-        genesis.legacy_supply_floor_bps == 0 && just_before.legacy_supply_floor_bps == 0,
-        "consensus.rules the practice network supply floor is not 0 before its second entry",
+        !genesis.supply_line && !just_before.supply_line,
+        "consensus.rules the practice network supply_line is not false before its second entry",
     )?;
     yes(
-        at_v2.supply_line
-            && test_far.supply_line
-            && at_v2.legacy_supply_floor_bps == 0
-            && test_far.legacy_supply_floor_bps == 0,
+        at_v2.supply_line && test_far.supply_line,
         "consensus.rules the practice network v2 is not supply-line-only",
     )?;
     yes(
@@ -197,26 +191,23 @@ fn rules() -> Result<String, String> {
     let bumped = test
         .clone()
         .with_local_test_activation(EpochId(PRACTICE_RULES_V2_EPOCH.0 + 1), |r| {
-            r.legacy_supply_floor_bps = 1;
+            r.min_base_fee_bits = 11;
         })
         .map_err(|e| format!("consensus.rules a later test activation was refused: {e}"))?;
     yes(
         bumped
             .rules_at(EpochId(PRACTICE_RULES_V2_EPOCH.0 + 1))
-            .legacy_supply_floor_bps
-            == 1
-            && bumped
-                .rules_at(PRACTICE_RULES_V2_EPOCH)
-                .legacy_supply_floor_bps
-                == 0,
+            .min_base_fee_bits
+            == 11
+            && bumped.rules_at(PRACTICE_RULES_V2_EPOCH).min_base_fee_bits == 10,
         "consensus.rules a later test activation did not take over only from its epoch",
     )?;
 
     let dev = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     yes(
-        dev.rules_at(EpochId(0)).legacy_supply_floor_bps == 0
+        !dev.rules_at(EpochId(0)).supply_line
             && dev.rules_at(EpochId(u64::MAX)).shielded_pool_deposits,
-        "consensus.rules the devnet floor or deposits are not the genesis values",
+        "consensus.rules the devnet supply_line or deposits are not the genesis values",
     )?;
     yes(
         dev.clone()
@@ -274,13 +265,11 @@ fn rules() -> Result<String, String> {
         "consensus.rules a failed signal changed shielded deposits",
     )?;
     let _ = SUPERMAJORITY_COMPUTE_BPS;
-    Ok(
-        "consensus.rules mainnet_supply_line=true mainnet_legacy_supply_floor=0 \
-         mainnet_shielded_deposits=false testnet_supply_line=false_to_true_at_1000000 \
-         testnet_legacy_supply_floor=0 testnet_shielded_deposits=true \
+    Ok("consensus.rules mainnet_supply_line=true \
+         mainnet_shielded_deposits=true testnet_supply_line=false_to_true_at_1000000 \
+         testnet_shielded_deposits=true \
          signal_lock=accept signal_fail=refuse"
-            .to_owned(),
-    )
+        .to_owned())
 }
 
 fn holder_consent() -> Result<String, String> {

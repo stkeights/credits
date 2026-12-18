@@ -106,10 +106,10 @@ pub use holder_consent::{
 pub use rules::{
     Activation, COMMITTEE_DECODE_BOUND, CancelWindowRules, DEFAULT_FAST_PATH_LANE_CAPACITY,
     DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY, HEIR_CLAIM_WINDOW_EPOCHS,
-    HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS, LEGACY_SUPPLY_FLOOR_BPS,
-    LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules,
-    RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow,
-    SignalledDeploymentStatus, StateHygieneRules, signalled_protocol_version,
+    HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS, LegacyWindowRules,
+    MAINNET_GENESIS_CPU_ZERO_BITS, PRACTICE_RULES_V2_EPOCH, ProtocolRules, RuleEntry, RuleSchedule,
+    SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_SHIFT, SignalTallyRow, SignalledDeploymentStatus,
+    StateHygieneRules, signalled_protocol_version,
 };
 pub use seed_delay_freeze::{
     PIN_DELAYED_OUTPUT, PIN_PRE_DELAY, SEED_PRE_VDF_DOMAIN, SEED_VDF_STEP_DOMAIN,
@@ -182,8 +182,6 @@ mod tests;
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(deprecated)]
 pub use rules::PRACTICE_SUPPLY_FLOOR_EPOCH;
-#[allow(deprecated)]
-pub use rules::SUPPLY_FLOOR_BPS;
 #[allow(deprecated)]
 pub use work_credit::EndogenousThermodynamicIndex;
 // xcr-rename: keep-end

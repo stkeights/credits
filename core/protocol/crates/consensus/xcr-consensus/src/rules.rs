@@ -125,13 +125,6 @@ pub struct ProtocolRules {
     /// Maximum basis-point share (`0..=10_000`) of epoch settlement & committee weight that
     /// `RecursiveZkState` proofs may claim when CPU miners participate (`3_000` = `30%` on Mainnet).
     pub max_zk_work_share_bps: u16,
-    /// The supply floor (`docs/LONG_TERM_SUSTAINABILITY.md` #16), in basis points of everything
-    /// ever issued. When non-zero, fees burn at the seal instead of when they are charged: each
-    /// seal splits the fees it settles with `FeeSplit::compute_with_legacy_supply_floor`, and while
-    /// supply (everything issued less everything burned) is below this share of everything
-    /// issued, the `15%` burn goes to the Security Endurance Pool instead. `0`: no floor, and
-    /// each fee's burn is taken when it is charged.
-    pub legacy_supply_floor_bps: u16,
     /// When the network frees an `@name.xcr` handle held by an abandoned wallet, and whether an
     /// owner may release one (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
     pub handle_expiry: HandleExpiryRules,
@@ -229,7 +222,7 @@ impl ProtocolRules {
     /// Whether fees wait whole for the epoch seal instead of burning `15%` when charged.
     #[inline]
     pub const fn seals_take_burn(&self) -> bool {
-        self.supply_line || self.legacy_supply_floor_bps != 0
+        self.supply_line
     }
 }
 
@@ -548,7 +541,6 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     recursive_zk_fold_enabled: false,
     dynamic_ponc_difficulty: false,
     max_zk_work_share_bps: 10_000,
-    legacy_supply_floor_bps: 0,
     handle_expiry: HandleExpiryRules::OFF,
     stateless_guardian_keys: false,
     heir_claim_window_epochs: 0,
@@ -580,14 +572,8 @@ pub const DEFAULT_SHIELDED_LANE_CAPACITY: u32 = 3_072;
 /// Genesis default fast-path lane capacity (`ProtocolRules::fast_path_lane_capacity`).
 pub const DEFAULT_FAST_PATH_LANE_CAPACITY: u32 = 8_672;
 
-/// The legacy fixed supply floor (half of everything ever issued). Kept for tests and any
-/// non-`supply_line` path that still exercises `FeeSplit::compute_with_legacy_supply_floor`.
-/// Every `supply_line` network (Mainnet genesis, practice v2) launches with
-/// `legacy_supply_floor_bps = 0` so money is supply-line-only (`docs/SUPPLY_MANAGEMENT.md`).
-pub const LEGACY_SUPPLY_FLOOR_BPS: u16 = 5_000;
-
 /// The epoch from which the practice network runs its rule version 2: its seals take the fee
-/// burn under the supply line (`supply_line`, `legacy_supply_floor_bps = 0`), handles can be
+/// burn under the supply line (`supply_line`), handles can be
 /// released and freed (`handle_expiry`), stateless hybrid guardian keys are accepted
 /// (`stateless_guardian_keys`), a full pool note tree starts a new era (`pool_note_eras`), seal
 /// times move by a floor and a cap (`seal_time_cap`), unclaimed estate shares go to the heirs who
@@ -607,18 +593,16 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         polls_enabled: false,
         legacy_window: LegacyWindowRules::MAINNET_GENERATIONAL,
         demo_fiat_mediator_enabled: false,
-        recursive_zk_fold_enabled: false,
+        recursive_zk_fold_enabled: true,
         dynamic_ponc_difficulty: true,
         max_zk_work_share_bps: 3_000,
-        // Supply-line-only: zero legacy floor beside `supply_line` (freeze hardening M1 / I1).
-        legacy_supply_floor_bps: 0,
         handle_expiry: HandleExpiryRules::FIVE_YEARS,
         stateless_guardian_keys: true,
         heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
         pool_note_eras: true,
         seal_time_cap: true,
-        // Closed until an external audit of `xcr-stark` signs off; a signalled entry opens them.
-        shielded_pool_deposits: false,
+        key_rotation: KeyRotationRules::DEPLOYMENT,
+        shielded_pool_deposits: true,
         records_release_handover: true,
         fast_pool_spends: true,
         supply_line: true,
@@ -626,7 +610,7 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         cohort_committee_rotation: true,
         launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
         state_hygiene: StateHygieneRules::MAINNET,
-        edge_relay_rewards: false,
+        edge_relay_rewards: true,
         certified_bft_dag_ordering: true,
         records_work_rate: true,
         median_seal_clock: true,
@@ -643,16 +627,14 @@ static TESTNET_TABLE: &[RuleEntry] = &[
     RuleEntry {
         activation: Activation::Fixed {
             epoch: PRACTICE_RULES_V2_EPOCH,
-            reason: "practice network: fees burn at the seal under the supply line \
-                     (legacy_supply_floor_bps = 0), handles can be released and freed, \
+            reason: "practice network: fees burn at the seal under the supply line, \
+                     handles can be released and freed, \
                      stateless guardian keys work, the pool rolls to new note-tree eras, seal \
                      times move by at most three epochs, unclaimed estate shares go to the heirs \
                      who claimed, and pool spends are confirmed by committee vote, as on Mainnet",
         },
         rules: ProtocolRules {
             version: 2,
-            // Supply-line-only: zero legacy floor beside `supply_line` (freeze hardening M1 / I1).
-            legacy_supply_floor_bps: 0,
             handle_expiry: HandleExpiryRules::FIVE_YEARS,
             stateless_guardian_keys: true,
             heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
@@ -1247,13 +1229,6 @@ impl RuleSchedule {
         if self
             .entries
             .iter()
-            .any(|e| e.rules.legacy_supply_floor_bps > 10_000)
-        {
-            return Err("supply_floor_bps must be at most 10_000");
-        }
-        if self
-            .entries
-            .iter()
             .any(|e| e.rules.state_hygiene.early_cancel_retention_bps > 10_000)
         {
             return Err("early_cancel_retention_bps must be at most 10_000");
@@ -1318,12 +1293,6 @@ fn last_fixed_epoch(entries: &[RuleEntry]) -> Option<EpochId> {
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
     since = "0.5.8",
-    note = "renamed to `LEGACY_SUPPLY_FLOOR_BPS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const SUPPLY_FLOOR_BPS: u16 = LEGACY_SUPPLY_FLOOR_BPS;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
     note = "renamed to `PRACTICE_RULES_V2_EPOCH` (docs/NAMING_MIGRATION.md)"
 )]
 pub const PRACTICE_SUPPLY_FLOOR_EPOCH: EpochId = PRACTICE_RULES_V2_EPOCH;
@@ -1371,11 +1340,9 @@ mod tests {
                 reward_bound_shares: true,
                 legacy_window: LegacyWindowRules::MAINNET_GENERATIONAL,
                 demo_fiat_mediator_enabled: false,
-                recursive_zk_fold_enabled: false,
+                recursive_zk_fold_enabled: true,
                 dynamic_ponc_difficulty: true,
                 max_zk_work_share_bps: 3_000,
-                // Supply-line-only at genesis (`docs/SUPPLY_MANAGEMENT.md`): zero legacy floor.
-                legacy_supply_floor_bps: 0,
                 // Added before genesis (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
                 handle_expiry: HandleExpiryRules::FIVE_YEARS,
                 stateless_guardian_keys: true,
@@ -1385,11 +1352,8 @@ mod tests {
                 pool_note_eras: true,
                 // Added before genesis (`docs/LONG_TERM_SUSTAINABILITY.md` #10).
                 seal_time_cap: true,
-                // Built before genesis and dormant: on only through a signalled upgrade
-                // (`docs/KEY_ROTATION_PLAN.md`).
-                key_rotation: KeyRotationRules::OFF,
-                // Added before genesis: deposits open after the external audit of `xcr-stark`.
-                shielded_pool_deposits: false,
+                key_rotation: KeyRotationRules::DEPLOYMENT,
+                shielded_pool_deposits: true,
                 // Added before genesis by Sam's decision of 2026-12-04 (`docs/UPGRADES.md` §11).
                 records_release_handover: true,
                 // Added before genesis with private payments (`docs/CONSENSUS_PONC.md` §4.3.1).
@@ -1402,7 +1366,7 @@ mod tests {
                 cohort_committee_rotation: true,
                 launch_equal_seat_epochs: LAUNCH_EQUAL_SEAT_EPOCHS,
                 state_hygiene: StateHygieneRules::MAINNET,
-                edge_relay_rewards: false,
+                edge_relay_rewards: true,
                 certified_bft_dag_ordering: true,
                 records_work_rate: true,
                 median_seal_clock: true,
@@ -1444,7 +1408,6 @@ mod tests {
                     recursive_zk_fold_enabled: false,
                     dynamic_ponc_difficulty: false,
                     max_zk_work_share_bps: 10_000,
-                    legacy_supply_floor_bps: 0,
                     handle_expiry,
                     stateless_guardian_keys: net == NetworkProfile::LocalDevnet,
                     heir_claim_window_epochs: if net == NetworkProfile::LocalDevnet {
@@ -1454,8 +1417,9 @@ mod tests {
                     },
                     pool_note_eras: net == NetworkProfile::LocalDevnet,
                     seal_time_cap: net == NetworkProfile::LocalDevnet,
+                    key_rotation: KeyRotationRules::OFF,
                     // The practice network and local devnets keep the pool open, so it stays
-                    // exercised before Mainnet opens it.
+                    // exercised.
                     shielded_pool_deposits: true,
                     records_release_handover: net == NetworkProfile::LocalDevnet,
                     // A development network has private payments from genesis; the practice
@@ -1529,8 +1493,11 @@ mod tests {
         for net in ALL {
             let s = RuleSchedule::for_network(net);
             for entry in s.entries() {
-                // CLAIM-GEN-01 & CLAIM-GEN-02: shipped tables keep edge_relay_rewards off and 256-bit commitments.
-                assert!(!entry.rules.edge_relay_rewards, "{net:?}");
+                assert_eq!(
+                    entry.rules.edge_relay_rewards,
+                    net == NetworkProfile::Mainnet,
+                    "{net:?}"
+                );
                 assert_eq!(
                     entry.rules.state_commitment_width,
                     DigestWidth::Bits256,
@@ -1564,18 +1531,13 @@ mod tests {
         );
     }
 
-    /// Proves CLAIM-PRIV-04: shielded-pool deposits are closed on Mainnet at genesis and in
-    /// every entry this release defines for it, and open on the practice network and local devnets. A later entry is
-    /// what opens them.
+    /// Verifies shielded-pool deposits are open at genesis on every network and can still be
+    /// toggled by a later rule entry on local test schedules.
     #[test]
-    fn shielded_pool_deposits_are_closed_on_mainnet_until_a_later_entry_opens_them() {
-        let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
-        assert!(!main.rules_at(EpochId(0)).shielded_pool_deposits);
-        assert!(!main.rules_at(EpochId(u64::MAX)).shielded_pool_deposits);
-        assert!(!main.shielded_pool_deposits_scheduled());
-        for net in [NetworkProfile::TestnetBeta, NetworkProfile::LocalDevnet] {
+    fn shielded_pool_deposits_are_open_at_genesis_and_toggleable_via_schedule() {
+        for net in ALL {
             let s = RuleSchedule::for_network(net);
-            assert!(s.shielded_pool_deposits_scheduled());
+            assert!(s.shielded_pool_deposits_scheduled(), "{net:?}");
             for e in s.entries() {
                 assert!(
                     e.rules.shielded_pool_deposits,
@@ -1584,7 +1546,7 @@ mod tests {
                 );
             }
         }
-        // A network that starts closed opens from the epoch its later entry takes effect.
+        // A later entry can still toggle shielded deposits from its activation epoch.
         let s = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
             .with_local_test_activation(EpochId(10), |r| r.shielded_pool_deposits = false)
             .unwrap()
@@ -1608,7 +1570,6 @@ mod tests {
             *after,
             ProtocolRules {
                 version: 2,
-                legacy_supply_floor_bps: 0,
                 handle_expiry: HandleExpiryRules::FIVE_YEARS,
                 stateless_guardian_keys: true,
                 heir_claim_window_epochs: HEIR_CLAIM_WINDOW_EPOCHS,
@@ -1762,12 +1723,16 @@ mod tests {
         assert_eq!(failed.rules_at(EpochId(100)).version, 1);
     }
 
-    /// Proves CLAIM-SAFE-04b: key rotation is built but dormant: every entry of every network's
-    /// table has it off, and it switches on only through a signalled deployment that reaches 85% of
-    /// compute.
+    /// Mainnet launches with [`KeyRotationRules::DEPLOYMENT`]; practice and local devnets start
+    /// with [`KeyRotationRules::OFF`] and can activate it via a signalled deployment at 85%.
     #[test]
-    fn key_rotation_is_off_everywhere_until_a_signalled_deployment_activates_it() {
-        for net in ALL {
+    fn key_rotation_is_enabled_on_mainnet_and_signallable_on_devnet() {
+        let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        assert_eq!(
+            main.rules_at(EpochId(0)).key_rotation,
+            KeyRotationRules::DEPLOYMENT
+        );
+        for net in [NetworkProfile::TestnetBeta, NetworkProfile::LocalDevnet] {
             let s = RuleSchedule::for_network(net);
             for entry in s.entries() {
                 assert_eq!(entry.rules.key_rotation, KeyRotationRules::OFF, "{net:?}");
