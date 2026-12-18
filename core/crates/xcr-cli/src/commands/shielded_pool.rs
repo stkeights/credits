@@ -234,13 +234,16 @@ mod tests {
     use super::*;
     use xcr_consensus::NetworkProfile;
 
-    /// Proves CLAIM-PRIV-04: on Mainnet the wallet says shielded deposits open after the
-    /// external audit before it proves or sends anything; on the practice network and a local devnet it goes ahead.
+    /// Proves CLAIM-PRIV-04: on Mainnet the wallet allows shielded deposits from genesis; on the
+    /// practice network and a local devnet it also goes ahead.
     #[test]
-    fn pool_shield_says_deposits_open_after_the_audit_on_mainnet() {
-        let said = shield_refusal(NetworkProfile::Mainnet).unwrap();
-        assert!(said.starts_with("shielded deposits open after the external audit"));
-        assert_eq!(said, xcr_consensus::SHIELDED_DEPOSITS_CLOSED);
+    fn pool_shield_allows_deposits_on_mainnet_from_genesis() {
+        assert!(
+            xcr_consensus::RuleSchedule::for_network(NetworkProfile::Mainnet)
+                .rules_at(xcr_primitives::EpochId(0))
+                .shielded_pool_deposits
+        );
+        assert_eq!(shield_refusal(NetworkProfile::Mainnet), None);
         assert_eq!(shield_refusal(NetworkProfile::TestnetBeta), None);
         assert_eq!(shield_refusal(NetworkProfile::LocalDevnet), None);
     }

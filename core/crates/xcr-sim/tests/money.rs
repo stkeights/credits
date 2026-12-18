@@ -96,7 +96,8 @@ fn a_silent_network_still_pays_workers_every_year() {
 #[test]
 fn with_the_supply_floor_a_burn_that_outruns_issuance_cannot_shrink_supply_below_half_of_issuance()
 {
-    let floor_bps = xcr_consensus::LEGACY_SUPPLY_FLOOR_BPS as u128;
+    const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
+    let floor_bps = u128::from(TEST_SUPPLY_FLOOR_BPS);
     let rows = run_with_supply_floor(Scenario::BurnOutrunsIssuance, 60, floor_bps as u16).unwrap();
     // At most one epoch's burn below the floor: 15% of 100 XCR.
     let slack = 15 * XCR;

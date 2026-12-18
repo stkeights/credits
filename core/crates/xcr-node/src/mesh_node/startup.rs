@@ -49,30 +49,6 @@ pub(super) fn prune_spent_stealth_entries(
     memos.retain(|addr, _| unspent(addr));
 }
 
-/// The supply floor on `schedule`, and the first epoch it applies. `0` basis points means the
-/// network has no floor. A floor that turns on at a later fixed epoch does not cover the
-/// settlements before it.
-fn legacy_supply_floor_rule(schedule: &RuleSchedule) -> (u16, u64) {
-    let late = schedule.rules_at(EpochId(u64::MAX)).legacy_supply_floor_bps;
-    if late == 0 {
-        return (0, 0);
-    }
-    if schedule.rules_at(EpochId(0)).legacy_supply_floor_bps != 0 {
-        return (late, 0);
-    }
-    let mut lo = 0u64;
-    let mut hi = u64::MAX;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if schedule.rules_at(EpochId(mid)).legacy_supply_floor_bps == 0 {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    (late, lo)
-}
-
 /// Runs a live distributed P2P Credits node (`xcr-headless-node peer`).
 pub fn run_mesh_peer(cfg: MeshPeerConfig) -> io::Result<()> {
     run_mesh_peer_with_reward_pubkey(cfg, None)
@@ -160,11 +136,7 @@ pub(super) fn build_mesh_node_state(
             .with_local_test_activation(EpochId(0), |r| r.edge_relay_rewards = true)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
-    // Replay uses the floor in force at genesis. A floor that turns on later is applied to new
-    // settlements after the tally is loaded; replaying it onto a compacted log from before that
-    // epoch would refuse a restatement of burns the old rules allowed.
-    let genesis_floor = floor_schedule.rules_at(EpochId(0)).legacy_supply_floor_bps;
-    let mut ledger = PersistentLedger::open_with_legacy_supply_floor(&wal_path, genesis_floor, 0)?;
+    let ledger = PersistentLedger::open(&wal_path)?;
     // The money rules (`docs/UPGRADES.md` §12): a ledger holding more than the emission
     // schedule allows is never run on.
     xcr_epoch_kernel::money::check_issued_within_schedule(
@@ -239,9 +211,6 @@ pub(super) fn build_mesh_node_state(
 
     let mut rules = floor_schedule;
     install_persisted_signal_tally(&mut rules, &ledger);
-    let (floor_bps, floor_from_epoch) = legacy_supply_floor_rule(&rules);
-    ledger.legacy_supply_floor_bps = floor_bps;
-    ledger.legacy_supply_floor_from_epoch = floor_from_epoch;
     // A zero circulating balance is not Epoch 0: fees can burn the supply of a chain that has
     // already settled. Nothing has been settled only when the log still shows epoch 0, no coins
     // issued, none burned, and no miner balance. Otherwise the node resumes one epoch after the

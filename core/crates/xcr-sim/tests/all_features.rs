@@ -36,9 +36,9 @@
 
 use xcr_consensus::work_credit::MICRO_SCALE;
 use xcr_consensus::{
-    HOLDER_REFUSAL_BPS, KeyRotationRules, LEGACY_SUPPLY_FLOOR_BPS, MAINNET_GENESIS_UNIX,
-    MAX_CLOCK_STEP_PER_EPOCH_SECS, NetworkProfile, RuleSchedule, StateHygieneRules,
-    WorkPerCreditEma, holder_snapshot_epoch, holders_refuse,
+    HOLDER_REFUSAL_BPS, KeyRotationRules, MAINNET_GENESIS_UNIX, MAX_CLOCK_STEP_PER_EPOCH_SECS,
+    NetworkProfile, RuleSchedule, StateHygieneRules, WorkPerCreditEma, holder_snapshot_epoch,
+    holders_refuse,
 };
 use xcr_ponc::{
     EDGE_RELAY_ACTIVATED, PHI_GENESIS_BPS, PHI_HARD_CAP_BPS, edge_relay_accepted,
@@ -51,6 +51,7 @@ use xcr_primitives::{
 use xcr_sim::{EPOCHS_PER_YEAR, Scenario, run_all_features, run_with_supply_floor};
 
 const YEARS: u64 = 60;
+const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
 /// One run, sixty years, burn outrunning issuance. Each planned feature keeps the invariant
 /// named on its row. The money columns match the supply-floor simulator, whose assertions are
@@ -59,12 +60,8 @@ const YEARS: u64 = 60;
 fn sixty_years_of_every_planned_feature_holds_its_invariant() {
     let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let rows = run_all_features(YEARS).unwrap_or_else(|v| panic!("epoch {}: {}", v.epoch, v.what));
-    let money = run_with_supply_floor(
-        Scenario::BurnOutrunsIssuance,
-        YEARS,
-        LEGACY_SUPPLY_FLOOR_BPS,
-    )
-    .unwrap();
+    let money =
+        run_with_supply_floor(Scenario::BurnOutrunsIssuance, YEARS, TEST_SUPPLY_FLOOR_BPS).unwrap();
     assert_eq!(rows.len(), YEARS as usize);
     assert_eq!(money.len(), rows.len());
 
@@ -72,7 +69,7 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
     let one_epoch_burn = FeeSplit::compute(Amount::from_bits(uncapped)).burned.bits();
     assert_eq!(one_epoch_burn, 15 * BITS_PER_CREDIT);
     let slack = u128::from(one_epoch_burn);
-    let floor_bps = u128::from(LEGACY_SUPPLY_FLOOR_BPS);
+    let floor_bps = u128::from(TEST_SUPPLY_FLOOR_BPS);
 
     let initial_low = DynamicFeeController::new_elastic_1bit_floor()
         .base_fee()

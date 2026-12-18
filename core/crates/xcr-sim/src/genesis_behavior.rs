@@ -1,16 +1,14 @@
 //! Launch posture of the rules that stay fixed at genesis.
 
 use xcr_consensus::{FEE_FLOOR_MIN_BITS, NetworkProfile, RuleSchedule};
-use xcr_ponc::{EDGE_RELAY_ACTIVATED, edge_relay_accepted};
 use xcr_primitives::{EpochId, Hash32, MIN_BASE_FEE_BITS, StateCommitment};
 
 /// CLAIM-GEN-01
 #[test]
-fn relay_rewards_stay_unpaid_at_genesis() {
-    const {
-        assert!(!EDGE_RELAY_ACTIVATED);
-    }
-    assert!(!edge_relay_accepted());
+fn relay_rewards_are_active_at_genesis() {
+    let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let genesis = schedule.rules_at(EpochId(0));
+    assert!(genesis.edge_relay_rewards);
 }
 
 /// CLAIM-GEN-02

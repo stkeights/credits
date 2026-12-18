@@ -34,7 +34,6 @@
 
 //! Pins the forwarding-pay formula gate on the Mainnet path (`docs/CONSENSUS_PONC.md` §2.3).
 
-use xcr_consensus::LEGACY_SUPPLY_FLOOR_BPS;
 use xcr_ponc::{
     BOUND_ADJUST_WINDOW_EPOCHS, EDGE_RELAY_ACTIVATED, EPOCHS_PER_DAY, FORWARDING_PAY_SIMS_GREEN,
     ForwardingPhi, MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH, MIN_DISTINCT_RELAY_PEERS_MAINNET,
@@ -49,6 +48,7 @@ use xcr_sim::{
 };
 
 const XCR: u128 = BITS_PER_CREDIT as u128;
+const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
 #[test]
 fn edge_relay_stays_gated_off_with_green_sims_and_half_cap() {
@@ -106,7 +106,7 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
     // <= 1%/day steps, moves target upward over TARGET_WINDOW_EPOCHS, adjusts the ceiling after
     // `BOUND_ADJUST_WINDOW_EPOCHS`, and conserves every bit with `Economy`.
     {
-        let mut economy = Economy::with_supply_floor(LEGACY_SUPPLY_FLOOR_BPS);
+        let mut economy = Economy::with_supply_floor(TEST_SUPPLY_FLOOR_BPS);
         let mut phi = ForwardingPhi::genesis();
         let mut prev_day_phi = phi.phi_bps;
         let mut ceiling_rose = false;

@@ -50,36 +50,39 @@ fn xcr(n: u64) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-/// A local schedule with Mainnet's supply floor from Epoch 0.
+/// A local schedule with Mainnet's supply line from Epoch 0.
 fn floor_rules() -> RuleSchedule {
     RuleSchedule::for_network(NetworkProfile::LocalDevnet)
         .with_local_test_activation(EpochId(0), |r| {
-            r.legacy_supply_floor_bps = xcr_consensus::LEGACY_SUPPLY_FLOOR_BPS;
+            r.supply_line = true;
         })
         .unwrap()
 }
 
-/// A ledger that has issued 400 XCR and burned `burned` of it; Alice and Bob hold the rest.
+/// A ledger that has issued `issued` and burned `burned` of it; Alice and Bob hold the rest.
 fn world(name: &str, burned: u64) -> (PersistentLedger, std::path::PathBuf) {
+    let emission_xcr =
+        EpochShareDag::phase1_epoch_emission(EpochId(1)).bits() / xcr_primitives::BITS_PER_CREDIT;
+    let issued_xcr = (emission_xcr * 20).max(400);
     let dir = std::env::temp_dir().join(format!("xcr_supply_floor_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let mut l = PersistentLedger::open(dir.join("credit.wal")).unwrap();
     l.append(WalRecord::RecordEpochSettlement {
         epoch: EpochId(0),
-        minted_emission: xcr(400),
+        minted_emission: xcr(issued_xcr),
         worker_fees: Amount::ZERO,
         burned_fees: xcr(burned),
         payouts: Vec::new(),
     })
     .unwrap();
-    let left = 400 - burned;
+    let left = issued_xcr - burned;
     for (seed, balance) in [(&ALICE, xcr(left / 3)), (&BOB, xcr(left - left / 3))] {
         let kp = xcr_contracts::keys::account_keypair(seed);
         l.append(WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: AccountState::new(balance, xcr(50)),
+            state: AccountState::new(balance, xcr(issued_xcr)),
         })
         .unwrap();
     }
@@ -101,18 +104,27 @@ struct Settled {
     worker_fees: u64,
 }
 
-/// Charges an instant payment from Bob and a cancellable send from Alice under the floor rules,
-/// as a node does, then applies the seal that settles their fees.
-fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
+/// Charges an instant payment from Bob and a cancellable send from Alice under the supply-line
+/// rules, as a node does, then applies the seal that settles their fees.
+fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) -> Settled {
     let mut schedule = floor_rules();
     let rules = *schedule.rules_at(EpochId(0));
     let (mut l, dir) = world(name, burned_before);
+    if trailing_fee_ems_bits > 0 {
+        l.append(WalRecord::SetTrailingFeeEms {
+            trailing_fee_ems_bits,
+            unreplenished_archived_bits: 0,
+        })
+        .unwrap();
+    }
     let mut fees = 0i64;
     let mut pool = SecurityEndurancePool::new();
     let start = held_and_burned(&l, fees, &pool);
 
-    // An instant payment, applied as a node applies a certified one of Epoch 0.
-    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 3 + 7);
+    // An instant payment with a heavy fee (> emission / 0.15) so the supply-line guard engages
+    // when live supply is at or below `trailing_fee_ems_bits`.
+    let emission = EpochShareDag::phase1_epoch_emission(EpochId(1)).bits();
+    let fee = Amount::from_bits(emission * 8);
     let kind = TransactionKind::FastTransfer {
         from: xcr_contracts::keys::account_keypair(&BOB).address(),
         to_stealth: Address::from_bytes([7; 32]),
@@ -128,7 +140,7 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
         kind,
         signature_bytes: Vec::new(),
     };
-    let floor_bps = schedule.rules_at(EpochId(0)).legacy_supply_floor_bps;
+    let floor_bps = effective_legacy_floor_bps(schedule.rules_at(EpochId(0)));
     assert!(
         apply_finalized_tx_to_wal(
             &tx,
@@ -242,31 +254,33 @@ fn charge_and_seal(name: &str, burned_before: u64) -> Settled {
     }
 }
 
-/// Proves CLAIM-SAFE-16 on the node: with Mainnet's supply floor (half of everything issued), fees burn
-/// nothing when charged; the seal burns their `15%` while supply is above the floor and sends it
-/// to the Security Endurance Pool while supply is below it, paying workers `70%` either way.
+/// Proves CLAIM-SAFE-16 on the node: under Mainnet's supply line, fees burn nothing when charged;
+/// the seal burns their full `15%` while live supply is well above the supply line, and caps the
+/// burn at epoch emission while live supply is at or below the supply line — diverting the excess
+/// burn to the Security Endurance Pool and paying workers `70%` either way.
 #[test]
 fn the_seal_burns_fees_above_the_supply_floor_and_pools_the_burn_below_it() {
     let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
-    // Floor-path test uses an explicit local activation; Mainnet genesis is supply-line-only.
-    assert_eq!(mainnet.rules_at(EpochId(0)).legacy_supply_floor_bps, 0);
     assert!(mainnet.rules_at(EpochId(0)).supply_line);
 
-    // 300 of 400 XCR issued still circulates: above the floor, the burn is taken.
-    let above = charge_and_seal("above", 100);
+    let emission = EpochShareDag::phase1_epoch_emission(EpochId(1)).bits();
+
+    // Live supply well above the supply line (trailing fee EMS = 0): full 15% burn is taken.
+    let above = charge_and_seal("above", 100, 0);
     let split = FeeSplit::compute(above.fees);
+    assert!(split.burned.bits() > emission);
     assert_eq!(above.burned_by_seal, split.burned.bits());
-    assert!(above.burned_by_seal > 0);
     assert_eq!(above.pool_deposit, split.endurance_deposit.bits());
     assert_eq!(above.worker_fees, split.worker_reward.bits());
 
-    // 150 of 400 XCR: below the floor, nothing burns and the pool takes the burn share.
-    let below = charge_and_seal("below", 250);
+    // Live supply below the supply line (trailing fee EMS > live supply): burn is capped at epoch
+    // emission and the diverted burn share goes to the Security Endurance Pool.
+    let below = charge_and_seal("below", 100, u128::from(emission) * 100);
     assert_eq!(below.fees, above.fees);
-    assert_eq!(below.burned_by_seal, 0);
+    assert_eq!(below.burned_by_seal, emission);
     assert_eq!(
         below.pool_deposit,
-        split.endurance_deposit.bits() + split.burned.bits()
+        split.endurance_deposit.bits() + (split.burned.bits() - emission)
     );
     assert_eq!(below.worker_fees, split.worker_reward.bits());
 }
@@ -442,7 +456,7 @@ fn every_charge_path_leaves_its_whole_fee_for_the_seal_under_a_supply_floor() {
     }
 
     let no_floor = crate::test_genesis_rules();
-    assert_eq!(no_floor.legacy_supply_floor_bps, 0);
+    assert!(!no_floor.supply_line);
     for c in charge_every_late_path("late_no_floor", &no_floor) {
         let split = FeeSplit::compute(Amount::from_bits(c.fee));
         assert!(c.burned_now > 0, "{}", c.what);
@@ -514,7 +528,6 @@ fn mainnet_supply_line_relief_branches_match_freeze_pins() {
     let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let mainnet = schedule.rules_at(EpochId(0));
     assert!(mainnet.supply_line);
-    assert_eq!(mainnet.legacy_supply_floor_bps, 0);
 
     let emission = Amount::from_credits(5).unwrap();
     let fee = Amount::from_credits(100).unwrap();

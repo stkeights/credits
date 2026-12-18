@@ -357,14 +357,10 @@ struct NodeState {
     wan_sync: InFlightWanSync,
 }
 
-/// Effective `legacy_supply_floor_bps` passed to `charge_split`: when `rules.supply_line` is enabled,
+/// Effective floor value passed to `charge_split`: when `rules.supply_line` is enabled,
 /// fees never burn at charge time (leaving 100% of fees for the epoch seal to split).
 pub(super) const fn effective_legacy_floor_bps(rules: &ProtocolRules) -> u16 {
-    if rules.supply_line && rules.legacy_supply_floor_bps == 0 {
-        1
-    } else {
-        rules.legacy_supply_floor_bps
-    }
+    if rules.supply_line { 1 } else { 0 }
 }
 
 impl NodeState {

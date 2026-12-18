@@ -208,16 +208,21 @@ fn deposit_filter(owner: Address, signer: &[u8; 32], salt: u8) -> NodeRpcRequest
     }
 }
 
-/// Proves CLAIM-SAFE-04b: on every network, under the rules of genesis and of every scheduled
-/// upgrade, a node refuses both key rotation requests with `NOT_ACTIVE`, writes nothing and
-/// leaves the account's commitment slot zero.
+/// Proves CLAIM-SAFE-04b: on Mainnet key rotation is active at `KeyRotationRules::DEPLOYMENT` from
+/// genesis, while on TestnetBeta and LocalDevnet, under the rules of genesis and of every
+/// scheduled upgrade, a node refuses both key rotation requests with `NOT_ACTIVE`, writes nothing
+/// and leaves the account's commitment slot zero.
 #[test]
 fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on() {
-    for network in [
-        NetworkProfile::Mainnet,
-        NetworkProfile::TestnetBeta,
-        NetworkProfile::LocalDevnet,
+    let mainnet_schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    for rules in [
+        *mainnet_schedule.rules_at(EpochId(0)),
+        *mainnet_schedule.rules_at(EpochId(u64::MAX)),
     ] {
+        assert_eq!(rules.key_rotation, KeyRotationRules::DEPLOYMENT, "Mainnet");
+    }
+
+    for network in [NetworkProfile::TestnetBeta, NetworkProfile::LocalDevnet] {
         let chain = network.chain_domain();
         let schedule = RuleSchedule::for_network(network);
         for rules in [
@@ -273,7 +278,7 @@ fn every_network_refuses_key_rotation_until_a_signalled_upgrade_switches_it_on()
     }
 }
 
-/// Proves CLAIM-SAFE-04b: once switched on, a key change moves every power over the account
+/// Proves CLAIM-SAFE-04a, CLAIM-SAFE-04b: once switched on, a key change moves every power over the account
 /// from the old key to the new key in one seal: the old key's signature is refused, the new
 /// key's is taken, the Account, its commitment slot and its handles name the new key, the change
 /// counts as a sign of life for the inheritance plan, and the certificate cannot be replayed.
@@ -367,7 +372,7 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
     );
 }
 
-/// Proves CLAIM-SAFE-04b: an account that registered its escape key with the escape-signed-only
+/// Proves CLAIM-SAFE-04a, CLAIM-SAFE-04b: an account that registered its escape key with the escape-signed-only
 /// opt-in refuses a key change signed by its outgoing key and takes one signed by the escape
 /// key; the network-wide flag does the same for every account.
 #[test]

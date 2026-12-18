@@ -14,9 +14,8 @@ use std::net::{IpAddr, Ipv6Addr};
 use xcr_consensus::work_credit::MICRO_SCALE;
 use xcr_consensus::{
     ConsensusClock, HOLDER_REFUSAL_BPS, HolderTally, IpSubnetBucket, KeyRotationRules,
-    LEGACY_SUPPLY_FLOOR_BPS, MAINNET_GENESIS_UNIX, MAX_CLOCK_STEP_PER_EPOCH_SECS,
-    MAX_VALIDATORS_PER_SUBNET, NetworkProfile, RuleSchedule, ValidatorTimeSample, WorkPerCreditEma,
-    holder_snapshot_epoch,
+    MAINNET_GENESIS_UNIX, MAX_CLOCK_STEP_PER_EPOCH_SECS, MAX_VALIDATORS_PER_SUBNET, NetworkProfile,
+    RuleSchedule, ValidatorTimeSample, WorkPerCreditEma, holder_snapshot_epoch,
 };
 use xcr_ponc::{
     EDGE_RELAY_ACTIVATED, PHI_GENESIS_BPS, PHI_HARD_CAP_BPS, edge_relay_accepted,
@@ -95,6 +94,9 @@ pub struct AllFeaturesYearRow {
 /// Denominator for the holder-refusal tally. It is not coins issued into the economy.
 const HOLDER_SNAPSHOT_POOL: u128 = 10_000;
 
+/// Local simulation supply floor (50% of cumulative issuance) used by `Economy::with_supply_floor`.
+const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
+
 /// Runs burn-outruns-issuance for `years` on the legacy supply floor and records one row per year.
 ///
 /// The floor is the one [`Economy`] already settles (`LEGACY_SUPPLY_FLOOR_BPS`), so a burn that
@@ -166,7 +168,7 @@ impl FeatureSim {
         if EDGE_RELAY_ACTIVATED || edge_relay_accepted() {
             return Err(violation(0, "EDGE_RELAY_ACTIVATED must stay false"));
         }
-        if LEGACY_SUPPLY_FLOOR_BPS == 0 {
+        if TEST_SUPPLY_FLOOR_BPS == 0 {
             return Err(violation(0, "the supply floor is unset"));
         }
         let genesis = *rules.rules_at(EpochId(0));
@@ -190,7 +192,7 @@ impl FeatureSim {
             return Err(violation(0, "account archival dormancy is disabled"));
         }
         Ok(Self {
-            economy: Economy::with_supply_floor(LEGACY_SUPPLY_FLOOR_BPS),
+            economy: Economy::with_supply_floor(TEST_SUPPLY_FLOOR_BPS),
             low_fee: DynamicFeeController::new_elastic_1bit_floor(),
             high_fee: DynamicFeeController::new_with_bounds(MIN_BASE_FEE_BITS, MIN_BASE_FEE_BITS),
             work: WorkPerCreditEma::new(MICRO_SCALE),
@@ -663,7 +665,7 @@ impl FeatureSim {
         // One epoch of the 15% burn on 100 XCR of demand: the same slack the supply-floor test allows,
         // because the seal compares the floor before the epoch's burn.
         let slack = 15 * u128::from(BITS_PER_CREDIT);
-        let floor_bps = u128::from(LEGACY_SUPPLY_FLOOR_BPS);
+        let floor_bps = u128::from(TEST_SUPPLY_FLOOR_BPS);
         let supply = self.economy.supply_bits();
         if supply * 10_000 + slack * 10_000 < self.economy.minted * floor_bps {
             return Err(violation(
