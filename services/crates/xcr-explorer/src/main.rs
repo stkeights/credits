@@ -126,9 +126,7 @@ fn main() {
     }
 
     if custom_seeds.is_empty() {
-        custom_seeds = explorer_seeds_for_network(network)
-            .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
-            .collect();
+        custom_seeds = explorer_seeds_for_network(network);
     }
 
     if let Some(path) = snapshot_path {

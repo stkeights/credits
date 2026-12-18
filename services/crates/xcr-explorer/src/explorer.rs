@@ -507,19 +507,18 @@ fn build_inspect_json(
     }
 }
 
-/// Optional initial Testnet introducer hints used to contact the mesh.
-pub fn default_explorer_seeds() -> impl Iterator<Item = (&'static str, &'static str)> {
+/// Discovers live Testnet peers via LAN broadcast + BitTorrent Mainline DHT (zero hardcoded seeds).
+pub fn default_explorer_seeds() -> Vec<(String, SocketAddr)> {
     explorer_seeds_for_network(NetworkProfile::TestnetBeta)
 }
 
-/// Optional initial introducer hints for `network` (`Mainnet` port `9500` or `TestnetBeta` port `9501`).
-pub fn explorer_seeds_for_network(
-    network: NetworkProfile,
-) -> impl Iterator<Item = (&'static str, &'static str)> {
-    xcr_consensus::SEED_NODE_REGIONS
-        .iter()
-        .copied()
-        .zip(network.seed_nodes().iter().copied())
+/// Discovers live peers for `network` via LAN broadcast + BitTorrent Mainline DHT (zero hardcoded seeds).
+pub fn explorer_seeds_for_network(network: NetworkProfile) -> Vec<(String, SocketAddr)> {
+    xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(2_500))
+        .into_iter()
+        .enumerate()
+        .map(|(i, addr)| (format!("Peer {}", i + 1), addr))
+        .collect()
 }
 
 /// Runs the public read-only HTTP Testnet Explorer on `listener`.
@@ -967,11 +966,6 @@ mod tests {
 
     #[test]
     fn explorer_mainnet_mode_uses_mainnet_seeds_and_chain_id() {
-        let mainnet_seeds: Vec<(&str, &str)> =
-            explorer_seeds_for_network(NetworkProfile::Mainnet).collect();
-        assert!(!mainnet_seeds.is_empty());
-        assert!(mainnet_seeds.iter().all(|(_, ep)| ep.ends_with(":9500")));
-
         let snap = explorer_snapshot_json_for_network(
             &[("Local".into(), "127.0.0.1:9".parse().unwrap())],
             NetworkProfile::Mainnet,
