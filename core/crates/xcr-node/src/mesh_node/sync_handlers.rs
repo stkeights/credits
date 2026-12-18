@@ -112,7 +112,9 @@ impl NodeState {
 
     /// The newest snapshot this node keeps whose commitment the certificate of the next seal
     /// attests: the epoch of the seal it was taken after, its commitment and its items.
-    fn attested_seal_snapshot(&self) -> Option<(EpochId, StateCommitment, Arc<Vec<SyncItem>>)> {
+    pub(super) fn attested_seal_snapshot(
+        &self,
+    ) -> Option<(EpochId, StateCommitment, Arc<Vec<SyncItem>>)> {
         self.seal_snapshots.iter().rev().find_map(|snapshot| {
             let next = self.seal_chain.get(EpochId(snapshot.epoch.0 + 1))?;
             let at = self.seal_chain.get(snapshot.epoch)?;
@@ -204,8 +206,12 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             if snapshot_id == 0 && total_pages == 0 {
-                // The peer has no attested snapshot yet: ask again in a while.
+                // The peer has no attested snapshot yet: ask again in a while. If we are still
+                // on Epoch 0 and only held `proven_behind` from this peer's provisional Epoch 0
+                // link, clear it so we are never permanently deadlocked waiting for a snapshot
+                // that cannot be certified without Epoch 0 peers progressing.
                 self.wan_sync = InFlightWanSync::default();
+                self.clear_provisional_epoch0_behind(src);
                 let retry = self
                     .cfg
                     .epoch_interval

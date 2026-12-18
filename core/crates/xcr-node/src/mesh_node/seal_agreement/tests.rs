@@ -1312,3 +1312,53 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn not_ready_sync_clears_provisional_epoch0_proven_behind_deadlock() {
+    let dir =
+        std::env::temp_dir().join(format!("xcr_epoch0_deadlock_guard_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 3,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(node.active_epoch, EpochId(0));
+    assert!(node.attested_seal_snapshot().is_none());
+
+    let peer: SocketAddr = "198.51.100.11:9501".parse().unwrap();
+    node.note_proven_behind(EpochId(0), peer);
+    node.wan_sync.begin(peer);
+    assert_eq!(node.seal.proven_behind, Some((EpochId(0), peer)));
+
+    let flow = node
+        .on_sync_chunk_response(
+            peer,
+            P2pMessage::SyncChunkResponse {
+                snapshot_id: 0,
+                page: 0,
+                total_pages: 0,
+                items: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(flow, Flow::Continue);
+    assert_eq!(
+        node.seal.proven_behind, None,
+        "a peer with no attested snapshot must not leave an Epoch 0 node permanently proven_behind"
+    );
+    assert!(node.wan_sync.peer.is_none());
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}

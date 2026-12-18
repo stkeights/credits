@@ -69,9 +69,13 @@ impl NodeState {
             // A node still in Epoch 0 takes a peer's Epoch 0 seal only if it was made while the
             // node itself was in Epoch 0 and credits the work it knows of. One that started
             // after the seal was made, or that the seal leaves out, syncs instead, through the
-            // chain of certified seals.
+            // chain of certified seals — but ONLY once this node actually has an attested
+            // snapshot (Epoch 1+ certified) to serve. Sending `SealLinkProof(Epoch 0)` while
+            // still on a provisional Epoch 1 would set `proven_behind` on Epoch 0 peers and
+            // permanently deadlock them against `SyncChunkResponse { total_pages: 0 }`.
             if epoch == EpochId(0)
                 && epoch < self.active_epoch
+                && self.attested_seal_snapshot().is_some()
                 && let Some(link) = self.seal_chain.proof_of(epoch)
             {
                 replies.push(P2pMessage::SealLinkProof {
@@ -256,6 +260,14 @@ impl NodeState {
                 .is_none_or(|(known, _)| known < self.active_epoch || epoch > known)
         {
             self.seal.proven_behind = Some((epoch, peer));
+        }
+    }
+
+    /// Clears a provisional Epoch 0 `proven_behind` mark from `peer` when `peer` reports it has
+    /// no attested snapshot to serve yet, preventing an Epoch 0 node from deadlocking.
+    pub(in crate::mesh_node) fn clear_provisional_epoch0_behind(&mut self, peer: SocketAddr) {
+        if self.active_epoch == EpochId(0) && self.seal.proven_behind == Some((EpochId(0), peer)) {
+            self.seal.proven_behind = None;
         }
     }
 
