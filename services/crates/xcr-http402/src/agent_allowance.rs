@@ -1015,9 +1015,13 @@ mod tests {
         );
         let now = now_unix();
         // Wrong network challenge must be rejected by check_challenge (H-7).
-        let mut foreign_gate =
-            Http402Gate::with_secret([0x55; 32], "address/private:shop".to_owned(), "xcr-mainnet-2027");
-        let foreign = foreign_gate.issue_challenge("/v1/small", Amount::from_chips(1).unwrap(), now);
+        let mut foreign_gate = Http402Gate::with_secret(
+            [0x55; 32],
+            "address/private:shop".to_owned(),
+            "xcr-mainnet-2027",
+        );
+        let foreign =
+            foreign_gate.issue_challenge("/v1/small", Amount::from_chips(1).unwrap(), now);
         assert!(agent.check_challenge(&foreign, now).is_err());
 
         // Network fee must be counted toward max_per_call / max_per_day / confirm_above (H-7).

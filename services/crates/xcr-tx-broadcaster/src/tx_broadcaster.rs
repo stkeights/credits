@@ -595,14 +595,16 @@ impl RelayDesk {
                             of: count,
                         }))
                     }
-                    PartProgress::Whole(code) => match prevalidate_relay_code(&code, self.network) {
-                        Ok((clean, req)) => {
-                            if seen_tx_ids.insert(req.tx_id) {
-                                staged.push(StagedItem::Forward(clean, Box::new(req)));
+                    PartProgress::Whole(code) => {
+                        match prevalidate_relay_code(&code, self.network) {
+                            Ok((clean, req)) => {
+                                if seen_tx_ids.insert(req.tx_id) {
+                                    staged.push(StagedItem::Forward(clean, Box::new(req)));
+                                }
                             }
+                            Err(e) => staged.push(StagedItem::Immediate(DeskResult::Invalid(e))),
                         }
-                        Err(e) => staged.push(StagedItem::Immediate(DeskResult::Invalid(e))),
-                    },
+                    }
                 }
             } else {
                 match prevalidate_relay_code(piece, self.network) {
@@ -634,7 +636,12 @@ impl RelayDesk {
         Ok(staged)
     }
 
-    fn record_outcome(&mut self, code: String, r: RelayRequest, outcome: RelayOutcome) -> DeskResult {
+    fn record_outcome(
+        &mut self,
+        code: String,
+        r: RelayRequest,
+        outcome: RelayOutcome,
+    ) -> DeskResult {
         if outcome.try_again_later() {
             let already_queued = self.queue.iter().any(|(_, q)| q.tx_id == r.tx_id);
             if !already_queued && self.queue.len() < MAX_QUEUED {
@@ -939,8 +946,7 @@ pub fn handle(
             let id_str = query_param(query, "id")
                 .map(percent_decode)
                 .unwrap_or_default();
-            let Some(id) =
-                xcr_sdk::hex_decode_array::<32>(id_str.trim()).map(Hash32::from_bytes)
+            let Some(id) = xcr_sdk::hex_decode_array::<32>(id_str.trim()).map(Hash32::from_bytes)
             else {
                 return Some((
                     "200 OK",
@@ -1120,12 +1126,22 @@ mod tests {
     }
 
     #[test]
-    fn relay_enforces_configured_network_drops_lock_during_rpc_and_does_not_mark_unpaid_closed_allowance_settled() {
+    fn relay_enforces_configured_network_drops_lock_during_rpc_and_does_not_mark_unpaid_closed_allowance_settled()
+     {
         // Closed allowance with unpaid claim must NOT be classified as Settled.
-        assert_eq!(classify_allowance_claim(false, 0, false), RelayState::NotThere);
+        assert_eq!(
+            classify_allowance_claim(false, 0, false),
+            RelayState::NotThere
+        );
         assert_eq!(classify_allowance_claim(false, 0, true), RelayState::Held);
-        assert_eq!(classify_allowance_claim(true, 0, false), RelayState::Settled);
-        assert_eq!(classify_allowance_claim(false, 1, false), RelayState::Settled);
+        assert_eq!(
+            classify_allowance_claim(true, 0, false),
+            RelayState::Settled
+        );
+        assert_eq!(
+            classify_allowance_claim(false, 1, false),
+            RelayState::Settled
+        );
 
         // Devnet-signed code must be rejected by a Mainnet relay desk.
         let devnet_code = make_signed_relay_code(&[0x11; 32], &[0x22; 32], 1);

@@ -183,7 +183,9 @@ impl StreamResource {
         if let Some(q) = query
             && q.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
         {
-            return Err("stream upstream query contains control characters, whitespace, or fragment".into());
+            return Err(
+                "stream upstream query contains control characters, whitespace, or fragment".into(),
+            );
         }
         UpstreamTarget::parse(base_url).map_err(|e| e.to_string())?;
         if self.max_session_secs == 0 || self.max_session_secs > 86_400 {

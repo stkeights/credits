@@ -1357,7 +1357,9 @@ mod tests {
     #[test]
     fn rejects_duplicate_stream_voucher_and_oversized_chunked_trailers_and_keeps_binary_body() {
         assert!(matches!(
-            head("POST /proxy HTTP/1.1\r\nX-Credits-Stream-Voucher: a\r\nX-Credits-Stream-Voucher: b"),
+            head(
+                "POST /proxy HTTP/1.1\r\nX-Credits-Stream-Voucher: a\r\nX-Credits-Stream-Voucher: b"
+            ),
             Err(("400 Bad Request", _))
         ));
 
@@ -1398,9 +1400,12 @@ mod tests {
             let (mut s, _) = listener.accept().unwrap();
             let mut req_buf = [0u8; 512];
             let _ = s.read(&mut req_buf);
-            let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
+            let mut resp =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
             for _ in 0..200 {
-                resp.extend_from_slice(b"X-Trailer: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+                resp.extend_from_slice(
+                    b"X-Trailer: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+                );
             }
             resp.extend_from_slice(b"\r\n");
             let _ = s.write_all(&resp);

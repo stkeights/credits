@@ -37,9 +37,7 @@ fn is_json_ws(b: u8) -> bool {
 }
 
 fn is_json_delim(bytes: &[u8], pos: usize) -> bool {
-    pos >= bytes.len()
-        || is_json_ws(bytes[pos])
-        || matches!(bytes[pos], b',' | b'}' | b']')
+    pos >= bytes.len() || is_json_ws(bytes[pos]) || matches!(bytes[pos], b',' | b'}' | b']')
 }
 
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -131,8 +129,8 @@ fn parse_json_string(input: &str, pos: usize) -> Option<(String, usize)> {
                             return None;
                         }
                         i += 6;
-                        let cp = 0x10000
-                            + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+                        let cp =
+                            0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
                         out.push(char::from_u32(cp)?);
                     } else if (0xDC00..=0xDFFF).contains(&u1) {
                         return None;
@@ -236,18 +234,12 @@ fn validate_json_value(input: &str, pos: usize, depth: usize) -> Option<usize> {
                 }
             }
         }
-        b't' => bytes
-            .get(i..i + 4)
-            .filter(|s| *s == b"true")
-            .map(|_| i + 4),
+        b't' => bytes.get(i..i + 4).filter(|s| *s == b"true").map(|_| i + 4),
         b'f' => bytes
             .get(i..i + 5)
             .filter(|s| *s == b"false")
             .map(|_| i + 5),
-        b'n' => bytes
-            .get(i..i + 4)
-            .filter(|s| *s == b"null")
-            .map(|_| i + 4),
+        b'n' => bytes.get(i..i + 4).filter(|s| *s == b"null").map(|_| i + 4),
         b'-' | b'0'..=b'9' => parse_json_number_end(bytes, i),
         _ => None,
     }
@@ -276,7 +268,11 @@ pub fn is_valid_json_object(input: &str) -> bool {
 
 /// Scans `json` token-by-token (jumping over string literals so keys embedded inside string
 /// values are never matched) and invokes `f(val_pos, depth)` for each member matching `key`.
-fn scan_json_key<T>(json: &str, key: &str, mut f: impl FnMut(usize, usize) -> Option<T>) -> Option<T> {
+fn scan_json_key<T>(
+    json: &str,
+    key: &str,
+    mut f: impl FnMut(usize, usize) -> Option<T>,
+) -> Option<T> {
     let bytes = json.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -467,7 +463,9 @@ mod tests {
         assert_eq!(extract_json_str(r#"{"s":"\q"}"#, "s"), None);
 
         // RFC 8259 validator.
-        assert!(is_valid_json_object(r#"{"a":[1,true,false,null,-0.5e+2],"b":"ok"}"#));
+        assert!(is_valid_json_object(
+            r#"{"a":[1,true,false,null,-0.5e+2],"b":"ok"}"#
+        ));
         assert!(!is_valid_json_object(r#"{"a":1} trailing"#));
         assert!(!is_valid_json_object(r#"{"a":01}"#));
         assert!(!is_valid_json_object(r#"{"a":1,}"#));

@@ -461,10 +461,7 @@ impl StreamHub {
     /// Hands every settled payment not yet in the seller's history to `record`, once each.
     /// Persistence remove errors are returned after `record` has already seen the income so the
     /// seller history is not lost; callers should retry or alert.
-    pub fn drain_income(
-        &self,
-        mut record: impl FnMut(&StreamIncome),
-    ) -> io::Result<()> {
+    pub fn drain_income(&self, mut record: impl FnMut(&StreamIncome)) -> io::Result<()> {
         let queued: Vec<StreamIncome> = self.lock().income.drain(..).collect();
         let mut first_err = None;
         for paid in queued {
@@ -1216,7 +1213,10 @@ pub fn serve_stream(
             }
             started.ok_or(last_err)
         }
-        Err(e) => Err(io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())),
+        Err(e) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            e.to_string(),
+        )),
     };
     let resp = match resp {
         Ok(r) if r.status == 200 => r,
@@ -1808,7 +1808,8 @@ mod tests {
             Some(dir.clone()),
         );
         let cid = Hash32::from_bytes([0x61; 32]);
-        let v_hi = PayChanVoucher::sign_tick(&devnet_chain(), &PAYER_SEED, cid, Amount::from_bits(80));
+        let v_hi =
+            PayChanVoucher::sign_tick(&devnet_chain(), &PAYER_SEED, cid, Amount::from_bits(80));
         hub.store.write_voucher(&v_hi).unwrap();
         {
             let mut st = hub.lock();
@@ -1820,7 +1821,8 @@ mod tests {
             }
         }
         // Backlog cap counts proxy_vouchers + pending combined.
-        let v_new = PayChanVoucher::sign_tick(&devnet_chain(), &PAYER_SEED, cid, Amount::from_bits(90));
+        let v_new =
+            PayChanVoucher::sign_tick(&devnet_chain(), &PAYER_SEED, cid, Amount::from_bits(90));
         let err = hub
             .redeem_proxy_voucher(&v_new.to_uri(), 10, "/proxy/v1", NOW)
             .unwrap_err();

@@ -1276,12 +1276,18 @@ mod tests {
 
     #[test]
     fn parse_amount_or_chips_rejects_overflow_instead_of_returning_zero() {
-        assert_eq!(parse_amount_or_chips("", 10), Some(Amount::from_chips(10).unwrap()));
+        assert_eq!(
+            parse_amount_or_chips("", 10),
+            Some(Amount::from_chips(10).unwrap())
+        );
         assert_eq!(
             parse_amount_or_chips("chips=25", 10),
             Some(Amount::from_chips(25).unwrap())
         );
-        assert_eq!(parse_amount_or_chips("chips=18446744073709551615", 10), None);
+        assert_eq!(
+            parse_amount_or_chips("chips=18446744073709551615", 10),
+            None
+        );
         assert_eq!(parse_amount_or_chips("chips=99999999999999999", 10), None);
         assert_eq!(parse_amount_or_chips("chips=notanumber", 10), None);
         assert_eq!(parse_amount_or_chips("amount=notanumber", 10), None);

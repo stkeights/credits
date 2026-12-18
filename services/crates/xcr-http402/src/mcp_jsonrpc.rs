@@ -316,7 +316,9 @@ fn validate_mcp_402_resource(raw: &str) -> Result<String, &'static str> {
             .bytes()
             .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'"' | b'\\' | b'#'))
     {
-        return Err("resource must be a clean `/` path of 1 to 256 printable non-whitespace ASCII characters");
+        return Err(
+            "resource must be a clean `/` path of 1 to 256 printable non-whitespace ASCII characters",
+        );
     }
     let (clean, query) = crate::reverse_proxy::split_and_validate_target(raw)
         .map_err(|_| "resource contains path traversal or invalid percent-encoding")?;

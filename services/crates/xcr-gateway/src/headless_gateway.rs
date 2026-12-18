@@ -2291,7 +2291,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mcp_post, 503, "{mcp_post_body}");
-        assert!(mcp_post_body.contains("wallet is locked"), "{mcp_post_body}");
+        assert!(
+            mcp_post_body.contains("wallet is locked"),
+            "{mcp_post_body}"
+        );
 
         // Unlock password in URL query string MUST be rejected (400 Bad Request).
         let (q_code, q_body) = crate::operator::operator_request(

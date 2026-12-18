@@ -262,7 +262,11 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
         balance(&shop_w, node),
         shop_start.checked_add(xcr(3)).unwrap()
     );
-    let mut back = RelayDesk::new(node, Some(queue), xcr_consensus::NetworkProfile::LocalDevnet);
+    let mut back = RelayDesk::new(
+        node,
+        Some(queue),
+        xcr_consensus::NetworkProfile::LocalDevnet,
+    );
     assert_eq!(back.queued(), 1);
     assert_eq!(back.retry_queue(), 1);
     assert_eq!(back.queued(), 0);

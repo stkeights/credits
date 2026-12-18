@@ -600,12 +600,16 @@ mod tests {
         assert!(resp.contains("disabled on read-only"), "{resp}");
 
         for bad_id in ["---", "1-2", "01", "+5", "true", "[1]"] {
-            let body = format!(
-                r#"{{"jsonrpc":"2.0","id":{bad_id},"method":"unknown_method"}}"#
-            );
+            let body = format!(r#"{{"jsonrpc":"2.0","id":{bad_id},"method":"unknown_method"}}"#);
             let out = handle_jsonrpc_post_readonly(&body, dummy);
-            assert!(is_valid_json_object(&out), "invalid JSON for id={bad_id}: {out}");
-            assert!(out.contains(r#""id":null"#), "expected null id for {bad_id}: {out}");
+            assert!(
+                is_valid_json_object(&out),
+                "invalid JSON for id={bad_id}: {out}"
+            );
+            assert!(
+                out.contains(r#""id":null"#),
+                "expected null id for {bad_id}: {out}"
+            );
         }
     }
 }
