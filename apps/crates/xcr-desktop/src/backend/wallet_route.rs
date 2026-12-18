@@ -172,11 +172,20 @@ fn book(mode: ActiveNetworkMode) -> &'static Mutex<PeerBook> {
 /// Desktop's own list for the network. The built-in servers only introduce Desktop to others;
 /// one is used here only while no other node is known.
 pub(crate) fn fallback_rpc_endpoint(mode: ActiveNetworkMode) -> SocketAddr {
+    let default_port = match mode {
+        ActiveNetworkMode::PracticeTestnet => 9501,
+        ActiveNetworkMode::MainnetLiveOrStandby => 9500,
+    };
     book(mode)
         .lock()
         .unwrap()
         .current(&xcr_crypto::os_random_32())
-        .unwrap_or_else(|| built_in(mode)[0])
+        .unwrap_or_else(|| {
+            built_in(mode)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| local(default_port))
+        })
 }
 
 /// Records whether the fallback node for `mode` answered, so one that stops answering is left.
