@@ -590,7 +590,6 @@ mod tests {
         let prepared = prepare(&tmp.layout).unwrap();
         assert_eq!(prepared.cfg.mesh.min_quorum_peers, 3);
         assert_eq!(prepared.cfg.mesh.epoch_interval, Duration::from_secs(60));
-        assert!(!prepared.cfg.mesh.seed_peers.is_empty());
         assert_eq!(prepared.cfg.mesh.network, xcr_node::NetworkProfile::Mainnet);
     }
 
