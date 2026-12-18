@@ -905,10 +905,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
     };
     use xcr_epoch_kernel::seal::{MEDIAN_CLOCK_TOLERANCE_SECS, proposed_seal_time};
 
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_median_clock_10b_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr_median_clock_10b_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -982,9 +979,14 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         );
         shares0.push((sh, pk, pk));
     }
-    let verified0 =
-        verify_seal_shares(&node.rules, EpochId(0), &node.active_epoch_seed, &[], &shares0)
-            .unwrap();
+    let verified0 = verify_seal_shares(
+        &node.rules,
+        EpochId(0),
+        &node.active_epoch_seed,
+        &[],
+        &shares0,
+    )
+    .unwrap();
     let (header0, comm1_elected) = header_of(
         &node.seal_place(),
         t0,
@@ -1258,12 +1260,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         ]),
         signed_metadata: BTreeMap::new(),
     };
-    pre_crash_state.record_signed_vote_metadata(
-        0,
-        SealVoteKind::Precommit,
-        Some(pinned_ts),
-        None,
-    );
+    pre_crash_state.record_signed_vote_metadata(0, SealVoteKind::Precommit, Some(pinned_ts), None);
     save_seal_safety_state(&dir, &pre_crash_state).unwrap();
 
     // Simulate crash & restart: load safety state from disk and resume fresh engine.

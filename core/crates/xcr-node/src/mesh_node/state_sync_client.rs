@@ -423,9 +423,7 @@ impl InFlightWanSync {
             )
             .map_err(|rejected| rejected.0)?;
 
-            if self.verified_links == 0
-                && trusted.len() == 1
-                && trusted[0].next_epoch == EpochId(0)
+            if self.verified_links == 0 && trusted.len() == 1 && trusted[0].next_epoch == EpochId(0)
             {
                 self.verified_matches_trusted = true;
             } else if !self.verified_matches_trusted

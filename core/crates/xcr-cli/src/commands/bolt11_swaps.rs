@@ -279,11 +279,8 @@ impl SwapMakerCliArgs {
                         }
                         "--wallet" => wallet_path = PathBuf::from(val),
                         "--sats-per-xcr" => {
-                            sats_per_xcr = val
-                                .parse::<u64>()
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| {
+                            sats_per_xcr =
+                                val.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
                                     String::from("--sats-per-xcr requires a positive integer")
                                 })?;
                         }
@@ -428,7 +425,10 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
     println!("Swap-Maker Account : {maker_address}");
     println!("HTTP RFQ Bind      : {}", parsed.bind_addr);
     println!("Credits Node RPC   : {}", parsed.node_addr);
-    println!("Rate & Spread      : {} sats/XCR (+{} bps)", parsed.sats_per_xcr, parsed.min_spread_bps);
+    println!(
+        "Rate & Spread      : {} sats/XCR (+{} bps)",
+        parsed.sats_per_xcr, parsed.min_spread_bps
+    );
     println!(
         "Caps (Swap / Inv)  : {} / {}",
         parsed.max_per_swap_xcr.format_symbolic(),
@@ -447,9 +447,8 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
                 .resolve_secret_arg("--macaroon-hex", &raw_mac)
                 .map_err(|e| e.to_string())?
         };
-        let mut backend =
-            LndRestBackend::new(host_port.clone(), mac_hex, Duration::from_secs(8))
-                .map_err(|e| e.to_string())?;
+        let mut backend = LndRestBackend::new(host_port.clone(), mac_hex, Duration::from_secs(8))
+            .map_err(|e| e.to_string())?;
         println!("Lightning Backend  : LND REST ({host_port})");
         let bound = run_swap_maker_http_once_or_loop(
             parsed.bind_addr,
@@ -530,12 +529,8 @@ mod tests {
         assert_eq!(parsed.max_requests, Some(1));
 
         // Missing macaroon with --lnd-rest is rejected:
-        assert!(
-            SwapMakerCliArgs::parse(&vec_args(&["--lnd-rest", "127.0.0.1:8080"])).is_err()
-        );
+        assert!(SwapMakerCliArgs::parse(&vec_args(&["--lnd-rest", "127.0.0.1:8080"])).is_err());
         // Spread > 2500 bps is rejected:
-        assert!(
-            SwapMakerCliArgs::parse(&vec_args(&["--min-spread-bps", "3000"])).is_err()
-        );
+        assert!(SwapMakerCliArgs::parse(&vec_args(&["--min-spread-bps", "3000"])).is_err());
     }
 }

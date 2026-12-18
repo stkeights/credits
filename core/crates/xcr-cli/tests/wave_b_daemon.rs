@@ -28,8 +28,8 @@ use xcr_wallet::inheritance::{
 use xcr_wallet::{
     BatchPaymentItem, cli_cancel_pending_nonce, cli_export_presigned_heartbeats,
     cli_scan_and_claim_stealth_v2, cli_send_batch_fast_transfer,
-    cli_send_compact_fast_payment_with_memo, cli_send_direct_stealth_transfer,
-    cli_stealth_address, cli_submit_due_presigned_heartbeat, load_wallet_seed, save_wallet_seed,
+    cli_send_compact_fast_payment_with_memo, cli_send_direct_stealth_transfer, cli_stealth_address,
+    cli_submit_due_presigned_heartbeat, load_wallet_seed, save_wallet_seed,
 };
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_WAVE_B_DAEMON_DATADIR";
@@ -148,7 +148,10 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
     )
     .expect("compact fast pay");
     assert!(
-        matches!(compact_resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+        matches!(
+            compact_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
         "expected accepted FastPayReceipt, got: {compact_resp:?}"
     );
 
@@ -178,7 +181,10 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
     let batch_resp = cli_send_batch_fast_transfer(&alice_wf, &batch_items, Some(15), None, node)
         .expect("batch fast transfer");
     assert!(
-        matches!(batch_resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+        matches!(
+            batch_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
         "expected accepted batch FastPayReceipt, got: {batch_resp:?}"
     );
 
@@ -203,7 +209,10 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
     // 3. `IFR-10`: Bob spends his 5 XCR `StealthUtxo` DIRECTLY to Frank (`3 XCR` to Frank + stealth
     //    change back to Bob) in 1 RTT without Bob or Frank ever registering a public `Account`!
     let (_, bob_pub_info) = cli_get_balance(&bob_wf, node).unwrap();
-    assert!(matches!(bob_pub_info, NodeRpcResponse::AccountInfo { found: false, .. }));
+    assert!(matches!(
+        bob_pub_info,
+        NodeRpcResponse::AccountInfo { found: false, .. }
+    ));
 
     let direct_resp = cli_send_direct_stealth_transfer(
         &bob_wf,
@@ -215,7 +224,10 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
     )
     .expect("direct stealth transfer");
     assert!(
-        matches!(direct_resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+        matches!(
+            direct_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
         "expected accepted direct stealth FastPayReceipt, got: {direct_resp:?}"
     );
 
@@ -232,23 +244,38 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
     assert_eq!(bob_after.len(), 1);
     assert!(bob_after[0].1 > Amount::from_credits(1).unwrap());
     let (_, bob_pub_after) = cli_get_balance(&bob_wf, node).unwrap();
-    assert!(matches!(bob_pub_after, NodeRpcResponse::AccountInfo { found: false, .. }));
+    assert!(matches!(
+        bob_pub_after,
+        NodeRpcResponse::AccountInfo { found: false, .. }
+    ));
 
     // 4. `IFR-14` (Part A): 1-RTT `0`-output priority self-cancel (`cli_cancel_pending_nonce`)
     //    advances Alice's nonce cleanly by `+1`:
-    let (_, NodeRpcResponse::AccountInfo { nonce: nonce_before, .. }) =
-        cli_get_balance(&alice_wf, node).unwrap()
+    let (
+        _,
+        NodeRpcResponse::AccountInfo {
+            nonce: nonce_before,
+            ..
+        },
+    ) = cli_get_balance(&alice_wf, node).unwrap()
     else {
         panic!("alice account missing");
     };
     let cancel_resp =
         cli_cancel_pending_nonce(&alice_wf, None, node).expect("cancel pending nonce");
     assert!(
-        matches!(cancel_resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+        matches!(
+            cancel_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ),
         "expected accepted nonce-cancel receipt, got: {cancel_resp:?}"
     );
-    let (_, NodeRpcResponse::AccountInfo { nonce: nonce_after, .. }) =
-        cli_get_balance(&alice_wf, node).unwrap()
+    let (
+        _,
+        NodeRpcResponse::AccountInfo {
+            nonce: nonce_after, ..
+        },
+    ) = cli_get_balance(&alice_wf, node).unwrap()
     else {
         panic!("alice account missing");
     };
@@ -271,10 +298,14 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
         node,
     )
     .expect("build legacy policy");
-    let set_plan = set_legacy_policy_with_seed(&alice_seed, Some(policy), Amount::from_bits(500), node)
-        .expect("set inheritance plan");
+    let set_plan =
+        set_legacy_policy_with_seed(&alice_seed, Some(policy), Amount::from_bits(500), node)
+            .expect("set inheritance plan");
     assert!(
-        matches!(set_plan, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            set_plan,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "expected accepted inheritance plan, got: {set_plan:?}"
     );
 
@@ -288,7 +319,10 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
         .expect("submit due presigned heartbeat")
         .expect("at least one heartbeat due");
     assert!(
-        matches!(submitted.1, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            submitted.1,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "expected accepted ProofOfLife receipt, got: {:?}",
         submitted.1
     );

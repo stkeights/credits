@@ -247,12 +247,8 @@ impl ScanCache {
         xcr_crypto::os_random_fill(&mut nonce);
         let mut body = self.encode();
         let mut key = scan_cache_key(ivk);
-        let tag = xcr_crypto::chacha20poly1305::seal_in_place(
-            &key,
-            &nonce,
-            &SCAN_CACHE_MAGIC,
-            &mut body,
-        );
+        let tag =
+            xcr_crypto::chacha20poly1305::seal_in_place(&key, &nonce, &SCAN_CACHE_MAGIC, &mut body);
         xcr_sdk::wipe_bytes(&mut key);
         let mut file = Vec::with_capacity(36 + body.len());
         file.extend_from_slice(&SCAN_CACHE_MAGIC);

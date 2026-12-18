@@ -39,8 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use xcr_cli::{
-    ReleaseArtifact, ReleaseDetails, cli_release_sign_manifest,
-    cli_release_sign_manifest_with_seed,
+    ReleaseArtifact, ReleaseDetails, cli_release_sign_manifest, cli_release_sign_manifest_with_seed,
 };
 
 use crate::{CliOpts, fail};

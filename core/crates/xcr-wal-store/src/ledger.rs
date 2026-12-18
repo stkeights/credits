@@ -768,7 +768,8 @@ impl PersistentLedger {
     pub fn append(&mut self, record: WalRecord) -> io::Result<u64> {
         self.refuse_unknown_accounts(&record)?;
         self.check_pq_pool_record(&record).map_err(refused_data)?;
-        self.refuse_epoch_settlement(&record).map_err(refused_data)?;
+        self.refuse_epoch_settlement(&record)
+            .map_err(refused_data)?;
         self.guard_spending(&record)?;
         self.refuse_over_daily_limit(&record)
             .map_err(refused_input)?;
@@ -810,7 +811,8 @@ impl PersistentLedger {
     pub fn append_nosync(&mut self, record: WalRecord) -> io::Result<u64> {
         self.refuse_unknown_accounts(&record)?;
         self.check_pq_pool_record(&record).map_err(refused_data)?;
-        self.refuse_epoch_settlement(&record).map_err(refused_data)?;
+        self.refuse_epoch_settlement(&record)
+            .map_err(refused_data)?;
         self.guard_spending(&record)?;
         self.refuse_over_daily_limit(&record)
             .map_err(refused_input)?;

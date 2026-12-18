@@ -750,17 +750,14 @@ impl AltTransportManager {
                 let key = ov
                     .explicit_key
                     .unwrap_or_else(|| derive_overlay_link_key(&local_pk, dest_pk));
-                let env = AltLinkEnvelope::seal_bridge_commit(
-                    ov.driver.local_locator(),
-                    &key,
-                    commit,
-                )
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "failed to seal overlay bridge commit",
-                    )
-                })?;
+                let env =
+                    AltLinkEnvelope::seal_bridge_commit(ov.driver.local_locator(), &key, commit)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "failed to seal overlay bridge commit",
+                            )
+                        })?;
                 ov.driver.send_to(target, &env)
             }
             TransportLocator::SubGhzLoRa { .. } => {
@@ -854,31 +851,39 @@ impl AltTransportManager {
                     .unwrap_or_else(|| derive_overlay_link_key(&local_pk, dest_pk));
                 let env = AltLinkEnvelope::seal_payload(ov.driver.local_locator(), &key, payload)
                     .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "invalid overlay payload length",
-                        )
-                    })?;
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid overlay payload length",
+                    )
+                })?;
                 ov.driver.send_to(dest, &env)
             }
             TransportLocator::SubGhzLoRa { .. } => {
                 let drv = self.lora_drivers.first_mut().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no LoRa radio driver configured")
                 })?;
-                let env = AltLinkEnvelope::seal_payload(drv.local_locator(), drv.link_key(), payload)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid LoRa payload length")
-                    })?;
+                let env =
+                    AltLinkEnvelope::seal_payload(drv.local_locator(), drv.link_key(), payload)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid LoRa payload length",
+                            )
+                        })?;
                 drv.send_to(dest, &env)
             }
             TransportLocator::BleLocalMesh(_) => {
                 let drv = self.ble_drivers.first_mut().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no BLE radio driver configured")
                 })?;
-                let env = AltLinkEnvelope::seal_payload(drv.local_locator(), drv.link_key(), payload)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid BLE payload length")
-                    })?;
+                let env =
+                    AltLinkEnvelope::seal_payload(drv.local_locator(), drv.link_key(), payload)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid BLE payload length",
+                            )
+                        })?;
                 drv.send_to(dest, &env)
             }
             _ => Err(io::Error::new(
@@ -992,7 +997,11 @@ fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
 }
 
 fn parse_hex_6(s: &str) -> Option<[u8; 6]> {
-    let cleaned: Vec<u8> = s.trim().bytes().filter(|&b| b != b':' && b != b'-').collect();
+    let cleaned: Vec<u8> = s
+        .trim()
+        .bytes()
+        .filter(|&b| b != b':' && b != b'-')
+        .collect();
     if cleaned.len() != 12 {
         return None;
     }
@@ -1144,11 +1153,18 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while mgr_b.delivered_payloads().len() < 3 {
-            assert!(Instant::now() < deadline, "timed out waiting for alt payloads");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for alt payloads"
+            );
             mgr_b.poll_inbound();
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(mgr_b.delivered_payloads().contains(&b"hello-overlay".to_vec()));
+        assert!(
+            mgr_b
+                .delivered_payloads()
+                .contains(&b"hello-overlay".to_vec())
+        );
         assert!(mgr_b.delivered_payloads().contains(&lora_big));
         assert!(mgr_b.delivered_payloads().contains(&ble_big));
 

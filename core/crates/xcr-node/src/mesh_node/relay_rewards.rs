@@ -1307,16 +1307,13 @@ mod tests {
         );
         // Duplicate bundle is idempotent (`Ok(None)`).
         assert_eq!(
-            book.ingest_verified_bundle(
-                &chain,
-                epoch,
-                relay,
-                vec![good1, good2],
-                &known_bundles,
-            ),
+            book.ingest_verified_bundle(&chain, epoch, relay, vec![good1, good2], &known_bundles,),
             Ok(None)
         );
-        assert_eq!(book.bundle_for(relay, expected_root).map(<[_]>::len), Some(2));
+        assert_eq!(
+            book.bundle_for(relay, expected_root).map(<[_]>::len),
+            Some(2)
+        );
     }
 
     /// Proves CLAIM-MINE-02: outbound relay acknowledgements are deduplicated per packet and
@@ -1336,11 +1333,7 @@ mod tests {
         for i in 1..MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH {
             let mut b = [0u8; 32];
             b[..8].copy_from_slice(&i.to_le_bytes());
-            assert!(book.claim_outbound_ack_slot(
-                peer,
-                RelayTrafficKind::FastPayment,
-                Hash32(b)
-            ));
+            assert!(book.claim_outbound_ack_slot(peer, RelayTrafficKind::FastPayment, Hash32(b)));
         }
         assert!(
             !book.claim_outbound_ack_slot(peer, RelayTrafficKind::FastPayment, Hash32([0xff; 32])),

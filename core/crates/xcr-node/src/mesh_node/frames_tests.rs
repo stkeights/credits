@@ -169,9 +169,10 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     );
     let share_id = share_c.id;
     assert_eq!(node_a.share_dag.upsert_best_cpu_share(share_c), Ok(true));
-    node_a
-        .share_meta
-        .insert(miner_c.address(), (miner_c.public_key(), miner_c.public_key()));
+    node_a.share_meta.insert(
+        miner_c.address(),
+        (miner_c.public_key(), miner_c.public_key()),
+    );
     node_b.share_dag = new_share_dag(&node_b.rules, node_b.active_epoch, node_b.active_epoch_seed);
     node_b.share_meta.clear();
     assert!(node_b.share_dag.shares().is_empty());

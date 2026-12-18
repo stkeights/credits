@@ -387,7 +387,10 @@ impl NodeState {
                     let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
                 }
                 NodeRpcRequest::GetStateCommitment => {
-                    let width = self.rules.rules_at(self.active_epoch).state_commitment_width;
+                    let width = self
+                        .rules
+                        .rules_at(self.active_epoch)
+                        .state_commitment_width;
                     let resp = NodeRpcResponse::StateCommitmentInfo {
                         epoch: self.active_epoch,
                         commitment_bytes: self.ledger.state_commitment(width).to_bytes(),
@@ -568,9 +571,9 @@ impl NodeState {
             let _ = send_rpc_reply(
                 &mut self.endpoint,
                 src,
-                &NodeRpcResponse::Error(
-                    format!("Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"),
-                ),
+                &NodeRpcResponse::Error(format!(
+                    "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                )),
             );
             return Ok(Flow::Continue);
         }
@@ -688,7 +691,7 @@ impl NodeState {
                     message: format!(
                         "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
                     )
-                        .to_owned(),
+                    .to_owned(),
                 },
             );
             return Ok(Flow::Continue);

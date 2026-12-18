@@ -218,9 +218,14 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
         customer_id: "whale@example".into(),
         balance: xcr(55),
     }];
-    let insolvent_set =
-        commit_liabilities("PQ Custodian", 1_800_000_000, &insolvent_books, 0, [0x73; 32])
-            .unwrap();
+    let insolvent_set = commit_liabilities(
+        "PQ Custodian",
+        1_800_000_000,
+        &insolvent_books,
+        0,
+        [0x73; 32],
+    )
+    .unwrap();
     assert!(matches!(
         ReservesReport::build(
             &chain,
@@ -259,8 +264,11 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
     let dummy_report =
         ReservesReport::build(&chain, &dummy_set, &[(hot_seed, hot_bal)], [0x76; 32]).unwrap();
     let mut spliced_proof = dummy_report.solvency_proof().unwrap();
-    spliced_proof.statement.customer_tree_root =
-        report_back.solvency_proof().unwrap().statement.customer_tree_root;
+    spliced_proof.statement.customer_tree_root = report_back
+        .solvency_proof()
+        .unwrap()
+        .statement
+        .customer_tree_root;
     let spliced_root = report_back.pq_customer_tree_root().unwrap();
     let spliced_challenge = ReservesReport::challenge(
         &report_back.label,
@@ -347,7 +355,8 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
     let pool_owner = SpendingKey::from_seed(&[0x77; 32]);
     let drain = xcr(10).bits();
     let fee = MIN_BASE_FEE_BITS;
-    let note_out = create_note(&pool_owner.tagged_address(), drain - fee, b"", &[0x78; 32]).unwrap();
+    let note_out =
+        create_note(&pool_owner.tagged_address(), drain - fee, b"", &[0x78; 32]).unwrap();
     let deposit = Deposit {
         from: hot_addr,
         amount: drain,
@@ -381,7 +390,10 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
     .unwrap();
     assert!(mutated);
     assert!(
-        matches!(drain_resp, NodeRpcResponse::ContractReceipt { accepted: true, .. }),
+        matches!(
+            drain_resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ),
         "unexpected drain receipt: {drain_resp:?}"
     );
     assert_eq!(

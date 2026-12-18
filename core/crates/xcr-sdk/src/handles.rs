@@ -361,8 +361,7 @@ fn handle_networks_match(expected: &str, reported: &str) -> bool {
         return true;
     }
     // If both are explicit `xcr-...` chain IDs, they must match verbatim.
-    if exp.to_ascii_lowercase().starts_with("xcr-")
-        && rep.to_ascii_lowercase().starts_with("xcr-")
+    if exp.to_ascii_lowercase().starts_with("xcr-") && rep.to_ascii_lowercase().starts_with("xcr-")
     {
         return false;
     }

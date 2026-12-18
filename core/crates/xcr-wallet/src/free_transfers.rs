@@ -75,7 +75,12 @@ fn record_used_slots(genesis: Hash32, sender: Address, utc_day: u64, used: u8) {
     }
 }
 
-fn load_wallet_used_slots(wallet_path: &Path, genesis: Hash32, sender: Address, utc_day: u64) -> u8 {
+fn load_wallet_used_slots(
+    wallet_path: &Path,
+    genesis: Hash32,
+    sender: Address,
+    utc_day: u64,
+) -> u8 {
     let mem = current_used_slots(genesis, sender, utc_day);
     let path = cli_sidecar_path(wallet_path, "freeslots");
     let disk = xcr_sdk::owner_only::read_owner_only_file(&path)
@@ -133,9 +138,7 @@ pub(crate) fn free_transfer_ineligible_before_signing(
             balance,
             ..
         } => {
-            let needed = amount
-                .bits()
-                .saturating_add(FREE_TRANSFER_MIN_BALANCE_BITS);
+            let needed = amount.bits().saturating_add(FREE_TRANSFER_MIN_BALANCE_BITS);
             if balance.bits() < needed {
                 Ok(Some(
                     "remaining balance would fall below the 1 XCR free-transfer minimum",
@@ -249,7 +252,14 @@ pub fn cli_free_transfer_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    send_single_free_transfer_to_address(seed, recipient_str, recipient, amount, now_unix, node_addr)
+    send_single_free_transfer_to_address(
+        seed,
+        recipient_str,
+        recipient,
+        amount,
+        now_unix,
+        node_addr,
+    )
 }
 
 #[cfg(test)]
@@ -362,7 +372,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             resp,
-            NodeRpcResponse::ContractReceipt { accepted: false, .. }
+            NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            }
         ));
         assert_eq!(
             free_signed_count.load(Ordering::SeqCst),

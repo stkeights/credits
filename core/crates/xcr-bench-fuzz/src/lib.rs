@@ -336,8 +336,7 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
 
     let mut r1_honest_ids = Vec::new();
     for v in &mut vals[0..5] {
-        let vtx =
-            DagVertex::sign(chain, dag_epoch, 1, v, r0_honest_ids.clone(), vec![]).unwrap();
+        let vtx = DagVertex::sign(chain, dag_epoch, 1, v, r0_honest_ids.clone(), vec![]).unwrap();
         r1_honest_ids.push(vtx.id);
         assert!(dag.insert_vertex(vtx));
     }

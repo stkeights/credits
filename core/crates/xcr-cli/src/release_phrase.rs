@@ -456,7 +456,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pk_hex, expected_auth.classical_pubkey_hex());
-        let parsed_desktop = xcr_sdk::DesktopUpdateManifest::from_manifest_text(&desktop_txt).unwrap();
+        let parsed_desktop =
+            xcr_sdk::DesktopUpdateManifest::from_manifest_text(&desktop_txt).unwrap();
         assert!(parsed_desktop.verify_downloaded_binary(&expected_auth, &bin_bytes));
 
         let node_summary = crate::node_update_cli::cli_node_release_sign_with_seed(

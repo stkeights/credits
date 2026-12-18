@@ -8,10 +8,7 @@ use xcr_primitives::{AccountState, Amount};
 use xcr_wal_store::PersistentLedger;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_edge_snap_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr_edge_snap_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -25,7 +22,9 @@ fn digest_of(items: &[SyncItem]) -> Hash32 {
     digest.finish()
 }
 
-fn seeded_ledger(dir: &std::path::Path) -> (PersistentLedger, Address, Hash32, Hash32, Hash32, Hash32) {
+fn seeded_ledger(
+    dir: &std::path::Path,
+) -> (PersistentLedger, Address, Hash32, Hash32, Hash32, Hash32) {
     let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
     let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x71; 32]);
     let addr = kp.address();
@@ -33,7 +32,10 @@ fn seeded_ledger(dir: &std::path::Path) -> (PersistentLedger, Address, Hash32, H
         .append(WalRecord::UpsertAccount {
             address: addr,
             public_key: kp.public_key(),
-            state: AccountState::new(Amount::from_credits(5).unwrap(), Amount::from_bits(u64::MAX)),
+            state: AccountState::new(
+                Amount::from_credits(5).unwrap(),
+                Amount::from_bits(u64::MAX),
+            ),
         })
         .unwrap();
 

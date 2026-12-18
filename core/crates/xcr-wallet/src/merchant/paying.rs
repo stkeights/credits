@@ -107,8 +107,8 @@ pub fn pay_with_receipt(
     node: SocketAddr,
 ) -> Result<PaidWithReceipt, String> {
     let link = read_receipt_link(p.to)?;
-    let amount = crate::transfers::reconcile_uri_amount(link.amount, p.amount)
-        .map_err(|e| e.to_string())?;
+    let amount =
+        crate::transfers::reconcile_uri_amount(link.amount, p.amount).map_err(|e| e.to_string())?;
     if amount.is_zero() {
         return Err(String::from("Enter an amount."));
     }
@@ -269,9 +269,8 @@ pub(super) fn pay_private(
     let mut os_ent = xcr_crypto::os_random_32();
     let mut eph = domain_hash("XCR.RECEIPT.PAYMENT_EPHEMERAL.V1", &[seed, &os_ent]).0;
     xcr_sdk::wipe_bytes(&mut os_ent);
-    let (output, mut stealth_tweak, mut memo_key) =
-        derive_stealth_output_with_memo_key(meta, &eph)
-            .ok_or("The recipient's private address has an invalid key.")?;
+    let (output, mut stealth_tweak, mut memo_key) = derive_stealth_output_with_memo_key(meta, &eph)
+        .ok_or("The recipient's private address has an invalid key.")?;
     xcr_sdk::wipe_bytes(&mut eph);
     xcr_sdk::wipe_bytes(&mut stealth_tweak);
     let sealed_memo = seal_stealth_memo(&memo_key, note);

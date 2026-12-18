@@ -201,7 +201,6 @@ fn a_joiner_digests_the_served_pages_as_the_server_digested_its_items() {
     assert_eq!(joiner.digest, digest_of(&state));
 }
 
-
 /// Streaming digest used on the seal critical path matches digesting the materialized item list.
 #[test]
 fn streamed_seal_digest_matches_materialized_items() {

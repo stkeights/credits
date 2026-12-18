@@ -100,18 +100,13 @@ pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
 pub use nat_detector::{NatDetector, NatTopology};
 pub use p2p::{
     GOSSIP_SKETCH_KIND_CONTRACT_OPS, GOSSIP_SKETCH_KIND_SHARES, MAX_EPOCH_SEAL_SHARES,
-    MAX_GOSSIP_SKETCH_IDS, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES,
-    MAX_SEAL_POOL_SPENDS, MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES, MAX_SYNC_PAGE_ITEMS,
-    P2pHandshakePacket, P2pMessage, SealPoolListRef, SealPoolSpendList, SealReserves, SyncItem,
-    hello_chain_id_hash, paginate_sync_items, seal_shares_wire_bytes,
+    MAX_GOSSIP_SKETCH_IDS, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS,
+    MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES, MAX_SYNC_PAGE_ITEMS, P2pHandshakePacket,
+    P2pMessage, SealPoolListRef, SealPoolSpendList, SealReserves, SyncItem, hello_chain_id_hash,
+    paginate_sync_items, seal_shares_wire_bytes,
 };
 pub use partition_mode::{PartitionModeController, SettlementConnectivityMode};
 pub use peer_locator::{MultiTransportPeerRecord, TransportLocator};
-pub use sketch_reconcile::{
-    EAGER_GOSSIP_FANOUT, GOSSIP_SKETCH_INTERVAL, GossipSketchTracker, build_sketch,
-    compute_short_id, derive_link_sketch_keys, diff_incoming_sketch, resolve_requested_short_ids,
-    siphash24,
-};
 pub use rpc::{
     AssetWireRecord, CancellableSendWireRecord, DeedWireRecord, EndorsementWireRecord,
     GroupPledgeWireRecord, HtlcWireRecord, LiquidityPoolWireRecord, NodeRpcRequest,
@@ -147,6 +142,11 @@ pub use rpc_node_update::{
 pub use rpc_vault::{
     MAX_VAULT_OR_LEGACY_SIG_BYTES, MAX_VAULT_PENDING_WIRE, VaultCancelWire, VaultDepositWire,
     VaultInfoWire, VaultQueueWire,
+};
+pub use sketch_reconcile::{
+    EAGER_GOSSIP_FANOUT, GOSSIP_SKETCH_INTERVAL, GossipSketchTracker, build_sketch,
+    compute_short_id, derive_link_sketch_keys, diff_incoming_sketch, resolve_requested_short_ids,
+    siphash24,
 };
 pub use transport::{
     DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, can_dial, can_dial_from, can_dial_mode,

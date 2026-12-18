@@ -699,8 +699,7 @@ pub fn decode_presigned_heartbeat_schedule(bytes: &[u8]) -> io::Result<Vec<PreSi
                 "invalid signature scheme in pre-signed heartbeat schedule",
             )
         })?;
-        let merkle_root =
-            Hash32::from_bytes(head[33..65].try_into().expect("32-byte merkle_root"));
+        let merkle_root = Hash32::from_bytes(head[33..65].try_into().expect("32-byte merkle_root"));
         let owner_pubkey = PublicKey {
             scheme,
             merkle_root,
@@ -710,8 +709,8 @@ pub fn decode_presigned_heartbeat_schedule(bytes: &[u8]) -> io::Result<Vec<PreSi
         ));
         let salt: [u8; 16] = head[73..89].try_into().expect("16-byte salt");
         let tx_id = Hash32::from_bytes(head[89..121].try_into().expect("32-byte tx_id"));
-        let sig_len = u32::from_le_bytes(head[121..125].try_into().expect("4-byte sig_len"))
-            as usize;
+        let sig_len =
+            u32::from_le_bytes(head[121..125].try_into().expect("4-byte sig_len")) as usize;
         if sig_len == 0 || sig_len > MAX_VAULT_OR_LEGACY_SIG_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

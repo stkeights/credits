@@ -595,7 +595,13 @@ mod tests {
         let bob = SpendingKey::from_seed(&[0xb1; 32]);
         let carol = SpendingKey::from_seed(&[0xc1; 32]);
 
-        let sign_deposit = |w: &mut World, outputs: &[(xcr_stark_circuits::pool::Note, xcr_stark_circuits::pool::EncryptedNote)], amount: u64, seed: u8| {
+        let sign_deposit = |w: &mut World,
+                            outputs: &[(
+            xcr_stark_circuits::pool::Note,
+            xcr_stark_circuits::pool::EncryptedNote,
+        )],
+                            amount: u64,
+                            seed: u8| {
             let deposit = Deposit {
                 from: w.account.address(),
                 amount,
@@ -622,11 +628,18 @@ mod tests {
         };
 
         // 1. Submit two V2 tagged notes for Alice through `PqPoolTransact`.
-        let alice_v2_a = create_note(&w.alice.tagged_address(), 1_200, b"v2-a", &[0x11; 32]).unwrap();
-        let alice_v2_b = create_note(&w.alice.tagged_address(), 1_800, b"v2-b", &[0x12; 32]).unwrap();
+        let alice_v2_a =
+            create_note(&w.alice.tagged_address(), 1_200, b"v2-a", &[0x11; 32]).unwrap();
+        let alice_v2_b =
+            create_note(&w.alice.tagged_address(), 1_800, b"v2-b", &[0x12; 32]).unwrap();
         assert!(alice_v2_a.1.ephemeral_x25519.is_some());
         assert!(alice_v2_b.1.ephemeral_x25519.is_some());
-        let tagged_tx = sign_deposit(&mut w, &[alice_v2_a.clone(), alice_v2_b.clone()], 3_000 + FEE, 0x13);
+        let tagged_tx = sign_deposit(
+            &mut w,
+            &[alice_v2_a.clone(), alice_v2_b.clone()],
+            3_000 + FEE,
+            0x13,
+        );
         let (accepted, msg) = submit(&mut w, &chain, &tagged_tx);
         assert!(accepted, "{msg}");
         let pos_v2_a = w.tree.append(tagged_tx.outputs[0].cm);
@@ -683,7 +696,11 @@ mod tests {
             let mut seed = [0u8; 32];
             seed[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
             seed[8] = 0xde;
-            let recip = if i % 2 == 0 { &bob_tagged } else { &carol_tagged };
+            let recip = if i % 2 == 0 {
+                &bob_tagged
+            } else {
+                &carol_tagged
+            };
             let (_, enc) = create_note(recip, 100 + i as u64, b"decoy", &seed).unwrap();
             assert!(enc.ephemeral_x25519.is_some());
             frontier.append(enc.cm).unwrap();
@@ -768,7 +785,10 @@ mod tests {
                 }
             }
         }
-        assert!(legacy_v1_found, "legacy V1 untagged note must remain readable");
+        assert!(
+            legacy_v1_found,
+            "legacy V1 untagged note must remain readable"
+        );
         assert_eq!(
             own_found,
             vec![
@@ -787,7 +807,10 @@ mod tests {
         // 7. Tampering `view_tag` or `ephemeral_x25519` fails both `ivk.decrypt` and `verify_proof`.
         let mut bad_tag_tx = tagged_tx.clone();
         bad_tag_tx.outputs[0].view_tag ^= 0x01;
-        assert_eq!(ivk.decrypt_with_stats(&bad_tag_tx.outputs[0]), (None, false));
+        assert_eq!(
+            ivk.decrypt_with_stats(&bad_tag_tx.outputs[0]),
+            (None, false)
+        );
         assert!(bad_tag_tx.verify_proof(&chain).is_err());
 
         let mut bad_eph_tx = tagged_tx.clone();

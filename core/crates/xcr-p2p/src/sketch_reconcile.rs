@@ -309,8 +309,7 @@ impl GossipSketchTracker {
     /// Creates a tracker deterministically rotated for `local_peer` with explicit start `now`.
     pub fn for_node_at(local_peer: &Address, now: Instant) -> Self {
         let seed_hash = domain_hash("XCR.P2P.SKETCH_ROTATION.V1", &[local_peer.as_bytes()]);
-        let rotation_seed =
-            u64::from_le_bytes(seed_hash.0[0..8].try_into().expect("8-byte slice"));
+        let rotation_seed = u64::from_le_bytes(seed_hash.0[0..8].try_into().expect("8-byte slice"));
         let initial_nonce =
             u64::from_le_bytes(seed_hash.0[8..16].try_into().expect("8-byte slice")).max(1);
         Self {
@@ -548,14 +547,20 @@ mod tests {
 
         let ab = derive_link_sketch_keys(&a, &b, EpochId(7), 42);
         let ba = derive_link_sketch_keys(&b, &a, EpochId(7), 42);
-        assert_eq!(ab, ba, "both link endpoints must derive identical SipHash keys");
+        assert_eq!(
+            ab, ba,
+            "both link endpoints must derive identical SipHash keys"
+        );
 
         let ac = derive_link_sketch_keys(&a, &c, EpochId(7), 42);
         let ab_next_epoch = derive_link_sketch_keys(&a, &b, EpochId(8), 42);
         let ab_next_salt = derive_link_sketch_keys(&a, &b, EpochId(7), 43);
         assert_ne!(ab, ac, "distinct peer links must derive independent keys");
         assert_ne!(ab, ab_next_epoch, "epoch rotation must rotate link keys");
-        assert_ne!(ab, ab_next_salt, "salt_nonce rotation must rotate link keys");
+        assert_ne!(
+            ab, ab_next_salt,
+            "salt_nonce rotation must rotate link keys"
+        );
     }
 
     #[test]
@@ -603,43 +608,28 @@ mod tests {
 
         // At 250 ms, each of the 7 lazy peers gets 1 share sketch + 1 contract-op sketch (`14` frames):
         let t1 = t0 + GOSSIP_SKETCH_INTERVAL;
-        let first_batch = tracker.collect_due_sketches(
-            t1,
-            &local,
-            EpochId(3),
-            &peers,
-            &[share_a],
-            &[op_a],
-        );
+        let first_batch =
+            tracker.collect_due_sketches(t1, &local, EpochId(3), &peers, &[share_a], &[op_a]);
         assert_eq!(first_batch.len(), 7 * 2);
         for &lazy_sock in &canonical_lazy {
-            assert_eq!(tracker.last_sent_counts(&lazy_sock), Some((EpochId(3), 1, 1)));
+            assert_eq!(
+                tracker.last_sent_counts(&lazy_sock),
+                Some((EpochId(3), 1, 1))
+            );
         }
 
         // Steady-state idle tick at +500 ms when nothing changed sends ZERO redundant sketches:
         let t2 = t1 + GOSSIP_SKETCH_INTERVAL;
-        let idle_batch = tracker.collect_due_sketches(
-            t2,
-            &local,
-            EpochId(3),
-            &peers,
-            &[share_a],
-            &[op_a],
-        );
+        let idle_batch =
+            tracker.collect_due_sketches(t2, &local, EpochId(3), &peers, &[share_a], &[op_a]);
         assert!(idle_batch.is_empty());
 
         // In-place PoNC share upgrade (same `share_count == 1`, new `Hash32`) triggers a fresh share sketch
         // while keeping contract-op sketches silent:
         let share_b = domain_hash("XCR.TEST.SKETCH.SHARE", &[b"s2_upgraded"]);
         let t3 = t2 + GOSSIP_SKETCH_INTERVAL;
-        let upgrade_batch = tracker.collect_due_sketches(
-            t3,
-            &local,
-            EpochId(3),
-            &peers,
-            &[share_b],
-            &[op_a],
-        );
+        let upgrade_batch =
+            tracker.collect_due_sketches(t3, &local, EpochId(3), &peers, &[share_b], &[op_a]);
         assert_eq!(upgrade_batch.len(), 7);
     }
 
@@ -662,7 +652,12 @@ mod tests {
                 let mut payload = vec![0x5Au8; 3_800];
                 payload[0..4].copy_from_slice(&idx.to_le_bytes());
                 let id = domain_hash("XCR.TEST.PQ_ENVELOPE", &[&payload]);
-                (id, P2pMessage::ContractOp { encoded_rpc: payload })
+                (
+                    id,
+                    P2pMessage::ContractOp {
+                        encoded_rpc: payload,
+                    },
+                )
             })
             .collect();
         let all_ids: Vec<Hash32> = envelopes.iter().map(|(id, _)| *id).collect();
@@ -766,8 +761,8 @@ mod tests {
         }
         assert!(repaired_items_total >= 2);
 
-        let reduction_bps =
-            ((flood_bytes.saturating_sub(reconciled_bytes)) as u128 * 10_000) / (flood_bytes as u128);
+        let reduction_bps = ((flood_bytes.saturating_sub(reconciled_bytes)) as u128 * 10_000)
+            / (flood_bytes as u128);
         assert!(
             reconciled_bytes * 100 <= flood_bytes * 25 && reduction_bps >= 7_500,
             "expected >= 75% byte reduction (<= 25% of flood), got reconciled={reconciled_bytes} B vs flood={flood_bytes} B (reduction={reduction_bps} bps)"

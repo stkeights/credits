@@ -54,9 +54,8 @@ use super::{CliOpts, fail};
 
 /// The decoy's seed, from the wallet password and `--duress-pin`.
 fn decoy(opts: &CliOpts) -> [u8; 32] {
-    let raw = std::fs::read(opts.wallet_path.path()).unwrap_or_else(|e| {
-        fail(&format!("could not read the wallet file: {e}"))
-    });
+    let raw = std::fs::read(opts.wallet_path.path())
+        .unwrap_or_else(|e| fail(&format!("could not read the wallet file: {e}")));
     let password = opts
         .wallet_path
         .passphrase_for(&raw)

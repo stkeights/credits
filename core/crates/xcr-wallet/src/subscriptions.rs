@@ -662,16 +662,13 @@ mod tests {
             build_pull_recurring_mandate_request(&chain, &seed, "bad-hex", cap, [1; 16]).is_err()
         );
         assert!(
-            build_undo_or_cancel_recurring_mandate_request(
-                &chain, &seed, "bad-hex", true, [1; 16]
-            )
-            .is_err()
+            build_undo_or_cancel_recurring_mandate_request(&chain, &seed, "bad-hex", true, [1; 16])
+                .is_err()
         );
 
         let private_uri = stealth_keypair(&[0x53; 32]).meta_address().to_uri();
-        let err =
-            resolve_mandate_account_address(&private_uri, "127.0.0.1:9".parse().unwrap())
-                .unwrap_err();
+        let err = resolve_mandate_account_address(&private_uri, "127.0.0.1:9".parse().unwrap())
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 

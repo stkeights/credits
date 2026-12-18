@@ -829,7 +829,9 @@ fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal
     let now = Instant::now();
     // M-1: Reflecting A's own outbound `XQF3` fragment back to A must fail directional MAC verification!
     assert!(
-        validator_a.on_datagram(addr_b, &auth_frags[0], now).is_none(),
+        validator_a
+            .on_datagram(addr_b, &auth_frags[0], now)
+            .is_none(),
         "reflected outbound fragment must not pass directional rx MAC"
     );
     assert_eq!(validator_a.reassembler.known_pending.len(), 0);
@@ -884,7 +886,9 @@ fn spoofed_validator_ip_fragments_without_session_mac_cannot_evict_seal_proposal
     // M-1: Replaying a fragment of an already-completed `message_id` must be dropped immediately
     // by the sliding replay window without reopening a `known_pending` slot!
     assert!(
-        validator_b.on_datagram(addr_a, &auth_frags[0], now).is_none()
+        validator_b
+            .on_datagram(addr_a, &auth_frags[0], now)
+            .is_none()
     );
     assert_eq!(validator_b.reassembler.known_pending.len(), 0);
 }
@@ -906,7 +910,10 @@ fn unverified_non_loopback_rpc_response_enforces_amplification_cap_h2() {
 
     // After receiving a tiny 35-byte unverified request, a large ~1,400 B (~40x) RPC reply is
     // blocked before touching the socket, while a tiny fixed-size probe (<= 160 B) is allowed:
-    assert!(ep.on_datagram(remote, &[0x11; 35], Instant::now()).is_none());
+    assert!(
+        ep.on_datagram(remote, &[0x11; 35], Instant::now())
+            .is_none()
+    );
     assert!(
         ep.send_1rtt_raw(remote, ChannelTag::ClientRpcResponse, &[0x22; 1_400])
             .is_err(),
@@ -915,5 +922,8 @@ fn unverified_non_loopback_rpc_response_enforces_amplification_cap_h2() {
     // Once return-routability cookie is verified, large RPC responses are permitted (note: loopback
     // socket cannot send to public IPv4 on some hosts, so we check `allow_preauth_rpc_response`):
     ep.note_rpc_cookie_verified(remote);
-    assert!(!ep.peers.contains_key(&remote), "cookie verify must not allocate a P2P peer slot");
+    assert!(
+        !ep.peers.contains_key(&remote),
+        "cookie verify must not allocate a P2P peer slot"
+    );
 }

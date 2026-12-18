@@ -164,11 +164,13 @@ mod tests {
         // H-3: Distinct IPv6 hosts within the same `/64` share a single rate-limit bucket!
         ACCOUNT_REG_SENDERS.with(|senders| senders.borrow_mut().clear());
         for host in 1u16..=ACCOUNT_REGISTRATIONS_PER_MINUTE as u16 {
-            let v6 = std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xaaaa, 0xbbbb, 0, 0, 0, host));
+            let v6 =
+                std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xaaaa, 0xbbbb, 0, 0, 0, host));
             assert!(account_registration_allowed(v6, later));
         }
-        let next_in_same_64 =
-            std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xaaaa, 0xbbbb, 0xdead, 0xbeef, 0, 99));
+        let next_in_same_64 = std::net::IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0xaaaa, 0xbbbb, 0xdead, 0xbeef, 0, 99,
+        ));
         assert!(
             !account_registration_allowed(next_in_same_64, later),
             "H-3: rotating IIDs inside one IPv6 /64 must share the same per-minute limit"

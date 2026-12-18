@@ -573,7 +573,7 @@ impl NodeState {
                     message: format!(
                         "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
                     )
-                        .to_owned(),
+                    .to_owned(),
                 },
             );
             return Ok(Flow::Continue);

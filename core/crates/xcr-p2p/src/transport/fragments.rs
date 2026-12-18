@@ -606,7 +606,10 @@ mod dial_tests {
             assert!(can_dial_from(local, v4), "{local} -> {v4}");
             assert!(can_dial_from(local, mapped), "{local} -> {mapped}");
             assert!(!can_dial_from(local, v6), "{local} -> {v6}");
-            assert!(!can_dial_from(local, loopback_v6), "{local} -> {loopback_v6}");
+            assert!(
+                !can_dial_from(local, loopback_v6),
+                "{local} -> {loopback_v6}"
+            );
         }
 
         // 2. Specific IPv6 binds (`[::1]` and `[2001:db8::1]`): dial ONLY native IPv6, NEVER IPv4.
@@ -620,7 +623,10 @@ mod dial_tests {
                 "{local} must not dial mapped IPv4 {mapped}"
             );
             assert!(can_dial_from(local, v6), "{local} -> {v6}");
-            assert!(can_dial_from(local, loopback_v6), "{local} -> {loopback_v6}");
+            assert!(
+                can_dial_from(local, loopback_v6),
+                "{local} -> {loopback_v6}"
+            );
         }
         assert!(!can_dial_mode(true, false, v4));
         assert!(!can_dial_mode(true, false, mapped));

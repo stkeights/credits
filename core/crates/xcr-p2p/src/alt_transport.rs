@@ -381,7 +381,9 @@ impl AltLinkEnvelope {
         }
         let class = AltMessageClass::from_u8(rest[0])?;
         let payload_len = u16::from_le_bytes(rest.get(1..3)?.try_into().ok()?) as usize;
-        if payload_len == 0 || payload_len > MAX_ALT_ENVELOPE_PAYLOAD || rest.len() != 3 + payload_len
+        if payload_len == 0
+            || payload_len > MAX_ALT_ENVELOPE_PAYLOAD
+            || rest.len() != 3 + payload_len
         {
             return None;
         }
@@ -483,18 +485,17 @@ pub fn fragment_for_radio(
         ));
     }
     // Overhead = XAL1(4) + encoded_src + class(1) + len(2) + mac(16) + XRF1(14).
-    let overhead = ALT_LINK_MAGIC.len()
-        + encoded_src.len()
-        + 1
-        + 2
-        + ALT_LINK_MAC_LEN
-        + RADIO_FRAG_HEADER_LEN;
-    let max_chunk = mtu.checked_sub(overhead).filter(|&n| n > 0).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "radio MTU too small for authenticated fragment header",
-        )
-    })?;
+    let overhead =
+        ALT_LINK_MAGIC.len() + encoded_src.len() + 1 + 2 + ALT_LINK_MAC_LEN + RADIO_FRAG_HEADER_LEN;
+    let max_chunk = mtu
+        .checked_sub(overhead)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "radio MTU too small for authenticated fragment header",
+            )
+        })?;
     let count = frame.len().div_ceil(max_chunk);
     if count > MAX_RADIO_FRAGMENTS {
         return Err(io::Error::new(
@@ -1099,13 +1100,8 @@ impl AltTransportDriver for PacketRadioKissDriver {
         }
         let msg_id = self.next_msg_id;
         self.next_msg_id = msg_id.wrapping_add(1);
-        let frags = fragment_for_radio(
-            &self.local_locator,
-            &self.link_key,
-            self.mtu,
-            msg_id,
-            frame,
-        )?;
+        let frags =
+            fragment_for_radio(&self.local_locator, &self.link_key, self.mtu, msg_id, frame)?;
         for frag in frags {
             self.write_kiss_frame(&frag)?;
         }
@@ -1570,9 +1566,10 @@ impl DtnBundleSpoolDriver {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let delivered_path = self
-                .delivered_dir()
-                .join(format!("{}.xdtn", hex_encode_32(bundle.bundle_id.as_bytes())));
+            let delivered_path = self.delivered_dir().join(format!(
+                "{}.xdtn",
+                hex_encode_32(bundle.bundle_id.as_bytes())
+            ));
             replace_file_durably(&delivered_path, &raw)?;
             let _ = fs::remove_file(&path);
             self.delivered_ids.insert(bundle.bundle_id);
@@ -1859,8 +1856,7 @@ mod tests {
             assert!(big_env.len() > expected_mtu);
 
             // Verify every fragment stays strictly <= MTU before KISS framing.
-            let check_frags =
-                fragment_for_radio(&loc_a, &KEY, expected_mtu, 77, &big_env).unwrap();
+            let check_frags = fragment_for_radio(&loc_a, &KEY, expected_mtu, 77, &big_env).unwrap();
             assert!(check_frags.len() >= 3);
             assert!(check_frags.iter().all(|f| f.len() <= expected_mtu));
 
@@ -1966,10 +1962,13 @@ mod tests {
 
         let rx = mars.poll_recv_at(now + 740).unwrap();
         assert_eq!(rx.len(), 1);
-        assert_eq!(rx[0].0, TransportLocator::DelayTolerantBundle {
-            endpoint_id: "dtn://earth.xcr/gateway".to_owned(),
-            one_way_light_secs: 740,
-        });
+        assert_eq!(
+            rx[0].0,
+            TransportLocator::DelayTolerantBundle {
+                endpoint_id: "dtn://earth.xcr/gateway".to_owned(),
+                one_way_light_secs: 740,
+            }
+        );
         let opened = AltLinkEnvelope::open_for_kind(&rx[0].1, &KEY, &loc_mars).unwrap();
         assert_eq!(opened.bridge_commit(), Some(commit));
         assert_eq!(mars.delivered_count(), 1);

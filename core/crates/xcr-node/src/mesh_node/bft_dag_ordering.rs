@@ -283,7 +283,11 @@ impl BftDagCoordinator {
             Some(saved) if saved.epoch == active_epoch => saved,
             _ => DagSafetyState::new(active_epoch),
         };
-        let last_authored_round = safety.authored_rounds.keys().next_back().map(|&r| u64::from(r));
+        let last_authored_round = safety
+            .authored_rounds
+            .keys()
+            .next_back()
+            .map(|&r| u64::from(r));
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             epoch: active_epoch,
@@ -447,7 +451,8 @@ impl BftDagCoordinator {
         }
         let vid = vertex.id;
         let vround = vertex.round;
-        let missing_parent = vround > 0 && vertex.parents.iter().any(|p| engine.vertex(p).is_none());
+        let missing_parent =
+            vround > 0 && vertex.parents.iter().any(|p| engine.vertex(p).is_none());
         if missing_parent {
             if self.orphan_vertices.len() < MAX_ORPHAN_VERTICES {
                 self.orphan_vertices.insert(vid, vertex);
@@ -598,10 +603,7 @@ impl BftDagCoordinator {
             } else if !self.certified_waves.contains_key(&prev_wave) && !peers_entered_next_wave {
                 // If `prev_wave` already linearized locally, its leader is online and we are only
                 // waiting for `>= 2f+1` order votes — do not spin a redundant next wave!
-                let prev_linearized = self
-                    .linearized_waves
-                    .keys()
-                    .any(|&(w, ..)| w == prev_wave);
+                let prev_linearized = self.linearized_waves.keys().any(|&(w, ..)| w == prev_wave);
                 if prev_linearized {
                     return None;
                 }
@@ -641,7 +643,8 @@ impl BftDagCoordinator {
     ) -> Option<(DagVertex, Vec<CommittedDagWave>, Vec<CertifiedDagBatch>)> {
         let round_u32 = u32::try_from(round).ok()?;
         let author = keypair.address();
-        let id = DagVertex::compute_id(&chain, self.epoch, round, &author, &parents, &shared_tx_ids)?;
+        let id =
+            DagVertex::compute_id(&chain, self.epoch, round, &author, &parents, &shared_tx_ids)?;
         if !self.safety.record_authored_round(round_u32, id) {
             return None;
         }
@@ -1019,11 +1022,9 @@ impl NodeState {
     ) {
         for (cert, ordered_ops) in certs {
             self.request_missing_ops(&ordered_ops, None);
-            let is_wave_leader = xcr_consensus::wave_leader(
-                committee,
-                self.active_epoch_seed,
-                cert.wave,
-            ) == Some(self.local_address);
+            let is_wave_leader =
+                xcr_consensus::wave_leader(committee, self.active_epoch_seed, cert.wave)
+                    == Some(self.local_address);
             if is_wave_leader {
                 broadcast_encrypted(
                     &mut self.endpoint,
@@ -1104,17 +1105,22 @@ impl NodeState {
         );
         if admitted {
             self.request_missing_ops(&vertex.shared_tx_ids, Some(src));
-            if !self.bft_dag.certified_waves.contains_key(&(vertex.round / 3)) {
-                let targets = self.dag_relay_targets(
-                    &committee,
-                    src,
-                    Some(vertex.author),
-                    DAG_RELAY_FANOUT,
-                );
+            if !self
+                .bft_dag
+                .certified_waves
+                .contains_key(&(vertex.round / 3))
+            {
+                let targets =
+                    self.dag_relay_targets(&committee, src, Some(vertex.author), DAG_RELAY_FANOUT);
                 if !targets.is_empty() {
                     let relay_msg = P2pMessage::BftDagVertex { vertex };
                     for peer in targets {
-                        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
+                        let _ = send_encrypted(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            peer,
+                            &relay_msg,
+                        );
                     }
                 }
             }
@@ -1157,7 +1163,8 @@ impl NodeState {
             }
         }
         let Some((newly_added, maybe_cert)) =
-            self.bft_dag.ingest_order_vote(&self.chain, &committee, vote.clone())
+            self.bft_dag
+                .ingest_order_vote(&self.chain, &committee, vote.clone())
         else {
             return Ok(Flow::Continue);
         };
@@ -1167,7 +1174,8 @@ impl NodeState {
             if !targets.is_empty() {
                 let relay_msg = P2pMessage::BftDagOrderVote { vote };
                 for peer in targets {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
+                    let _ =
+                        send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
                 }
             }
         }
@@ -1208,16 +1216,19 @@ impl NodeState {
                 committee.attach_key_bundle(b);
             }
         }
-        if self
-            .bft_dag
-            .record_certified_wave(&self.chain, &committee, cert.clone(), ordered_ops.clone())
-        {
+        if self.bft_dag.record_certified_wave(
+            &self.chain,
+            &committee,
+            cert.clone(),
+            ordered_ops.clone(),
+        ) {
             self.request_missing_ops(&ordered_ops, Some(src));
             let targets = self.dag_relay_targets(&committee, src, None, 2);
             if !targets.is_empty() {
                 let relay_msg = P2pMessage::BftDagOrderCommit { cert, ordered_ops };
                 for peer in targets {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
+                    let _ =
+                        send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
                 }
             }
         }
@@ -1458,7 +1469,14 @@ mod tests {
     use super::*;
     use xcr_consensus::QuorumMember;
 
-    fn test_committee(epoch: EpochId, n: usize) -> (Vec<PeerIdentity>, QuorumCommittee, BTreeMap<Address, HybridKeyBundle>) {
+    fn test_committee(
+        epoch: EpochId,
+        n: usize,
+    ) -> (
+        Vec<PeerIdentity>,
+        QuorumCommittee,
+        BTreeMap<Address, HybridKeyBundle>,
+    ) {
         let ids: Vec<PeerIdentity> = (0..n)
             .map(|i| PeerIdentity::from_seed([0x30 + i as u8; 32]))
             .collect();
@@ -1495,7 +1513,8 @@ mod tests {
     /// 4. Validator restart preserves `dag_votes.bin`, preventing self-equivocation on both vertices
     ///    and wave order votes.
     #[test]
-    fn bft_dag_enforces_quorum_certs_rejects_equivocation_reordering_omission_and_persists_safety() {
+    fn bft_dag_enforces_quorum_certs_rejects_equivocation_reordering_omission_and_persists_safety()
+    {
         let chain = NetworkProfile::LocalDevnet.chain_domain();
         let epoch = EpochId(2);
         let epoch_seed = Hash32([0x77; 32]);
@@ -1524,11 +1543,17 @@ mod tests {
             votes: vec![
                 (
                     ids[0].address(),
-                    ids[0].validator_keypair_mut().sign(msg.as_bytes()).to_bytes(),
+                    ids[0]
+                        .validator_keypair_mut()
+                        .sign(msg.as_bytes())
+                        .to_bytes(),
                 ),
                 (
                     ids[1].address(),
-                    ids[1].validator_keypair_mut().sign(msg.as_bytes()).to_bytes(),
+                    ids[1]
+                        .validator_keypair_mut()
+                        .sign(msg.as_bytes())
+                        .to_bytes(),
                 ),
             ],
         };
@@ -1566,14 +1591,12 @@ mod tests {
             v0_honest.clone(),
         );
         assert!(admitted_first);
-        let (admitted_equiv, _, _) = coord1.ingest_vertex_and_linearize(
-            chain,
-            &comm,
-            &bundles,
-            epoch_seed,
-            v0_equiv,
+        let (admitted_equiv, _, _) =
+            coord1.ingest_vertex_and_linearize(chain, &comm, &bundles, epoch_seed, v0_equiv);
+        assert!(
+            !admitted_equiv,
+            "conflicting second vertex must be rejected"
         );
-        assert!(!admitted_equiv, "conflicting second vertex must be rejected");
         assert!(
             coord1
                 .engine
@@ -1597,13 +1620,8 @@ mod tests {
                 vec![op_a, op_b],
             )
             .unwrap();
-            let (ok, _, _) = coord1.ingest_vertex_and_linearize(
-                chain,
-                &comm,
-                &bundles,
-                epoch_seed,
-                v.clone(),
-            );
+            let (ok, _, _) =
+                coord1.ingest_vertex_and_linearize(chain, &comm, &bundles, epoch_seed, v.clone());
             assert!(ok);
             r0_vertices.push(v);
         }
@@ -1621,13 +1639,8 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            let (ok, _, _) = coord1.ingest_vertex_and_linearize(
-                chain,
-                &comm,
-                &bundles,
-                epoch_seed,
-                v.clone(),
-            );
+            let (ok, _, _) =
+                coord1.ingest_vertex_and_linearize(chain, &comm, &bundles, epoch_seed, v.clone());
             assert!(ok);
             r1_ids.push(v.id);
         }
@@ -1644,13 +1657,8 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            let (ok, waves, _) = coord1.ingest_vertex_and_linearize(
-                chain,
-                &comm,
-                &bundles,
-                epoch_seed,
-                v,
-            );
+            let (ok, waves, _) =
+                coord1.ingest_vertex_and_linearize(chain, &comm, &bundles, epoch_seed, v);
             assert!(ok);
             committed_waves.extend(waves);
         }
@@ -1684,7 +1692,8 @@ mod tests {
                 produced_cert = Some(cert_and_ops);
             }
         }
-        let (cert, ordered_ops) = produced_cert.expect("3-of-4 votes must assemble DagOrderCertificate");
+        let (cert, ordered_ops) =
+            produced_cert.expect("3-of-4 votes must assemble DagOrderCertificate");
         assert!(cert.verify(&chain, &comm));
         assert!(compute_dag_order_ref(epoch, &coord1.certified_waves).is_some());
 
@@ -1729,12 +1738,8 @@ mod tests {
             ids[0].validator_keypair_mut(),
         );
         assert!(authored.is_some());
-        let signed_vote = coord0.sign_order_vote(
-            &chain,
-            &comm,
-            wave0,
-            ids[0].validator_keypair_mut(),
-        );
+        let signed_vote =
+            coord0.sign_order_vote(&chain, &comm, wave0, ids[0].validator_keypair_mut());
         assert!(signed_vote.is_some());
         assert!(dir0.join(DAG_VOTES_FILE).exists());
 

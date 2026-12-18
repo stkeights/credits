@@ -14,10 +14,8 @@ use xcr_stark_circuits::pool_air::SpendInput;
 use xcr_stark_circuits::pool_tx::{Deposit, build_pool_tx, note_from_bytes};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_fee_floor_wiring_{tag}_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("xcr_fee_floor_wiring_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -350,7 +348,8 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
     let mut note_tree = NoteTree::new();
     let dep_amount = 100_000u64;
     let dep_fee = 10u64;
-    let dep_note = create_note(&alice_sk.address(), dep_amount - dep_fee, b"", &[0x11; 32]).unwrap();
+    let dep_note =
+        create_note(&alice_sk.address(), dep_amount - dep_fee, b"", &[0x11; 32]).unwrap();
     let mut dep_tx = build_pool_tx(
         &chain,
         note_tree.root(),
@@ -389,13 +388,7 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
 
     let enc_note = note_from_bytes(&node.ledger.pq_pool_notes[note_pos as usize]).unwrap();
     let decrypted = alice_sk.incoming_viewing_key().decrypt(&enc_note).unwrap();
-    let out_1bit = create_note(
-        &alice_sk.address(),
-        decrypted.value - 1,
-        b"",
-        &[0x31; 32],
-    )
-    .unwrap();
+    let out_1bit = create_note(&alice_sk.address(), decrypted.value - 1, b"", &[0x31; 32]).unwrap();
     let pool_tx_1bit = build_pool_tx(
         &chain,
         note_tree.root(),

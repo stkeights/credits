@@ -520,8 +520,7 @@ fn mainnet_supply_line_relief_branches_match_freeze_pins() {
     let fee = Amount::from_credits(100).unwrap();
     let line = 52_560_000u128 * 1_000_000;
 
-    let (spam, relief0) =
-        FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
+    let (spam, relief0) = FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
     assert_eq!(relief0, 0);
     assert_eq!(spam.burned.bits(), 5_000_000);
     assert_eq!(spam.endurance_deposit.bits(), 25_000_000);
@@ -534,9 +533,7 @@ fn mainnet_supply_line_relief_branches_match_freeze_pins() {
     assert_eq!(key_loss.endurance_deposit.bits(), 27_500_000);
     assert_eq!(key_loss.worker_reward.bits(), 70_000_000);
     assert_eq!(
-        key_loss.worker_reward.bits()
-            + key_loss.endurance_deposit.bits()
-            + key_loss.burned.bits(),
+        key_loss.worker_reward.bits() + key_loss.endurance_deposit.bits() + key_loss.burned.bits(),
         fee.bits()
     );
 }

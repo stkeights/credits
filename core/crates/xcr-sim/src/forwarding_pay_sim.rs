@@ -405,10 +405,8 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
         let emission = EpochShareDag::phase1_epoch_emission(EpochId(year_start_epoch)).bits();
         debug_assert_eq!(
             emission,
-            EpochShareDag::phase1_epoch_emission(EpochId(
-                year_start_epoch + EPOCHS_PER_YEAR - 1
-            ))
-            .bits()
+            EpochShareDag::phase1_epoch_emission(EpochId(year_start_epoch + EPOCHS_PER_YEAR - 1))
+                .bits()
         );
         let demand = regime.demand_bits(year);
         let demand_x1000 = demand.saturating_mul(1_000);
@@ -483,13 +481,13 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                     u128::from(trailing_fee_ems),
                     Amount::from_bits(fee_bits),
                 );
-                let fast_ems =
-                    (trailing_fee_ems - (trailing_fee_ems / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS))
-                        .checked_add(fee_bits)
-                        .ok_or_else(|| Violation {
-                            epoch,
-                            what: "trailing_fee_ems overflowed u64".to_owned(),
-                        })?;
+                let fast_ems = (trailing_fee_ems
+                    - (trailing_fee_ems / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS))
+                    .checked_add(fee_bits)
+                    .ok_or_else(|| Violation {
+                        epoch,
+                        what: "trailing_fee_ems overflowed u64".to_owned(),
+                    })?;
                 if u128::from(fast_ems) != proto_ems {
                     return Err(Violation {
                         epoch,
@@ -709,7 +707,12 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                         circulating / 1_000
                     };
                     let (worker_fee, endurance_dep, burned_bits, nominal_burn) =
-                        fee_split_supply_line_u64(fee_bits, emission, live_supply, trailing_fee_ems);
+                        fee_split_supply_line_u64(
+                            fee_bits,
+                            emission,
+                            live_supply,
+                            trailing_fee_ems,
+                        );
                     if burned_bits < nominal_burn {
                         day_diverted_epochs += 1;
                         day_diverted_bits += nominal_burn - burned_bits;
