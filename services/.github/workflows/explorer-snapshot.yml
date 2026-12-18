@@ -66,7 +66,11 @@ jobs:
           VAR_SEEDS: ${{ vars.XCR_EXPLORER_SEEDS }}
         run: |
           set -euo pipefail
-          net="${INPUT_NETWORK:-${VAR_NETWORK:-testnet}}"
+          default_net="testnet"
+          if [ "$(date -u +%s)" -ge 1798761600 ]; then
+            default_net="mainnet"
+          fi
+          net="${INPUT_NETWORK:-${VAR_NETWORK:-$default_net}}"
           case "$net" in
             testnet) net_flag="--testnet" ;;
             mainnet) net_flag="--mainnet" ;;
