@@ -3604,7 +3604,7 @@ source = "git+https://github.com/xcr-org/xcr-protocol.git#ac8ab36797fa3dabd03958
 [[package]]
 name = "xcr-durable-fs"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 
 [[package]]
 name = "xcr-mobile"
@@ -3648,12 +3648,12 @@ dependencies = [
 [[package]]
 name = "xcr-net-socket"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 
 [[package]]
 name = "xcr-p2p"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -3680,7 +3680,7 @@ source = "git+https://github.com/xcr-org/xcr-protocol.git#ac8ab36797fa3dabd03958
 [[package]]
 name = "xcr-release"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -3690,7 +3690,7 @@ dependencies = [
 [[package]]
 name = "xcr-sdk"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "xcr-secrets"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -3761,7 +3761,7 @@ dependencies = [
 [[package]]
 name = "xcr-wallet"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-core.git#07825a4d6c95b3773a8f8ac7c598fa7cee524d0a"
+source = "git+https://github.com/xcr-org/xcr-core.git#182f419948e6e326d9792878ce4a69fcad8be787"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-consensus",
