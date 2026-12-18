@@ -424,13 +424,13 @@ fn main() {
         );
         let browser_url = format!("http://{}", listener.local_addr().unwrap());
         let target_node = live_node_addr.unwrap_or_else(|| {
-            public_network
-                .seed_nodes()
-                .first()
-                .copied()
-                .unwrap_or("127.0.0.1:9500")
-                .parse()
-                .unwrap()
+            xcr_p2p::resolve_network_bootstrap_peers(
+                public_network,
+                std::time::Duration::from_millis(1_500),
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "127.0.0.1:9500".parse().unwrap())
         });
         println!("==========================================================================");
         println!(

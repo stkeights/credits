@@ -1340,7 +1340,7 @@ mod tests {
         );
 
         let mut unfinished = b"GET / HTTP/1.1\r\n".to_vec();
-        unfinished.extend(std::iter::repeat(b'Z').take(MAX_HEADER_LINE_BYTES + 1));
+        unfinished.extend(std::iter::repeat_n(b'Z', MAX_HEADER_LINE_BYTES + 1));
         let outcome = exchange_bytes(&unfinished);
         assert!(
             matches!(
