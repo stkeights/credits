@@ -64,9 +64,11 @@ pub const MAX_CROSS_CHAIN_TIMELOCK_SECS: u64 = 48 * 3_600;
 
 const SWAP_EXPECTATIONS_FILE: &str = "swap_expectations.txt";
 
+type ExpectedSwapClaimsMap = HashMap<(Address, Network, Hash32), u64>;
+
 /// Per-session expected minimum XCR bits for every swap offer hashlock owned by the unlocked
 /// wallet on a given network. Cleared on lock and network switch.
-static EXPECTED_SWAP_CLAIMS: LazyLock<Mutex<HashMap<(Address, Network, Hash32), u64>>> =
+static EXPECTED_SWAP_CLAIMS: LazyLock<Mutex<ExpectedSwapClaimsMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Maps an external counter-asset label to its consensus `SwapChain` timelock rules.

@@ -353,7 +353,7 @@ impl Poller {
                 for (h, preimage) in claimable_htlcs(htlcs, &addr, &secrets) {
                     let expected_min =
                         super::swaps::expected_min_swap_bits(addr, active_net, h.hashlock);
-                    if !super::swaps::should_auto_claim_htlc(true, &addr, &h, expected_min) {
+                    if !super::swaps::should_auto_claim_htlc(true, &addr, h, expected_min) {
                         continue;
                     }
                     if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =

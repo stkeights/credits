@@ -271,7 +271,7 @@ fn the_person_with_lightning_sees_what_the_network_says_before_paying() {
     assert_eq!(check(h, now), MakerCheck::TooLate);
     assert_eq!(check(good.clone(), expiry), MakerCheck::TooLate);
     // Too little time to survive CLTV delta + claim window is refused; a little more warns.
-    assert!(MAKER_MIN_SECS >= 4_500);
+    const { assert!(MAKER_MIN_SECS >= 4_500) };
     assert_eq!(
         check(good.clone(), expiry - MAKER_MIN_SECS + 1),
         MakerCheck::TooLittleTime {

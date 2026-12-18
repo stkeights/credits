@@ -101,11 +101,7 @@ impl Network {
     }
 
     pub fn seeds(self) -> Vec<SocketAddr> {
-        let raw = match self {
-            Self::Testnet => xcr_consensus::TESTNET_SEED_NODES,
-            Self::Mainnet => xcr_consensus::MAINNET_SEED_NODES,
-        };
-        raw.iter().filter_map(|s| s.parse().ok()).collect()
+        xcr_p2p::resolve_network_bootstrap_peers(self.profile(), Duration::from_millis(1_500))
     }
 }
 
