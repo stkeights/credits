@@ -425,7 +425,12 @@ pub fn followed<'a>(snap: &'a UiSnapshot, join_id: &str) -> Option<&'a Milestone
 
 /// The review for backing a pledge paid in stages: the ordinary join, with the stages and the
 /// veto said plainly.
-pub fn back_review(_snap: &UiSnapshot, p: &MilestonePledgeView, amount: Amount, now: u64) -> Review {
+pub fn back_review(
+    _snap: &UiSnapshot,
+    p: &MilestonePledgeView,
+    amount: Amount,
+    now: u64,
+) -> Review {
     let cmd = UserCommand::Milestones(MilestoneCommand::Back { id: p.id, amount });
     let stages = p
         .tranches

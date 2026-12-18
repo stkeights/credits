@@ -546,7 +546,11 @@ mod tests {
         h.run();
         h.get_by_label("Show recovery phrase").click();
         h.run();
-        assert_eq!(asked.get(), 0, "phrase must not be fetched before password check");
+        assert_eq!(
+            asked.get(),
+            0,
+            "phrase must not be fetched before password check"
+        );
         assert!(h.query_by_label("word23").is_none());
 
         h.state_mut().ui.words_password = String::from("wrong");

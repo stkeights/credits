@@ -752,7 +752,10 @@ mod tests {
         fs::write(&stale_verified, b"stale").unwrap();
         fs::write(&keep_other, b"keep").unwrap();
         cleanup_executable_leftovers(&dir, &dir.join("xcr-desktop.exe"));
-        assert!(!stale_verified.exists(), "stale verified-<pid>.exe must be removed");
+        assert!(
+            !stale_verified.exists(),
+            "stale verified-<pid>.exe must be removed"
+        );
         assert!(keep_other.exists(), "unrelated files must stay");
         let _ = fs::remove_dir_all(&dir);
 
@@ -788,8 +791,10 @@ mod tests {
                     )
                 })
                 .collect();
-            assert!(envs.iter().any(|(k, v)| k == "XCR_TARGET_EXE"
-                && v.as_deref() == Some(evil_path.to_str().unwrap())));
+            assert!(
+                envs.iter().any(|(k, v)| k == "XCR_TARGET_EXE"
+                    && v.as_deref() == Some(evil_path.to_str().unwrap()))
+            );
         }
     }
 }

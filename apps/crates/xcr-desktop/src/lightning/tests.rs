@@ -156,7 +156,11 @@ fn the_time_limit_ends_inside_the_invoice_and_within_a_day() {
         lock_expiry(&inv, their - INVOICE_MARGIN_SECS - MIN_LOCK_SECS + 1),
         Err(InvoiceError::TooSoon)
     );
-    assert!(InvoiceError::TooSoon.words().contains("less than 75 minutes"));
+    assert!(
+        InvoiceError::TooSoon
+            .words()
+            .contains("less than 75 minutes")
+    );
     assert_eq!(
         lock_expiry(&inv, their - INVOICE_MARGIN_SECS - MIN_LOCK_SECS),
         Ok(their - INVOICE_MARGIN_SECS)

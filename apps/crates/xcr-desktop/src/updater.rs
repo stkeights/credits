@@ -387,7 +387,10 @@ pub fn cleanup_old_binary_on_startup() {
     if let Some(dir) = cur.parent() {
         install::cleanup_executable_leftovers(dir, &cur);
     }
-    install::cleanup_executable_leftovers(&staged_update_dir(&crate::backend::default_app_data_dir()), &cur);
+    install::cleanup_executable_leftovers(
+        &staged_update_dir(&crate::backend::default_app_data_dir()),
+        &cur,
+    );
     if let Some(bundle) = install::enclosing_app_bundle(&cur) {
         install::cleanup_bundle_leftovers(&bundle);
     }

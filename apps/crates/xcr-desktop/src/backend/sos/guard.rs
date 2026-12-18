@@ -242,11 +242,7 @@ fn refresh_with(
         Err(why) => {
             mutate_state(state, |s| {
                 if s.account_address == me {
-                    set_toast(
-                        s,
-                        format!("Could not read the guardian book: {why}"),
-                        false,
-                    );
+                    set_toast(s, format!("Could not read the guardian book: {why}"), false);
                 }
             });
             return;

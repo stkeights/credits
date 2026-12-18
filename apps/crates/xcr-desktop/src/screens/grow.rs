@@ -295,7 +295,10 @@ fn vault_details(ui: &mut egui::Ui, cx: &Cx, st: &mut GrowUi, amount: Option<Amo
         .address("To", to.clone())
         .line("Leaves", "In 24 hours")
         .line("Network fee", fee.format_display());
-        review::request(ui.ctx(), crate::safety_tab::annotate_review(r, snap, &to, a));
+        review::request(
+            ui.ctx(),
+            crate::safety_tab::annotate_review(r, snap, &to, a),
+        );
         st.elsewhere.clear();
     }
 }

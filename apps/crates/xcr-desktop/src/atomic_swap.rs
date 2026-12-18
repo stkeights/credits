@@ -57,7 +57,11 @@ use crate::theme_qr::ThemePalette;
 /// Hard upper bound (48 hours) on a cross-chain counter-lock we sign when taking an offer.
 pub const MAX_TAKER_TIMELOCK_SECS: u64 = 48 * 3_600;
 
-pub type Bolt11ParseCache = Option<(String, ActiveNetworkMode, Result<ln::Invoice, ln::InvoiceError>)>;
+pub type Bolt11ParseCache = Option<(
+    String,
+    ActiveNetworkMode,
+    Result<ln::Invoice, ln::InvoiceError>,
+)>;
 
 pub struct AtomicSwapUiState {
     pub rail_idx: usize,
@@ -425,9 +429,7 @@ pub(crate) fn summarize_esplora_utxos(
             unconfirmed_count += 1;
         }
     }
-    let net_tag = network_label
-        .map(|l| format!(" ({l})"))
-        .unwrap_or_default();
+    let net_tag = network_label.map(|l| format!(" ({l})")).unwrap_or_default();
     if confirmed_count == 0 {
         return Ok(Some(format!(
             "Unconfirmed bitcoin{net_tag} seen at {clean} ({unconfirmed_sats} sats in {unconfirmed_count} unconfirmed output(s)) — wait for confirmation before continuing."
@@ -447,7 +449,10 @@ pub(crate) fn summarize_esplora_utxos(
 
 /// Stateless HTTPS Esplora UTXO check (`mempool.space`) for a generated Bitcoin `bc1q…` / `tb1q…`
 /// SegWit `P2WSH` HTLC address (`CREATE_NO_WINDOW` — zero background daemon bloat).
-pub fn probe_bitcoin_p2wsh_utxo(address: &str, expected_sats: Option<u64>) -> Result<String, String> {
+pub fn probe_bitcoin_p2wsh_utxo(
+    address: &str,
+    expected_sats: Option<u64>,
+) -> Result<String, String> {
     let clean = address.trim();
     let urls = bitcoin_p2wsh_utxo_urls(clean)?;
     let curl = crate::updater::system_curl_binary()
@@ -1280,22 +1285,23 @@ mod tests {
     #[test]
     fn esplora_probe_rejects_unconfirmed_dust_and_verifies_confirmed_value() {
         let txid = "11".repeat(32);
-        let unconf = format!(
-            r#"[{{"txid":"{txid}","vout":0,"value":546,"status":{{"confirmed":false}}}}]"#
-        );
+        let unconf =
+            format!(r#"[{{"txid":"{txid}","vout":0,"value":546,"status":{{"confirmed":false}}}}]"#);
         let msg = summarize_esplora_utxos(None, "bc1qtest", unconf.as_bytes(), Some(250_000))
             .unwrap()
             .unwrap();
         assert!(msg.contains("Unconfirmed"), "got: {msg}");
         assert!(!msg.contains("Confirmed bitcoin"));
 
-        let short_conf = format!(
-            r#"[{{"txid":"{txid}","vout":0,"value":546,"status":{{"confirmed":true}}}}]"#
-        );
+        let short_conf =
+            format!(r#"[{{"txid":"{txid}","vout":0,"value":546,"status":{{"confirmed":true}}}}]"#);
         let msg = summarize_esplora_utxos(None, "bc1qtest", short_conf.as_bytes(), Some(250_000))
             .unwrap()
             .unwrap();
-        assert!(msg.contains("short of the expected 250000 sats"), "got: {msg}");
+        assert!(
+            msg.contains("short of the expected 250000 sats"),
+            "got: {msg}"
+        );
 
         let ok_conf = format!(
             r#"[{{"txid":"{txid}","vout":0,"value":250000,"status":{{"confirmed":true}}}}]"#
@@ -1303,7 +1309,10 @@ mod tests {
         let msg = summarize_esplora_utxos(None, "bc1qtest", ok_conf.as_bytes(), Some(250_000))
             .unwrap()
             .unwrap();
-        assert!(msg.contains("Confirmed bitcoin at bc1qtest: 250000 sats"), "got: {msg}");
+        assert!(
+            msg.contains("Confirmed bitcoin at bc1qtest: 250000 sats"),
+            "got: {msg}"
+        );
 
         assert!(summarize_esplora_utxos(None, "bc1qtest", b"not json", None).is_err());
         assert_eq!(parse_btc_amount_sats("0.0025"), Some(250_000));
@@ -1316,7 +1325,10 @@ mod tests {
         let now = 1_800_000_000u64;
         // Bitcoin P2WSH locktime must stagger beyond post_timelock_mins by at least 1 hour.
         let btc_lock = btc_p2wsh_locktime_unix(now, 180) as u64;
-        assert_eq!(btc_lock, now + 180 * 60 + SwapChain::Bitcoin.min_timeout_gap_secs());
+        assert_eq!(
+            btc_lock,
+            now + 180 * 60 + SwapChain::Bitcoin.min_timeout_gap_secs()
+        );
         assert!(
             refuse_unsafe_counter_lock(
                 SwapChain::Bitcoin,

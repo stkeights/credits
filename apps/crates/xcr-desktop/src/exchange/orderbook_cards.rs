@@ -176,7 +176,12 @@ pub(super) fn render_orderbook_entry_card(
                  Also called immediate-or-cancel.",
             );
 
-        let units = ex_ui.order_units_str.trim().parse::<u64>().ok().filter(|&u| u > 0);
+        let units = ex_ui
+            .order_units_str
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&u| u > 0);
         let price_bits = parse_decimal_xcr(ex_ui.order_price_xcr_str.trim())
             .filter(|a| !a.is_zero())
             .map(|a| a.bits());

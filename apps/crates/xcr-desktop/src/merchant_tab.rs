@@ -723,8 +723,7 @@ fn receipt_row(
                 .hero(amount.format_display())
                 .line(
                     "For",
-                    crate::tills::label_of(Some(&r.invoice))
-                        .unwrap_or_else(|| String::from("-")),
+                    crate::tills::label_of(Some(&r.invoice)).unwrap_or_else(|| String::from("-")),
                 )
                 .line("Paid", r.amount.format_display())
                 .line("To", "The customer's one-time return address")
@@ -1023,7 +1022,10 @@ mod reserves_tests {
 
     #[test]
     fn host_of_strips_userinfo_and_plain_xcr_has_no_commas() {
-        assert_eq!(host_of("https://trusted.com@evil.com/receipt?x=1"), "evil.com");
+        assert_eq!(
+            host_of("https://trusted.com@evil.com/receipt?x=1"),
+            "evil.com"
+        );
         assert_eq!(
             host_of("http://shop.example:8080/api#frag"),
             "shop.example:8080"

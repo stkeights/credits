@@ -333,9 +333,7 @@ fn agree(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard, p: &PendingRow) {
     if !kit::secondary(ui, &cx.th, Icon::Check, "Agree").clicked() {
         return;
     }
-    let share = p
-        .my_share
-        .map_or_else(String::new, |s| s.format_display());
+    let share = p.my_share.map_or_else(String::new, |s| s.format_display());
     review::request(
         ui.ctx(),
         Review::new("You're agreeing to your share", "Agree", cmd())

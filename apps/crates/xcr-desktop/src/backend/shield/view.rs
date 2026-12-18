@@ -416,11 +416,7 @@ pub(in crate::backend) fn poll(
         Err(why) => {
             mutate_state(state, |s| {
                 if s.account_address == me {
-                    set_toast(
-                        s,
-                        format!("Could not sync the scam shield: {why}"),
-                        false,
-                    );
+                    set_toast(s, format!("Could not sync the scam shield: {why}"), false);
                 }
             });
             return;

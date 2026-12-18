@@ -438,9 +438,8 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
                         }
                         Err(e) => {
                             toast_ok = false;
-                            final_msg = format!(
-                                "Made {supply} {ticker}, but opening its pool failed: {e}"
-                            );
+                            final_msg =
+                                format!("Made {supply} {ticker}, but opening its pool failed: {e}");
                         }
                     }
                 }

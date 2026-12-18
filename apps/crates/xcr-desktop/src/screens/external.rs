@@ -986,8 +986,7 @@ fn export(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View) {
                         .password()
                         .error(err)
                         .show(ui, &th);
-                    let enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(space::XS);
                     kit::button_row(ui, |ui| {
                         let can = !st.export_password.is_empty();
