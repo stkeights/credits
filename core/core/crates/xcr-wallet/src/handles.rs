@@ -371,13 +371,12 @@ pub(crate) fn check_or_record_handle_tofu_pin(
 
 /// Process-lifetime TOFU handle pins for in-memory seed callers (`safe_send`, desktop, mobile)
 /// keyed by `(network, wallet_address, normalized_name)` -> `(stealth_meta_id_hex, owner_hex)`.
-static SEED_HANDLE_PINS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::BTreeMap<(String, Address, String), (String, String)>>,
-> = std::sync::OnceLock::new();
+type SeedHandlePinMap = std::collections::BTreeMap<(String, Address, String), (String, String)>;
 
-fn seed_handle_pins() -> &'static std::sync::Mutex<
-    std::collections::BTreeMap<(String, Address, String), (String, String)>,
-> {
+static SEED_HANDLE_PINS: std::sync::OnceLock<std::sync::Mutex<SeedHandlePinMap>> =
+    std::sync::OnceLock::new();
+
+fn seed_handle_pins() -> &'static std::sync::Mutex<SeedHandlePinMap> {
     SEED_HANDLE_PINS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 

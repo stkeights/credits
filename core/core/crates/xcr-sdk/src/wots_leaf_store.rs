@@ -102,7 +102,6 @@ fn pid_is_dead(pid: u32) -> bool {
 fn lock_appears_stale(lock_path: &Path) -> Option<String> {
     let raw = fs::read_to_string(lock_path).ok()?;
     let pid = raw
-        .trim()
         .split_whitespace()
         .next()
         .and_then(|p| p.parse::<u32>().ok())?;

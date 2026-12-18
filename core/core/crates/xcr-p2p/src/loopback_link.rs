@@ -82,9 +82,7 @@ impl LoopbackEndpoint {
     /// Opens an endpoint for `locator` when it is one of the three loopback kinds and can be
     /// encoded. `link_key` is the pre-shared authenticator; both ends of a delivery use the same key.
     pub fn open(locator: TransportLocator, link_key: [u8; 32]) -> Option<Self> {
-        if link_kind(&locator).is_none() {
-            return None;
-        }
+        link_kind(&locator)?;
         let mut encoded = Vec::new();
         if !locator.encode_into(&mut encoded) {
             return None;
