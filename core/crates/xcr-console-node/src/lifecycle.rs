@@ -3,10 +3,9 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
@@ -146,80 +145,7 @@ pub fn select_bind_addr(preferred_port: u16) -> SocketAddr {
 }
 
 pub fn seed_peers(network: NetworkProfile) -> Vec<SocketAddr> {
-    let specs: &[&str] = match network {
-        NetworkProfile::TestnetBeta => xcr_consensus::TESTNET_SEED_NODES,
-        NetworkProfile::Mainnet => xcr_consensus::MAINNET_SEED_NODES,
-        NetworkProfile::LocalDevnet => &[],
-    };
-    resolve_seed_specs_bounded(specs, SEED_DNS_TIMEOUT)
-}
-
-pub(crate) fn resolve_seed_specs_bounded(specs: &[&str], timeout: Duration) -> Vec<SocketAddr> {
-    resolve_seed_specs_with(specs, timeout, |spec| {
-        spec.to_socket_addrs()
-            .map(Iterator::collect)
-            .unwrap_or_default()
-    })
-}
-
-fn resolve_seed_specs_with<F>(specs: &[&str], timeout: Duration, resolver: F) -> Vec<SocketAddr>
-where
-    F: Fn(&str) -> Vec<SocketAddr> + Send + Sync + Clone + 'static,
-{
-    if specs.is_empty() {
-        return Vec::new();
-    }
-    let mut slots: Vec<Option<Vec<SocketAddr>>> = vec![None; specs.len()];
-    let mut dns_jobs: Vec<(usize, String)> = Vec::new();
-    for (idx, &raw) in specs.iter().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            slots[idx] = Some(Vec::new());
-        } else if let Ok(literal) = trimmed.parse::<SocketAddr>() {
-            slots[idx] = Some(vec![literal]);
-        } else {
-            dns_jobs.push((idx, trimmed.to_owned()));
-        }
-    }
-    if !dns_jobs.is_empty() {
-        let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
-        let pending = dns_jobs.len();
-        for (idx, host_spec) in dns_jobs {
-            let worker_tx = tx.clone();
-            let worker_resolver = resolver.clone();
-            let _ = std::thread::spawn(move || {
-                let resolved = worker_resolver(&host_spec);
-                let _ = worker_tx.send((idx, resolved));
-            });
-        }
-        drop(tx);
-        let deadline = Instant::now() + timeout;
-        let mut done = 0usize;
-        while done < pending {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match rx.recv_timeout(deadline - now) {
-                Ok((idx, addrs)) => {
-                    if idx < slots.len() {
-                        slots[idx] = Some(addrs);
-                    }
-                    done += 1;
-                }
-                Err(_) => break,
-            }
-        }
-    }
-    let mut peers = Vec::new();
-    for resolved in slots.into_iter().flatten() {
-        for addr in resolved {
-            if !peers.contains(&addr) {
-                peers.push(addr);
-            }
-        }
-    }
-    peers
+    xcr_p2p::resolve_network_bootstrap_peers(network, SEED_DNS_TIMEOUT)
 }
 
 fn format_reward_target_label(target: &RewardTarget) -> String {
@@ -769,36 +695,6 @@ mod tests {
         let v4_busy = v4_blocker.local_addr().unwrap().port();
         let after_v4 = select_bind_addr(v4_busy);
         assert_ne!(after_v4.port(), v4_busy);
-    }
-
-    #[test]
-    fn bounded_seed_resolution_returns_fast_peers_without_blocking_on_stalled_dns() {
-        let start = Instant::now();
-        let specs = [
-            "167.172.203.11:9501",
-            "stalled-seed.invalid:9501",
-            "fast-dns-seed.example:9501",
-        ];
-        let peers = resolve_seed_specs_with(&specs, Duration::from_millis(120), |host| {
-            if host.starts_with("stalled-") {
-                std::thread::sleep(Duration::from_secs(3));
-                vec!["198.51.100.99:9501".parse().unwrap()]
-            } else {
-                vec!["203.0.113.7:9501".parse().unwrap()]
-            }
-        });
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(900),
-            "bounded seed resolution took {elapsed:?} instead of timing out promptly"
-        );
-        assert_eq!(
-            peers,
-            vec![
-                "167.172.203.11:9501".parse().unwrap(),
-                "203.0.113.7:9501".parse().unwrap(),
-            ]
-        );
     }
 
     #[test]

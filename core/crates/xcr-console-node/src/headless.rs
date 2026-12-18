@@ -49,35 +49,11 @@ pub fn configure_runtime_and_watchdog(
     network: NetworkProfile,
     explicit_update_mode: Option<AutoUpdateMode>,
 ) -> Result<(), ExitCode> {
-    let mut specs_to_resolve: Vec<String> = Vec::new();
-    if let Ok(env_seeds) = env::var("XCR_SEED_PEERS") {
-        for entry in env_seeds
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            specs_to_resolve.push(entry.to_owned());
-        }
-    }
-
-    let builtin_seeds: &[&str] = match network {
-        NetworkProfile::TestnetBeta => xcr_consensus::TESTNET_SEED_NODES,
-        NetworkProfile::Mainnet => xcr_consensus::MAINNET_SEED_NODES,
-        NetworkProfile::LocalDevnet => &[],
-    };
-    for &seed in builtin_seeds {
-        if !specs_to_resolve.iter().any(|s| s == seed) {
-            specs_to_resolve.push(seed.to_owned());
-        }
-    }
-    if !specs_to_resolve.is_empty() {
-        let refs: Vec<&str> = specs_to_resolve.iter().map(String::as_str).collect();
-        for addr in
-            crate::lifecycle::resolve_seed_specs_bounded(&refs, crate::lifecycle::SEED_DNS_TIMEOUT)
-        {
-            if addr != bind_addr && !seed_peers.contains(&addr) {
-                seed_peers.push(addr);
-            }
+    for addr in
+        xcr_p2p::resolve_network_bootstrap_peers(network, crate::lifecycle::SEED_DNS_TIMEOUT)
+    {
+        if addr != bind_addr && !seed_peers.contains(&addr) {
+            seed_peers.push(addr);
         }
     }
 
