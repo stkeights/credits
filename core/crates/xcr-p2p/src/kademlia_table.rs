@@ -495,7 +495,7 @@ mod tests {
             assert!(!is_public_ip(&local.parse().unwrap()), "{local}");
         }
         for public in [
-            "167.172.203.11",
+            "203.0.113.11",
             "8.8.8.8",
             "100.63.255.254",
             "100.128.0.1",

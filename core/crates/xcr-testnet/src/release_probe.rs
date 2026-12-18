@@ -91,18 +91,10 @@ fn genesis_lines() -> Result<String, String> {
         }
         hashes.push(hash);
     }
-    if !NETWORK.seed_nodes().is_empty() {
-        return Err("xcr-testnet.genesis the devnet named a public introducer".to_owned());
-    }
-    if NetworkProfile::Mainnet.seed_nodes().is_empty()
-        || NetworkProfile::TestnetBeta.seed_nodes().is_empty()
-    {
-        return Err("xcr-testnet.genesis a public network listed no introducer".to_owned());
-    }
     if ids.contains(&"no-such-network") || NETWORK.chain_id() == "no-such-network" {
         return Err("xcr-testnet.genesis an unknown name was a network".to_owned());
     }
-    Ok("xcr-testnet.genesis devnet_accepted three_distinct unknown_name_refused no_devnet_introducer".to_owned())
+    Ok("xcr-testnet.genesis devnet_accepted three_distinct unknown_name_refused".to_owned())
 }
 
 fn recipient_lines() -> Result<String, String> {

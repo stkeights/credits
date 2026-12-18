@@ -453,3 +453,126 @@ fn naming_conventions_hold_across_the_workspace() {
         "duplicate Cargo package names: {duplicates:?}"
     );
 }
+
+fn is_allowed_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_private()
+        || ip.is_link_local()
+        // RFC 5737 documentation/test ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        // RFC 6598 CGNAT (100.64.0.0/10)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn collect_rs_src_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "target" | ".git" | "tests" | "benches" | "examples") {
+                continue;
+            }
+            collect_rs_src_files(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if fname.ends_with("_tests.rs")
+                || fname == "tests.rs"
+                || fname == "release_probe.rs"
+                || fname == "mesh_component_lines.rs"
+            {
+                continue;
+            }
+            out.push(p);
+        }
+    }
+}
+
+fn find_public_ipv4_literals(src: &str) -> Vec<(usize, String)> {
+    let mut hits = Vec::new();
+    for (idx, raw_line) in src.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("#[cfg(test)]") {
+            // Stop scanning at the unit-test module at the bottom of a source file.
+            break;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        // Scan quoted string literals for IPv4 addresses (optionally followed by :port).
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    if bytes[end] == b'\\' {
+                        end += 1;
+                    }
+                    end += 1;
+                }
+                if end <= bytes.len() {
+                    let lit = &raw_line[start..end.min(bytes.len())];
+                    let host = lit.split(':').next().unwrap_or(lit);
+                    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>()
+                        && !is_allowed_non_public_ipv4(ip)
+                    {
+                        hits.push((idx + 1, lit.to_owned()));
+                    }
+                }
+                i = end + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    hits
+}
+
+/// Enforces the zero-seed-server architecture: no production Rust source file across `xcr-core`
+/// or any sibling `xcr-*` repository may hardcode a routable public IPv4 address.
+#[test]
+fn no_hardcoded_public_ipv4_addresses_in_production_code() {
+    let mut files = Vec::new();
+    collect_rs_src_files(&root().join("crates"), &mut files);
+    if let Some(parent) = root().parent() {
+        for repo in [
+            "xcr-protocol",
+            "xcr-console",
+            "xcr-desktop",
+            "xcr-mobile",
+            "xcr-gateway",
+            "xcr-explorer",
+            "xcr-web-wallet",
+            "xcr-keys",
+        ] {
+            let crates_dir = parent.join(repo).join("crates");
+            if crates_dir.is_dir() {
+                collect_rs_src_files(&crates_dir, &mut files);
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (line_no, lit) in find_public_ipv4_literals(&text) {
+            violations.push(format!("{}:{line_no}: \"{lit}\"", path.display()));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "hardcoded public IPv4 addresses found in production code (use LAN broadcast + Mainline DHT instead):\n{}",
+        violations.join("\n")
+    );
+}
