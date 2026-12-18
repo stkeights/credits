@@ -525,8 +525,23 @@ pub fn resolve_bootstrap_specs_bounded(
     dns_resolved
 }
 
-/// Resolves decentralized bootstrap peers for `network`: DNS seeds first, then `XCR_SEED_PEERS`,
-/// then shuffled fallback IP hints last. Returns empty on `LocalDevnet`.
+/// Default UDP ports probed via LAN broadcast (`255.255.255.255`) for `network`.
+/// Includes fallback ports so multiple nodes on the same host/LAN still auto-discover.
+pub fn network_lan_discovery_ports(network: xcr_consensus::NetworkProfile) -> &'static [u16] {
+    match network {
+        xcr_consensus::NetworkProfile::Mainnet => &[9500, 9502, 9503, 9504, 9505],
+        xcr_consensus::NetworkProfile::TestnetBeta => &[9501, 9502, 9503, 9504, 9505],
+        xcr_consensus::NetworkProfile::LocalDevnet => &[],
+    }
+}
+
+/// Discovers peers for `network` without any hardcoded Credits seed servers or Credits DNS domains:
+/// 1. Any explicit operator-supplied peers in `XCR_SEED_PEERS` (if set).
+/// 2. Live peers discovered on the local network via LAN UDP broadcast ([`find_nearby_nodes`]).
+/// 3. Live global peers discovered via the ownerless BitTorrent Mainline DHT
+///    ([`crate::mainline_dht::find_and_announce_mainline_dht_peers`]).
+///
+/// Returns empty on `LocalDevnet`.
 pub fn resolve_network_bootstrap_peers(
     network: xcr_consensus::NetworkProfile,
     timeout: Duration,
@@ -534,6 +549,7 @@ pub fn resolve_network_bootstrap_peers(
     if matches!(network, xcr_consensus::NetworkProfile::LocalDevnet) {
         return Vec::new();
     }
+    let deadline = std::time::Instant::now() + timeout;
     let extra: Vec<String> = std::env::var("XCR_SEED_PEERS")
         .ok()
         .map(|v| {
@@ -544,7 +560,30 @@ pub fn resolve_network_bootstrap_peers(
                 .collect()
         })
         .unwrap_or_default();
-    resolve_bootstrap_specs_bounded(network.dns_seeds(), &extra, network.seed_nodes(), timeout)
+    let mut peers = if extra.is_empty() {
+        Vec::new()
+    } else {
+        resolve_bootstrap_specs_bounded(&[], &extra, &[], timeout)
+    };
+    let lan_wait = timeout.min(Duration::from_millis(500));
+    let mut nearby = find_nearby_nodes(network_lan_discovery_ports(network), lan_wait);
+    shuffle_addrs(&mut nearby);
+    for addr in nearby {
+        if !peers.contains(&addr) {
+            peers.push(addr);
+        }
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if !remaining.is_zero() {
+        for addr in
+            crate::mainline_dht::find_and_announce_mainline_dht_peers(network, None, remaining)
+        {
+            if !peers.contains(&addr) {
+                peers.push(addr);
+            }
+        }
+    }
+    peers
 }
 
 fn than_source_addr(source: Option<PeerSource>) -> SocketAddr {

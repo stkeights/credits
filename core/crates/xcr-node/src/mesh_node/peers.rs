@@ -262,10 +262,15 @@ pub(super) fn send_encrypted(
     Ok(())
 }
 
-/// Minimum interval between background non-blocking seed DNS re-resolutions when isolated (`connected_peers == 0`).
+/// Minimum interval between background non-blocking LAN + Mainline DHT peer discovery when
+/// isolated (`connected_peers == 0`).
 pub const SEED_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-const SEED_DNS_WORKER_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Periodic interval to refresh this node's `announce_peer` registration in the public BitTorrent
+/// Mainline DHT while connected so future cold-start nodes can discover it.
+const MAINLINE_DHT_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+const SEED_DNS_WORKER_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
     if !matches!(
@@ -274,13 +279,9 @@ pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
     ) {
         return Vec::new();
     }
-    // DNS seeds first so fresh installs spread across live community peers; then any operator
-    // `XCR_SEED_PEERS`; hardcoded IP fallback hints last.
-    let mut specs: Vec<String> = network
-        .dns_seeds()
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    // Purely seedless: only operator-supplied `XCR_SEED_PEERS` overrides (if any);
+    // zero hardcoded seed IPs and zero DNS seed lookups.
+    let mut specs: Vec<String> = Vec::new();
     if let Ok(extra) = std::env::var("XCR_SEED_PEERS") {
         for item in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if !specs.iter().any(|existing| existing == item) {
@@ -288,15 +289,12 @@ pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
             }
         }
     }
-    for &fallback in network.seed_nodes() {
-        if !specs.iter().any(|existing| existing == fallback) {
-            specs.push(fallback.to_owned());
-        }
-    }
     specs
 }
 
 pub(super) fn spawn_nonblocking_seed_dns_refresh(
+    network: NetworkProfile,
+    announce_port: Option<u16>,
     specs: Vec<String>,
     timeout: Duration,
 ) -> mpsc::Receiver<Vec<SocketAddr>> {
@@ -304,24 +302,47 @@ pub(super) fn spawn_nonblocking_seed_dns_refresh(
 
     let (outer_tx, outer_rx) = mpsc::channel::<Vec<SocketAddr>>();
     let _ = thread::Builder::new()
-        .name("xcr-seed-dns".to_owned())
+        .name("xcr-peer-discovery".to_owned())
         .spawn(move || {
-            let mut literal_fallbacks = Vec::new();
-            let mut dns_specs = Vec::new();
-            for spec in specs {
-                if let Ok(addr) = spec.parse::<SocketAddr>() {
-                    if !literal_fallbacks.contains(&addr) {
-                        literal_fallbacks.push(addr);
+            let deadline = Instant::now() + timeout;
+            // 1. Local LAN UDP broadcast discovery (zero external infrastructure).
+            let mut discovered = xcr_p2p::find_nearby_nodes(
+                xcr_p2p::network_lan_discovery_ports(network),
+                timeout.min(Duration::from_millis(500)),
+            );
+            xcr_p2p::wallet_peers::shuffle_addrs(&mut discovered);
+
+            // 2. Ownerless global discovery & self-announcement via public BitTorrent Mainline DHT.
+            let dht_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(2_000));
+            if !dht_budget.is_zero() {
+                for addr in xcr_p2p::find_and_announce_mainline_dht_peers(
+                    network,
+                    announce_port,
+                    dht_budget,
+                ) {
+                    if !discovered.contains(&addr) {
+                        discovered.push(addr);
                     }
-                } else {
-                    dns_specs.push(spec);
                 }
             }
-            let mut dns_resolved = Vec::new();
-            if !dns_specs.is_empty() {
+
+            let mut literal_peers = Vec::new();
+            let mut host_specs = Vec::new();
+            for spec in specs {
+                if let Ok(addr) = spec.parse::<SocketAddr>() {
+                    if !literal_peers.contains(&addr) {
+                        literal_peers.push(addr);
+                    }
+                } else {
+                    host_specs.push(spec);
+                }
+            }
+            if !host_specs.is_empty() {
                 let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
-                let pending = dns_specs.len();
-                for (idx, host_spec) in dns_specs.into_iter().enumerate() {
+                let pending = host_specs.len();
+                for (idx, host_spec) in host_specs.into_iter().enumerate() {
                     let worker_tx = tx.clone();
                     let _ = thread::spawn(move || {
                         if let Ok(iter) = host_spec.to_socket_addrs() {
@@ -352,22 +373,18 @@ pub(super) fn spawn_nonblocking_seed_dns_refresh(
                 }
                 for addrs in slots.into_iter().flatten() {
                     for addr in addrs {
-                        if !dns_resolved.contains(&addr) {
-                            dns_resolved.push(addr);
+                        if !discovered.contains(&addr) {
+                            discovered.push(addr);
                         }
                     }
                 }
             }
-            // Shuffle DNS-resolved community peers and fallback IP hints independently so cold
-            // boots spread evenly across peers instead of hammering index 0.
-            xcr_p2p::wallet_peers::shuffle_addrs(&mut dns_resolved);
-            xcr_p2p::wallet_peers::shuffle_addrs(&mut literal_fallbacks);
-            for addr in literal_fallbacks {
-                if !dns_resolved.contains(&addr) {
-                    dns_resolved.push(addr);
+            for addr in literal_peers {
+                if !discovered.contains(&addr) {
+                    discovered.push(addr);
                 }
             }
-            let _ = outer_tx.send(dns_resolved);
+            let _ = outer_tx.send(discovered);
         });
     outer_rx
 }
@@ -421,23 +438,25 @@ impl NodeState {
         ) {
             return;
         }
-        if peers_heard_within(&self.sessions, PEER_ONLINE_WINDOW) > 0 {
-            return;
-        }
+        let interval = if peers_heard_within(&self.sessions, PEER_ONLINE_WINDOW) > 0 {
+            MAINLINE_DHT_REANNOUNCE_INTERVAL
+        } else {
+            SEED_DNS_REFRESH_INTERVAL
+        };
         if self
             .last_seed_dns_refresh
-            .is_some_and(|t| t.elapsed() < SEED_DNS_REFRESH_INTERVAL)
+            .is_some_and(|t| t.elapsed() < interval)
         {
             return;
         }
         let specs = seed_specs_for_network(self.cfg.network);
         self.last_seed_dns_refresh = Some(Instant::now());
-        if !specs.is_empty() {
-            self.seed_dns_rx = Some(spawn_nonblocking_seed_dns_refresh(
-                specs,
-                SEED_DNS_WORKER_TIMEOUT,
-            ));
-        }
+        self.seed_dns_rx = Some(spawn_nonblocking_seed_dns_refresh(
+            self.cfg.network,
+            Some(self.actual_bind.port()),
+            specs,
+            SEED_DNS_WORKER_TIMEOUT,
+        ));
     }
 }
 

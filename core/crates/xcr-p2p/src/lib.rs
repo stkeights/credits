@@ -49,6 +49,7 @@ pub mod discovery;
 pub mod handshake;
 pub mod kademlia_table;
 pub mod loopback_link;
+pub mod mainline_dht;
 pub mod nat_detector;
 pub mod partition_mode;
 pub mod peer_locator;
@@ -97,6 +98,9 @@ pub use kademlia_table::{
     KademliaRoutingTable, PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
 };
 pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
+pub use mainline_dht::{
+    MAINLINE_DHT_ROUTERS, find_and_announce_mainline_dht_peers, network_dht_infohash,
+};
 pub use nat_detector::{NatDetector, NatTopology};
 pub use p2p::{
     GOSSIP_SKETCH_KIND_CONTRACT_OPS, GOSSIP_SKETCH_KIND_SHARES, MAX_EPOCH_SEAL_SHARES,
@@ -153,8 +157,8 @@ pub use transport::{
     canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{
-    PeerBook, PeerSource, find_nearby_nodes, resolve_bootstrap_specs_bounded,
-    resolve_network_bootstrap_peers,
+    PeerBook, PeerSource, find_nearby_nodes, network_lan_discovery_ports,
+    resolve_bootstrap_specs_bounded, resolve_network_bootstrap_peers,
 };
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
