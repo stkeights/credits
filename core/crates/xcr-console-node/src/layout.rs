@@ -186,17 +186,36 @@ impl Layout {
         Ok(())
     }
 
+    /// Default network name at `now_unix`: `"testnet"` before `2027-01-01T00:00:00Z`
+    /// (`1_798_761_600`), flipping automatically to `"mainnet"` on and after Mainnet genesis so
+    /// existing installs transition with zero manual release required.
+    pub fn default_network_name_at(now_unix: u64) -> &'static str {
+        let genesis = xcr_consensus::MAINNET_GENESIS_UNIX.max(1_798_761_600);
+        if now_unix >= genesis {
+            "mainnet"
+        } else {
+            "testnet"
+        }
+    }
+
+    fn current_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
     /// `testnet`, `mainnet`, or `devnet`. A missing or unrecognised file defaults to `testnet`
-    /// during pre-launch rehearsal (flip to `mainnet` in the final Mainnet launch commit once
-    /// `MAINNET_BTC_GENESIS_CHECKPOINT` and `official_release_authority` are pinned).
+    /// before `2027-01-01T00:00:00Z` and automatically flips to `mainnet` at Mainnet genesis.
     pub fn network_name(&self) -> String {
         match fs::read_to_string(self.network_file()) {
             Ok(text) => match text.trim() {
                 "mainnet" => "mainnet".to_owned(),
                 "devnet" => "devnet".to_owned(),
-                _ => "testnet".to_owned(),
+                "testnet" => "testnet".to_owned(),
+                _ => Self::default_network_name_at(Self::current_unix_secs()).to_owned(),
             },
-            Err(_) => "testnet".to_owned(),
+            Err(_) => Self::default_network_name_at(Self::current_unix_secs()).to_owned(),
         }
     }
 
