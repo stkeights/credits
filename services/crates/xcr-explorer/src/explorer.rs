@@ -245,10 +245,7 @@ fn select_canonical_sample(samples: &[NodeSample]) -> (Option<&NodeSample>, bool
         .filter(|(_, m)| m.len() >= quorum)
         .max_by_key(|((epoch, _), m)| (m.len(), *epoch))
     {
-        let rep = members
-            .iter()
-            .copied()
-            .max_by_key(|s| s.finalized_tx_count);
+        let rep = members.iter().copied().max_by_key(|s| s.finalized_tx_count);
         return (rep, true);
     }
 
@@ -298,7 +295,10 @@ fn build_explorer_json(
     let canonical_root = select_canonical_sample(&samples)
         .0
         .and_then(|s| s.state_root);
-    (explorer_json_from(&samples, network, now_unix), canonical_root)
+    (
+        explorer_json_from(&samples, network, now_unix),
+        canonical_root,
+    )
 }
 
 /// The snapshot for what the probed nodes answered.
@@ -954,9 +954,15 @@ mod tests {
         assert_eq!(rpc_code, 200, "{rpc_body}");
         assert!(rpc_body.contains("disabled on read-only"), "{rpc_body}");
         let hdrs_lower = rpc_hdrs.to_ascii_lowercase();
-        assert!(hdrs_lower.contains("x-content-type-options: nosniff"), "{rpc_hdrs}");
+        assert!(
+            hdrs_lower.contains("x-content-type-options: nosniff"),
+            "{rpc_hdrs}"
+        );
         assert!(hdrs_lower.contains("x-frame-options: deny"), "{rpc_hdrs}");
-        assert!(hdrs_lower.contains("content-security-policy:"), "{rpc_hdrs}");
+        assert!(
+            hdrs_lower.contains("content-security-policy:"),
+            "{rpc_hdrs}"
+        );
     }
 
     #[test]

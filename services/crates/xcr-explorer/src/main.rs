@@ -28,8 +28,7 @@ fn is_safe_browser_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://"))
         && url.len() <= 256
         && url.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']')
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']')
         })
 }
 
