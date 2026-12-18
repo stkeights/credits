@@ -33,8 +33,8 @@
 ## ============================================================================================== ##
 
 # Supply-chain rules for xcr-console, checked in CI by `cargo deny check`.
-# Every crate in xcr-console (including vendored protocol/ and core/) is a zero-crates.io
-# workspace crate under Apache-2.0.
+# Every crate in xcr-console (and its xcr-protocol / xcr-core git dependencies) is a
+# zero-crates.io crate under Apache-2.0.
 
 [graph]
 targets = [
@@ -67,3 +67,6 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = []
 allow-git = []
+
+[sources.allow-org]
+github = ["xcr-org"]

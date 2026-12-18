@@ -1,0 +1,62 @@
+name: Credits Console CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+concurrency:
+  group: xcr-console-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Configure private xcr-org git authentication
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          if [ -n "$ORG_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-22.04'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        if: matrix.os == 'ubuntu-22.04'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
