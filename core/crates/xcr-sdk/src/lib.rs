@@ -1144,9 +1144,7 @@ mod tests {
             &payer_seed,
             &payee,
             Amount::from_credits(10).unwrap(),
-            MIN_MANDATE_PERIOD_SECS
-                .max(86_400)
-                .min(MAX_MANDATE_PERIOD_SECS),
+            MIN_MANDATE_PERIOD_SECS.clamp(86_400, MAX_MANDATE_PERIOD_SECS),
             1_950_000_000,
             MAX_MANDATE_UNDO_WINDOW_SECS.min(86_400),
             fee,

@@ -908,7 +908,7 @@ fn failed_preflight_never_leaves_staged_final_binary_on_disk_or_across_restart()
         dir.clone(),
         Address([7; 32]),
         AutoUpdateMode::StageOnly,
-        authority.clone(),
+        authority,
     );
     let mut last_err = None;
     for idx in 0..tree.total_chunks() {

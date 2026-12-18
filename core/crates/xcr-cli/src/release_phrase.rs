@@ -413,7 +413,7 @@ mod tests {
         let base = domain_hash("XCR.KEYS.CLASSICAL.V1", &[&root]).0;
         let expected_seed = (0u64..(1 << 20))
             .map(|c| domain_hash("XCR.KEYS.CANDIDATE.V1", &[&base, &c.to_le_bytes()]).0)
-            .find(|cand| is_current_seed(cand))
+            .find(is_current_seed)
             .unwrap();
         assert_eq!(seed.as_bytes(), &expected_seed);
 
