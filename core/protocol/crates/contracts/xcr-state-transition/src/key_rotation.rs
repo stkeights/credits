@@ -343,7 +343,11 @@ pub fn replace_escape_key(
         return reject(state, r.tx_id, "this account has no escape key to replace");
     };
     if current.escape_root != Some(r.old_escape_root) {
-        return reject(state, r.tx_id, "old escape key root does not match the record");
+        return reject(
+            state,
+            r.tx_id,
+            "old escape key root does not match the record",
+        );
     }
     if r.new_escape_root == Hash32::ZERO || r.new_escape_root == r.old_escape_root {
         return reject(state, r.tx_id, "invalid escape key root");

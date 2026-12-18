@@ -271,12 +271,23 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         .max()
         .unwrap();
 
-    let buy_req = swap(&chain, &m.asset_id, true, dx_buy, single_best_buy + 1, fee, 77);
+    let buy_req = swap(
+        &chain,
+        &m.asset_id,
+        true,
+        dx_buy,
+        single_best_buy + 1,
+        fee,
+        77,
+    );
     let outcome = crate::execute(&chain, &buy_req, &state, &ctx).unwrap();
     let Outcome::Write(change) = outcome else {
         panic!("multi-tier split buy should outperform every single tier pool");
     };
-    assert!(change.records.len() >= 2, "expected multi-leg split records");
+    assert!(
+        change.records.len() >= 2,
+        "expected multi-leg split records"
+    );
     let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
 
     // Verify supply conservation after EVERY individual WAL record!
@@ -416,9 +427,17 @@ fn router_prefers_cheaper_orderbook_on_unit_tie_and_prechecks_daily_limit_for_mu
     )));
     for (idx, bps) in [(1u8, 5u16), (2u8, 30u16)] {
         let key = pool_key_for_tier(&m.asset_id, bps).unwrap();
-        let (provider, provider_pubkey, tx_id, signature_bytes) =
-            sign_pool_liquidity(&chain, &ISSUER, false, &key, xcr(20), 20_000, fee, [50 + idx; 16])
-                .unwrap();
+        let (provider, provider_pubkey, tx_id, signature_bytes) = sign_pool_liquidity(
+            &chain,
+            &ISSUER,
+            false,
+            &key,
+            xcr(20),
+            20_000,
+            fee,
+            [50 + idx; 16],
+        )
+        .unwrap();
         assert!(accepted(&run(
             &chain,
             &NodeRpcRequest::PoolLiquidity {

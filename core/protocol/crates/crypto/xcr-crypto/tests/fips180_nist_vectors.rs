@@ -123,7 +123,11 @@ fn sha256_short_and_long_messages() {
                     let full = msg.take().expect("Msg before MD");
                     let m = &full[..len_bits / 8];
                     let want = hex(v);
-                    assert_eq!(sha256(m).as_slice(), want.as_slice(), "{name} Len={len_bits}");
+                    assert_eq!(
+                        sha256(m).as_slice(),
+                        want.as_slice(),
+                        "{name} Len={len_bits}"
+                    );
                     assert_eq!(
                         sha256_streaming(m, m.len() / 3).as_slice(),
                         want.as_slice(),

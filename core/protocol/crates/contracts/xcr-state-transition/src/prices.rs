@@ -208,11 +208,13 @@ pub fn submit_report(
         {
             return reject(state, *tx_id, "maximum active price feeds reached");
         }
-        if state.price_feeds.get(feed_id).is_some_and(|m| {
-            !m.contains_key(reporter) && m.len() >= MAX_REPORTERS_PER_FEED
-        }) && state
-            .evictable_oracle_reporter(feed_id, *timestamp_unix)
-            .is_none()
+        if state
+            .price_feeds
+            .get(feed_id)
+            .is_some_and(|m| !m.contains_key(reporter) && m.len() >= MAX_REPORTERS_PER_FEED)
+            && state
+                .evictable_oracle_reporter(feed_id, *timestamp_unix)
+                .is_none()
         {
             return reject(state, *tx_id, "maximum reporters for feed reached");
         }

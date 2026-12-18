@@ -430,7 +430,10 @@ fn first_time_guardian_with_short_timelock_cannot_bypass_daily_limit_c1() {
     else {
         panic!("expected rejected receipt");
     };
-    assert!(!accepted, "short-timelock vault with guardian must not bypass daily_limit: {message}");
+    assert!(
+        !accepted,
+        "short-timelock vault with guardian must not bypass daily_limit: {message}"
+    );
     assert!(state.vaults.is_empty());
 
     // Direct WAL-level daily_limit guard also refuses an UpsertVaultState with <24h timelock
@@ -466,11 +469,21 @@ fn settle_matured_keeps_withdrawal_pending_on_destination_overflow_c5() {
         true,
     );
     assert!(matches!(
-        run(&chain, &deposit(&chain, &ALICE, xcr(5), fee), &mut state, &ctx),
+        run(
+            &chain,
+            &deposit(&chain, &ALICE, xcr(5), fee),
+            &mut state,
+            &ctx
+        ),
         Outcome::Write(_)
     ));
     assert!(matches!(
-        run(&chain, &queue(&chain, &ALICE, xcr(2), fee), &mut state, &ctx),
+        run(
+            &chain,
+            &queue(&chain, &ALICE, xcr(2), fee),
+            &mut state,
+            &ctx
+        ),
         Outcome::Write(_)
     ));
     let now_ms = NOW * 1_000;
@@ -478,5 +491,10 @@ fn settle_matured_keeps_withdrawal_pending_on_destination_overflow_c5() {
     assert!(records.is_empty());
     assert_eq!(released, 0);
     assert_eq!(state.accounts[&carol].state.balance, near_max);
-    assert_eq!(state.vaults[&account_keypair(&ALICE).address()].pending.len(), 1);
+    assert_eq!(
+        state.vaults[&account_keypair(&ALICE).address()]
+            .pending
+            .len(),
+        1
+    );
 }

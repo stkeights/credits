@@ -455,7 +455,10 @@ mod tests {
         let mut kp = crate::keys::account_keypair(&[0x44; 32]);
         let seed = [0x88; 32];
 
-        assert!(build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(1_000), 43_200, 0, &seed).is_err());
+        assert!(
+            build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(1_000), 43_200, 0, &seed)
+                .is_err()
+        );
         assert!(
             build_presigned_heartbeat_batch(
                 &chain,
@@ -467,7 +470,10 @@ mod tests {
             )
             .is_err()
         );
-        assert!(build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(1_000), 59, 12, &seed).is_err());
+        assert!(
+            build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(1_000), 59, 12, &seed)
+                .is_err()
+        );
         assert!(
             build_presigned_heartbeat_batch(&chain, &mut kp, EpochId(u64::MAX - 10), 60, 2, &seed)
                 .is_err()

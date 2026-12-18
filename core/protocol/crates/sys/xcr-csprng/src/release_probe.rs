@@ -20,11 +20,9 @@ pub const OS_RNG_CONTRACT: &str = "xcr_csprng_only_no_weaker_fallback";
 pub fn release_probe() -> Result<Vec<String>, String> {
     wipes()?;
     fills()?;
-    Ok(vec![
-        format!(
-            "component xcr-csprng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ os_rng_contract={OS_RNG_CONTRACT}"
-        ),
-    ])
+    Ok(vec![format!(
+        "component xcr-csprng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ os_rng_contract={OS_RNG_CONTRACT}"
+    )])
 }
 
 #[allow(unsafe_code)]

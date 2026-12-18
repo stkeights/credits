@@ -483,7 +483,8 @@ impl RadixMerkleSet {
 
     #[inline]
     fn set_branch_child(&mut self, branch_id: u32, right_side: bool, child_id: u32) {
-        if let NodeKind::Branch { left, right, .. } = &mut self.nodes_mut()[branch_id as usize].kind {
+        if let NodeKind::Branch { left, right, .. } = &mut self.nodes_mut()[branch_id as usize].kind
+        {
             if right_side {
                 *right = child_id;
             } else {

@@ -113,7 +113,11 @@ pub fn create(
     if expected != *mandate_id
         || !verify_mandate_sig_in(state, payer_pubkey, payer, mandate_id, signature_bytes)
     {
-        return reject(state, *mandate_id, "invalid CreateRecurringMandate signature");
+        return reject(
+            state,
+            *mandate_id,
+            "invalid CreateRecurringMandate signature",
+        );
     }
     if max_amount_per_period.is_zero() {
         return reject(state, *mandate_id, "max_amount_per_period must be > 0");
@@ -122,7 +126,11 @@ pub fn create(
         return reject(state, *mandate_id, "mandate period_secs out of bounds");
     }
     if *expires_unix <= ctx.now_unix {
-        return reject(state, *mandate_id, "mandate expires_unix must be in the future");
+        return reject(
+            state,
+            *mandate_id,
+            "mandate expires_unix must be in the future",
+        );
     }
     if *undo_window_secs > MAX_MANDATE_UNDO_WINDOW_SECS {
         return reject(
@@ -310,7 +318,11 @@ pub fn pull(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         return reject(state, *pull_id, "payer Account not found");
     };
     let Some(new_payer_bal) = payer_bal.checked_sub(*amount) else {
-        return reject(state, *pull_id, "insufficient payer balance for mandate pull");
+        return reject(
+            state,
+            *pull_id,
+            "insufficient payer balance for mandate pull",
+        );
     };
 
     let immediate_credit = if m.undo_window_secs == 0 {
@@ -412,11 +424,7 @@ pub fn undo_or_cancel(
         return reject(state, *tx_id, "recurring mandate already closed");
     }
     if m.payer != *payer {
-        return reject(
-            state,
-            *tx_id,
-            "only the mandate payer may undo or cancel",
-        );
+        return reject(state, *tx_id, "only the mandate payer may undo or cancel");
     }
     let Some(payer_bal) = state.accounts.get(payer).map(|p| p.state.balance) else {
         return reject(state, *tx_id, "payer Account not found");

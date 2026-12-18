@@ -118,7 +118,6 @@ impl<'a, T> IntoIterator for &'a SharedSet<T> {
     }
 }
 
-
 impl<T> From<BTreeSet<T>> for SharedSet<T> {
     fn from(set: BTreeSet<T>) -> Self {
         Self {

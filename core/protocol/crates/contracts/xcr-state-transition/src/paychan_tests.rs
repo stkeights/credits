@@ -247,8 +247,15 @@ fn payer_one_bit_voucher_at_expiry_cannot_close_channel_or_steal_grace_window_c2
 
     let ctx_now = ctx(0, NOW);
     let expiry = NOW + 3_600;
-    let (payer_addr, payer_pubkey, channel_id, signature_bytes) =
-        sign_paychan_open(&chain, &PAYER, &payee, xcr(100), ctx_now.min_fee, expiry, [7; 16]);
+    let (payer_addr, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
+        &chain,
+        &PAYER,
+        &payee,
+        xcr(100),
+        ctx_now.min_fee,
+        expiry,
+        [7; 16],
+    );
     let open_req = NodeRpcRequest::OpenPayChannel {
         channel_id,
         payer: payer_addr,
@@ -284,7 +291,12 @@ fn payer_one_bit_voucher_at_expiry_cannot_close_channel_or_steal_grace_window_c2
 
     // During the 3-day grace window, payee submits their real 90 XCR voucher and collects in full.
     let in_grace = ctx(0, paychan_reclaim_opens_at(expiry) - 1);
-    write(&chain, &close(&chain, channel_id, xcr(90)), &mut state, &in_grace);
+    write(
+        &chain,
+        &close(&chain, channel_id, xcr(90)),
+        &mut state,
+        &in_grace,
+    );
     assert_eq!(state.accounts[&payee].state.balance, xcr(290));
     assert!(!state.pay_channels[&channel_id].closed);
     assert_eq!(state.pay_channels[&channel_id].deposit, xcr(10));
