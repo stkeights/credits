@@ -455,7 +455,12 @@ mod tests {
 
     #[test]
     fn extreme_rpc_timestamps_do_not_overflow_or_panic() {
-        for ts in [u64::MAX, u64::MAX - 1, i64::MAX as u64, (i64::MAX as u64) + 1] {
+        for ts in [
+            u64::MAX,
+            u64::MAX - 1,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+        ] {
             for clock in TaxClock::ALL {
                 let _ = clock.offset_minutes(ts);
                 let _ = clock.local(ts);

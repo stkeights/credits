@@ -58,11 +58,11 @@ mod status;
 pub use balance::{BalanceCard, BalanceCardResponse, QuickAction};
 pub use button::{Button, ButtonKind};
 pub use card::{Card, CardResponse, Change, StatTile, Trend};
+#[cfg(test)]
+pub(crate) use controls::keep_number;
 pub use controls::{
     AmountInput, AmountInputResponse, SegmentedControl, TextField, icon_button, link_button,
 };
-#[cfg(test)]
-pub(crate) use controls::keep_number;
 #[cfg(test)]
 pub(crate) use feedback::toast_colours;
 pub use feedback::{EmptyState, Step, Stepper, Toast, skeleton_block, skeleton_row, skeleton_text};

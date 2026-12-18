@@ -456,7 +456,8 @@ impl Core {
             }
             Action::SetRateSource(source) => {
                 if let rates::RateSource::Custom(url) = &source
-                    && (!crate::net::transport::url_is_allowed(url) || url.contains(['?', '#', '@']))
+                    && (!crate::net::transport::url_is_allowed(url)
+                        || url.contains(['?', '#', '@']))
                 {
                     self.notify(
                         "The price server's address must start with https:// and contain no query or fragment.",

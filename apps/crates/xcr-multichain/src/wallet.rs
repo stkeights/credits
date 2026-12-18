@@ -50,10 +50,10 @@ mod utxo;
 mod xrpl;
 
 pub use schedule::{FOREGROUND_INTERVAL_SECS, PollSchedule};
+pub(crate) use snapshot::refresh_with_cancel;
 pub use snapshot::{
     ChainSnapshot, MAX_SCAN_INDEX, ScanDepth, UtxoAccount, observe_received, refresh,
 };
-pub(crate) use snapshot::refresh_with_cancel;
 
 use crate::asset::{ChainId, ExternalAsset, Network};
 use crate::keys::ExternalKeys;

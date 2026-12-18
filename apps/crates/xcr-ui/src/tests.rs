@@ -392,7 +392,8 @@ fn amount_input_does_not_silently_concatenate_invalid_characters() {
 
 #[test]
 fn sanitize_display_strips_bidi_zero_width_and_controls() {
-    let hostile = "address:\u{202E}evil\u{202C}\u{2066}iso\u{2069}\u{061C}\u{200B}\u{FEFF}\x00\x1b\n\rabcd";
+    let hostile =
+        "address:\u{202E}evil\u{202C}\u{2066}iso\u{2069}\u{061C}\u{200B}\u{FEFF}\x00\x1b\n\rabcd";
     assert_eq!(sanitize_display(hostile), "address:evilisoabcd");
     let cleaned = sanitize_display("address:\u{202E}abcd\u{200B}efgh");
     let (_, chunks) = address_chunks(&cleaned);
@@ -410,8 +411,12 @@ fn id_salt_distinguishes_fields_and_sparkline_ignores_non_finite() {
     let mut ids = Vec::new();
     let _ = ctx.run(Default::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let r1 = TextField::new("Label", &mut a).id_salt("first").show(ui, &theme);
-            let r2 = TextField::new("Label", &mut b).id_salt("second").show(ui, &theme);
+            let r1 = TextField::new("Label", &mut a)
+                .id_salt("first")
+                .show(ui, &theme);
+            let r2 = TextField::new("Label", &mut b)
+                .id_salt("second")
+                .show(ui, &theme);
             let a1 = AmountInput::new("Amount", &mut x, "XCR")
                 .id_salt("a1")
                 .show(ui, &theme);
