@@ -1531,8 +1531,8 @@ mod tests {
         );
     }
 
-    /// Verifies shielded-pool deposits are open at genesis on every network and can still be
-    /// toggled by a later rule entry on local test schedules.
+    /// Proves CLAIM-PRIV-04: shielded-pool deposits are open at genesis on every network and can
+    /// still be toggled by a later rule entry on local test schedules.
     #[test]
     fn shielded_pool_deposits_are_open_at_genesis_and_toggleable_via_schedule() {
         for net in ALL {
@@ -1723,8 +1723,9 @@ mod tests {
         assert_eq!(failed.rules_at(EpochId(100)).version, 1);
     }
 
-    /// Mainnet launches with [`KeyRotationRules::DEPLOYMENT`]; practice and local devnets start
-    /// with [`KeyRotationRules::OFF`] and can activate it via a signalled deployment at 85%.
+    /// Proves CLAIM-SAFE-04b: Mainnet launches with [`KeyRotationRules::DEPLOYMENT`]; practice and
+    /// local devnets start with [`KeyRotationRules::OFF`] and can activate it via a signalled
+    /// deployment at 85%.
     #[test]
     fn key_rotation_is_enabled_on_mainnet_and_signallable_on_devnet() {
         let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
