@@ -528,15 +528,6 @@ fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
     String::from_utf8(s.to_vec()).ok()
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `AccountBook` (docs/NAMING_MIGRATION.md)"
-)]
-pub type PocketBook = AccountBook;
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

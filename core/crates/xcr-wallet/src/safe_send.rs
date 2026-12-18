@@ -42,11 +42,11 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 
 use crate::deposit_filter;
+use crate::free_transfers::cli_free_transfer_with_seed;
 use crate::free_transfers::{
     free_transfer_ineligible_before_signing, send_single_free_transfer_to_address,
 };
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::prices::cli_free_transfer_with_seed;
 use crate::transfers::{
     cli_send_bulletproof_payment_with_memo_with_seed, lookup_onchain_handle_for_seed,
 };

@@ -66,7 +66,7 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::Recipient;
 use xcr_sdk::cancellable_sends::CancellableStatus;
-use xcr_sdk::co_pilot::{
+use xcr_sdk::recipient_shield::{
     ChangeOutcome, CoPilotBook, CoPilotMemo, DEFAULT_SHIELD_WINDOW_SECS, ShieldPolicy,
     ShieldReason, UndoCode,
 };

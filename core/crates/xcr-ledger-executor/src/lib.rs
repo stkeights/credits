@@ -230,39 +230,6 @@ pub(crate) fn is_onboarding_request(req: &xcr_p2p::NodeRpcRequest) -> bool {
         || restricted_keys::is_restricted_key_request(req)
 }
 
-// xcr-rename: keep-begin (deprecated module shims; docs/NAMING_MIGRATION.md)
-#[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
-pub mod cancel_copilot {
-    pub use crate::cosigner_cancel::*;
-}
-
-#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
-pub mod legacy {
-    pub use crate::inheritance::*;
-}
-
-#[deprecated(
-    since = "0.5.8",
-    note = "split into `free_transfers`, `held_payments`, `drops`, `burn_receipts`, and `restricted_keys`"
-)]
-pub mod onboarding {
-    #[cfg(test)]
-    pub use crate::execute_onboarding_rpc;
-    pub use crate::{
-        execute_onboarding_rpc_at, execute_onboarding_rpc_with_rules, refund_expired_held_payments,
-    };
-}
-
-#[deprecated(since = "0.5.8", note = "split into `amm_pools` and `oracle_feeds`")]
-pub mod pools {
-    pub use crate::amm_pools::*;
-    #[cfg(test)]
-    pub use crate::execute_pools_rpc;
-    pub use crate::oracle_feeds::*;
-    pub use crate::{execute_pools_rpc_at, execute_pools_rpc_with_rules};
-}
-// xcr-rename: keep-end
-
 use std::fs;
 use std::io::Write;
 use std::path::Path;

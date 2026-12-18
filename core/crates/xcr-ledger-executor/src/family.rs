@@ -62,8 +62,3 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 #[path = "family_tests.rs"]
 mod tests;
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(deprecated)]
-pub use xcr_state_transition::family::family_pocket_record;
-// xcr-rename: keep-end

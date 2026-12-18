@@ -417,7 +417,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     assert_eq!(
         status
             .in_force
-            .map(|k| xcr_sdk::cancel_copilot::copilot_key_code(&k)),
+            .map(|k| xcr_sdk::cosigner_cancel::copilot_key_code(&k)),
         Some(code.clone())
     );
     let (waiting, at) = status.pending.expect("the removal is waiting");

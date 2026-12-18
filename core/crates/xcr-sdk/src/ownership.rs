@@ -214,22 +214,6 @@ pub fn verify_ownership(
     Ok(v.address)
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `prove_account_ownership` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn prove_pocket_ownership(
-    chain: &ChainDomain,
-    master_seed: &[u8; 32],
-    challenge: &str,
-) -> Result<String, OwnershipError> {
-    prove_account_ownership(chain, master_seed, challenge)
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -264,15 +264,15 @@ pub(super) fn send_encrypted(
 
 /// Minimum interval between background non-blocking LAN + Mainline DHT peer discovery when
 /// isolated (`connected_peers == 0`).
-pub const SEED_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+pub const PEER_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Periodic interval to refresh this node's `announce_peer` registration in the public BitTorrent
 /// Mainline DHT while connected so future cold-start nodes can discover it.
 const MAINLINE_DHT_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-const SEED_DNS_WORKER_TIMEOUT: Duration = Duration::from_millis(2_500);
+const PEER_DISCOVERY_WORKER_TIMEOUT: Duration = Duration::from_millis(2_500);
 
-pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
+pub(super) fn operator_peer_specs_for_network(network: NetworkProfile) -> Vec<String> {
     if !matches!(
         network,
         NetworkProfile::TestnetBeta | NetworkProfile::Mainnet
@@ -292,7 +292,7 @@ pub(super) fn seed_specs_for_network(network: NetworkProfile) -> Vec<String> {
     specs
 }
 
-pub(super) fn spawn_nonblocking_seed_dns_refresh(
+pub(super) fn spawn_nonblocking_peer_discovery_refresh(
     network: NetworkProfile,
     announce_port: Option<u16>,
     specs: Vec<String>,
@@ -417,17 +417,18 @@ impl NodeState {
         added
     }
 
-    /// Polls any in-flight background seed DNS resolution and, when `connected_peers == 0` on
-    /// `TestnetBeta` or `Mainnet`, triggers a fresh non-blocking DNS refresh at most once every 30s.
-    pub(super) fn poll_seed_dns_refresh(&mut self) {
-        if let Some(rx) = &self.seed_dns_rx {
+    /// Polls any in-flight background LAN + Mainline DHT peer discovery and, when
+    /// `connected_peers == 0` on `TestnetBeta` or `Mainnet`, triggers a fresh non-blocking
+    /// discovery refresh at most once every 30s (or re-announces periodically while connected).
+    pub(super) fn poll_peer_discovery_refresh(&mut self) {
+        if let Some(rx) = &self.peer_discovery_rx {
             match rx.try_recv() {
                 Ok(resolved) => {
-                    self.seed_dns_rx = None;
+                    self.peer_discovery_rx = None;
                     self.absorb_resolved_seeds(&resolved);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.seed_dns_rx = None;
+                    self.peer_discovery_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
             }
@@ -441,21 +442,21 @@ impl NodeState {
         let interval = if peers_heard_within(&self.sessions, PEER_ONLINE_WINDOW) > 0 {
             MAINLINE_DHT_REANNOUNCE_INTERVAL
         } else {
-            SEED_DNS_REFRESH_INTERVAL
+            PEER_DISCOVERY_REFRESH_INTERVAL
         };
         if self
-            .last_seed_dns_refresh
+            .last_peer_discovery_refresh
             .is_some_and(|t| t.elapsed() < interval)
         {
             return;
         }
-        let specs = seed_specs_for_network(self.cfg.network);
-        self.last_seed_dns_refresh = Some(Instant::now());
-        self.seed_dns_rx = Some(spawn_nonblocking_seed_dns_refresh(
+        let specs = operator_peer_specs_for_network(self.cfg.network);
+        self.last_peer_discovery_refresh = Some(Instant::now());
+        self.peer_discovery_rx = Some(spawn_nonblocking_peer_discovery_refresh(
             self.cfg.network,
             Some(self.actual_bind.port()),
             specs,
-            SEED_DNS_WORKER_TIMEOUT,
+            PEER_DISCOVERY_WORKER_TIMEOUT,
         ));
     }
 }

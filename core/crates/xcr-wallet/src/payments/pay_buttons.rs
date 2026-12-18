@@ -58,7 +58,7 @@ pub struct PayButtonChoice {
 
 /// Reads a pay button's choice. `Err` says what's wrong, in words for the screen.
 pub fn read_pay_button_choice(
-    action: &xcr_sdk::checkout::PayButtonAction,
+    action: &xcr_sdk::merchant_checkout::PayButtonAction,
 ) -> Result<PayButtonChoice, String> {
     let p = xcr_sdk::parse_recipient(&action.href).map_err(|e| e.to_string())?;
     let covered_by = read_covered_link(&action.href).ok().map(|c| c.cover_host);
@@ -103,7 +103,7 @@ pub(super) fn open_pay_button(source: &str) -> Result<OpenedPayButton, String> {
             .unwrap_or_default()
             .to_owned();
         let (status, body) =
-            xcr_sdk::checkout::http_request("GET", s, None, PAY_BUTTON_HTTP_TIMEOUT)
+            xcr_sdk::http_client::http_request("GET", s, None, PAY_BUTTON_HTTP_TIMEOUT)
                 .map_err(|e| format!("Couldn't open the pay button: {e}"))?;
         if status != 200 {
             return Err(format!("The website answered {status}."));

@@ -137,36 +137,3 @@ impl PersistentLedger {
         Ok(true)
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl PersistentLedger {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `archive_accounts` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn archive_pockets(
-        &mut self,
-        addresses: &[Address],
-        current_epoch: EpochId,
-        evict_key_bundles: bool,
-    ) -> io::Result<Option<ArchivedBatch>> {
-        Self::archive_accounts(self, addresses, current_epoch, evict_key_bundles)
-    }
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `revive_archived_account` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn revive_archived_pocket(
-        &mut self,
-        archive_root: Hash32,
-        leaf: &ArchivedAccountLeaf,
-        proof: &ArchiveInclusionProof,
-        key_bundle: Option<HybridKeyBundle>,
-    ) -> Result<(), RevivalError> {
-        Self::revive_archived_account(self, archive_root, leaf, proof, key_bundle)
-    }
-}
-// xcr-rename: keep-end

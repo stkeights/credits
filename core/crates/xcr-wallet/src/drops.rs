@@ -182,6 +182,3 @@ pub fn cli_drop_reclaim_with_seed(
         DEFAULT_RPC_TIMEOUT,
     )
 }
-
-#[deprecated(since = "0.5.8", note = "moved to `xcr_wallet::burn_receipts`")]
-pub use crate::burn_receipts::cli_burn_with_receipt;

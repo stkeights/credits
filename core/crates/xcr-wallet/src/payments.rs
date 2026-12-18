@@ -49,11 +49,9 @@ use std::time::Duration;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{MAX_LIMITED_KEY_QUERY, NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_sdk::checkout::{
-    FeeCoverRequest, LocalCurrencyInvoice, PayButton, fee_cover_url, json_bool_field,
-    json_string_field,
-};
-use xcr_sdk::presigned_keys::SignedPresignedTransfer;
+use xcr_sdk::http_client::{json_bool_field, json_string_field};
+use xcr_sdk::merchant_checkout::{FeeCoverRequest, LocalCurrencyInvoice, PayButton, fee_cover_url};
+use xcr_sdk::presigned_transfers::SignedPresignedTransfer;
 use xcr_sdk::{
     LimitedKeyGrant, PresignedTransfer, hex_decode, hex_encode, sign_limited_key_revoke,
     url_decode, url_encode,

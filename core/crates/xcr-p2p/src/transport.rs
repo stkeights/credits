@@ -52,11 +52,9 @@ mod retry_cookie;
 mod session;
 mod xq02_header;
 
-#[allow(deprecated)]
 pub use datagram_endpoint::*;
 pub use fragments::*;
 pub use retry_cookie::*;
-#[allow(deprecated)]
 pub use xq02_header::*;
 
 /// 4-byte transport header magic (`"XQ02"`). `"XQ01"`, the header with acknowledgement fields,

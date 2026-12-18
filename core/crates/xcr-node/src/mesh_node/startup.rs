@@ -588,7 +588,7 @@ pub(super) fn build_mesh_node_state(
         )?;
     }
 
-    let initial_last_seed_dns = (!cfg.seed_peers.is_empty()).then(Instant::now);
+    let initial_last_peer_discovery = (!cfg.seed_peers.is_empty()).then(Instant::now);
     let (consensus_clock, prev_cert_mtp_unix) = seal_chain.reconstruct_consensus_clock(
         last_seal_time_unix,
         active_epoch,
@@ -663,8 +663,8 @@ pub(super) fn build_mesh_node_state(
         local_reward_pk,
         local_val_pk,
         last_reward_policy_check: Instant::now(),
-        last_seed_dns_refresh: initial_last_seed_dns,
-        seed_dns_rx: None,
+        last_peer_discovery_refresh: initial_last_peer_discovery,
+        peer_discovery_rx: None,
         main_loop_mine_epoch: active_epoch,
         main_loop_mine_nonce: active_epoch.0.wrapping_mul(131).wrapping_add(1),
         nat_detector,

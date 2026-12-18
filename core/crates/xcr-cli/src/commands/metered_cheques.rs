@@ -40,7 +40,7 @@ use xcr_cli::{
     cli_metered_check_reading,
 };
 use xcr_p2p::NodeRpcResponse;
-use xcr_sdk::metered_checks::MeterReading;
+use xcr_sdk::metered_cheques::MeterReading;
 
 use crate::{CliOpts, fail};
 

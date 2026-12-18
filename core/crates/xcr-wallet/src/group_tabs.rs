@@ -724,7 +724,7 @@ pub fn settle_tab(
 mod tests {
     use super::*;
     use xcr_sdk::group_tabs::{SettlementMethod, code_parts};
-    use xcr_sdk::text_parts::QR_PART_CHARS;
+    use xcr_sdk::multipart_qr::QR_PART_CHARS;
 
     struct Device {
         seed: [u8; 32],

@@ -430,7 +430,7 @@ fn schnorr_only_accounts_and_replies_are_refused_even_where_the_node_registers_t
     let err = refusal(cli_cold_broadcast(&bundle, &old_reply, node));
     assert!(err.contains("hybrid"), "{err}");
     // Dressed up in the current format.
-    let new_reply = format!("xcrsigned2_{}", xcr_sdk::text_parts::b64url_encode(&raw));
+    let new_reply = format!("xcrsigned2_{}", xcr_sdk::multipart_qr::b64url_encode(&raw));
     let err = refusal(cli_cold_broadcast(&bundle, &new_reply, node));
     assert!(err.contains("hybrid"), "{err}");
     // The cold wallet does not sign for that account either.

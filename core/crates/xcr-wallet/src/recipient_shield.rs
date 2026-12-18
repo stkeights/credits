@@ -67,7 +67,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cancellable_sends::{CancellableStatus, SignedCancellableSend, window_label};
-use xcr_sdk::co_pilot::{
+use xcr_sdk::recipient_shield::{
     ChangeOutcome, CoPilot, CoPilotBook, CoPilotMemo, ReceivedNote, ShieldDecision, ShieldPolicy,
     ShieldReason, ShieldedSend, UndoCode, clamp_window,
 };
@@ -254,7 +254,7 @@ pub fn shield_decision(
 ) -> io::Result<ShieldDecision> {
     let Some(path) = shield_store(seed) else {
         return Ok(ShieldDecision::Instant(
-            xcr_sdk::co_pilot::InstantReason::ShieldOff,
+            xcr_sdk::recipient_shield::InstantReason::ShieldOff,
         ));
     };
     Ok(load_book(&path, seed)?.decide(&to.keys(), amount, now_unix()))
@@ -348,8 +348,10 @@ pub fn set_co_pilot(
             "You can't be your own co-pilot: name someone else you trust.",
         ));
     }
-    let name =
-        xcr_sdk::family_accounts::clip_name(name, xcr_sdk::co_pilot::MAX_CO_PILOT_NAME_BYTES);
+    let name = xcr_sdk::family_accounts::clip_name(
+        name,
+        xcr_sdk::recipient_shield::MAX_CO_PILOT_NAME_BYTES,
+    );
     if name.is_empty() {
         return Err(refused("Give your co-pilot a name."));
     }
@@ -1123,7 +1125,7 @@ mod tests {
         assert!(gate(&seed, &ShieldTo::text("@stranger"), xcr(10)).is_err());
         // Once the wait has passed the looser setting is in force.
         update_book(&path, &seed, |b| {
-            b.pending = Some(xcr_sdk::co_pilot::PendingPolicy {
+            b.pending = Some(xcr_sdk::recipient_shield::PendingPolicy {
                 policy: ShieldPolicy::default(),
                 effective_unix: now_unix() - 1,
             });
@@ -1150,7 +1152,7 @@ mod tests {
         let dir = temp("clamp");
         let seed = [0xA7; 32];
         let path = dir.join("w.copilot");
-        let (min, max) = xcr_sdk::co_pilot::network_window_limits(cli_network());
+        let (min, max) = xcr_sdk::recipient_shield::network_window_limits(cli_network());
         let (_, book) = set_shield(
             &path,
             &seed,

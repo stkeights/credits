@@ -74,10 +74,3 @@ impl Xq02Header {
         })
     }
 }
-
-#[allow(dead_code)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `Xq02Header` (docs/NAMING_MIGRATION.md)"
-)]
-pub type QuicPacket = Xq02Header;

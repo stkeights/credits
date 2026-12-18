@@ -150,10 +150,10 @@ fn pay_offline_and_receive_offline_with_no_network() {
     );
 
     // The shop's phone joins the QR parts and checks them, still with no network.
-    let mut collector = xcr_sdk::text_parts::PartCollector::new();
+    let mut collector = xcr_sdk::multipart_qr::PartCollector::new();
     let mut joined = None;
     for p in first.qr_parts.iter().rev() {
-        if let xcr_sdk::text_parts::PartProgress::Complete(t) = collector.add(p) {
+        if let xcr_sdk::multipart_qr::PartProgress::Complete(t) = collector.add(p) {
             joined = Some(t);
         }
     }

@@ -566,7 +566,7 @@ impl NodeState {
                 false
             }
         });
-        self.poll_seed_dns_refresh();
+        self.poll_peer_discovery_refresh();
         let targets: Vec<SocketAddr> = self.known_targets.iter().copied().collect();
         for target_addr in targets {
             if self.sessions.contains_key(&target_addr) {

@@ -742,18 +742,6 @@ pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io:
     ))
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `cli_resolve_account_address` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn cli_resolve_pocket_address(addr_str: &str, node_addr: SocketAddr) -> io::Result<Address> {
-    cli_resolve_account_address(addr_str, node_addr)
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

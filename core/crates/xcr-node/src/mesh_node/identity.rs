@@ -1053,13 +1053,13 @@ mod pay_to_tests {
         assert!(node.refresh_reward_pubkey());
         assert_eq!(node.local_reward_pk, alice_pk);
 
-        // Background seed DNS self-healing merges newly discovered seed endpoints without duplicates.
+        // Background peer discovery self-healing merges newly discovered peer endpoints without duplicates.
         let new_seed: SocketAddr = "127.0.0.1:19502".parse().unwrap();
         let (tx, rx) = mpsc::channel();
         tx.send(vec![new_seed, node.actual_bind]).unwrap();
-        node.seed_dns_rx = Some(rx);
-        node.last_seed_dns_refresh = Some(Instant::now());
-        node.poll_seed_dns_refresh();
+        node.peer_discovery_rx = Some(rx);
+        node.last_peer_discovery_refresh = Some(Instant::now());
+        node.poll_peer_discovery_refresh();
         assert!(node.cfg.seed_peers.contains(&new_seed));
         assert!(node.known_targets.contains(&new_seed));
         assert!(!node.cfg.seed_peers.contains(&node.actual_bind));

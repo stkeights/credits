@@ -620,18 +620,6 @@ impl SwapBoard {
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `decode_signature_hex` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn decode_sig65_hex(s: &str) -> Option<Vec<u8>> {
-    decode_signature_hex(s)
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use crate::atomic_swaps::{claimable_htlcs, create_and_persist_swap_secret, load_swap_secrets};

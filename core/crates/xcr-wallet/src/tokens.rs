@@ -165,8 +165,3 @@ pub fn cli_list_tokens(
         ))),
     }
 }
-
-#[deprecated(since = "0.5.8", note = "moved to `xcr_wallet::group_pledges`")]
-pub use crate::group_pledges::{
-    cli_create_group_pledge, cli_finalize_group_pledge, cli_join_group_pledge,
-};

@@ -474,18 +474,6 @@ pub fn recover_century_backup(input: &str) -> Result<ZeroizingSeed, CenturyBacku
     Err(CenturyBackupError::UncorrectableDamage)
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `encode_century_rs_codeword` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn encode_century_bytes(seed: &[u8; 32]) -> [u8; CENTURY_BACKUP_TOTAL_GROUPS] {
-    encode_century_rs_codeword(seed)
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

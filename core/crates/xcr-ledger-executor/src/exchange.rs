@@ -54,7 +54,7 @@ mod handles;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use xcr_contracts::{
-    bundles::BundleOp, onchain_names::registration_fee_for_handle, order_book::LimitOrder,
+    bundles::BundleOp, handles::registration_fee_for_handle, order_book::LimitOrder,
 };
 #[cfg(test)]
 use xcr_primitives::{Address, Hash32, MIN_BASE_FEE_BITS};

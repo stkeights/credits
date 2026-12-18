@@ -49,7 +49,7 @@ use xcr_cli::recipient_shield::{
     undo_code_for, undo_with_code, untrust_recipient, watched_sends,
 };
 use xcr_primitives::Amount;
-use xcr_sdk::co_pilot::{
+use xcr_sdk::recipient_shield::{
     ChangeOutcome, DEFAULT_SHIELD_WINDOW_SECS, ShieldPolicy, network_window_limits,
 };
 

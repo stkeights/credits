@@ -743,15 +743,3 @@ pub(crate) fn cmd_watch_tax_export(opts: &CliOpts) {
         Err(e) => fail(&format!("watch-tax-export failed: {e}")),
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `cmd_account_id` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub(crate) fn cmd_pocket_id(opts: &CliOpts) {
-    cmd_account_id(opts)
-}
-// xcr-rename: keep-end

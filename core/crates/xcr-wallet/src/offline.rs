@@ -73,13 +73,13 @@ use xcr_crypto::PublicKey;
 use xcr_p2p::{MAX_OFFLINE_ALLOWANCE_QUERY, NodeRpcRequest, NodeRpcResponse, OfflineAllowanceWire};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_sdk::history::EncryptedActivityLog;
+use xcr_sdk::multipart_qr::{
+    QR_PART_CHARS, SMS_PART_CHARS, b64url_decode, b64url_encode, split_into_parts,
+};
 use xcr_sdk::offline_allowance::{
     MAX_OFFLINE_PAY_WINDOW_SECS, MIN_OFFLINE_PAY_WINDOW_SECS, OFFLINE_CLOCK_SLACK_SECS,
     OFFLINE_PAYMENT_PREFIX, OfflineAllowanceTerms, OfflinePayment, OfflineRefusal,
     check_offline_payment, sign_allowance_open, sign_offline_payment,
-};
-use xcr_sdk::text_parts::{
-    QR_PART_CHARS, SMS_PART_CHARS, b64url_decode, b64url_encode, split_into_parts,
 };
 use xcr_sdk::{
     PaymentRequestUri, hex_decode_array, hex_encode, parallel_lane_pay_digest,

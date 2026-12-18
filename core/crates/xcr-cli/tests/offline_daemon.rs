@@ -52,8 +52,8 @@ use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::multipart_qr::{PartCollector, PartProgress};
 use xcr_sdk::offline_allowance::{OfflinePayment, sign_offline_payment};
-use xcr_sdk::text_parts::{PartCollector, PartProgress};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_OFFLINE_DAEMON_DATADIR";
 

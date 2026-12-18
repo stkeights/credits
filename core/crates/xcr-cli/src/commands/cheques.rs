@@ -126,8 +126,8 @@ pub(crate) fn cmd_check_status(opts: &CliOpts) {
         Ok(status) => println!(
             "Check Status   : {}",
             match status {
-                xcr_sdk::checks::CHECK_STATUS_CASHED => "cashed",
-                xcr_sdk::checks::CHECK_STATUS_CANCELLED => "cancelled by the drawer",
+                xcr_sdk::cheques::CHECK_STATUS_CASHED => "cashed",
+                xcr_sdk::cheques::CHECK_STATUS_CANCELLED => "cancelled by the drawer",
                 _ => "neither cashed nor cancelled",
             }
         ),

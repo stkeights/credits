@@ -377,15 +377,3 @@ fn bind_in_force(
         )),
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `cli_export_account_identity` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn cli_export_pocket_identity(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
-    cli_export_account_identity(wallet_path)
-}
-// xcr-rename: keep-end

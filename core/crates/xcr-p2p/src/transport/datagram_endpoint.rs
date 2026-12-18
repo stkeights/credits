@@ -1022,13 +1022,6 @@ impl DatagramEndpoint {
     }
 }
 
-#[allow(dead_code)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `DatagramEndpoint` (docs/NAMING_MIGRATION.md)"
-)]
-pub type UdpQuicEndpoint = DatagramEndpoint;
-
 #[cfg(test)]
 mod tests {
     use std::net::{SocketAddr, UdpSocket};

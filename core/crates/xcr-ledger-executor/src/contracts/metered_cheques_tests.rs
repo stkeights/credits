@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use xcr_primitives::FeeSplit;
 
 use xcr_primitives::Address;
-use xcr_sdk::metered_checks::{
+use xcr_sdk::metered_cheques::{
     MeterReading, MeteredCheque, meter_keypair, meter_reading_digest, metered_cash_digest,
     sign_metered_cancel,
 };

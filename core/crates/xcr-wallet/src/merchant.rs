@@ -63,7 +63,9 @@ use xcr_crypto::{
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
-use xcr_sdk::checkout::{http_request, http_request_limited, json_bool_field, json_string_field};
+use xcr_sdk::http_client::{
+    http_request, http_request_limited, json_bool_field, json_string_field,
+};
 use xcr_sdk::payment_receipts::{
     PaymentEvidence, PaymentReceipt, ReturnAddress, TravelRuleData, TravelRuleParty,
     asks_travel_rule, link_vasp_name, open_for_wallet, party_from_bytes, party_to_bytes,

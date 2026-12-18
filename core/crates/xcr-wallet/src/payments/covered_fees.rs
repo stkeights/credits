@@ -132,13 +132,13 @@ pub(super) fn pay_with_covered_fee(
     let seed = need_seed(ctx)?;
     let url = fee_cover_url(link)
         .ok_or_else(|| String::from("This link doesn't offer to cover the fee."))?;
-    let invoice = xcr_sdk::checkout::link_param(link, "inv")
-        .or_else(|| xcr_sdk::checkout::link_param(link, "invoice"))
+    let invoice = xcr_sdk::merchant_checkout::link_param(link, "inv")
+        .or_else(|| xcr_sdk::merchant_checkout::link_param(link, "invoice"))
         .unwrap_or_default();
     let invoice: String = invoice.chars().take(32).collect();
     let req = build_fee_cover_request(ctx, &seed, &link_recipient(link), amount, &invoice)?;
     let (status, body) =
-        xcr_sdk::checkout::http_request("POST", &url, Some(&req.to_code()), COVER_HTTP_TIMEOUT)
+        xcr_sdk::http_client::http_request("POST", &url, Some(&req.to_code()), COVER_HTTP_TIMEOUT)
             .map_err(|e| format!("Couldn't reach the shop: {e}"))?;
     let msg = json_string_field(&body, "message")
         .or_else(|| json_string_field(&body, "error"))

@@ -50,7 +50,7 @@ use xcr_cli::{cli_get_balance, cli_init_wallet, cli_session_spend, cli_shutdown_
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
-use xcr_sdk::checkout::FeeCoverRequest;
+use xcr_sdk::merchant_checkout::FeeCoverRequest;
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_PAYMENTS_DAEMON_DATADIR";
 
@@ -554,7 +554,7 @@ fn local_currency_invoice_is_paid_at_the_reference_price() {
         })
         .collect();
 
-    let invoice = xcr_sdk::checkout::LocalCurrencyInvoice {
+    let invoice = xcr_sdk::merchant_checkout::LocalCurrencyInvoice {
         recipient: hex(&cafe_addr),
         currency: String::from("USD"),
         fiat_cents: 1_500,

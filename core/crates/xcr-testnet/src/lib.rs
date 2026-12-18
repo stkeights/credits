@@ -801,31 +801,3 @@ impl Drop for Testnet {
         }
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `network_impairment` (docs/NAMING_MIGRATION.md)"
-)]
-pub mod relay {
-    pub use super::network_impairment::*;
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `Account` (docs/NAMING_MIGRATION.md)"
-)]
-pub type Pocket = Account;
-#[allow(dead_code, clippy::too_many_arguments)]
-impl Testnet {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `open_account` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn open_pocket(&self, seed: [u8; 32], grant: Amount, via: usize) -> Account {
-        Self::open_account(self, seed, grant, via)
-    }
-}
-// xcr-rename: keep-end

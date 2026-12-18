@@ -57,7 +57,7 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::hex::{hex_decode_array, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
-use xcr_sdk::metered_checks::{
+use xcr_sdk::metered_cheques::{
     MeterReading, MeteredCheque, meter_keypair, sign_metered_cancel, sign_metered_cash,
 };
 

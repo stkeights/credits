@@ -55,7 +55,7 @@ use std::path::Path;
 use xcr_crypto::PublicKey;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Hash32};
-use xcr_sdk::cancel_copilot::{
+use xcr_sdk::cosigner_cancel::{
     CopilotChange, copilot_key_code, parse_copilot_key_code, sign_copilot_cancel,
     sign_copilot_register,
 };

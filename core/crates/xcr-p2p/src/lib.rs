@@ -129,16 +129,16 @@ pub use rpc::{
     POOL_SPEND_FINAL, POOL_SPEND_FROZEN, POOL_SPEND_REFUSED, POOL_SPEND_SETTLED,
     POOL_SPEND_UNKNOWN, POOL_SPEND_VOTING,
 };
-pub use rpc_family_guardian::{
-    FamilyAccountWire, GuardianKeyWire, GuardianRegistrationWire, LimitedKeyAdjustWire,
-    LimitedKeySpendWire, MAX_FAMILY_ACCOUNT_SPENDS,
+pub use rpc_family::{
+    FamilyAccountWire, LimitedKeyAdjustWire, LimitedKeySpendWire, MAX_FAMILY_ACCOUNT_SPENDS,
 };
-pub use rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
-pub use rpc_legacy::{
+pub use rpc_guardian::{GuardianKeyWire, GuardianRegistrationWire};
+pub use rpc_inheritance::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
     LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_FINALIZED_LEGACY_PAGE_BYTES,
     ProofOfLifeWire,
 };
+pub use rpc_key_rotation::{EscapeKeyRegistrationWire, KeyRotationWire};
 pub use rpc_node_update::{
     MAX_RELEASE_CHUNK_WIRE_BYTES, MAX_RELEASE_MANIFEST_WIRE_BYTES, MAX_RELEASE_MERKLE_PROOF_LEN,
     NodeUpdateStatusWire, SeedNodeReleaseChunkWire,
@@ -160,44 +160,3 @@ pub use wallet_peers::{
     PeerBook, PeerSource, find_nearby_nodes, network_lan_discovery_ports,
     resolve_bootstrap_specs_bounded, resolve_network_bootstrap_peers,
 };
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "split into `kademlia_table` and `nat_detector` (docs/NAMING_MIGRATION.md)"
-)]
-pub mod dht {
-    pub use super::kademlia_table::*;
-    pub use super::nat_detector::*;
-}
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "split into `peer_locator`, `delay_tolerant_bridge`, `loopback_link`, and `partition_mode` (docs/NAMING_MIGRATION.md)"
-)]
-pub mod multi_transport {
-    pub use super::delay_tolerant_bridge::*;
-    pub use super::loopback_link::*;
-    pub use super::partition_mode::*;
-    pub use super::peer_locator::*;
-}
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `discovery` (docs/NAMING_MIGRATION.md)"
-)]
-pub mod serverless_bootstrap {
-    pub use super::discovery::*;
-}
-#[allow(deprecated)]
-pub use rpc_family::FamilyPocketWire;
-#[allow(deprecated)]
-pub use rpc_family::MAX_FAMILY_POCKET_SPENDS;
-#[allow(deprecated)]
-pub use rpc_inheritance::HeartbeatPingWire;
-#[allow(deprecated)]
-pub use transport::{QuicPacket, UdpQuicEndpoint};
-#[allow(deprecated)]
-pub use xcr_wire_protocol::{rpc_family_guardian, rpc_legacy};
-// xcr-rename: keep-end
