@@ -5,87 +5,18 @@
 //!
 //! The private seed is never written. The public key is the value that can be copied onto a
 //! public record or into `authorized_keys`.
+//!
+//! # Post-Launch Change Impact: `[UPGRADE-ABI-FROZEN]` `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing RFC 8032 Ed25519 scalar clamping, `wire_blob` encoding, or OpenSSH line/fingerprint
+//! formatting prevents custodians from regenerating pinned release and rotation keys.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
-use xcr_crypto::{EdwardsPoint, Scalar};
-
-use crate::sha512::sha512;
-
-/// The 32-byte Ed25519 public key for `seed`.
-pub fn public_key(seed: &[u8; 32]) -> [u8; 32] {
-    let mut digest = sha512(seed);
-    let mut scalar_bytes = [0u8; 32];
-    scalar_bytes.copy_from_slice(&digest[..32]);
-    xcr_secrets::wipe_bytes(&mut digest);
-    scalar_bytes[0] &= 248;
-    scalar_bytes[31] &= 63;
-    scalar_bytes[31] |= 64;
-    let mut wide = [0u8; 64];
-    wide[..32].copy_from_slice(&scalar_bytes);
-    xcr_secrets::wipe_bytes(&mut scalar_bytes);
-    let scalar = Scalar::from_bytes_mod_order_wide(&wide);
-    xcr_secrets::wipe_bytes(&mut wide);
-    EdwardsPoint::mul_basepoint_ct(&scalar).to_bytes()
-}
-
-/// `ssh-ed25519 AAAA...` for `public_key`.
-pub fn public_line(public_key: &[u8; 32]) -> String {
-    let blob = wire_blob(public_key);
-    format!("ssh-ed25519 {}", base64(&blob))
-}
-
-/// OpenSSH's `SHA256:` fingerprint of the public key.
-pub fn fingerprint(public_key: &[u8; 32]) -> String {
-    let digest = xcr_crypto::sha256(&wire_blob(public_key));
-    format!("SHA256:{}", base64_unpadded(&digest))
-}
-
-fn wire_blob(public_key: &[u8; 32]) -> Vec<u8> {
-    let kind = b"ssh-ed25519";
-    let mut blob = Vec::with_capacity(4 + kind.len() + 4 + 32);
-    blob.extend_from_slice(&(kind.len() as u32).to_be_bytes());
-    blob.extend_from_slice(kind);
-    blob.extend_from_slice(&32u32.to_be_bytes());
-    blob.extend_from_slice(public_key);
-    blob
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n =
-            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        out.push(ALPHA[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHA[((n >> 12) & 63) as usize] as char);
-        out.push(ALPHA[((n >> 6) & 63) as usize] as char);
-        out.push(ALPHA[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rest = bytes.len() - i;
-    if rest == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        out.push(ALPHA[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHA[((n >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rest == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        out.push(ALPHA[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHA[((n >> 12) & 63) as usize] as char);
-        out.push(ALPHA[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
-
-fn base64_unpadded(bytes: &[u8]) -> String {
-    let mut s = base64(bytes);
-    while s.ends_with('=') {
-        s.pop();
-    }
-    s
-}
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use xcr_crypto::operator_keys::{
+    ed25519_public_key_from_seed as public_key, ssh_ed25519_fingerprint as fingerprint,
+    ssh_ed25519_public_line as public_line,
+};
 
 #[cfg(test)]
 mod tests {

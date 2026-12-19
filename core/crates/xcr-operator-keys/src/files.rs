@@ -2,30 +2,37 @@
 // Copyright (c) 2026 Sam Keightley and Credits (XCR) Contributors
 
 //! Seed files in the formats `xcr-node` and `xcr-cli` already open.
+//!
+//! # Post-Launch Change Impact: `[UPGRADE-ABI-FROZEN]` `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing `XCRSEED1` / `XCRNKEY1` seed-file magics or byte layout breaks custodian key recovery
+//! and interoperability with `xcr-node`, `xcr-cli`, and pinned release/rotation tooling.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-const WALLET_MAGIC: [u8; 8] = *b"XCRSEED1";
-const NODE_MAGIC: [u8; 8] = *b"XCRNKEY1";
+use xcr_crypto::operator_keys::{
+    SEED_FILE_LEN, encode_node_key_bytes, encode_wallet_seed_bytes,
+};
 
 /// Writes a plain wallet (`XCRSEED1`) or refuses because `path` is already there.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn write_wallet(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
-    write_new(path, &WALLET_MAGIC, seed)
+    write_new(path, encode_wallet_seed_bytes(seed))
 }
 
 /// Writes a node identity (`XCRNKEY1`) or refuses because `path` is already there.
 /// Later commands use this. `launch-key` does not.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn write_node_identity(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
-    write_new(path, &NODE_MAGIC, seed)
+    write_new(path, encode_node_key_bytes(seed))
 }
 
 /// Atomically creates `path` with owner-only permissions and never overwrites an existing file
 /// or follows a symlink (eliminating the check-then-write TOCTOU window).
-fn write_new(path: &Path, magic: &[u8; 8], seed: &[u8; 32]) -> io::Result<()> {
+fn write_new(path: &Path, mut buf: [u8; SEED_FILE_LEN]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -34,10 +41,6 @@ fn write_new(path: &Path, magic: &[u8; 8], seed: &[u8; 32]) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-
-    let mut buf = Vec::with_capacity(40);
-    buf.extend_from_slice(magic);
-    buf.extend_from_slice(seed);
 
     let mut nonce = [0u8; 8];
     xcr_crypto::os_random_fill(&mut nonce);
@@ -97,7 +100,7 @@ fn write_new(path: &Path, magic: &[u8; 8], seed: &[u8; 32]) -> io::Result<()> {
         }
     })();
 
-    xcr_secrets::wipe_vec(&mut buf);
+    xcr_secrets::wipe_bytes(&mut buf);
     res
 }
 

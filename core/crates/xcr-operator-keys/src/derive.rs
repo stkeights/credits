@@ -17,179 +17,26 @@
 //! seed from a guessable one made by an earlier build. The mark lets `xcr-node` and `xcr-cli`
 //! accept the file. It does not mean the seed was drawn from the operating system: anyone who
 //! knows the phrase can rebuild it. The phrase is the secret.
+//!
+//! # Post-Launch Change Impact: `[UPGRADE-ABI-FROZEN]` `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing Argon2id parameters (`PHRASE_KDF`), `ROOT_SALT`, domain tags, SHA-512 pre-hash, or
+//! `search_mark` prevents custodians from regenerating pinned release, rotation, and operator keys.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
-use xcr_crypto::{Argon2Params, argon2id, domain_hash};
-use xcr_secrets::{ZeroizingSeed, is_current_seed, wipe_bytes};
+pub use xcr_crypto::operator_keys::{derive_authentication, derive_classical, derive_enroll};
 
-use crate::phrase::accepted_phrase;
-use crate::sha512::sha512;
-use crate::ssh_ed25519;
-
-/// Argon2id cost for a real phrase. Tests use a smaller cost through [`derive_with`].
-pub const PHRASE_KDF: Argon2Params = Argon2Params {
-    m_kib: 64 * 1024,
-    t: 3,
-    p: 1,
+#[allow(unused_imports)]
+pub use xcr_crypto::operator_keys::{
+    OperatorKeys, PHRASE_KDF, derive_authentication_with, derive_classical_with, derive_enroll_with,
+    derive_operator_keys as derive, derive_operator_keys_with as derive_with, phrase_digest,
 };
-
-const ROOT_SALT: &[u8] = b"XCR.KEYS.V1";
-const SSH_SEED: &str = "XCR.KEYS.SSH_SEED.V1";
-const CANDIDATE: &str = "XCR.KEYS.CANDIDATE.V1";
-
-/// The public SSH key, and the master seeds the node and `xcr-cli` already know how to use.
-/// Later commands use this. `launch-key` does not.
-#[cfg_attr(not(test), allow(dead_code))]
-pub struct OperatorKeys {
-    /// The raw public key. Tests compare it; the command prints `ssh_line` instead.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub ssh_public: [u8; 32],
-    pub ssh_line: String,
-    pub ssh_fingerprint: String,
-    release: ZeroizingSeed,
-    classical: ZeroizingSeed,
-    node: ZeroizingSeed,
-    node_wallet: ZeroizingSeed,
-    account: ZeroizingSeed,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl OperatorKeys {
-    pub fn release(&self) -> &[u8; 32] {
-        self.release.as_bytes()
-    }
-    pub fn classical(&self) -> &[u8; 32] {
-        self.classical.as_bytes()
-    }
-    pub fn node(&self) -> &[u8; 32] {
-        self.node.as_bytes()
-    }
-    pub fn node_wallet(&self) -> &[u8; 32] {
-        self.node_wallet.as_bytes()
-    }
-    pub fn account(&self) -> &[u8; 32] {
-        self.account.as_bytes()
-    }
-}
-
-/// Keys for `phrase` at the production cost. Later commands use this. `launch-key` does not.
-#[allow(dead_code)]
-pub fn derive(phrase: &str) -> Result<OperatorKeys, &'static str> {
-    derive_with(phrase, PHRASE_KDF)
-}
-
-/// The pinned authentication key for `phrase` at the production cost.
-pub fn derive_classical(phrase: &str) -> Result<ZeroizingSeed, &'static str> {
-    derive_classical_with(phrase, PHRASE_KDF)
-}
-
-/// The pinned authentication key for `phrase` at `cost`. `cost` is the production parameters
-/// except in tests.
-pub fn derive_classical_with(raw: &str, cost: Argon2Params) -> Result<ZeroizingSeed, &'static str> {
-    let mut root = stretch(raw, cost)?;
-    let seed = marked(&root, "XCR.KEYS.CLASSICAL.V1");
-    wipe_bytes(&mut root);
-    Ok(seed)
-}
-
-/// The public key Sam gives a keyholder, from the same phrase as the launch key.
-pub fn derive_enroll(phrase: &str) -> Result<ZeroizingSeed, &'static str> {
-    derive_enroll_with(phrase, PHRASE_KDF)
-}
-
-/// The enrollment seed for `phrase` at `cost`. `cost` is the production parameters except in tests.
-pub fn derive_enroll_with(raw: &str, cost: Argon2Params) -> Result<ZeroizingSeed, &'static str> {
-    let mut root = stretch(raw, cost)?;
-    let seed = marked(&root, "XCR.KEYS.ENROLL.V1");
-    wipe_bytes(&mut root);
-    Ok(seed)
-}
-
-/// A keyholder's authentication key. `public_key` is the 33-byte key from `enroll-key`.
-pub fn derive_authentication(
-    phrase: &str,
-    public_key: &[u8],
-) -> Result<ZeroizingSeed, &'static str> {
-    derive_authentication_with(phrase, public_key, PHRASE_KDF)
-}
-
-/// A keyholder's seed at `cost`. The public key is part of the derivation, so a different
-/// public key makes a different authentication key.
-pub fn derive_authentication_with(
-    raw: &str,
-    public_key: &[u8],
-    cost: Argon2Params,
-) -> Result<ZeroizingSeed, &'static str> {
-    let mut root = stretch(raw, cost)?;
-    let seed = marked_with(&root, "XCR.KEYS.AUTHENTICATION.V1", public_key);
-    wipe_bytes(&mut root);
-    Ok(seed)
-}
-
-/// SHA-512 of the phrase the operator typed. These 64 bytes are the Argon2id password.
-pub fn phrase_digest(phrase: &str) -> [u8; 64] {
-    sha512(phrase.as_bytes())
-}
-
-/// Keys for `phrase` at `cost`. `cost` is the production parameters except in tests.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn derive_with(raw: &str, cost: Argon2Params) -> Result<OperatorKeys, &'static str> {
-    let mut root = stretch(raw, cost)?;
-    let mut ssh_seed = domain_hash(SSH_SEED, &[&root]).0;
-    let ssh_public = ssh_ed25519::public_key(&ssh_seed);
-    wipe_bytes(&mut ssh_seed);
-    let keys = OperatorKeys {
-        ssh_line: ssh_ed25519::public_line(&ssh_public),
-        ssh_fingerprint: ssh_ed25519::fingerprint(&ssh_public),
-        ssh_public,
-        release: marked(&root, "XCR.KEYS.RELEASE.V1"),
-        classical: marked(&root, "XCR.KEYS.CLASSICAL.V1"),
-        node: marked(&root, "XCR.KEYS.NODE.V1"),
-        // The domain tags stay fixed. Renaming them would derive different seeds from the same phrase.
-        node_wallet: marked(&root, "XCR.KEYS.MINER.V1"),
-        account: marked(&root, "XCR.KEYS.WALLET.V1"),
-    };
-    wipe_bytes(&mut root);
-    Ok(keys)
-}
-
-fn stretch(raw: &str, cost: Argon2Params) -> Result<[u8; 64], &'static str> {
-    let phrase = accepted_phrase(raw)?;
-    let mut password = phrase_digest(phrase.as_str());
-    let root = argon2id::<64>(cost, &password, ROOT_SALT).unwrap_or_else(|e| {
-        panic!("the phrase KDF is called with fixed parameters: {e}");
-    });
-    wipe_bytes(&mut password);
-    Ok(root)
-}
-
-fn marked(root: &[u8], domain: &str) -> ZeroizingSeed {
-    let base = domain_hash(domain, &[root]).0;
-    search_mark(base)
-}
-
-fn marked_with(root: &[u8], domain: &str, extra: &[u8]) -> ZeroizingSeed {
-    let base = domain_hash(domain, &[root, extra]).0;
-    search_mark(base)
-}
-
-fn search_mark(mut base: [u8; 32]) -> ZeroizingSeed {
-    for counter in 0u64..(1 << 20) {
-        let mut candidate = domain_hash(CANDIDATE, &[&base, &counter.to_le_bytes()]).0;
-        if is_current_seed(&candidate) {
-            let seed = ZeroizingSeed::new(candidate);
-            wipe_bytes(&mut candidate);
-            wipe_bytes(&mut base);
-            return seed;
-        }
-        wipe_bytes(&mut candidate);
-    }
-    wipe_bytes(&mut base);
-    panic!("no version mark in 2^20 candidates");
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::Argon2Params;
+    use xcr_secrets::is_current_seed;
 
     const FAST: Argon2Params = Argon2Params {
         m_kib: 32,
