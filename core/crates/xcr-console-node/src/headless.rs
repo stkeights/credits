@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Headless server (`peer` / `daemon` / `genesis-status`), P2P Canary self-update hooks,
 //! and out-of-process Linux OpenCL `gpu-worker` bridge.
+//!
+//! # Post-Launch Change Impact: `[UPGRADE-ABI-FROZEN]`
+//!
+//! The `--self-check`, `--constitution-report`, `--shadow-replay`, and `--release-suite` CLI
+//! entrypoints delegate to `xcr-node` / `xcr_wire_protocol::update_abi` and are invoked by
+//! already-deployed nodes during self-update preflight; preserve their flags and exit contracts
+//! indefinitely. See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
