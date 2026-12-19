@@ -476,6 +476,13 @@ pub struct RelayScoringOptions<'a> {
     pub preverified: bool,
     /// Optional shared [`PreparedKeyCache`] to avoid re-expanding ML-DSA-65 public keys.
     pub key_cache: Option<&'a PreparedKeyCache>,
+    /// Optional explicit set of PoNC-backed eligible `relay_node` addresses.
+    ///
+    /// When `None` (default), `relay_node` must be present in `eligible_cpu_receivers`.
+    /// When `Some(set)`, `relay_node` must belong to `set` (e.g. verified `CpuVm` share authors,
+    /// current committee members, and `sh.reward` pay-to beneficiaries of verified `CpuVm` shares),
+    /// while `receiver_node` is always strictly verified against `eligible_cpu_receivers`.
+    pub eligible_relays: Option<&'a BTreeSet<Address>>,
 }
 
 /// Verifies and scores signed forwarding receipts for `(chain, epoch)` with strict anti-collusion
@@ -552,9 +559,13 @@ pub fn score_relay_receipts_with_options(
         {
             continue;
         }
-        // Require BOTH relay_node and receiver_node to be eligible PoNC CPU workers (eliminates
-        // zero-PoW Sybil relay addresses).
-        if !eligible_cpu_receivers.contains_key(&receipt.relay_node) {
+        // Require BOTH relay_node and receiver_node to be PoNC-backed eligible workers
+        // (eliminates zero-PoW Sybil relay addresses and non-mining receipt signers).
+        let relay_eligible = match options.eligible_relays {
+            Some(set) => set.contains(&receipt.relay_node),
+            None => eligible_cpu_receivers.contains_key(&receipt.relay_node),
+        };
+        if !relay_eligible {
             continue;
         }
         let Some(receiver_bundle) = eligible_cpu_receivers.get(&receipt.receiver_node) else {
@@ -1857,6 +1868,7 @@ mod tests {
             known_packet_digests: Some(&known),
             preverified: false,
             key_cache: Some(&cache),
+            eligible_relays: None,
         };
         let s1 = score_relay_receipts_with_options(&chain, epoch, &all, &eligible, 16, 1, &opts);
         let s2 =
@@ -1870,6 +1882,7 @@ mod tests {
             known_packet_digests: Some(&known),
             preverified: true,
             key_cache: None,
+            eligible_relays: None,
         };
         assert_eq!(
             score_relay_receipts_with_options(&chain, epoch, &all, &eligible, 16, 1, &opts_pre),

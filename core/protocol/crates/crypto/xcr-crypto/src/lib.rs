@@ -100,7 +100,10 @@ pub use argon2::{
     Argon2Error, Argon2Params, Argon2Variant, MAX_ARGON2_LANES, MAX_ARGON2_MEMORY_KIB,
     MAX_ARGON2_PASSES, argon2, argon2id,
 };
-pub use backend::{CryptoBackend, ScalarBackend};
+pub use backend::{
+    BackendParityError, CryptoBackend, ScalarBackend, active_crypto_backend,
+    register_crypto_backend, register_verified_crypto_backend, verify_backend_bit_exact,
+};
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
 pub use domain_hash::{
@@ -211,6 +214,7 @@ pub use stealth::{
     parse_stealth_short_code, seal_outgoing_receipt, seal_stealth_memo, stealth_address_id,
     stealth_v3_one_time_address, verify_stealth_claim,
 };
+pub use wallet_derivation::{DurableWotsLeafSink, ReservedWotsLeaf, WotsLeafError, WotsLeafGuard};
 pub use wots_merkle::{
     EphemeralLeafStore, LeafIndexStore, OneTimeLeafStore, OneTimeSignError, WOTS_MAX_SIGNATURES,
     WOTS_MERKLE_HEIGHT, WOTS_SIGNATURE_BYTES,

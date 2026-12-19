@@ -78,6 +78,7 @@ pub mod state_root;
 pub mod store;
 pub mod trade_keys;
 pub mod undo;
+pub mod wal_engine;
 mod wal_fields;
 pub mod wal_header;
 pub mod wal_record;
@@ -139,6 +140,10 @@ pub use state_root::{
 };
 pub use trade_keys::StoredTradeKey;
 pub use undo::{LedgerStage, LedgerUndoLog};
+pub use wal_engine::{
+    MAX_WAL_DAMAGE_SCAN_BYTES, WalByteSink, WalEngine, WalEngineError, WalMidLogDamage,
+    WalReplayError, WalReplayReport, WalSpendGuard, refuse_unknown_accounts_in,
+};
 pub use wal_record::*;
 
 #[cfg(any(test, feature = "release-suite"))]

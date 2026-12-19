@@ -49,6 +49,7 @@
 extern crate alloc;
 
 pub mod bft_dag_order;
+pub mod consensus_driver;
 pub mod consensus_edges_freeze;
 pub mod constitution;
 pub mod epoch;
@@ -62,6 +63,7 @@ pub mod seal_apply_plan;
 pub mod seal_chain;
 pub mod seal_shares;
 pub mod snapshot_commitment;
+pub mod vote_safety;
 
 #[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
@@ -73,6 +75,11 @@ pub use bft_dag_order::{
     check_seal_dag_order_ref, compute_dag_order_ref, flatten_certified_ops,
     is_valid_dag_order_ref_bounds, judge_seal_dag_order_pure, verify_certified_op_order,
     verify_certified_wave,
+};
+pub use consensus_driver::{
+    ProposedSealJudgeInput, ProtocolAuditReport, SealApplyOutput, SealApplyStepError,
+    SealJudgeOutcome, VerifiedSealApplyInput, apply_verified_seal_step, judge_proposed_seal_step,
+    verify_protocol_constitution_and_pins,
 };
 pub use consensus_edges_freeze::{
     fee_seen_exceeds, fee_seen_required_floor, pin_vector as consensus_edges_pin_vector,
@@ -129,4 +136,8 @@ pub use snapshot_commitment::{
     digest_seal_snapshot_with_diff_root, digest_sync_items, item_link, link_item,
     prove_state_diff_inclusion, snapshot_contract_anchor, validate_synced_account_keys,
     validate_synced_accounts_with_records, verify_state_diff_inclusion,
+};
+pub use vote_safety::{
+    DagVoteRequest, DagVoteSafetyGuard, DurableVoteJournal, PersistedDagVertex, PersistedDagVote,
+    PersistedSealVote, SealVoteRequest, SealVoteSafetyGuard, VoteSafetyError,
 };

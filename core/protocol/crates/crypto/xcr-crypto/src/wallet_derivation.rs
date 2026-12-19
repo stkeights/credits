@@ -369,6 +369,151 @@ pub fn parse_wots_leaf_counter(raw: &[u8]) -> Result<u32, CustodyRecordError> {
     Ok(value)
 }
 
+/// Durable storage sink for atomic write-before-sign WOTS+ leaf-counter persistence.
+pub trait DurableWotsLeafSink {
+    type Error;
+
+    /// Atomically persists and fsyncs the encoded `XCR_WOTS_NEXT_LEAF_V1` counter bytes BEFORE
+    /// the leaf index is released for signing.
+    fn persist_next_leaf_bytes(&mut self, encoded_counter: &[u8]) -> Result<(), Self::Error>;
+}
+
+/// Sealed, non-`Copy` capability token proving a WOTS+ one-time leaf index has already been
+/// durably advanced in persistent storage before signing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReservedWotsLeaf {
+    index: u32,
+}
+
+impl ReservedWotsLeaf {
+    /// Returns the durably reserved WOTS+ leaf index.
+    #[must_use]
+    #[inline]
+    pub const fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+/// Errors returned by [`WotsLeafGuard::reserve_leaf`]. No leaf is ever released on error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WotsLeafError<E> {
+    /// All one-time leaves (`0..max_leaves`) have been consumed; rotate to a new WOTS+ key.
+    Exhausted,
+    /// The durable sink failed to persist the incremented counter before releasing the leaf.
+    PersistFailed(E),
+}
+
+impl<E: fmt::Display> fmt::Display for WotsLeafError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("WOTS+ one-time leaf tree is exhausted"),
+            Self::PersistFailed(e) => {
+                write!(f, "failed to durably persist WOTS+ leaf counter: {e}")
+            }
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for WotsLeafError<E> {}
+
+/// Pure, `#![no_std]` write-before-sign state machine that enforces monotonic WOTS+ one-time leaf
+/// reservation by persisting `next_leaf + 1` through a [`DurableWotsLeafSink`] before releasing
+/// `next_leaf` as a sealed [`ReservedWotsLeaf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WotsLeafGuard {
+    next_leaf: u32,
+    max_leaves: u32,
+}
+
+impl WotsLeafGuard {
+    /// Constructs a guard starting at `next_leaf` with an upper bound of `max_leaves`
+    /// (clamped to [`WOTS_MAX_SIGNATURES`]).
+    #[must_use]
+    #[inline]
+    pub const fn new(next_leaf: u32, max_leaves: u32) -> Self {
+        let clamped_max = if max_leaves > WOTS_MAX_SIGNATURES {
+            WOTS_MAX_SIGNATURES
+        } else {
+            max_leaves
+        };
+        Self {
+            next_leaf,
+            max_leaves: clamped_max,
+        }
+    }
+
+    /// Restores a [`WotsLeafGuard`] from persisted `XCR_WOTS_NEXT_LEAF_V1` counter bytes.
+    ///
+    /// Returns `None` if `bytes` is malformed, written by a newer format version, or exceeds the
+    /// configured tree capacity.
+    #[must_use]
+    pub fn from_persisted_bytes(bytes: &[u8], max_leaves: u32) -> Option<Self> {
+        let clamped_max = max_leaves.min(WOTS_MAX_SIGNATURES);
+        let next_leaf = parse_wots_leaf_counter(bytes).ok()?;
+        if next_leaf > clamped_max {
+            return None;
+        }
+        Some(Self {
+            next_leaf,
+            max_leaves: clamped_max,
+        })
+    }
+
+    /// Returns the next unused leaf index that will be reserved on the next call to
+    /// [`Self::reserve_leaf`].
+    #[must_use]
+    #[inline]
+    pub const fn next_leaf(&self) -> u32 {
+        self.next_leaf
+    }
+
+    /// Returns the maximum number of one-time leaves allowed for this tree.
+    #[must_use]
+    #[inline]
+    pub const fn max_leaves(&self) -> u32 {
+        self.max_leaves
+    }
+
+    /// Returns how many unused one-time leaves remain in this tree.
+    #[must_use]
+    #[inline]
+    pub const fn remaining(&self) -> u32 {
+        self.max_leaves.saturating_sub(self.next_leaf)
+    }
+
+    /// Returns `true` when no unused one-time leaves remain.
+    #[must_use]
+    #[inline]
+    pub const fn is_exhausted(&self) -> bool {
+        self.next_leaf >= self.max_leaves
+    }
+
+    /// Durably persists `XCR_WOTS_NEXT_LEAF_V1 (next_leaf + 1)` via `sink` **before** advancing
+    /// the in-memory counter and releasing the current leaf index as a [`ReservedWotsLeaf`].
+    ///
+    /// If the tree is exhausted, returns [`WotsLeafError::Exhausted`] without invoking `sink`.
+    /// If `sink` fails, leaves `next_leaf` unchanged and returns [`WotsLeafError::PersistFailed`].
+    pub fn reserve_leaf<S: DurableWotsLeafSink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<ReservedWotsLeaf, WotsLeafError<S::Error>> {
+        if self.next_leaf >= self.max_leaves {
+            return Err(WotsLeafError::Exhausted);
+        }
+        let index = self.next_leaf;
+        let Some(next_after) = index.checked_add(1) else {
+            return Err(WotsLeafError::Exhausted);
+        };
+        let Ok(encoded) = format_wots_leaf_counter(next_after) else {
+            return Err(WotsLeafError::Exhausted);
+        };
+        sink.persist_next_leaf_bytes(encoded.as_bytes())
+            .map_err(WotsLeafError::PersistFailed)?;
+        self.next_leaf = next_after;
+        Ok(ReservedWotsLeaf { index })
+    }
+}
+
 /// Derives the 32-byte shielded-pool spending key seed (`XCR.WALLET.POOL_KEYS.V1`).
 #[must_use]
 pub fn pool_spending_seed(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
@@ -655,6 +800,151 @@ mod tests {
             parse_wots_leaf_counter(b"XCR_WOTS_NEXT_LEAF_V2 5 extra\n"),
             Err(CustodyRecordError::NewerVersion(2))
         );
+    }
+
+    struct RecordingSink {
+        writes: Vec<Vec<u8>>,
+        fail_next: bool,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                fail_next: false,
+            }
+        }
+
+        fn last_bytes(&self) -> &[u8] {
+            self.writes.last().expect("at least one persisted write")
+        }
+    }
+
+    impl DurableWotsLeafSink for RecordingSink {
+        type Error = &'static str;
+
+        fn persist_next_leaf_bytes(&mut self, encoded_counter: &[u8]) -> Result<(), Self::Error> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err("simulated fsync failure");
+            }
+            self.writes.push(encoded_counter.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wots_leaf_guard_persists_next_leaf_before_releasing_and_never_repeats() {
+        let mut sink = RecordingSink::new();
+        let mut guard = WotsLeafGuard::new(0, 4);
+        assert_eq!(guard.next_leaf(), 0);
+        assert_eq!(guard.max_leaves(), 4);
+        assert_eq!(guard.remaining(), 4);
+        assert!(!guard.is_exhausted());
+
+        let mut issued = Vec::new();
+        for expected in 0..4u32 {
+            let leaf = guard
+                .reserve_leaf(&mut sink)
+                .expect("leaf reservation succeeds");
+            assert_eq!(leaf.index(), expected);
+            assert_eq!(sink.writes.len(), (expected + 1) as usize);
+            assert_eq!(
+                parse_wots_leaf_counter(sink.last_bytes()),
+                Ok(expected + 1),
+                "persisted counter must already record next_leaf + 1 before signing"
+            );
+            assert_eq!(guard.next_leaf(), expected + 1);
+            assert!(!issued.contains(&leaf.index()));
+            issued.push(leaf.index());
+        }
+
+        assert_eq!(issued, [0, 1, 2, 3]);
+        assert!(guard.is_exhausted());
+        assert_eq!(guard.remaining(), 0);
+    }
+
+    #[test]
+    fn wots_leaf_guard_failing_sink_does_not_release_or_advance_leaf() {
+        let mut sink = RecordingSink::new();
+        let mut guard = WotsLeafGuard::new(3, 8);
+
+        sink.fail_next = true;
+        let err = guard
+            .reserve_leaf(&mut sink)
+            .expect_err("failed persist must refuse to release a leaf");
+        assert_eq!(err, WotsLeafError::PersistFailed("simulated fsync failure"));
+        assert_eq!(guard.next_leaf(), 3);
+        assert!(sink.writes.is_empty());
+
+        // Subsequent reservation after transient I/O recovery safely persists 4 and releases 3.
+        let leaf = guard
+            .reserve_leaf(&mut sink)
+            .expect("reservation succeeds once sink recovers");
+        assert_eq!(leaf.index(), 3);
+        assert_eq!(guard.next_leaf(), 4);
+        assert_eq!(parse_wots_leaf_counter(sink.last_bytes()), Ok(4));
+    }
+
+    #[test]
+    fn wots_leaf_guard_exhausted_tree_refuses_without_calling_sink() {
+        let mut sink = RecordingSink::new();
+        let mut guard = WotsLeafGuard::new(2, 2);
+        assert!(guard.is_exhausted());
+
+        assert_eq!(guard.reserve_leaf(&mut sink), Err(WotsLeafError::Exhausted));
+        assert!(
+            sink.writes.is_empty(),
+            "exhausted guard must not invoke durable sink"
+        );
+
+        // Even if a sink is set to fail, exhaustion is checked first without invoking the sink.
+        sink.fail_next = true;
+        assert_eq!(guard.reserve_leaf(&mut sink), Err(WotsLeafError::Exhausted));
+        assert!(sink.fail_next, "sink must not have been called");
+    }
+
+    #[test]
+    fn wots_leaf_guard_round_trip_from_persisted_bytes_resumes_monotonically() {
+        let mut sink = RecordingSink::new();
+        let mut first = WotsLeafGuard::new(0, 5);
+
+        let l0 = first.reserve_leaf(&mut sink).unwrap();
+        let l1 = first.reserve_leaf(&mut sink).unwrap();
+        assert_eq!((l0.index(), l1.index()), (0, 1));
+        assert_eq!(sink.last_bytes(), b"XCR_WOTS_NEXT_LEAF_V1 2\n");
+
+        // Simulate crash & restart from persisted counter bytes.
+        let mut resumed =
+            WotsLeafGuard::from_persisted_bytes(sink.last_bytes(), 5).expect("valid persisted");
+        assert_eq!(resumed.next_leaf(), 2);
+        assert_eq!(resumed.remaining(), 3);
+
+        let l2 = resumed.reserve_leaf(&mut sink).unwrap();
+        let l3 = resumed.reserve_leaf(&mut sink).unwrap();
+        let l4 = resumed.reserve_leaf(&mut sink).unwrap();
+        assert_eq!((l2.index(), l3.index(), l4.index()), (2, 3, 4));
+        assert_eq!(sink.last_bytes(), b"XCR_WOTS_NEXT_LEAF_V1 5\n");
+        assert_eq!(
+            resumed.reserve_leaf(&mut sink),
+            Err(WotsLeafError::Exhausted)
+        );
+
+        // Reloading the exhausted persisted state stays exhausted without invoking the sink.
+        let mut reloaded_exhausted =
+            WotsLeafGuard::from_persisted_bytes(sink.last_bytes(), 5).expect("exhausted is valid");
+        assert!(reloaded_exhausted.is_exhausted());
+        let writes_before = sink.writes.len();
+        assert_eq!(
+            reloaded_exhausted.reserve_leaf(&mut sink),
+            Err(WotsLeafError::Exhausted)
+        );
+        assert_eq!(sink.writes.len(), writes_before);
+
+        // Malformed, newer-version, or out-of-capacity bytes are rejected.
+        assert!(WotsLeafGuard::from_persisted_bytes(b"corrupt", 5).is_none());
+        assert!(WotsLeafGuard::from_persisted_bytes(b"XCR_WOTS_NEXT_LEAF_V2 2\n", 5).is_none());
+        assert!(WotsLeafGuard::from_persisted_bytes(b"XCR_WOTS_NEXT_LEAF_V1 6\n", 5).is_none());
     }
 
     #[test]

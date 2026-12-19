@@ -1767,15 +1767,15 @@ impl ReleaseAuthorityChain {
         chain
     }
 
-    /// Rebuilds a verified release-authority succession chain from `root` and `stored` rotations
-    /// without an explicit epoch.
-    ///
-    /// Fails closed on single-founder roots by checking against [`FOUNDER_RELEASE_KEY_SUNSET_EPOCHS`],
-    /// so callers without an epoch never silently bypass the founder-key sunset check. Threshold
-    /// (`k`-of-`n`) chains rebuild normally; callers needing pre-sunset founder succession must
-    /// pass the active epoch to [`Self::rebuild_at_epoch`].
+    /// Rebuilds a verified release-authority succession chain from `root` out of rotations stored
+    /// earlier on disk, checking every signature and link again. Rotations before `root` (when a
+    /// newer build pins a later authority) are skipped, and the chain stops at the first rotation
+    /// that does not extend it. The founder-key sunset was checked when each rotation was first
+    /// accepted, so historical stored handovers rebuild cleanly even after the sunset epoch;
+    /// callers checking untrusted live rotations at an active epoch should call
+    /// [`Self::rebuild_at_epoch`].
     pub fn rebuild(root: ReleaseAuthority, stored: Vec<ReleasePolicyRotation>) -> Self {
-        Self::rebuild_at_epoch(root, stored, EpochId(FOUNDER_RELEASE_KEY_SUNSET_EPOCHS))
+        Self::rebuild_at_epoch(root, stored, EpochId(0))
     }
 
     pub fn to_text(&self) -> String {
@@ -4031,10 +4031,12 @@ mod tests {
         assert!(at_sunset.rotations().is_empty());
         assert_eq!(at_sunset.head(), &founder);
 
-        // Epoch-less `rebuild` fails closed on single-founder roots (never silently bypasses sunset).
-        let no_epoch = ReleaseAuthorityChain::rebuild(founder, vec![rot1]);
-        assert!(no_epoch.rotations().is_empty());
-        assert_eq!(no_epoch.head(), &founder);
+        // Stored pre-accepted founder -> threshold chain rebuilds cleanly via `rebuild`
+        // (founder-key sunset was enforced on initial acceptance, so restarting post-sunset
+        // does not strand the node on the retired founder key).
+        let stored_rebuilt = ReleaseAuthorityChain::rebuild(founder, vec![rot1]);
+        assert_eq!(stored_rebuilt.rotations().len(), 1);
+        assert_ne!(stored_rebuilt.head(), &founder);
 
         // Threshold roots rebuild cleanly both via `rebuild` and post-sunset `rebuild_at_epoch`.
         let thresh_root = ReleaseAuthority::threshold(cls1, &p1).unwrap();

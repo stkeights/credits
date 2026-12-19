@@ -32,11 +32,17 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Pluggable cryptographic backend abstraction (`Q-05`).
+//! Pluggable cryptographic backend abstraction (`Q-05`) with mandatory bit-exact parity gating.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[SAFE-LOCAL]`: Local backend trait and dispatch only; safe to add hardware or SIMD backends
-//!   provided outputs remain bit-identical to the canonical pure-Rust reference implementations.
+//! - `[CONSENSUS-FROZEN]`: Every registered [`CryptoBackend`] must produce bit-identical outputs
+//!   to [`ScalarBackend`] across all primitives (`sha256`, `sha3_256`, `sha3_384`, `keccak_f1600`,
+//!   and `chacha20_xor`); any 1-bit divergence between hardware-accelerated and scalar CPUs would
+//!   fork consensus.
+//! - `[SAFE-LOCAL]`: Local backend trait, dispatch, and parity vectors; safe to add hardware or
+//!   SIMD backends only because [`register_verified_crypto_backend`] / [`register_crypto_backend`]
+//!   enforce [`verify_backend_bit_exact`] before installation and refuse any diverging candidate,
+//!   leaving the process on [`ScalarBackend`].
 //!
 //! [`CryptoBackend`] isolates low-level symmetric and sponge primitives behind a narrow,
 //! `Send + Sync` trait so optional hardware-accelerated or vectorized backends can be swapped in
@@ -44,6 +50,10 @@
 //! constant-time pure-Rust reference implementation.
 
 #![forbid(unsafe_code)]
+
+use core::fmt;
+#[cfg(feature = "std")]
+use std::sync::RwLock;
 
 use crate::chacha20poly1305;
 use crate::keccak;
@@ -98,6 +108,236 @@ impl CryptoBackend for ScalarBackend {
     }
 }
 
+/// Reason a candidate [`CryptoBackend`] failed bit-exact parity verification or registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendParityError {
+    /// Candidate [`CryptoBackend::sha256`] output diverged from [`ScalarBackend`].
+    Sha256Mismatch,
+    /// Candidate [`CryptoBackend::sha3_256`] output diverged from [`ScalarBackend`].
+    Sha3_256Mismatch,
+    /// Candidate [`CryptoBackend::sha3_384`] output diverged from [`ScalarBackend`].
+    Sha3_384Mismatch,
+    /// Candidate [`CryptoBackend::keccak_f1600`] output diverged from [`ScalarBackend`].
+    KeccakMismatch,
+    /// Candidate [`CryptoBackend::chacha20_xor`] output diverged from [`ScalarBackend`].
+    ChaCha20Mismatch,
+    /// A custom [`CryptoBackend`] has already been registered for this process.
+    AlreadyRegistered,
+    /// Dynamic global backend registration requires the `std` feature; `no_std` builds always use
+    /// [`ScalarBackend`].
+    UnsupportedInNoStd,
+}
+
+impl fmt::Display for BackendParityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sha256Mismatch => {
+                f.write_str("candidate backend SHA-256 output diverged from ScalarBackend")
+            }
+            Self::Sha3_256Mismatch => {
+                f.write_str("candidate backend SHA3-256 output diverged from ScalarBackend")
+            }
+            Self::Sha3_384Mismatch => {
+                f.write_str("candidate backend SHA3-384 output diverged from ScalarBackend")
+            }
+            Self::KeccakMismatch => {
+                f.write_str("candidate backend Keccak-f[1600] output diverged from ScalarBackend")
+            }
+            Self::ChaCha20Mismatch => {
+                f.write_str("candidate backend ChaCha20 output diverged from ScalarBackend")
+            }
+            Self::AlreadyRegistered => f.write_str("a custom crypto backend is already registered"),
+            Self::UnsupportedInNoStd => {
+                f.write_str("global crypto backend registration requires the `std` feature")
+            }
+        }
+    }
+}
+
+impl core::error::Error for BackendParityError {}
+
+static SCALAR_BACKEND: ScalarBackend = ScalarBackend;
+
+#[cfg(feature = "std")]
+static ACTIVE_BACKEND: RwLock<Option<&'static dyn CryptoBackend>> = RwLock::new(None);
+
+fn fill_deterministic(buf: &mut [u8], seed: u8) {
+    for (i, byte) in buf.iter_mut().enumerate() {
+        *byte = seed.wrapping_add((i as u8).wrapping_mul(37)) ^ ((i >> 8) as u8).wrapping_mul(17);
+    }
+}
+
+/// Verifies that `candidate` is bit-for-bit identical to [`ScalarBackend`] across every method on
+/// [`CryptoBackend`] using deterministic boundary and multi-block vectors.
+///
+/// Any single-bit discrepancy in `sha256`, `sha3_256`, `sha3_384`, `keccak_f1600`, or
+/// `chacha20_xor` returns the corresponding [`BackendParityError`] variant.
+pub fn verify_backend_bit_exact(candidate: &dyn CryptoBackend) -> Result<(), BackendParityError> {
+    let reference = &SCALAR_BACKEND;
+
+    let mut input = [0u8; 1024];
+    fill_deterministic(&mut input, 0x5a);
+
+    // 1. SHA-256: empty, single-byte, padding boundaries (55/56), block edges (64/65),
+    //    double-block (128), and multi-block (1,024).
+    for len in [0usize, 1, 55, 56, 64, 65, 128, 1024] {
+        let slice = &input[..len];
+        if candidate.sha256(slice) != reference.sha256(slice) {
+            return Err(BackendParityError::Sha256Mismatch);
+        }
+    }
+
+    // 2. SHA3-256 (rate = 136 bytes): empty, 1B, pad10*1 single-byte edge (135), exact rate (136),
+    //    rate+1 (137), two full rates (272), and multi-block (1,024).
+    for len in [0usize, 1, 135, 136, 137, 272, 1024] {
+        let slice = &input[..len];
+        if candidate.sha3_256(slice) != reference.sha3_256(slice) {
+            return Err(BackendParityError::Sha3_256Mismatch);
+        }
+    }
+
+    // 3. SHA3-384 (rate = 104 bytes): empty, 1B, pad10*1 single-byte edge (103), exact rate (104),
+    //    rate+1 (105), two full rates (208), and multi-block (1,024).
+    for len in [0usize, 1, 103, 104, 105, 208, 1024] {
+        let slice = &input[..len];
+        if candidate.sha3_384(slice) != reference.sha3_384(slice) {
+            return Err(BackendParityError::Sha3_384Mismatch);
+        }
+    }
+
+    // 4. Keccak-f[1600]: all-zero state, alternating bit-pattern state, and chained
+    //    double-permutation state.
+    {
+        let mut cand_zero = [0u64; 25];
+        let mut ref_zero = [0u64; 25];
+        candidate.keccak_f1600(&mut cand_zero);
+        reference.keccak_f1600(&mut ref_zero);
+        if cand_zero != ref_zero {
+            return Err(BackendParityError::KeccakMismatch);
+        }
+
+        let mut cand_alt = [0u64; 25];
+        for (i, lane) in cand_alt.iter_mut().enumerate() {
+            *lane = if i.is_multiple_of(2) {
+                0x5555_5555_5555_5555
+            } else {
+                0xaaaa_aaaa_aaaa_aaaa
+            };
+        }
+        let mut ref_alt = cand_alt;
+        candidate.keccak_f1600(&mut cand_alt);
+        reference.keccak_f1600(&mut ref_alt);
+        if cand_alt != ref_alt {
+            return Err(BackendParityError::KeccakMismatch);
+        }
+
+        let mut cand_chain = [0u64; 25];
+        for (i, lane) in cand_chain.iter_mut().enumerate() {
+            *lane = 0x0123_4567_89ab_cdefu64.wrapping_mul((i as u64) + 1)
+                ^ 0xfedc_ba98_7654_3210u64.rotate_left((i as u32) * 3);
+        }
+        let mut ref_chain = cand_chain;
+        candidate.keccak_f1600(&mut cand_chain);
+        reference.keccak_f1600(&mut ref_chain);
+        if cand_chain != ref_chain {
+            return Err(BackendParityError::KeccakMismatch);
+        }
+        candidate.keccak_f1600(&mut cand_chain);
+        reference.keccak_f1600(&mut ref_chain);
+        if cand_chain != ref_chain {
+            return Err(BackendParityError::KeccakMismatch);
+        }
+    }
+
+    // 5. ChaCha20: counters 0, 1, and u32::MAX edge; partial, exact-block, cross-block, and
+    //    multi-block XORs over non-zero plaintext with non-zero key & nonce.
+    let mut key = [0u8; 32];
+    fill_deterministic(&mut key, 0x13);
+    let mut nonce = [0u8; 12];
+    fill_deterministic(&mut nonce, 0xa7);
+
+    let mut cand_buf = [0u8; 577];
+    let mut ref_buf = [0u8; 577];
+
+    for counter in [0u32, 1u32] {
+        for len in [0usize, 1, 63, 64, 65, 320, 577] {
+            cand_buf[..len].copy_from_slice(&input[..len]);
+            ref_buf[..len].copy_from_slice(&input[..len]);
+            candidate.chacha20_xor(&key, counter, &nonce, &mut cand_buf[..len]);
+            reference.chacha20_xor(&key, counter, &nonce, &mut ref_buf[..len]);
+            if cand_buf[..len] != ref_buf[..len] {
+                return Err(BackendParityError::ChaCha20Mismatch);
+            }
+        }
+    }
+
+    // At counter = u32::MAX, RFC 8439 allows at most 1 block (<= 64 bytes) without counter wrap.
+    for len in [1usize, 63, 64] {
+        cand_buf[..len].copy_from_slice(&input[..len]);
+        ref_buf[..len].copy_from_slice(&input[..len]);
+        candidate.chacha20_xor(&key, u32::MAX, &nonce, &mut cand_buf[..len]);
+        reference.chacha20_xor(&key, u32::MAX, &nonce, &mut ref_buf[..len]);
+        if cand_buf[..len] != ref_buf[..len] {
+            return Err(BackendParityError::ChaCha20Mismatch);
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns the active process-wide [`CryptoBackend`], defaulting to [`ScalarBackend`].
+#[must_use]
+#[inline]
+pub fn active_crypto_backend() -> &'static dyn CryptoBackend {
+    #[cfg(feature = "std")]
+    {
+        let guard = ACTIVE_BACKEND
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.unwrap_or(&SCALAR_BACKEND)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        &SCALAR_BACKEND
+    }
+}
+
+/// Verifies `backend` bit-for-bit against [`ScalarBackend`] via [`verify_backend_bit_exact`] and
+/// registers it as the active process-wide [`CryptoBackend`].
+///
+/// Registration is refused if `backend` differs by even 1 bit on any test vector, if another
+/// backend has already been registered, or in `no_std` builds without `std` synchronization.
+/// On any error the active backend remains unchanged (defaulting to [`ScalarBackend`]).
+pub fn register_verified_crypto_backend(
+    backend: &'static dyn CryptoBackend,
+) -> Result<(), BackendParityError> {
+    verify_backend_bit_exact(backend)?;
+
+    #[cfg(feature = "std")]
+    {
+        let mut slot = ACTIVE_BACKEND
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Err(BackendParityError::AlreadyRegistered);
+        }
+        *slot = Some(backend);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        Err(BackendParityError::UnsupportedInNoStd)
+    }
+}
+
+/// Convenience wrapper around [`register_verified_crypto_backend`] returning `true` iff `backend`
+/// passed bit-exact parity verification and was installed.
+#[must_use]
+pub fn register_crypto_backend(backend: &'static dyn CryptoBackend) -> bool {
+    register_verified_crypto_backend(backend).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +367,211 @@ mod tests {
         assert_ne!(&d1, msg);
         b.chacha20_xor(&key, 1, &nonce, &mut d1);
         assert_eq!(&d1, msg);
+    }
+
+    #[test]
+    fn scalar_backend_passes_bit_exact_parity() {
+        assert_eq!(verify_backend_bit_exact(&ScalarBackend), Ok(()));
+    }
+
+    struct FaultySha256Backend;
+    impl CryptoBackend for FaultySha256Backend {
+        fn sha256(&self, data: &[u8]) -> [u8; 32] {
+            let mut out = ScalarBackend.sha256(data);
+            if data.len() == 1024 {
+                out[31] ^= 0x01;
+            }
+            out
+        }
+        fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha3_256(data)
+        }
+        fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+            ScalarBackend.sha3_384(data)
+        }
+        fn keccak_f1600(&self, state: &mut [u64; 25]) {
+            ScalarBackend.keccak_f1600(state);
+        }
+        fn chacha20_xor(&self, key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+            ScalarBackend.chacha20_xor(key, counter, nonce, data);
+        }
+    }
+
+    struct FaultySha3_256Backend;
+    impl CryptoBackend for FaultySha3_256Backend {
+        fn sha256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha256(data)
+        }
+        fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+            let mut out = ScalarBackend.sha3_256(data);
+            if data.len() == 135 {
+                out[0] ^= 0x80;
+            }
+            out
+        }
+        fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+            ScalarBackend.sha3_384(data)
+        }
+        fn keccak_f1600(&self, state: &mut [u64; 25]) {
+            ScalarBackend.keccak_f1600(state);
+        }
+        fn chacha20_xor(&self, key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+            ScalarBackend.chacha20_xor(key, counter, nonce, data);
+        }
+    }
+
+    struct FaultySha3_384Backend;
+    impl CryptoBackend for FaultySha3_384Backend {
+        fn sha256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha256(data)
+        }
+        fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha3_256(data)
+        }
+        fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+            let mut out = ScalarBackend.sha3_384(data);
+            if data.len() == 104 {
+                out[47] ^= 0x04;
+            }
+            out
+        }
+        fn keccak_f1600(&self, state: &mut [u64; 25]) {
+            ScalarBackend.keccak_f1600(state);
+        }
+        fn chacha20_xor(&self, key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+            ScalarBackend.chacha20_xor(key, counter, nonce, data);
+        }
+    }
+
+    struct FaultyKeccakBackend;
+    impl CryptoBackend for FaultyKeccakBackend {
+        fn sha256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha256(data)
+        }
+        fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha3_256(data)
+        }
+        fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+            ScalarBackend.sha3_384(data)
+        }
+        fn keccak_f1600(&self, state: &mut [u64; 25]) {
+            ScalarBackend.keccak_f1600(state);
+            state[24] ^= 1u64 << 63;
+        }
+        fn chacha20_xor(&self, key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+            ScalarBackend.chacha20_xor(key, counter, nonce, data);
+        }
+    }
+
+    struct FaultyChaCha20Backend;
+    impl CryptoBackend for FaultyChaCha20Backend {
+        fn sha256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha256(data)
+        }
+        fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+            ScalarBackend.sha3_256(data)
+        }
+        fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+            ScalarBackend.sha3_384(data)
+        }
+        fn keccak_f1600(&self, state: &mut [u64; 25]) {
+            ScalarBackend.keccak_f1600(state);
+        }
+        fn chacha20_xor(&self, key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+            ScalarBackend.chacha20_xor(key, counter, nonce, data);
+            if counter == u32::MAX && data.len() == 64 {
+                data[63] ^= 0x02;
+            }
+        }
+    }
+
+    static FAULTY_SHA256: FaultySha256Backend = FaultySha256Backend;
+    static FAULTY_SHA3_256: FaultySha3_256Backend = FaultySha3_256Backend;
+    static FAULTY_SHA3_384: FaultySha3_384Backend = FaultySha3_384Backend;
+    static FAULTY_KECCAK: FaultyKeccakBackend = FaultyKeccakBackend;
+    static FAULTY_CHACHA20: FaultyChaCha20Backend = FaultyChaCha20Backend;
+
+    #[test]
+    fn fault_injected_backends_are_rejected_with_exact_error_variant() {
+        assert_eq!(
+            verify_backend_bit_exact(&FAULTY_SHA256),
+            Err(BackendParityError::Sha256Mismatch)
+        );
+        assert_eq!(
+            register_verified_crypto_backend(&FAULTY_SHA256),
+            Err(BackendParityError::Sha256Mismatch)
+        );
+        assert!(!register_crypto_backend(&FAULTY_SHA256));
+
+        assert_eq!(
+            verify_backend_bit_exact(&FAULTY_SHA3_256),
+            Err(BackendParityError::Sha3_256Mismatch)
+        );
+        assert_eq!(
+            register_verified_crypto_backend(&FAULTY_SHA3_256),
+            Err(BackendParityError::Sha3_256Mismatch)
+        );
+        assert!(!register_crypto_backend(&FAULTY_SHA3_256));
+
+        assert_eq!(
+            verify_backend_bit_exact(&FAULTY_SHA3_384),
+            Err(BackendParityError::Sha3_384Mismatch)
+        );
+        assert_eq!(
+            register_verified_crypto_backend(&FAULTY_SHA3_384),
+            Err(BackendParityError::Sha3_384Mismatch)
+        );
+        assert!(!register_crypto_backend(&FAULTY_SHA3_384));
+
+        assert_eq!(
+            verify_backend_bit_exact(&FAULTY_KECCAK),
+            Err(BackendParityError::KeccakMismatch)
+        );
+        assert_eq!(
+            register_verified_crypto_backend(&FAULTY_KECCAK),
+            Err(BackendParityError::KeccakMismatch)
+        );
+        assert!(!register_crypto_backend(&FAULTY_KECCAK));
+
+        assert_eq!(
+            verify_backend_bit_exact(&FAULTY_CHACHA20),
+            Err(BackendParityError::ChaCha20Mismatch)
+        );
+        assert_eq!(
+            register_verified_crypto_backend(&FAULTY_CHACHA20),
+            Err(BackendParityError::ChaCha20Mismatch)
+        );
+        assert!(!register_crypto_backend(&FAULTY_CHACHA20));
+    }
+
+    #[test]
+    fn verified_backend_registers_once_and_active_backend_stays_consistent() {
+        assert_eq!(
+            active_crypto_backend().sha256(b"parity-check"),
+            ScalarBackend.sha256(b"parity-check")
+        );
+
+        #[cfg(feature = "std")]
+        {
+            assert_eq!(register_verified_crypto_backend(&SCALAR_BACKEND), Ok(()));
+            assert_eq!(
+                register_verified_crypto_backend(&SCALAR_BACKEND),
+                Err(BackendParityError::AlreadyRegistered)
+            );
+            assert!(!register_crypto_backend(&SCALAR_BACKEND));
+            assert_eq!(
+                active_crypto_backend().sha256(b"parity-check"),
+                ScalarBackend.sha256(b"parity-check")
+            );
+        }
+
+        #[cfg(not(feature = "std"))]
+        {
+            assert_eq!(
+                register_verified_crypto_backend(&SCALAR_BACKEND),
+                Err(BackendParityError::UnsupportedInNoStd)
+            );
+            assert!(!register_crypto_backend(&SCALAR_BACKEND));
+        }
     }
 }

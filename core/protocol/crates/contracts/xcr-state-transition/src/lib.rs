@@ -107,6 +107,7 @@ mod staged_ledger;
 pub mod summary;
 pub mod token_payments;
 pub mod tokens;
+pub mod tx_driver;
 pub mod vault;
 
 #[cfg(any(test, feature = "release-suite"))]

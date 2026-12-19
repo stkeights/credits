@@ -68,9 +68,12 @@ pub mod rpc_inheritance;
 pub mod rpc_key_rotation;
 pub mod rpc_node_update;
 pub mod rpc_vault;
+pub mod session_machine;
 pub mod shred;
+pub mod sync_machine;
 pub mod transport_frame;
 pub mod update_abi;
+pub mod update_machine;
 #[doc(hidden)]
 #[cfg(any(test, feature = "std"))]
 pub mod wire_test_kit;

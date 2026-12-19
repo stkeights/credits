@@ -59,7 +59,7 @@ pub const MAX_DAG_WAVES_PER_EPOCH: u64 = 8;
 pub const MAX_DAG_ROUNDS_PER_EPOCH: u64 = MAX_DAG_WAVES_PER_EPOCH * 3;
 
 /// Computes the canonical [`SealDagOrderRef`] committing to all non-empty certified waves in
-/// ascending `wave` order (`CLAIM-CONS-01`). Returns `None` when no non-empty certified waves exist.
+/// ascending `wave` order. Returns `None` when no non-empty certified waves exist.
 pub fn compute_dag_order_ref(
     epoch: EpochId,
     certified_waves: &BTreeMap<u64, (DagOrderCertificate, Vec<Hash32>)>,
@@ -121,7 +121,7 @@ pub fn flatten_certified_ops(
     out
 }
 
-/// Validates that `proposed_ops` respects `certified_ops` (`CLAIM-CONS-01`):
+/// Validates that `proposed_ops` respects `certified_ops`:
 /// 1. No uncertified op appears before any certified op (prefix property).
 /// 2. All certified ops present in `proposed_ops` appear in their exact certified relative order
 ///    (anti-reordering property).

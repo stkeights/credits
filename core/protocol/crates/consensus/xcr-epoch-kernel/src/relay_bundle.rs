@@ -58,7 +58,7 @@ use crate::seal::{RelaySealContext, Verdict, VerifiedSeal};
 /// Domain tag for canonical `SealRelayRef::receipt_bundle_digest` commitments.
 pub const SEAL_RELAY_BUNDLE_DOMAIN: &str = "XCR.SEAL.RELAY_BUNDLE.V1";
 
-/// Domain tag for canonical seal-vote relay receipt digests (`CLAIM-MINE-02`).
+/// Domain tag for canonical seal-vote relay receipt digests.
 pub const SEAL_VOTE_RELAY_DOMAIN: &str = "XCR.SEAL.VOTE.RELAY.V1";
 
 /// Wire-safe byte budget for one locally published `RelayReceiptBundle` packet (leaves ample
@@ -69,7 +69,7 @@ pub const MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES: usize = 96 * 1024;
 pub const MAX_LOCAL_RELAY_BUNDLE_RECEIPTS: usize = 24;
 
 /// Canonical domain-separated commitment over the sorted `(relay_node, receipt_root)` pairs of
-/// every `EdgeRelay` commitment share included in a seal (`CLAIM-MINE-02`).
+/// every `EdgeRelay` commitment share included in a seal.
 ///
 /// Returns `Hash32::ZERO` when `commitments` is empty so a seal with zero active relays still
 /// carries a canonical `SealRelayRef { receipt_bundle_digest: Hash32::ZERO, confirm_ms, relay_count: 0 }`.

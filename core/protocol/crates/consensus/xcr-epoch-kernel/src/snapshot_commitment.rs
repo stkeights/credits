@@ -140,7 +140,7 @@ pub fn attested_snapshot_root(ledger_root: &Hash32, items_digest: &Hash32) -> Ha
     )
 }
 
-/// Full-width versioned snapshot commitment (`CLAIM-SAFE-14`):
+/// Full-width versioned snapshot commitment:
 /// - `V1_256`: bit-identical to [`attested_snapshot_root`];
 /// - `V2_384`: `SHA3-384` under `"XCR.NODE.SNAPSHOT_ROOT.V2"` over the 48-byte ledger commitment
 ///   and 48-byte streamed items digest (no 256-bit choke point);

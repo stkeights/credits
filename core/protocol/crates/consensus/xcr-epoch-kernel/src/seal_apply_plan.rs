@@ -462,7 +462,7 @@ pub fn build_daily_archival_plan(
     plan
 }
 
-/// Updates `clock` after applying a seal for `epoch` dated `seal_time_unix` (`CLAIM-SAFE-10b`).
+/// Updates `clock` after applying a seal for `epoch` dated `seal_time_unix`.
 ///
 /// When `proof` is [`SealProof::Certified`] and `sealing_committee` is supplied, extracts every
 /// committee member's signed `reported_unix` precommit sample and advances `clock` via the
@@ -534,7 +534,7 @@ pub fn advance_consensus_clock(
 }
 
 /// Reconstructs [`ConsensusClock`] and the latest certified median-time-past
-/// (`prev_cert_mtp_unix`) from an ascending sequence of retained [`SealLink`]s (`CLAIM-SAFE-10b`).
+/// (`prev_cert_mtp_unix`) from an ascending sequence of retained [`SealLink`]s.
 pub fn reconstruct_consensus_clock(
     links: &[&SealLink],
     fallback_last_seal_time_unix: u64,

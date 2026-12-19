@@ -507,16 +507,27 @@ fn score_verified_seal_relay_receipts(
 
     // Build `eligible_cpu_receivers` strictly from verified CPU share authors in this seal plus
     // members of `current_committee` (non-mining Sybils can never issue valid receipts).
-    let mut eligible_addrs: BTreeSet<Address> = verified
-        .dag
-        .shares()
-        .iter()
-        .filter(|sh| matches!(sh.work, WorkProof::CpuVm { .. }))
-        .map(|sh| sh.author)
-        .collect();
+    // Also collect PoNC-backed `eligible_relays` = `eligible_cpu_receivers` keys PLUS the explicit
+    // `sh.reward` pay-to wallet address of any verified `CpuVm` share (whose author holds real
+    // PoNC work and whose beneficiary count is capped 1-to-1 by `CONS-10`), while recording
+    // `author_to_reward` so a validator can never issue self-receipts to its own `pay_to` wallet.
+    let mut eligible_addrs: BTreeSet<Address> = BTreeSet::new();
+    let mut eligible_relays: BTreeSet<Address> = BTreeSet::new();
+    let mut author_to_reward: BTreeMap<Address, Address> = BTreeMap::new();
+    for sh in verified.dag.shares() {
+        if matches!(sh.work, WorkProof::CpuVm { .. }) {
+            eligible_addrs.insert(sh.author);
+            eligible_relays.insert(sh.author);
+            if let Some(rew) = sh.reward {
+                eligible_relays.insert(rew);
+                author_to_reward.insert(sh.author, rew);
+            }
+        }
+    }
     if let Some(comm) = current_committee {
         for m in comm.members() {
             eligible_addrs.insert(m.address);
+            eligible_relays.insert(m.address);
         }
     }
     let mut eligible_cpu_receivers: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
@@ -550,8 +561,12 @@ fn score_verified_seal_relay_receipts(
     let mut verified_by_relay: BTreeMap<Address, Vec<SignedRelayReceipt>> = BTreeMap::new();
     for receipt in &relay_ctx.relay_receipts {
         if !commitment_map.contains_key(&receipt.relay_node)
-            || !eligible_cpu_receivers.contains_key(&receipt.relay_node)
+            || !eligible_relays.contains(&receipt.relay_node)
         {
+            continue;
+        }
+        // Reject self-receipts from a validator to its own `pay_to` wallet address.
+        if author_to_reward.get(&receipt.receiver_node) == Some(&receipt.relay_node) {
             continue;
         }
         let Some(bundle) = eligible_cpu_receivers.get(&receipt.receiver_node) else {
@@ -616,6 +631,7 @@ fn score_verified_seal_relay_receipts(
         known_packet_digests: None,
         preverified: true,
         key_cache: Some(&key_cache),
+        eligible_relays: Some(&eligible_relays),
     };
     score_relay_receipts_with_options(
         &chain,
@@ -3067,6 +3083,265 @@ mod tests {
         assert!(
             sybil_credits.is_empty(),
             "sybil receipt must not satisfy receipt_root or min_distinct_peers"
+        );
+    }
+
+    #[test]
+    fn edge_relay_pay_to_wallet_earns_rewards_and_blocks_self_and_sybil() {
+        use xcr_ponc::RelayTrafficKind;
+
+        let active_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.edge_relay_rewards = true;
+            })
+            .unwrap();
+        let chain = active_rules.network().chain_domain();
+        let epoch = EpochId(1);
+        let r1 = active_rules.rules_at(epoch);
+        let seed = Hash32([0x5e; 32]);
+
+        let mut miner_a =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+        let mut miner_b =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x22; 32]);
+        let mut relay_val =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x33; 32]);
+        let relay_wallet = Keypair::from_seed(SignatureScheme::Ed25519, [0x44; 32]);
+        let sybil_relay = Keypair::from_seed(SignatureScheme::Ed25519, [0x55; 32]);
+
+        let cpu_a = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner_a.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let cpu_b = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner_b.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        // Relay node mines CPU with a separate `pay_to` wallet (`relay_wallet`) and authors its
+        // EdgeRelay commitment share under `relay_wallet.address()`, matching `xcr-node`.
+        let cpu_relay = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            relay_val.address(),
+            Some(relay_wallet.address()),
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+
+        let mut bundles = BTreeMap::new();
+        bundles.insert(
+            miner_a.address(),
+            miner_a.hybrid_key_bundle().unwrap().clone(),
+        );
+        bundles.insert(
+            miner_b.address(),
+            miner_b.hybrid_key_bundle().unwrap().clone(),
+        );
+        bundles.insert(
+            relay_val.address(),
+            relay_val.hybrid_key_bundle().unwrap().clone(),
+        );
+
+        // 1. Two independent eligible receivers sign receipts for `relay_wallet` -> earns credit!
+        let rec_a = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_wallet.address(),
+            RelayTrafficKind::FastPayment,
+            Hash32([0xa1; 32]),
+            &mut miner_a,
+        )
+        .unwrap();
+        let rec_b = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_wallet.address(),
+            RelayTrafficKind::ContractOp,
+            Hash32([0xb2; 32]),
+            &mut miner_b,
+        )
+        .unwrap();
+        let valid_receipts = vec![rec_a.clone(), rec_b];
+        let valid_root = compute_receipt_root(epoch, relay_wallet.address(), &valid_receipts);
+        let relay_share = ComputeShare::new_edge_relay_share(
+            epoch,
+            relay_wallet.address(),
+            vec![cpu_a.id],
+            2,
+            valid_root,
+        )
+        .unwrap();
+        let verified = verify_seal_shares(
+            &active_rules,
+            epoch,
+            &seed,
+            &[],
+            &[
+                (cpu_a.clone(), miner_a.public_key(), miner_a.public_key()),
+                (cpu_b.clone(), miner_b.public_key(), miner_b.public_key()),
+                (
+                    cpu_relay.clone(),
+                    relay_val.public_key(),
+                    relay_wallet.public_key(),
+                ),
+                (
+                    relay_share,
+                    relay_wallet.public_key(),
+                    relay_wallet.public_key(),
+                ),
+            ],
+        )
+        .expect("seal with pay_to EdgeRelay share verifies");
+        let credits = score_verified_seal_relay_receipts(
+            &active_rules,
+            epoch,
+            &verified,
+            None,
+            &RelaySealContext {
+                chain: Some(chain),
+                relay_receipts: valid_receipts,
+                epoch_confirm_ms: Some(1_000),
+                receiver_bundles: bundles.clone(),
+                receipt_proofs: BTreeMap::new(),
+            },
+        );
+        assert_eq!(credits.get(&relay_wallet.address()), Some(&2));
+
+        // 2. Self-receipt from `relay_val` to its own `pay_to` wallet `relay_wallet` is rejected!
+        let self_rec = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_wallet.address(),
+            RelayTrafficKind::FastPayment,
+            Hash32([0xc3; 32]),
+            &mut relay_val,
+        )
+        .unwrap();
+        let self_receipts = vec![rec_a, self_rec];
+        let self_root = compute_receipt_root(epoch, relay_wallet.address(), &self_receipts);
+        let self_share = ComputeShare::new_edge_relay_share(
+            epoch,
+            relay_wallet.address(),
+            vec![cpu_a.id],
+            2,
+            self_root,
+        )
+        .unwrap();
+        let verified_self = verify_seal_shares(
+            &active_rules,
+            epoch,
+            &seed,
+            &[],
+            &[
+                (cpu_a.clone(), miner_a.public_key(), miner_a.public_key()),
+                (cpu_b.clone(), miner_b.public_key(), miner_b.public_key()),
+                (
+                    cpu_relay.clone(),
+                    relay_val.public_key(),
+                    relay_wallet.public_key(),
+                ),
+                (
+                    self_share,
+                    relay_wallet.public_key(),
+                    relay_wallet.public_key(),
+                ),
+            ],
+        )
+        .unwrap();
+        let self_credits = score_verified_seal_relay_receipts(
+            &active_rules,
+            epoch,
+            &verified_self,
+            None,
+            &RelaySealContext {
+                chain: Some(chain),
+                relay_receipts: self_receipts,
+                epoch_confirm_ms: Some(1_000),
+                receiver_bundles: bundles.clone(),
+                receipt_proofs: BTreeMap::new(),
+            },
+        );
+        assert!(
+            self_credits.is_empty(),
+            "self-receipt to validator's own pay_to wallet must be rejected"
+        );
+
+        // 3. Zero-PoW Sybil relay address (not a CPU author, committee member, or CPU pay_to) -> 0!
+        let syb_a = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            sybil_relay.address(),
+            RelayTrafficKind::FastPayment,
+            Hash32([0xd1; 32]),
+            &mut miner_a,
+        )
+        .unwrap();
+        let syb_b = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            sybil_relay.address(),
+            RelayTrafficKind::ContractOp,
+            Hash32([0xd2; 32]),
+            &mut miner_b,
+        )
+        .unwrap();
+        let syb_receipts = vec![syb_a, syb_b];
+        let syb_root = compute_receipt_root(epoch, sybil_relay.address(), &syb_receipts);
+        let syb_share = ComputeShare::new_edge_relay_share(
+            epoch,
+            sybil_relay.address(),
+            vec![cpu_a.id],
+            2,
+            syb_root,
+        )
+        .unwrap();
+        let verified_syb = verify_seal_shares(
+            &active_rules,
+            epoch,
+            &seed,
+            &[],
+            &[
+                (cpu_a, miner_a.public_key(), miner_a.public_key()),
+                (cpu_b, miner_b.public_key(), miner_b.public_key()),
+                (cpu_relay, relay_val.public_key(), relay_wallet.public_key()),
+                (
+                    syb_share,
+                    sybil_relay.public_key(),
+                    sybil_relay.public_key(),
+                ),
+            ],
+        )
+        .unwrap();
+        let syb_credits = score_verified_seal_relay_receipts(
+            &active_rules,
+            epoch,
+            &verified_syb,
+            None,
+            &RelaySealContext {
+                chain: Some(chain),
+                relay_receipts: syb_receipts,
+                epoch_confirm_ms: Some(1_000),
+                receiver_bundles: bundles,
+                receipt_proofs: BTreeMap::new(),
+            },
+        );
+        assert!(
+            syb_credits.is_empty(),
+            "zero-PoW Sybil relay address must earn 0 forwarding credits"
         );
     }
 
