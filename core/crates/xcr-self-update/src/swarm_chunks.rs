@@ -36,6 +36,12 @@
 //! manifest, serving them on under per-peer and global rate limits, rotating away from stalled or
 //! malicious peers, and offloading `--self-check` + `--constitution-report` verification onto a
 //! background worker thread so the node's consensus event loop is never blocked (`WAL Audit C-10`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Pure `32 KiB` Merkle chunk verification, missing-chunk tracking,
+//!   and final binary assembly delegate solely to
+//!   `xcr_wire_protocol::update_machine::SwarmChunkAssembler`; this module retains only OS chunk
+//!   disk staging, peer-rotation penalties, rate-limited serving, and background worker dispatch.
 
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
@@ -80,9 +86,32 @@ fn penalize_chunk_peer(
     entry.1 = now + Duration::from_secs(backoff_secs);
 }
 
+/// Builds a fully populated, verified [`SwarmChunkAssembler`] for an already-verified binary image
+/// (used for HTTPS fallback, disk reload, and Gate 3 of [`authorize_binary_swap`]).
+pub(super) fn build_completed_assembler(
+    manifest: &NodeReleaseManifest,
+    authority: &ReleaseAuthority,
+    target: PlatformTarget,
+    bytes: &[u8],
+    tree: &BinaryChunkTree,
+) -> Option<SwarmChunkAssembler> {
+    let mut assembler =
+        SwarmChunkAssembler::from_node_manifest(manifest, authority, target).ok()?;
+    for idx in 0..tree.total_chunks() {
+        let start = idx as usize * NODE_RELEASE_CHUNK_BYTES;
+        let end = ((idx as usize + 1) * NODE_RELEASE_CHUNK_BYTES).min(bytes.len());
+        let proof = tree.prove(idx)?;
+        assembler
+            .ingest_chunk(idx, bytes[start..end].to_vec(), &proof)
+            .ok()?;
+    }
+    assembler.is_complete().then_some(assembler)
+}
+
 impl NodeSwarmUpdater {
-    /// Handles an operator/CI `SeedNodeReleaseChunk` RPC, verifying the Merkle proof on every
-    /// `32 KiB` chunk and assembling `<data_dir>/releases/build-<N>/<target>` for swarm seeding!
+    /// Handles an operator/CI `SeedNodeReleaseChunk` RPC, delegating `32 KiB` Merkle chunk
+    /// verification, missing-chunk tracking, and final byte assembly to [`SwarmChunkAssembler`]
+    /// while persisting staged part files under `<data_dir>/releases/build-<N>/<target>.parts`.
     pub fn ingest_rpc_seed_chunk(
         &mut self,
         wire: &SeedNodeReleaseChunkWire,
@@ -94,12 +123,18 @@ impl NodeSwarmUpdater {
         }
         let target = PlatformTarget::parse(&wire.target)
             .ok_or_else(|| format!("unsupported platform target `{}`", wire.target))?;
-        let Some((&build, manifest)) = self.manifests.iter().rev().find(|(_, m)| {
-            (!wire.manifest_text.trim().is_empty()
-                && NodeReleaseManifest::from_manifest_text(&wire.manifest_text)
-                    .is_some_and(|parsed| parsed.build_number == m.build_number))
-                || wire.manifest_text.trim().is_empty()
-        }) else {
+        let Some((build, manifest)) = self
+            .manifests
+            .iter()
+            .rev()
+            .find(|(_, m)| {
+                (!wire.manifest_text.trim().is_empty()
+                    && NodeReleaseManifest::from_manifest_text(&wire.manifest_text)
+                        .is_some_and(|parsed| parsed.build_number == m.build_number))
+                    || wire.manifest_text.trim().is_empty()
+            })
+            .map(|(&b, m)| (b, m.clone()))
+        else {
             return Err("send manifest_text on chunk 0 before seeding binary chunks".to_owned());
         };
         let art = manifest.artifacts.get(&target).cloned().ok_or_else(|| {
@@ -111,20 +146,37 @@ impl NodeSwarmUpdater {
         if wire.total_chunks != art.total_chunks() {
             return Err("chunk count does not match signed manifest byte_len".to_owned());
         }
-        if !verify_binary_chunk(
-            wire.chunk_index,
-            wire.total_chunks,
-            &wire.chunk_bytes,
-            &wire.merkle_proof,
-            &art.chunk_merkle_root,
-        ) {
-            return Err(format!(
-                "Merkle proof verification failed for chunk {}/{}",
-                wire.chunk_index, wire.total_chunks
-            ));
-        }
 
-        // Ensure we have an assembly buffer (either `active_download` or a staging directory):
+        let authority = *self.chain.head();
+        let key = (build, target);
+        if let std::collections::btree_map::Entry::Vacant(e) = self.rpc_seed_assemblers.entry(key) {
+            let asm = SwarmChunkAssembler::from_node_manifest(&manifest, &authority, target)
+                .map_err(|err| format!("failed initializing chunk assembler: {err}"))?;
+            e.insert(asm);
+        }
+        let is_complete = {
+            let assembler = self
+                .rpc_seed_assemblers
+                .get_mut(&key)
+                .expect("inserted above");
+            let ingest_res = assembler.ingest_chunk(
+                wire.chunk_index,
+                wire.chunk_bytes.clone(),
+                &wire.merkle_proof,
+            );
+            match ingest_res {
+                Ok(_) | Err(ChunkAssemblyError::DuplicateChunk(_)) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Merkle proof verification failed for chunk {}/{}: {e}",
+                        wire.chunk_index, wire.total_chunks
+                    ));
+                }
+            }
+            assembler.is_complete()
+        };
+
+        // Persist the verified chunk on disk for crash-resilient staging.
         let part_dir = self
             .build_dir(build)
             .join(format!("{}.parts", target.as_str()));
@@ -133,15 +185,25 @@ impl NodeSwarmUpdater {
         crate::binary_swap::ensure_not_symlink(&chunk_path).map_err(|e| e.to_string())?;
         fs::write(&chunk_path, &wire.chunk_bytes).map_err(|e| e.to_string())?;
 
-        // Check if all chunks are now on disk in `part_dir`:
-        let mut all_present = true;
-        for idx in 0..wire.total_chunks {
-            if !part_dir.join(format!("{idx:06}.chunk")).exists() {
-                all_present = false;
-                break;
-            }
+        if is_complete {
+            let completed = self
+                .rpc_seed_assemblers
+                .remove(&key)
+                .expect("checked complete");
+            let assembled = completed
+                .assemble_verified()
+                .map_err(|e| format!("assembled binary verification failed: {e}"))?;
+            let _ = fs::remove_dir_all(&part_dir);
+            self.verified_assemblers.insert(key, completed);
+            let msg = self.finalize_assembled_binary(build, target, &art, assembled)?;
+            return Ok((newly_announced, true, msg));
         }
-        if !all_present {
+
+        // Cross-restart fallback: if earlier chunks were persisted on disk before a restart,
+        // verify the complete image through `SwarmChunkAssembler` once all files exist.
+        let all_on_disk =
+            (0..wire.total_chunks).all(|idx| part_dir.join(format!("{idx:06}.chunk")).exists());
+        if !all_on_disk {
             return Ok((
                 newly_announced,
                 false,
@@ -154,20 +216,40 @@ impl NodeSwarmUpdater {
             ));
         }
 
-        let mut assembled = Vec::with_capacity(art.byte_len as usize);
+        let mut disk_bytes = Vec::with_capacity(art.byte_len as usize);
         for idx in 0..wire.total_chunks {
             let part = fs::read(part_dir.join(format!("{idx:06}.chunk")))
                 .map_err(|e| format!("read chunk {idx}: {e}"))?;
-            assembled.extend_from_slice(&part);
+            disk_bytes.extend_from_slice(&part);
         }
+        let tree = BinaryChunkTree::build(&disk_bytes)
+            .ok_or_else(|| "failed building chunk Merkle tree from disk parts".to_owned())?;
+        let completed = build_completed_assembler(
+            &manifest,
+            &authority,
+            target,
+            &disk_bytes,
+            &tree,
+        )
+        .ok_or_else(|| {
+            format!(
+                "assembled binary for build {build} ({}) failed SwarmChunkAssembler verification",
+                target.as_str()
+            )
+        })?;
+        let assembled = completed
+            .assemble_verified()
+            .map_err(|e| format!("assembled binary verification failed: {e}"))?;
+        self.rpc_seed_assemblers.remove(&key);
         let _ = fs::remove_dir_all(&part_dir);
+        self.verified_assemblers.insert(key, completed);
         let msg = self.finalize_assembled_binary(build, target, &art, assembled)?;
         Ok((newly_announced, true, msg))
     }
 
-    /// Processes an incoming `P2pMessage::ReleaseChunkData` from `from_peer`, verifying its Merkle
-    /// path against the signed manifest root and penalizing bad chunk peers so future requests
-    /// rotate away from them (`WAL Audit C-10`).
+    /// Processes an incoming `P2pMessage::ReleaseChunkData` from `from_peer`, delegating chunk
+    /// verification, missing-chunk tracking, and final byte assembly to [`SwarmChunkAssembler`]
+    /// while penalizing bad chunk peers so future requests rotate away from them (`WAL Audit C-10`).
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_p2p_chunk_from(
         &mut self,
@@ -185,51 +267,56 @@ impl NodeSwarmUpdater {
         let Some(dl) = self.active_download.as_mut() else {
             return Ok(false);
         };
-        if dl.build_number != build_number || dl.target != target || dl.total_chunks != total_chunks
+        if dl.build_number != build_number
+            || dl.target != target
+            || dl.assembler.total_chunks() != total_chunks
         {
-            return Ok(false);
-        }
-        if dl.verified_chunks.contains_key(&chunk_index) {
-            dl.in_flight.remove(&chunk_index);
             return Ok(false);
         }
         let now = Instant::now();
         let tracked_peer = dl.in_flight.remove(&chunk_index).map(|(p, _)| p);
-        if !verify_binary_chunk(
-            chunk_index,
-            total_chunks,
-            &chunk_bytes,
-            &merkle_proof,
-            &dl.artifact.chunk_merkle_root,
-        ) {
-            if let Some(bad_peer) = from_peer.or(tracked_peer) {
-                penalize_chunk_peer(&mut dl.peer_penalties, bad_peer, CORRUPT_CHUNK_STRIKES, now);
-            }
-            return Err(format!(
-                "rejected corrupted P2P chunk {chunk_index}/{total_chunks} for build {build_number}"
-            ));
-        }
-        dl.last_progress_at = now;
-        dl.verified_chunks
-            .insert(chunk_index, (chunk_bytes, merkle_proof));
-
-        if dl.verified_chunks.len() == dl.total_chunks as usize {
-            let finished = self.active_download.take().unwrap();
-            let mut assembled = Vec::with_capacity(finished.artifact.byte_len as usize);
-            for idx in 0..finished.total_chunks {
-                if let Some((part, _)) = finished.verified_chunks.get(&idx) {
-                    assembled.extend_from_slice(part);
+        match dl
+            .assembler
+            .ingest_chunk(chunk_index, chunk_bytes.clone(), &merkle_proof)
+        {
+            Err(ChunkAssemblyError::DuplicateChunk(_)) => Ok(false),
+            Err(e) => {
+                if let Some(bad_peer) = from_peer.or(tracked_peer) {
+                    penalize_chunk_peer(
+                        &mut dl.peer_penalties,
+                        bad_peer,
+                        CORRUPT_CHUNK_STRIKES,
+                        now,
+                    );
                 }
+                Err(format!(
+                    "rejected corrupted P2P chunk {chunk_index}/{total_chunks} for build {build_number}: {e}"
+                ))
             }
-            self.finalize_assembled_binary(
-                finished.build_number,
-                finished.target,
-                &finished.artifact,
-                assembled,
-            )?;
-            return Ok(true);
+            Ok(ChunkIngestStatus::Accepted { .. }) => {
+                dl.last_progress_at = now;
+                dl.relay_chunks
+                    .insert(chunk_index, (chunk_bytes, merkle_proof));
+                Ok(false)
+            }
+            Ok(ChunkIngestStatus::Complete) => {
+                dl.last_progress_at = now;
+                let finished = self.active_download.take().unwrap();
+                let assembled = finished
+                    .assembler
+                    .assemble_verified()
+                    .map_err(|e| e.to_string())?;
+                self.verified_assemblers
+                    .insert((finished.build_number, finished.target), finished.assembler);
+                self.finalize_assembled_binary(
+                    finished.build_number,
+                    finished.target,
+                    &finished.artifact,
+                    assembled,
+                )?;
+                Ok(true)
+            }
         }
-        Ok(false)
     }
 
     /// Processes an incoming `P2pMessage::ReleaseChunkData`, penalizing the in-flight peer if the
@@ -316,7 +403,11 @@ impl NodeSwarmUpdater {
             outcome,
         } = job;
         match outcome {
-            Ok(first_new_rule) => {
+            Ok(PreflightSuccess {
+                first_new_rule,
+                self_check_stdout,
+                constitution_report_lines,
+            }) => {
                 // Re-verify `tmp_path` SHA-256 immediately before placing it at `final_path`
                 // so a local attacker cannot tamper with it during the pre-flight window.
                 if let Err(e) =
@@ -334,6 +425,25 @@ impl NodeSwarmUpdater {
                     return Err(e.to_string());
                 }
                 self.record_first_new_rule_epoch(build_number, first_new_rule);
+                self.record_preflight_evidence(
+                    build_number,
+                    self_check_stdout,
+                    constitution_report_lines,
+                );
+                if !self
+                    .verified_assemblers
+                    .contains_key(&(build_number, target))
+                    && let Some(manifest) = self.manifests.get(&build_number)
+                    && let Some(asm) = build_completed_assembler(
+                        manifest,
+                        self.chain.head(),
+                        target,
+                        &assembled,
+                        &tree,
+                    )
+                {
+                    self.verified_assemblers.insert((build_number, target), asm);
+                }
                 self.staged_verified_exes.insert(build_number, final_path);
                 self.seeded_binaries.insert(
                     (build_number, target),
@@ -422,20 +532,28 @@ impl NodeSwarmUpdater {
             thread::Builder::new()
                 .name("xcr-update-preflight".to_owned())
                 .spawn(move || {
-                    let outcome = run_preflight_self_check(&worker_tmp_path)
-                        .and_then(|reported| {
+                    let outcome = super::self_check::run_preflight_self_check_banner(&worker_tmp_path)
+                        .and_then(|(reported, self_check_stdout)| {
                             if reported == build_number {
-                                Ok(())
+                                Ok(self_check_stdout)
                             } else {
                                 Err(format!(
                                     "the binary reports build {reported}, its manifest says {build_number}"
                                 ))
                             }
                         })
-                        .and_then(|()| {
-                            super::constitution::run_constitution_check_with_challenge(
-                                &worker_tmp_path, network, first_seen, challenge,
+                        .and_then(|self_check_stdout| {
+                            super::constitution::run_constitution_check_with_evidence(
+                                &worker_tmp_path,
+                                network,
+                                first_seen,
+                                challenge,
                             )
+                            .map(|(first_new_rule, constitution_report_lines)| PreflightSuccess {
+                                first_new_rule,
+                                self_check_stdout,
+                                constitution_report_lines,
+                            })
                             .map_err(|why| format!("money-rule check: {why}"))
                         });
                     let _ = tx.send(PreflightJobResult {
@@ -481,6 +599,15 @@ impl NodeSwarmUpdater {
             return Err(e.to_string());
         }
 
+        if !self
+            .verified_assemblers
+            .contains_key(&(build_number, target))
+            && let Some(manifest) = self.manifests.get(&build_number)
+            && let Some(asm) =
+                build_completed_assembler(manifest, self.chain.head(), target, &assembled, &tree)
+        {
+            self.verified_assemblers.insert((build_number, target), asm);
+        }
         self.seeded_binaries.insert(
             (build_number, target),
             SeededArtifact {
@@ -546,13 +673,13 @@ impl NodeSwarmUpdater {
         if let Some(dl) = &self.active_download
             && dl.build_number == build_number
             && dl.target == target
-            && let Some((bytes, proof)) = dl.verified_chunks.get(&chunk_index)
+            && let Some((bytes, proof)) = dl.relay_chunks.get(&chunk_index)
         {
             return Some(P2pMessage::ReleaseChunkData {
                 build_number,
                 target: target.as_str().to_owned(),
                 chunk_index,
-                total_chunks: dl.total_chunks,
+                total_chunks: dl.assembler.total_chunks(),
                 chunk_bytes: bytes.clone(),
                 merkle_proof: proof.clone(),
             });
@@ -668,11 +795,11 @@ impl NodeSwarmUpdater {
         };
 
         let mut out = Vec::new();
-        for idx in 0..dl.total_chunks {
+        for idx in dl.assembler.missing_chunks() {
             if dl.in_flight.len() >= MAX_IN_FLIGHT_SWARM_CHUNKS {
                 break;
             }
-            if dl.verified_chunks.contains_key(&idx) || dl.in_flight.contains_key(&idx) {
+            if dl.in_flight.contains_key(&idx) {
                 continue;
             }
             let peer = pool[dl.peer_cursor % pool.len()];

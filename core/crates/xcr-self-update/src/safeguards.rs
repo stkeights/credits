@@ -36,6 +36,13 @@
 //! passes on this node, after its self-check and before it may install, and what the operator
 //! sees of them.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Notice-period timing and deterministic per-node canary/early/main
+//!   rollout slot scheduling delegate solely to
+//!   `xcr_wire_protocol::update_machine::{NoticePeriodAndRolloutGate, RolloutSchedule,
+//!   RolloutGateRefused}`; this module retains only OS evidence persistence and shadow-run
+//!   orchestration.
+//!
 //! 1. The money-rule check ([`super::constitution`]), once, right after the self-check.
 //! 2. The shadow run ([`super::shadow`]) on this node's live ledger, for a day of seals. It is
 //!    also the notice period: nothing installs earlier than it ends.
@@ -46,12 +53,23 @@
 //! `releases/build-<N>/rejected.txt` across restarts.
 
 use super::health::{HealthMeter, HealthWatch, RollbackCause};
-use super::shadow::{ShadowRun, ShadowVerdict, required_shadow_seals};
+use super::shadow::{ShadowRun, ShadowTranscript, ShadowVerdict, required_shadow_seals};
 use super::*;
 
 const REJECTED_FILE: &str = "rejected.txt";
 const PASSED_FILE: &str = "shadow_passed.txt";
 const NEW_RULE_FILE: &str = "first_new_rule_epoch.txt";
+const PREFLIGHT_SELF_CHECK_FILE: &str = "preflight_self_check.txt";
+const CONSTITUTION_REPORT_FILE: &str = "constitution_report.txt";
+const SHADOW_TRANSCRIPT_FILE: &str = "shadow_transcript.txt";
+
+/// Verbatim pre-flight `--self-check` banner and `--constitution-report` lines retained for
+/// Gates 4 and 5 of [`authorize_binary_swap`].
+#[derive(Clone, Debug)]
+pub(super) struct PreflightEvidence {
+    pub(super) self_check_stdout: String,
+    pub(super) constitution_report_lines: Vec<String>,
+}
 
 /// The safeguards' state in the updater.
 pub struct Safeguards {
@@ -59,6 +77,10 @@ pub struct Safeguards {
     pub(super) shadow: Option<ShadowRun>,
     /// Builds whose shadow run passed, with the epoch it passed at.
     pub(super) passed: BTreeMap<u64, u64>,
+    /// Verified `--self-check` and `--constitution-report` outputs keyed by build number.
+    pub(super) preflight_evidence: BTreeMap<u64, PreflightEvidence>,
+    /// Completed `--shadow-replay` transcripts keyed by build number.
+    pub(super) shadow_transcripts: BTreeMap<u64, ShadowTranscript>,
     /// For each checked build, the earliest epoch a rule it adds could activate.
     pub(super) first_new_rule: BTreeMap<u64, Option<u64>>,
     /// Why each refused build was refused.
@@ -75,6 +97,8 @@ impl Safeguards {
             network: NetworkProfile::LocalDevnet,
             shadow: None,
             passed: BTreeMap::new(),
+            preflight_evidence: BTreeMap::new(),
+            shadow_transcripts: BTreeMap::new(),
             first_new_rule: BTreeMap::new(),
             refused: BTreeMap::new(),
             health: HealthMeter::default(),
@@ -83,6 +107,33 @@ impl Safeguards {
             last_rollback_cause: None,
         }
     }
+}
+
+fn load_shadow_transcript(path: &Path) -> Option<ShadowTranscript> {
+    if crate::binary_swap::ensure_not_symlink(path).is_err() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let mut expected_checkpoints = Vec::new();
+    let mut observed_shadow_lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        observed_shadow_lines.push(trimmed.to_owned());
+        if let Some(cp) = xcr_wire_protocol::update_abi::parse_shadow_checkpoint(trimmed) {
+            expected_checkpoints.push(cp);
+        }
+    }
+    if expected_checkpoints.is_empty() {
+        return None;
+    }
+    Some(ShadowTranscript {
+        expected_checkpoints,
+        observed_shadow_lines,
+        conduct: TrialConductGate::default(),
+    })
 }
 
 /// The seals a shadow run needs on `network`. A local development network may set fewer with
@@ -117,6 +168,8 @@ impl NodeSwarmUpdater {
                 self.manifests.remove(&b);
                 self.staged_verified_exes.remove(&b);
                 self.seeded_binaries.retain(|(sb, _), _| *sb != b);
+                self.verified_assemblers.retain(|(sb, _), _| *sb != b);
+                self.rpc_seed_assemblers.retain(|(sb, _), _| *sb != b);
                 if self
                     .active_download
                     .as_ref()
@@ -154,6 +207,22 @@ impl NodeSwarmUpdater {
             {
                 self.safeguards.passed.insert(build, epoch);
             }
+            if let Ok(self_check_stdout) = fs::read_to_string(dir.join(PREFLIGHT_SELF_CHECK_FILE))
+                && let Ok(const_raw) = fs::read_to_string(dir.join(CONSTITUTION_REPORT_FILE))
+            {
+                let constitution_report_lines: Vec<String> =
+                    const_raw.lines().map(str::to_owned).collect();
+                self.safeguards.preflight_evidence.insert(
+                    build,
+                    PreflightEvidence {
+                        self_check_stdout,
+                        constitution_report_lines,
+                    },
+                );
+            }
+            if let Some(transcript) = load_shadow_transcript(&dir.join(SHADOW_TRANSCRIPT_FILE)) {
+                self.safeguards.shadow_transcripts.insert(build, transcript);
+            }
             if let Ok(t) = fs::read_to_string(dir.join(NEW_RULE_FILE)) {
                 self.safeguards
                     .first_new_rule
@@ -190,6 +259,100 @@ impl NodeSwarmUpdater {
                 epoch.to_string().as_bytes(),
             );
         }
+    }
+
+    /// Persists the verified `--self-check` banner and `--constitution-report` lines for `build`
+    /// so [`Self::authorize_swap`] can verify Gates 4 and 5 even across restarts.
+    pub(super) fn record_preflight_evidence(
+        &mut self,
+        build: u64,
+        self_check_stdout: String,
+        constitution_report_lines: Vec<String>,
+    ) {
+        let dir = self.build_dir(build);
+        let _ = fs::create_dir_all(&dir);
+        let _ = crate::binary_swap::write_regular_file_atomically(
+            &dir.join(PREFLIGHT_SELF_CHECK_FILE),
+            self_check_stdout.as_bytes(),
+        );
+        let report_body = if constitution_report_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", constitution_report_lines.join("\n"))
+        };
+        let _ = crate::binary_swap::write_regular_file_atomically(
+            &dir.join(CONSTITUTION_REPORT_FILE),
+            report_body.as_bytes(),
+        );
+        self.safeguards.preflight_evidence.insert(
+            build,
+            PreflightEvidence {
+                self_check_stdout,
+                constitution_report_lines,
+            },
+        );
+    }
+
+    /// Builds `xcr-protocol`'s [`NoticePeriodAndRolloutGate`] for `manifest` at `active_epoch`,
+    /// combining the shadow-run notice period with this node's deterministic canary/early/main
+    /// staggered rollout window.
+    #[must_use]
+    pub fn rollout_gate_for(
+        &self,
+        manifest: &NodeReleaseManifest,
+        active_epoch: u64,
+    ) -> NoticePeriodAndRolloutGate {
+        let rollout_window = if self.mode == AutoUpdateMode::Eager {
+            0
+        } else {
+            manifest.rollout_window_epochs
+        };
+        let deadline = manifest.required_by_epoch.map(|req| req.saturating_sub(1));
+        if let Some(cleared_at) = self.shadow_passed_at(manifest.build_number) {
+            return NoticePeriodAndRolloutGate::new(cleared_at, 0, rollout_window, deadline);
+        }
+        if let Some(shadow) = self
+            .safeguards
+            .shadow
+            .as_ref()
+            .filter(|s| s.build == manifest.build_number)
+        {
+            let (agreed, required) = shadow.progress();
+            let remaining = required.saturating_sub(agreed).max(1);
+            return NoticePeriodAndRolloutGate::new(
+                active_epoch,
+                remaining,
+                rollout_window,
+                deadline,
+            );
+        }
+        let seen = self
+            .first_seen_epoch
+            .get(&manifest.build_number)
+            .copied()
+            .unwrap_or(active_epoch);
+        let required_notice = required_shadow_seals(manifest.required_by_epoch, seen).max(1);
+        NoticePeriodAndRolloutGate::new(
+            active_epoch.max(seen),
+            required_notice,
+            rollout_window,
+            deadline,
+        )
+    }
+
+    /// Evaluates both the release notice period and this node's deterministic staggered rollout
+    /// slot for `manifest` at `active_epoch` via [`NoticePeriodAndRolloutGate::evaluate`].
+    pub fn evaluate_notice_and_rollout(
+        &self,
+        manifest: &NodeReleaseManifest,
+        active_epoch: u64,
+    ) -> Result<RolloutSchedule, RolloutGateRefused> {
+        let gate = self.rollout_gate_for(manifest, active_epoch);
+        gate.evaluate(
+            &self.local_address,
+            &manifest.reproducible_build_hash(),
+            active_epoch,
+        )
     }
 
     /// The earliest epoch a rule that `build` adds could activate, as its check found.
@@ -244,7 +407,18 @@ impl NodeSwarmUpdater {
             match shadow.poll() {
                 ShadowVerdict::Running { .. } => {}
                 ShadowVerdict::Passed => {
+                    let transcript = shadow.take_transcript();
                     self.safeguards.shadow = None;
+                    let dir = self.build_dir(build);
+                    let _ = fs::create_dir_all(&dir);
+                    if !transcript.observed_shadow_lines.is_empty() {
+                        let body = format!("{}\n", transcript.observed_shadow_lines.join("\n"));
+                        let _ = crate::binary_swap::write_regular_file_atomically(
+                            &dir.join(SHADOW_TRANSCRIPT_FILE),
+                            body.as_bytes(),
+                        );
+                    }
+                    self.safeguards.shadow_transcripts.insert(build, transcript);
                     self.mark_passed(build, active_epoch, "every seal agreed");
                 }
                 ShadowVerdict::Rejected(why) => {

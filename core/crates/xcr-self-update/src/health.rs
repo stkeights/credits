@@ -36,6 +36,12 @@
 //! new release it compares its own health with the day before, and goes back to the previous
 //! release by itself if seals or confirmations got clearly slower, or seals stopped.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Watchdog silence cooldown/escalation and overflow-safe seal/payment
+//!   latency degradation thresholds live solely in
+//!   `xcr_wire_protocol::update_machine::TrialConductGate` and are delegated via `crate::trial`;
+//!   this module retains only OS clock sampling and health-watch persistence.
+//!
 //! Distinguishes local binary degradation from transient P2P network silence / eclipse (WAL
 //! Audit H-2): a `NO_SEAL_ROLLBACK` applies a bounded cooldown retry window before retrying the
 //! release (escalating to a permanent blacklist only after [`MAX_NETWORK_SILENCE_ROLLBACKS`]
@@ -45,24 +51,29 @@
 use super::*;
 use std::collections::VecDeque;
 
+use xcr_wire_protocol::update_machine::{
+    DEFAULT_CONFIRM_SLOWDOWN_PERCENT, DEFAULT_CONFIRM_SLOWER_BY_MS, DEFAULT_MAX_WATCHDOG_MISSES,
+    DEFAULT_SEAL_SLOWDOWN_PERCENT, DEFAULT_SEAL_SLOWER_BY_MS, DEFAULT_SILENCE_COOLDOWN_SECS,
+};
+
 /// Seals the watch lasts after a switch (one day).
 pub const HEALTH_WATCH_SEALS: u64 = 1_440;
 /// Seals (and confirmations) a median is taken over.
 pub const HEALTH_SAMPLE: usize = 60;
 /// Seals slower than this many times the baseline (and [`SEAL_SLOWER_BY`] slower) roll back.
-pub const SEAL_SLOWDOWN_PERCENT: u64 = 150;
-pub const SEAL_SLOWER_BY: Duration = Duration::from_secs(30);
+pub const SEAL_SLOWDOWN_PERCENT: u64 = DEFAULT_SEAL_SLOWDOWN_PERCENT;
+pub const SEAL_SLOWER_BY: Duration = Duration::from_millis(DEFAULT_SEAL_SLOWER_BY_MS);
 /// Confirmations slower than this many times the baseline (and [`CONFIRM_SLOWER_BY`] slower)
 /// roll back.
-pub const CONFIRM_SLOWDOWN_PERCENT: u64 = 200;
-pub const CONFIRM_SLOWER_BY: Duration = Duration::from_millis(500);
+pub const CONFIRM_SLOWDOWN_PERCENT: u64 = DEFAULT_CONFIRM_SLOWDOWN_PERCENT;
+pub const CONFIRM_SLOWER_BY: Duration = Duration::from_millis(DEFAULT_CONFIRM_SLOWER_BY_MS);
 /// No seal for this long rolls back.
 pub const NO_SEAL_ROLLBACK: Duration = Duration::from_secs(600);
 /// Cooldown duration (seconds) before a build rolled back due to transient network silence may be
 /// retried once P2P connectivity recovers (6 hours, WAL Audit H-2).
-pub const NETWORK_SILENCE_RETRY_COOLDOWN_SECS: u64 = 6 * 3_600;
+pub const NETWORK_SILENCE_RETRY_COOLDOWN_SECS: u64 = DEFAULT_SILENCE_COOLDOWN_SECS;
 /// Repeated network-silence rollbacks of the same build before escalating to permanent blacklist.
-pub const MAX_NETWORK_SILENCE_ROLLBACKS: u32 = 3;
+pub const MAX_NETWORK_SILENCE_ROLLBACKS: u32 = DEFAULT_MAX_WATCHDOG_MISSES;
 /// Confirmations needed before their median counts.
 const MIN_CONFIRMATIONS: usize = 20;
 const WATCH_FILE: &str = "health_watch.txt";
@@ -206,7 +217,8 @@ pub fn rollback_reason(
     rollback_reason_with_peers(watch, meter, confirmations_ms, since_last_seal, 1)
 }
 
-/// Peer-connectivity-aware rollback assessment using overflow-free `u128`/saturating arithmetic
+/// Peer-connectivity-aware rollback assessment delegating watchdog silence and overflow-free
+/// `u128` latency degradation evaluation to `xcr-protocol`'s [`TrialConductGate`]
 /// (WAL Audit H-2, M-1).
 pub fn assess_rollback_with_peers(
     watch: &HealthWatch,
@@ -215,44 +227,54 @@ pub fn assess_rollback_with_peers(
     since_last_seal: Duration,
     connected_peers: usize,
 ) -> Option<RollbackDecision> {
-    if connected_peers > 0 && since_last_seal >= NO_SEAL_ROLLBACK {
-        return Some(RollbackDecision {
+    let observed_seal_ms = (meter.seals() >= HEALTH_SAMPLE)
+        .then(|| meter.median_seal_ms(HEALTH_SAMPLE))
+        .flatten();
+    let observed_confirm_ms = (confirmations_ms.len() >= MIN_CONFIRMATIONS)
+        .then(|| median(confirmations_ms.to_vec()))
+        .flatten();
+    let silence_timed_out = since_last_seal >= NO_SEAL_ROLLBACK;
+    match crate::trial::evaluate_health_conduct(
+        watch.seal_ms,
+        observed_seal_ms,
+        watch.confirm_ms,
+        observed_confirm_ms,
+        silence_timed_out,
+        connected_peers,
+    ) {
+        TrialVerdict::CooldownRetry { .. }
+        | TrialVerdict::Rollback(TrialRollbackReason::WatchdogTimeout { .. }) => {
+            Some(RollbackDecision {
+                reason: format!(
+                    "no seal for {} minutes after switching to build {}",
+                    since_last_seal.as_secs() / 60,
+                    watch.build
+                ),
+                cause: RollbackCause::TransientNetworkSilence,
+            })
+        }
+        TrialVerdict::Rollback(TrialRollbackReason::SealSlowdown {
+            baseline_ms,
+            observed_ms,
+        }) => Some(RollbackDecision {
             reason: format!(
-                "no seal for {} minutes after switching to build {}",
-                since_last_seal.as_secs() / 60,
-                watch.build
-            ),
-            cause: RollbackCause::TransientNetworkSilence,
-        });
-    }
-    if let (Some(base), true) = (watch.seal_ms, meter.seals() >= HEALTH_SAMPLE)
-        && let Some(now) = meter.median_seal_ms(HEALTH_SAMPLE)
-        && u128::from(now) * 100 > u128::from(base) * u128::from(SEAL_SLOWDOWN_PERCENT)
-        && u128::from(now) > u128::from(base).saturating_add(SEAL_SLOWER_BY.as_millis())
-    {
-        return Some(RollbackDecision {
-            reason: format!(
-                "seals take {now} ms apart on build {}, against {base} ms before the switch",
+                "seals take {observed_ms} ms apart on build {}, against {baseline_ms} ms before the switch",
                 watch.build
             ),
             cause: RollbackCause::LocalDegradation,
-        });
-    }
-    if let Some(base) = watch.confirm_ms
-        && confirmations_ms.len() >= MIN_CONFIRMATIONS
-        && let Some(now) = median(confirmations_ms.to_vec())
-        && u128::from(now) * 100 > u128::from(base) * u128::from(CONFIRM_SLOWDOWN_PERCENT)
-        && u128::from(now) > u128::from(base).saturating_add(CONFIRM_SLOWER_BY.as_millis())
-    {
-        return Some(RollbackDecision {
+        }),
+        TrialVerdict::Rollback(TrialRollbackReason::ConfirmSlowdown {
+            baseline_ms,
+            observed_ms,
+        }) => Some(RollbackDecision {
             reason: format!(
-                "payments take {now} ms to confirm on build {}, against {base} ms before the switch",
+                "payments take {observed_ms} ms to confirm on build {}, against {baseline_ms} ms before the switch",
                 watch.build
             ),
             cause: RollbackCause::LocalDegradation,
-        });
+        }),
+        TrialVerdict::Healthy | TrialVerdict::Warning { .. } | TrialVerdict::Rollback(_) => None,
     }
-    None
 }
 
 /// Peer-connectivity-aware rollback check (`docs/SELF_REGULATION.md` §4.1 `SR-13`): suppresses
@@ -409,25 +431,25 @@ impl NodeSwarmUpdater {
             (RollbackCause::LocalDegradation, _) | (_, Some(RollbackRecord::Permanent)) => {
                 RollbackRecord::Permanent
             }
-            (
-                RollbackCause::TransientNetworkSilence,
-                Some(RollbackRecord::Cooldown { attempts, .. }),
-            ) => {
-                let next_attempts = attempts.saturating_add(1);
-                if next_attempts >= MAX_NETWORK_SILENCE_ROLLBACKS {
-                    RollbackRecord::Permanent
-                } else {
-                    RollbackRecord::Cooldown {
-                        retry_after_unix: now_unix
-                            .saturating_add(NETWORK_SILENCE_RETRY_COOLDOWN_SECS),
-                        attempts: next_attempts,
-                    }
+            (RollbackCause::TransientNetworkSilence, prev) => {
+                let prior_misses = match prev {
+                    Some(RollbackRecord::Cooldown { attempts, .. }) => attempts,
+                    _ => 0,
+                };
+                match crate::trial::evaluate_watchdog_escalation(
+                    prior_misses,
+                    TrialConductPolicy::default(),
+                ) {
+                    TrialVerdict::CooldownRetry {
+                        retry_after_secs,
+                        misses,
+                    } => RollbackRecord::Cooldown {
+                        retry_after_unix: now_unix.saturating_add(retry_after_secs),
+                        attempts: misses,
+                    },
+                    _ => RollbackRecord::Permanent,
                 }
             }
-            (RollbackCause::TransientNetworkSilence, None) => RollbackRecord::Cooldown {
-                retry_after_unix: now_unix.saturating_add(NETWORK_SILENCE_RETRY_COOLDOWN_SECS),
-                attempts: 1,
-            },
         };
         entries.insert(build, next);
         let formatted = format_rolled_back_entries(&entries);

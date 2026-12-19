@@ -35,12 +35,17 @@
 //! Instant payments: checking a fast transfer against the ledger, the RPC that submits one and writing a finalized one to the log.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure instant-payment state validation, signature checks, and finalized
-//!   WAL record construction delegate to `xcr_state_transition::fast_pay`; this module retains
-//!   local WAL persistence and RPC ingress/verifier-pool orchestration.
+//! - `[CONSENSUS-FROZEN]`: Pure instant-payment state validation, write-before-send validator vote
+//!   admission (`xcr_state_transition::tx_driver::admit_and_persist_fast_pay_vote`), signature
+//!   checks, and finalized WAL record construction delegate to `xcr-state-transition`; this module
+//!   retains local WAL persistence and RPC ingress/verifier-pool orchestration.
 
 use super::*;
 pub(super) use xcr_state_transition::fast_pay::check_fast_transfer_signature;
+use xcr_state_transition::tx_driver::{
+    FastPayAdmissionCtx, FastPayVoteError, PersistedFastPayVote,
+    admit_and_persist_fast_pay_vote as protocol_admit_and_persist_fast_pay_vote,
+};
 
 /// The quick checks of a payment against the ledger: not a duplicate, the commitment and fee
 /// are right, no conflicting lock, and the sender can afford it. The signature is checked
@@ -115,6 +120,67 @@ pub(super) fn apply_finalized_tx_to_wal(
 }
 
 impl NodeState {
+    /// Admits a fast-path payment vote through `xcr_state_transition::tx_driver::admit_and_persist_fast_pay_vote`,
+    /// writing & `fsync`ing `XCRPGRD1` into `payment_guards.bin` BEFORE locking in memory or
+    /// minting the [`PersistedFastPayVote`] capability token.
+    pub(super) fn admit_and_persist_fast_pay_vote<V>(
+        &mut self,
+        tx: &Transaction,
+        value_commitment: &[u8; 32],
+        bulletproof_672: &[u8],
+        bp_preverified: bool,
+        sign_vote: impl FnOnce(&Hash32) -> V,
+    ) -> Result<PersistedFastPayVote<V>, FastPayVoteError<io::Error>> {
+        let min_fee_bits = self.fast_pay_min_fee_bits();
+        let day = xcr_state_transition::day_index(self.seal.last_seal_time_unix);
+        let frozen_accounts = self.payment_guards.frozen_in(self.active_epoch).cloned();
+        let frozen_stealth = self
+            .payment_guards
+            .frozen_stealth_in(self.active_epoch)
+            .cloned();
+        let ctx = FastPayAdmissionCtx {
+            chain: &self.chain,
+            state: &self.ledger,
+            min_fee_bits,
+            active_epoch: self.active_epoch,
+            day,
+            frozen_accounts: frozen_accounts.as_ref(),
+            frozen_stealth: frozen_stealth.as_ref(),
+        };
+        let mut sink = payment_guards::PaymentGuardJournalSink::new(
+            &mut self.payment_guards,
+            &self.cfg.data_dir,
+        );
+        let persisted = protocol_admit_and_persist_fast_pay_vote(
+            &ctx,
+            tx,
+            value_commitment,
+            bulletproof_672,
+            &mut self.non_equivocation_locks,
+            &mut sink,
+            |vc, bp| {
+                if bp_preverified {
+                    true
+                } else {
+                    PedersenCommitment::from_bytes(vc)
+                        .zip(BulletproofRange64::from_bytes(bp, 64))
+                        .is_some_and(|(c, p)| p.verify(&c, 64))
+                }
+            },
+            sign_vote,
+        )?;
+        self.payment_guards.record_persisted_lock(
+            persisted.lock_slot(),
+            payment_guards::LockedPayment {
+                tx: tx.clone(),
+                value_commitment: *value_commitment,
+                bulletproof_672: bulletproof_672.to_vec(),
+            },
+        );
+        self.tidy_locked_payments_if_needed();
+        Ok(persisted)
+    }
+
     pub(super) fn rpc_submit_bulletproof_fast_pay(
         &mut self,
         src: SocketAddr,

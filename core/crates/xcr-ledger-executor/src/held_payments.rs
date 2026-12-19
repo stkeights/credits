@@ -34,6 +34,12 @@
 
 //! Held payments (`CreateHeldPayment`, `ClaimOrReclaimHeldPayment`) and expired-payment refunds.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Held-payment execution, expiry refunds, and indivisible WAL batch
+//!   commits delegate to `xcr_state_transition::tx_driver` semantics (via
+//!   `crate::contracts::execute_from_state_transition`) + `xcr_state::wal_engine::WalEngine`
+//!   (`PersistentLedger::append_batch`).
+//!
 //! The sealed rules live in `xcr_state_transition::held_payments`.
 
 use std::io;
@@ -62,15 +68,14 @@ pub fn execute_held_payments_rpc_at(
     if !is_held_payment_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_state_transition::execute(
+    crate::contracts::execute_from_state_transition(
         chain,
         req,
         ledger,
-        &xcr_state_transition::Ctx::new(rules, now_unix),
-    ) else {
-        return Ok(None);
-    };
-    crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome).map(Some)
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
 }
 
 /// Returns every held payment that has expired unclaimed by `time_unix` to its sender
@@ -82,11 +87,6 @@ pub fn refund_expired_held_payments(
 ) -> io::Result<usize> {
     let records = xcr_state_transition::held_payments::refund_expired(chain, ledger, time_unix);
     let refunded = records.len();
-    for record in records {
-        ledger.append_nosync(record)?;
-    }
-    if refunded > 0 {
-        ledger.flush_wal()?;
-    }
+    ledger.append_batch(records)?;
     Ok(refunded)
 }

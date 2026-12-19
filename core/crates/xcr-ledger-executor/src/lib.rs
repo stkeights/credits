@@ -35,12 +35,17 @@
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: Ledger execution dispatch and deterministic WAL record emission
-//!   across accounts, contracts, pools, inheritance, and genesis unlock define canonical state transitions; unilateral edits fork Mainnet.
+//!   across accounts, contracts, pools, inheritance, and genesis unlock define canonical state
+//!   transitions; unilateral edits fork Mainnet. Pure contract-execution and indivisible WAL
+//!   staging/validation orchestration delegates to `xcr_state_transition::tx_driver` +
+//!   `xcr_state::wal_engine::WalEngine` in `xcr-protocol`.
 //!
 //! Accounts, contracts, the exchange, pools, the shielded pool, cancellable sends,
 //! guardians, vaults and legacy, and the Bitcoin genesis unlock. The rules of each
 //! request live in `xcr-state-transition`. This crate writes the records. It does not open a socket
 //! to another node.
+
+#![forbid(unsafe_code)]
 
 pub mod account_ops;
 pub mod amm_pools;
@@ -253,6 +258,9 @@ pub(crate) fn is_onboarding_request(req: &xcr_p2p::NodeRpcRequest) -> bool {
 /// How a fee is split when it is charged: one rule for every handler, kept with the sealed
 /// operations (`xcr_state_transition::charge_split`).
 pub use xcr_state_transition::charge_split;
+/// Unified `#![no_std]` Sans-I/O transaction, shielded-pool, and contract-op WAL execution driver
+/// (`xcr_state_transition::tx_driver`).
+pub use xcr_state_transition::tx_driver;
 
 /// Counts a fee that a ledger record has just charged, split by [`charge_split`]. The record
 /// burned the fee's burned share (its `fee_burned`, zero where the seal takes the burn); the
@@ -346,10 +354,77 @@ pub fn conserving<T>(
     }
 }
 
-/// Evaluates an [`xcr_state_transition::Outcome`] purely in memory using `O(k)` [`xcr_state::LedgerUndoLog`]
-/// rollback (`LedgerState::dry_run`), verifying PQ pool turnstile checks, epoch settlement guards,
-/// daily limits, and exact bit-for-bit monetary conservation without mutating `state` or touching
-/// disk (WAL Audit C-5, H-7).
+/// No-op [`xcr_state::WalByteSink`] used only while a [`xcr_state::WalEngine`] stage is open
+/// during in-memory dry runs (where [`xcr_state::WalEngine::validate_and_append_batch`] never
+/// touches the sink).
+struct DryRunNoopWalSink;
+
+impl xcr_state::WalByteSink for DryRunNoopWalSink {
+    type Error = std::convert::Infallible;
+
+    fn append_bytes(&mut self, _bytes: &[u8], _sync_now: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn sync_durably(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Panic-safe RAII guard that swaps a caller's [`LedgerState`] into a temporary
+/// [`xcr_state::WalEngine`] for staged dry-run execution and restores the original state
+/// bit-for-bit on drop (rolling back any open stage via `O(k)` [`xcr_state::LedgerUndoLog`]).
+struct DryRunWalEngineGuard<'a> {
+    target: &'a mut LedgerState,
+    engine: xcr_state::WalEngine,
+}
+
+impl<'a> DryRunWalEngineGuard<'a> {
+    fn enter(target: &'a mut LedgerState) -> Self {
+        let mut engine = xcr_state::WalEngine::new_empty();
+        std::mem::swap(engine.state_mut(), target);
+        Self { target, engine }
+    }
+}
+
+impl Drop for DryRunWalEngineGuard<'_> {
+    fn drop(&mut self) {
+        if self.engine.has_open_stage() {
+            let _ = self.engine.abort_stage();
+        }
+        std::mem::swap(self.engine.state_mut(), self.target);
+    }
+}
+
+fn map_dry_run_wal_error(
+    err: xcr_state::WalEngineError<std::convert::Infallible>,
+) -> std::io::Error {
+    match err {
+        xcr_state::WalEngineError::PqPoolRefused(msg)
+        | xcr_state::WalEngineError::EpochSettlementRefused(msg) => {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+        }
+        xcr_state::WalEngineError::UnknownAccount(_)
+        | xcr_state::WalEngineError::DailyLimitExceeded(_)
+        | xcr_state::WalEngineError::FreeTransferOffSealDay(_)
+        | xcr_state::WalEngineError::FrameEncodeFailed
+        | xcr_state::WalEngineError::GroupAlreadyOpen
+        | xcr_state::WalEngineError::NoGroupOpen
+        | xcr_state::WalEngineError::StageAlreadyOpen
+        | xcr_state::WalEngineError::NoStageOpen => {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+        }
+        xcr_state::WalEngineError::SpendGuardBlocked(_)
+        | xcr_state::WalEngineError::PreflightStop => std::io::Error::other(err.to_string()),
+        xcr_state::WalEngineError::Sink(never) => match never {},
+    }
+}
+
+/// Evaluates an [`xcr_state_transition::Outcome`] purely in memory by delegating batch validation,
+/// frame-encoding checks, and `O(k)` [`xcr_state::LedgerUndoLog`] rollback to
+/// [`xcr_state::WalEngine`] (`begin_stage` -> `validate_and_append_batch` -> `abort_stage`),
+/// enforcing exact bit-for-bit monetary conservation without mutating `state` or touching disk
+/// (WAL Audit C-5, H-7).
 ///
 /// Returns `(projected_state_root, projected_unsettled_fee_bits, record_count)` on success.
 pub fn dry_run_outcome_on_state(
@@ -373,39 +448,104 @@ pub fn dry_run_outcome_on_state(
                 try_add_unsettled_fee(&mut next_fees, split)?;
             }
             let record_count = change.records.len();
-            state.dry_run(|stage| {
-                for rec in &change.records {
-                    stage
-                        .state()
-                        .check_pq_pool_record(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    stage
-                        .state()
-                        .refuse_epoch_settlement(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    stage
-                        .state()
-                        .refuse_over_daily_limit(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                    stage
-                        .state()
-                        .refuse_free_transfer_off_seal_day(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                    stage.apply_in_memory(rec.clone(), true);
-                }
-                let after = conserved_bits(stage.state(), next_fees);
-                if after != Some(before) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "monetary conservation violated during dry run: before={before}, after={after:?}"
-                        ),
-                    ));
-                }
-                Ok((stage.state().state_merkle_root(), next_fees, record_count))
-            })
+            let mut guard = DryRunWalEngineGuard::enter(state);
+            guard
+                .engine
+                .begin_stage()
+                .map_err(|e| map_dry_run_wal_error(e.widen()))?;
+            let mut sink = DryRunNoopWalSink;
+            guard
+                .engine
+                .validate_and_append_batch(&mut sink, change.records.clone(), false)
+                .map_err(map_dry_run_wal_error)?;
+            let after = conserved_bits(guard.engine.state(), next_fees);
+            if after != Some(before) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "monetary conservation violated during dry run: before={before}, after={after:?}"
+                    ),
+                ));
+            }
+            Ok((
+                guard.engine.state().state_merkle_root(),
+                next_fees,
+                record_count,
+            ))
         }
     }
+}
+
+/// Evaluates a contract [`xcr_p2p::NodeRpcRequest`] purely in memory through
+/// [`xcr_state_transition::tx_driver::execute_contract_op_into_wal`] inside a staged
+/// [`xcr_state::WalEngine`], verifying every WAL invariant and exact monetary conservation without
+/// mutating `state` or touching disk.
+///
+/// Returns `Ok(None)` when `req` is not handled by [`xcr_state_transition::execute`]; otherwise
+/// returns `Ok(Some((response, projected_state_root, projected_unsettled_fee_bits, record_count)))`.
+pub fn dry_run_contract_op_on_state(
+    chain: &xcr_primitives::ChainDomain,
+    req: &xcr_p2p::NodeRpcRequest,
+    state: &mut LedgerState,
+    unsettled_fee_bits: i128,
+    ctx: &xcr_state_transition::Ctx,
+) -> std::io::Result<
+    Option<(
+        xcr_p2p::NodeRpcResponse,
+        xcr_primitives::Hash32,
+        i128,
+        usize,
+    )>,
+> {
+    let before = conserved_bits(state, unsettled_fee_bits).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "conserved supply overflow/underflow before dry run",
+        )
+    })?;
+    let mut guard = DryRunWalEngineGuard::enter(state);
+    guard
+        .engine
+        .begin_stage()
+        .map_err(|e| map_dry_run_wal_error(e.widen()))?;
+    let mut sink = DryRunNoopWalSink;
+    let executed = match xcr_state_transition::tx_driver::execute_contract_op_into_wal(
+        &mut guard.engine,
+        &mut sink,
+        chain,
+        req,
+        ctx,
+        false,
+    ) {
+        Ok(executed) => executed,
+        Err(xcr_state_transition::tx_driver::ContractOpExecError::UnhandledRequest) => {
+            return Ok(None);
+        }
+        Err(xcr_state_transition::tx_driver::ContractOpExecError::Wal(err)) => {
+            return Err(map_dry_run_wal_error(err));
+        }
+    };
+    let mut next_fees = unsettled_fee_bits;
+    for split in &executed.fees {
+        try_add_unsettled_fee(&mut next_fees, split)?;
+    }
+    if executed.mutated {
+        let after = conserved_bits(guard.engine.state(), next_fees);
+        if after != Some(before) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "monetary conservation violated during dry run: before={before}, after={after:?}"
+                ),
+            ));
+        }
+    }
+    Ok(Some((
+        executed.response,
+        guard.engine.state().state_merkle_root(),
+        next_fees,
+        executed.records_applied,
+    )))
 }
 
 /// Refreshes `ContractReceipt::new_state_root` to the committed post-op `state_merkle_root()`

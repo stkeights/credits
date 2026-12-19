@@ -33,6 +33,11 @@
 // ============================================================================================== //
 
 //! Peer discovery and session setup: gossip of peers, handshakes, hello, version checks and hole punching.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Session admission, per-IP/per-subnet caps, and misbehavior/ban scoring
+//!   delegate to `xcr_wire_protocol::session_machine::PeerAdmissionTable`; this module retains
+//!   live handshake packet dispatch, committee protection, and hole-punch orchestration.
 
 use super::*;
 
@@ -67,6 +72,15 @@ impl NodeState {
         peer: EstablishedPeer,
     ) -> bool {
         let src = xcr_p2p::canonical_peer_addr(src);
+        let now_ms = self.elapsed_boot_ms();
+        let direction = if peer.outbound {
+            PeerDirection::Outbound
+        } else {
+            PeerDirection::Inbound
+        };
+        if self.peer_admission.is_banned(src, now_ms) {
+            return false;
+        }
         let protected = self.is_protected_session_peer(&src, &peer.address);
         let is_committee_member = self
             .committee
@@ -102,6 +116,8 @@ impl NodeState {
                     .map(|(&s, _)| s);
                 if let Some(evict) = victim {
                     self.sessions.remove(&evict);
+                    self.peer_admission.remove_peer(evict);
+                    self.gossip_outbox.remove_peer(evict);
                     self.endpoint.clear_peer_session(&evict);
                 }
                 if !peer_subnet_admission_allowed(src, self.sessions.keys(), &self.cfg.seed_peers) {
@@ -134,6 +150,8 @@ impl NodeState {
                     .map(|(&s, _)| s)
                 {
                     self.sessions.remove(&evict);
+                    self.peer_admission.remove_peer(evict);
+                    self.gossip_outbox.remove_peer(evict);
                     self.endpoint.clear_peer_session(&evict);
                 } else {
                     return false;
@@ -158,6 +176,8 @@ impl NodeState {
                     .map(|(&s, _)| s);
                 if let Some(evict) = victim {
                     self.sessions.remove(&evict);
+                    self.peer_admission.remove_peer(evict);
+                    self.gossip_outbox.remove_peer(evict);
                     self.endpoint.clear_peer_session(&evict);
                 } else {
                     return false;
@@ -180,8 +200,22 @@ impl NodeState {
                 .map(|(&s, _)| s);
             if let Some(victim) = evict {
                 self.sessions.remove(&victim);
+                self.peer_admission.remove_peer(victim);
+                self.gossip_outbox.remove_peer(victim);
                 self.endpoint.clear_peer_session(&victim);
             } else {
+                return false;
+            }
+        }
+
+        if !self.sessions.contains_key(&src) {
+            if protected {
+                let _ = self.peer_admission.try_admit(src, direction, now_ms);
+            } else if self
+                .peer_admission
+                .try_admit(src, direction, now_ms)
+                .is_err()
+            {
                 return false;
             }
         }
@@ -204,6 +238,8 @@ impl NodeState {
             .collect();
         for old_sock in stale_same_id {
             self.sessions.remove(&old_sock);
+            self.peer_admission.remove_peer(old_sock);
+            self.gossip_outbox.remove_peer(old_sock);
             self.endpoint.clear_peer_session(&old_sock);
         }
         true
@@ -568,6 +604,11 @@ impl NodeState {
                 "[upgrade] {src} is on a different network (chain id mismatch); disconnecting"
             );
             self.sessions.remove(&src);
+            let now_ms = self.elapsed_boot_ms();
+            let _ =
+                self.peer_admission
+                    .record_misbehavior(src, DEFAULT_BAN_SCORE_THRESHOLD, now_ms);
+            self.gossip_outbox.remove_peer(src);
             self.endpoint.clear_peer_session(&src);
             self.known_targets.remove(&src);
             return Ok(Flow::Continue);

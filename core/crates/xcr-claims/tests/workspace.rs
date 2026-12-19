@@ -895,21 +895,26 @@ fn regression_guard_no_full_state_clone_in_wal_ledger() {
 
     let mut violations = Vec::new();
     for (line_no, code) in &prod {
-        if compact_ws(code).contains("self.state.clone()") {
+        let compact = compact_ws(code);
+        if compact.contains("self.state.clone()") || compact.contains("self.engine.state().clone()")
+        {
             violations.push(format!("{}:{line_no}: {code}", ledger_path.display()));
         }
     }
     assert!(
         violations.is_empty(),
-        "forbidden full `self.state.clone()` in non-test xcr-wal-store/src/ledger.rs (use `LedgerUndoLog`):\n{}",
+        "forbidden full `LedgerState` clone in non-test xcr-wal-store/src/ledger.rs (use `WalEngine` / `LedgerUndoLog`):\n{}",
         violations.join("\n")
     );
+    let uses_wal_engine = prod.iter().any(|(_, code)| code.contains("WalEngine"))
+        && prod.iter().any(|(_, code)| code.contains("self.engine."));
+    let uses_local_undo = prod.iter().any(|(_, code)| code.contains("LedgerUndoLog"))
+        && prod
+            .iter()
+            .any(|(_, code)| code.contains("self.state.begin_undo_log()"));
     assert!(
-        prod.iter().any(|(_, code)| code.contains("LedgerUndoLog"))
-            && prod
-                .iter()
-                .any(|(_, code)| code.contains("self.state.begin_undo_log()")),
-        "xcr-wal-store/src/ledger.rs must use `LedgerUndoLog` / `self.state.begin_undo_log()`"
+        uses_wal_engine || uses_local_undo,
+        "xcr-wal-store/src/ledger.rs must delegate to `xcr_state::WalEngine` (backed by `LedgerUndoLog`) or use `LedgerUndoLog` directly"
     );
 }
 

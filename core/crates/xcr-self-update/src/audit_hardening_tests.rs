@@ -420,20 +420,21 @@ fn serve_chunk_rate_limits_and_bad_peer_rotation_and_stall_https_fallback() {
         AutoUpdateMode::StageOnly,
         authority,
     );
+    let (leech_manifest, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("0.9.{b}.0"),
+        b,
+        1,
+        0,
+        None,
+        0,
+        "leecher test",
+        vec![art.clone()],
+    )
+    .unwrap();
     let now = Instant::now();
-    leecher.active_download = Some(ActiveSwarmDownload {
-        build_number: b,
-        target,
-        total_chunks: tree.total_chunks(),
-        artifact: art.clone(),
-        verified_chunks: BTreeMap::new(),
-        in_flight: BTreeMap::new(),
-        last_progress_at: now,
-        peer_penalties: BTreeMap::new(),
-        https_attempted: false,
-        https_fetch: None,
-        peer_cursor: 0,
-    });
+    leecher.active_download =
+        ActiveSwarmDownload::from_manifest(&leech_manifest, &authority, target, now);
     let bad_peer: SocketAddr = "127.0.0.1:21001".parse().unwrap();
     let good_peer: SocketAddr = "127.0.0.1:21002".parse().unwrap();
 
@@ -458,7 +459,7 @@ fn serve_chunk_rate_limits_and_bad_peer_rotation_and_stall_https_fallback() {
         "all requests must rotate away from penalized bad_peer: {reqs:?}"
     );
 
-    // Even after chunk 0 succeeds (verified_chunks non-empty!), stalling for > 10s still arms
+    // Even after chunk 0 succeeds (assembler has received 1 chunk!), stalling for > 10s still arms
     // `https_attempted` (preventing 1-chunk trickle eclipse!).
     let chunk0 = payload[..NODE_RELEASE_CHUNK_BYTES].to_vec();
     assert_eq!(
@@ -474,7 +475,8 @@ fn serve_chunk_rate_limits_and_bad_peer_rotation_and_stall_https_fallback() {
         Ok(false)
     );
     let dl = leecher.active_download.as_mut().unwrap();
-    assert_eq!(dl.verified_chunks.len(), 1);
+    assert_eq!(dl.assembler.received_chunks(), 1);
+    assert_eq!(dl.relay_chunks.len(), 1);
     dl.last_progress_at = Instant::now() - Duration::from_secs(11);
     // Point curl at a non-existent binary so no network call occurs; we only assert fallback armed.
     leecher.curl_program = dir.join("no-such-curl").into_os_string();
@@ -877,4 +879,160 @@ fn handover_rebuilds_founder_rotation_at_epoch_and_clears_stale_handover_file() 
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&stale_dir);
+}
+
+/// End-to-end 5-gate `authorize_binary_swap` + `install_authorized_executable` integration test:
+/// proves that `NodeSwarmUpdater::authorize_swap` and `ready_to_apply_authorized` delegate all 5
+/// gates to `xcr_wire_protocol::update_machine::authorize_binary_swap`, refuse swap when any gate
+/// fails, and install verified bytes atomically once all 5 gates pass.
+#[test]
+fn five_gate_authorize_swap_and_install_authorized_executable_enforce_every_protocol_gate() {
+    let Some(target) = PlatformTarget::current() else {
+        return;
+    };
+    let dir = scratch("five_gate_authorize_swap");
+    let rel_seed = [0x67; 32];
+    let authority = ReleaseAuthority::single_signer(&rel_seed);
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let proto_ver = rules.max_known_version();
+    let build = xcr_primitives::BUILD_NUMBER + 77;
+    let payload = vec![0x7c; NODE_RELEASE_CHUNK_BYTES + 1_024];
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let tree = BinaryChunkTree::build(&payload).unwrap();
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &rel_seed,
+        format!("0.9.{build}.0"),
+        build,
+        proto_ver,
+        1,
+        Some(120),
+        10,
+        "five-gate swap test",
+        vec![art],
+    )
+    .unwrap();
+
+    let mut updater = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x55; 32]),
+        AutoUpdateMode::Canary,
+        authority,
+    )
+    .with_network(NetworkProfile::LocalDevnet);
+    assert_eq!(
+        updater.ingest_manifest(&manifest.to_manifest_text(), 10),
+        Ok(true)
+    );
+
+    // Populate Gate 3 (`SwarmChunkAssembler`), Gate 4 (`--self-check`), and Gate 5
+    // (`--constitution-report` + `--shadow-replay` transcript).
+    let assembler = super::swarm_chunks::build_completed_assembler(
+        &manifest, &authority, target, &payload, &tree,
+    )
+    .expect("completed assembler");
+    updater
+        .verified_assemblers
+        .insert((build, target), assembler);
+    let staged_path = dir.join("staged-node.bin");
+    fs::write(&staged_path, &payload).unwrap();
+    updater
+        .staged_verified_exes
+        .insert(build, staged_path.clone());
+
+    let self_check_stdout =
+        xcr_wire_protocol::update_abi::format_self_check_ok(&manifest.version, build);
+    let constitution_lines = super::constitution::node_money_report(&Hash32([0x33; 32]));
+    updater.record_preflight_evidence(build, self_check_stdout, constitution_lines);
+
+    let mut expected_checkpoints = Vec::new();
+    let mut observed_shadow_lines = vec![xcr_wire_protocol::update_abi::format_shadow_alive(1)];
+    for i in 0..super::shadow::MIN_SHADOW_SEALS {
+        let cp = xcr_wire_protocol::update_abi::ShadowCheckpointLine {
+            epoch: 11 + i,
+            state_root: Hash32([i as u8; 32]),
+            circulating_bits: 1_000_000 + u128::from(i),
+            burned_bits: 100,
+            pool_bits: 50_000,
+            pockets_bits: 900_000,
+            stealth_bits: 50_000,
+            archived_bits: 0,
+        };
+        observed_shadow_lines.push(xcr_wire_protocol::update_abi::format_shadow_checkpoint(&cp));
+        expected_checkpoints.push(cp);
+    }
+    updater.safeguards.shadow_transcripts.insert(
+        build,
+        super::shadow::ShadowTranscript {
+            expected_checkpoints,
+            observed_shadow_lines,
+            conduct: TrialConductGate::default(),
+        },
+    );
+
+    // Before notice period (shadow pass), Gate 2 refuses authorization.
+    assert!(matches!(
+        updater.authorize_swap(build, 10, &rules),
+        Err(SwapAuthorizationError::RolloutGateNotSatisfied(
+            RolloutGateRefused::NoticePeriodNotElapsed { .. }
+        ))
+    ));
+    assert!(updater.ready_to_apply_authorized(10, &rules, &[]).is_none());
+
+    // After shadow passes at epoch 10, determine this node's exact deterministic unlock epoch.
+    updater.pass_safeguards_for_test(build, 10);
+    let schedule = updater
+        .rollout_gate_for(&manifest, 10)
+        .schedule_for_node(&Address([0x55; 32]), &manifest.reproducible_build_hash())
+        .unwrap();
+    if schedule.unlock_unix > 10 {
+        assert!(matches!(
+            updater.authorize_swap(build, schedule.unlock_unix - 1, &rules),
+            Err(SwapAuthorizationError::RolloutGateNotSatisfied(
+                RolloutGateRefused::RolloutWaveNotOpen { .. }
+            ))
+        ));
+    }
+
+    // At unlock epoch, all 5 gates pass and mint the sealed `MaySwapBinary` token.
+    let (ready_path, ready_manifest, token) = updater
+        .ready_to_apply_authorized(schedule.unlock_unix, &rules, &[])
+        .expect("all 5 gates must pass at unlock epoch");
+    assert_eq!(ready_path, staged_path);
+    assert_eq!(ready_manifest.build_number, build);
+    assert_eq!(token.build_number(), build);
+    assert_eq!(token.verified_bytes(), payload.as_slice());
+
+    // Install verified bytes atomically via `install_authorized_executable`.
+    let live_exe = dir.join("xcr-node.exe");
+    fs::write(&live_exe, b"OLD-NODE-IMAGE").unwrap();
+    let installed = install_authorized_executable(&token, &live_exe, &dir).unwrap();
+    assert_eq!(installed, live_exe);
+    assert_eq!(fs::read(&live_exe).unwrap(), payload);
+    assert_eq!(
+        fs::read(dir.join("xcr-node.exe.prev")).unwrap(),
+        b"OLD-NODE-IMAGE"
+    );
+
+    // Corrupting Gate 5 (unhealthy TrialConductGate) causes `authorize_swap` and `ready_to_apply`
+    // to refuse the swap immediately!
+    updater
+        .safeguards
+        .shadow_transcripts
+        .get_mut(&build)
+        .unwrap()
+        .conduct
+        .record_money_rule_broken();
+    assert!(matches!(
+        updater.authorize_swap(build, schedule.unlock_unix, &rules),
+        Err(SwapAuthorizationError::TrialConductNotHealthy(
+            TrialVerdict::Rollback(TrialRollbackReason::MoneyRuleBroken)
+        ))
+    ));
+    assert!(
+        updater
+            .ready_to_apply(schedule.unlock_unix, &rules, &[])
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

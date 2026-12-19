@@ -33,132 +33,125 @@
 // ============================================================================================== //
 
 //! Reliable gossip: frames kept and re-sent until peers acknowledge them, and the broadcast helpers.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Reliable-gossip retry caps, per-peer bounds, and inbound `(peer, id)`
+//!   deduplication delegate directly to `xcr_wire_protocol::session_machine::GossipRetryQueue`;
+//!   this module retains live encrypted UDP sends and epidemic fanout orchestration.
 
 use super::*;
+use xcr_wire_protocol::session_machine::{
+    DEFAULT_GOSSIP_MAX_ATTEMPTS, DEFAULT_GOSSIP_RETRY_MS, DEFAULT_MAX_PENDING_GOSSIP,
+    DEFAULT_MAX_PENDING_GOSSIP_PER_PEER, DEFAULT_SEEN_GOSSIP_CAP, GossipRetryAction,
+    GossipRetryConfig, GossipRetryQueue,
+};
 
 /// How long to wait for a gossip acknowledgement before sending the message again.
-pub(super) const GOSSIP_RETRY: Duration = Duration::from_millis(400);
+#[cfg(test)]
+pub(super) const GOSSIP_RETRY: Duration = Duration::from_millis(DEFAULT_GOSSIP_RETRY_MS);
 /// Sends of one gossip message to one peer before giving up on it.
-pub(super) const GOSSIP_ATTEMPTS: u8 = 6;
-/// Unacknowledged gossip kept at once, across peers; the oldest is dropped beyond this.
-pub(super) const MAX_PENDING_GOSSIP: usize = 4_096;
+#[cfg(test)]
+pub(super) const GOSSIP_ATTEMPTS: u8 = DEFAULT_GOSSIP_MAX_ATTEMPTS;
 /// Maximum unacknowledged reliable-gossip entries kept per single peer (`C-2`), preventing
 /// slow or stalled peers from saturating the global outbox.
-pub(super) const MAX_PENDING_GOSSIP_PER_PEER: usize = 32;
+#[cfg(test)]
+pub(super) const MAX_PENDING_GOSSIP_PER_PEER: usize = DEFAULT_MAX_PENDING_GOSSIP_PER_PEER;
 /// Bounded eager epidemic gossip fanout (`C-2`): meshes with more sessions than this forward to
 /// a rotating subset of `EPIDEMIC_GOSSIP_FANOUT` peers instead of flooding all `2,048` sessions.
 pub(super) const EPIDEMIC_GOSSIP_FANOUT: usize = 12;
 /// Gossip ids remembered per node to drop duplicates (retransmits whose ack was lost).
-pub(super) const SEEN_GOSSIP: usize = 8_192;
+#[cfg(test)]
+pub(super) const SEEN_GOSSIP: usize = DEFAULT_SEEN_GOSSIP_CAP;
 
 /// Reliable delivery for state gossip: account registrations, contract operations (including
 /// private-pool transactions) and stealth announcements.
 ///
-/// These were sent once, and a lost datagram lost the whole message: a private-pool
-/// transaction is about 50 KB, 45 datagrams, and nothing else ever repaired it, so a peer could
-/// miss it for good (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §5.5). Now each copy carries an id;
-/// the receiver acknowledges it and drops duplicates, and the sender sends it again every
-/// [`GOSSIP_RETRY`] until it is acknowledged or [`GOSSIP_ATTEMPTS`] are used up. Each attempt is
-/// sealed afresh, so the session cipher's replay window never rejects a retransmission.
+/// Backed directly by `xcr_wire_protocol::session_machine::GossipRetryQueue` for bounded per-peer
+/// and global retry tracking and inbound deduplication.
 pub(super) struct GossipOutbox {
     pub(super) next_id: u64,
-    pub(super) pending: BTreeMap<(SocketAddr, u64), PendingGossip>,
-    pub(super) seen: BTreeSet<(SocketAddr, u64)>,
-    pub(super) seen_order: VecDeque<(SocketAddr, u64)>,
+    origin: Option<Instant>,
+    queue: GossipRetryQueue,
     pub(super) broadcast_cursor: usize,
-}
-
-pub(super) struct PendingGossip {
-    pub(super) payload: Arc<Vec<u8>>,
-    pub(super) sent_at: Instant,
-    pub(super) attempts: u8,
 }
 
 impl GossipOutbox {
     pub(super) fn new(first_id: u64) -> Self {
         Self {
             next_id: first_id,
-            pending: BTreeMap::new(),
-            seen: BTreeSet::new(),
-            seen_order: VecDeque::new(),
+            origin: None,
+            queue: GossipRetryQueue::new(GossipRetryConfig {
+                retry_interval_ms: DEFAULT_GOSSIP_RETRY_MS,
+                max_attempts: DEFAULT_GOSSIP_MAX_ATTEMPTS,
+                max_pending_total: DEFAULT_MAX_PENDING_GOSSIP,
+                max_pending_per_peer: DEFAULT_MAX_PENDING_GOSSIP_PER_PEER,
+                max_seen_inbound: DEFAULT_SEEN_GOSSIP_CAP,
+            }),
             broadcast_cursor: 0,
         }
     }
 
+    fn now_ms(&mut self, now: Instant) -> u64 {
+        let origin = *self.origin.get_or_insert(now);
+        u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Records a message sent to `peer` and returns its id, enforcing both the per-peer cap
-    /// ([`MAX_PENDING_GOSSIP_PER_PEER`]) and global cap ([`MAX_PENDING_GOSSIP`]).
+    /// (`DEFAULT_MAX_PENDING_GOSSIP_PER_PEER`) and global cap (`DEFAULT_MAX_PENDING_GOSSIP`).
     pub(super) fn track(&mut self, peer: SocketAddr, payload: Arc<Vec<u8>>, now: Instant) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let peer_range = (peer, 0)..=(peer, u64::MAX);
-        let peer_count = self.pending.range(peer_range.clone()).count();
-        if peer_count >= MAX_PENDING_GOSSIP_PER_PEER
-            && let Some(oldest_for_peer) = self
-                .pending
-                .range(peer_range)
-                .min_by_key(|(_, p)| p.sent_at)
-                .map(|(k, _)| *k)
-        {
-            self.pending.remove(&oldest_for_peer);
-        }
-        if self.pending.len() >= MAX_PENDING_GOSSIP
-            && let Some(oldest) = self
-                .pending
-                .iter()
-                .min_by_key(|(_, p)| p.sent_at)
-                .map(|(k, _)| *k)
-        {
-            self.pending.remove(&oldest);
-        }
-        self.pending.insert(
-            (peer, id),
-            PendingGossip {
-                payload,
-                sent_at: now,
-                attempts: 1,
-            },
-        );
+        let now_ms = self.now_ms(now);
+        let _ = self.queue.enqueue(id, peer, (*payload).clone(), now_ms);
         id
     }
 
     pub(super) fn acked(&mut self, peer: SocketAddr, id: u64) {
-        self.pending.remove(&(peer, id));
+        let _ = self.queue.ack(peer, id);
+    }
+
+    /// Drops all pending gossip entries queued for a disconnected peer.
+    pub(super) fn remove_peer(&mut self, peer: SocketAddr) {
+        let _ = self.queue.remove_peer(peer);
     }
 
     /// `true` the first time `(peer, id)` arrives; `false` for a retransmitted duplicate.
     pub(super) fn first_delivery(&mut self, peer: SocketAddr, id: u64) -> bool {
-        if !self.seen.insert((peer, id)) {
-            return false;
-        }
-        self.seen_order.push_back((peer, id));
-        while self.seen_order.len() > SEEN_GOSSIP {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
-        true
+        self.queue.record_inbound_delivery(peer, id)
     }
 
     /// Messages to send again now; gives up on those that have used all their attempts.
     pub(super) fn due(&mut self, now: Instant) -> Vec<(SocketAddr, P2pMessage)> {
-        self.pending.retain(|_, p| {
-            p.attempts < GOSSIP_ATTEMPTS || now.saturating_duration_since(p.sent_at) < GOSSIP_RETRY
-        });
-        let mut out = Vec::new();
-        for (&(peer, id), p) in &mut self.pending {
-            if now.saturating_duration_since(p.sent_at) >= GOSSIP_RETRY {
-                p.sent_at = now;
-                p.attempts += 1;
-                out.push((
-                    peer,
+        let now_ms = self.now_ms(now);
+        self.queue
+            .poll_due(now_ms)
+            .into_iter()
+            .filter_map(|action| match action {
+                GossipRetryAction::Resend {
+                    msg_id,
+                    target_peer,
+                    payload,
+                    ..
+                } => Some((
+                    target_peer,
                     P2pMessage::ReliableGossip {
-                        id,
-                        payload: (*p.payload).clone(),
+                        id: msg_id,
+                        payload,
                     },
-                ));
-            }
-        }
-        out
+                )),
+                GossipRetryAction::Exhausted { .. } => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_len(&self) -> usize {
+        self.queue.pending_len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending(&self, peer: SocketAddr, id: u64) -> bool {
+        self.queue.get_pending(peer, id).is_some()
     }
 }
 

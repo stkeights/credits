@@ -34,6 +34,14 @@
 
 //! How the mesh node seals an epoch.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Epoch-seal BFT voting, write-before-send anti-equivocation
+//!   (`xcr_epoch_kernel::vote_safety::SealVoteSafetyGuard`), and pre-vote proposal judgment
+//!   (`xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`) are consensus-critical;
+//!   this module retains live timers, socket gossip, and `seal_votes.bin` durability orchestration.
+//! - `[CUSTODY-STORAGE-FROZEN]`: `seal_votes.bin` uses the frozen [`SealSafetyState`] format via
+//!   `SealVoteSafetyGuard` and fails closed on corruption.
+//!
 //! Every epoch after the first is sealed only by its committee. One member proposes a seal
 //! (the time the epoch closes, the contract operations it runs, the fees it settles and the
 //! shares it pays); the members vote on
@@ -62,9 +70,11 @@
 //!   those Accounts that it has not seen applied (`payment_guards`).
 
 use super::*;
+#[cfg(test)]
+use xcr_consensus::SealSafetyState;
 use xcr_consensus::{
-    SealAction, SealCertificate, SealEngine, SealProposal, SealSafetyState, SealStep, SealTimeouts,
-    SealVote, SealVoteKind, seal_proposal_message,
+    SealAction, SealCertificate, SealEngine, SealProposal, SealStep, SealTimeouts, SealVoteKind,
+    seal_proposal_message,
 };
 #[cfg(test)]
 use xcr_p2p::MAX_SEAL_SHARES_WIRE_BYTES;
@@ -75,6 +85,7 @@ use xcr_epoch_kernel::seal::SEAL_TIME_MAX_BEHIND_SECS;
 pub(crate) use xcr_epoch_kernel::seal::seal_body_digest;
 pub(crate) use xcr_epoch_kernel::seal::seal_header_id;
 use xcr_epoch_kernel::seal::{SEAL_TIME_MAX_AHEAD_SECS, SealShares};
+use xcr_epoch_kernel::vote_safety::{DurableVoteJournal, SealVoteRequest, SealVoteSafetyGuard};
 
 /// Where a validator keeps what it has voted for in the epoch being sealed.
 const SEAL_VOTES_FILE: &str = "seal_votes.bin";
@@ -170,6 +181,8 @@ use known_work::*;
 /// The agreement on the active epoch's seal.
 pub(in crate::mesh_node) struct SealRound {
     pub(in crate::mesh_node) engine: SealEngine,
+    /// Pure Sans-I/O write-before-send anti-equivocation guard backing `seal_votes.bin`.
+    pub(in crate::mesh_node) vote_guard: SealVoteSafetyGuard,
     /// Whether this node has begun voting (its own epoch timer has run out).
     started: bool,
     bodies: BTreeMap<Hash32, SealBody>,
@@ -296,27 +309,48 @@ impl NodeState {
     }
 }
 
-/// Writes `state` so that it is on disk before the vote it records is sent.
-fn save_seal_safety_state(data_dir: &Path, state: &SealSafetyState) -> io::Result<()> {
-    xcr_durable_fs::replace_file_durably(&data_dir.join(SEAL_VOTES_FILE), &state.encode())
+/// Thin local [`DurableVoteJournal`] writing & `fsync`ing `<data_dir>/seal_votes.bin` BEFORE
+/// [`SealVoteSafetyGuard`] signs any validator epoch-seal vote.
+pub(super) struct SealVoteFileJournal<'a>(pub(super) &'a Path);
+
+impl DurableVoteJournal for SealVoteFileJournal<'_> {
+    type Error = io::Error;
+
+    fn persist_and_fsync(&mut self, encoded_state: &[u8]) -> Result<(), Self::Error> {
+        xcr_durable_fs::replace_file_durably(&self.0.join(SEAL_VOTES_FILE), encoded_state)
+    }
 }
 
-/// Loads this validator's persisted seal-voting safety record (`seal_votes.bin`).
+/// Writes `state` so that it is on disk before the vote it records is sent.
+#[cfg(test)]
+fn save_seal_safety_state(data_dir: &Path, state: &SealSafetyState) -> io::Result<()> {
+    SealVoteFileJournal(data_dir).persist_and_fsync(&state.encode())
+}
+
+/// Loads this validator's persisted [`SealVoteSafetyGuard`] from `seal_votes.bin`.
 ///
 /// H-5: Fails CLOSED (`Err`) on any corrupt or unreadable existing file so a validator never
 /// forgets prior votes and equivocates; only `ErrorKind::NotFound` is treated as fresh state.
-fn load_seal_safety_state(data_dir: &Path) -> io::Result<Option<SealSafetyState>> {
+fn load_seal_safety_guard(data_dir: &Path) -> io::Result<Option<SealVoteSafetyGuard>> {
     let bytes = match fs::read(data_dir.join(SEAL_VOTES_FILE)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    SealSafetyState::decode(&bytes).map(Some).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("corrupt {SEAL_VOTES_FILE} validator safety file"),
-        )
-    })
+    SealVoteSafetyGuard::from_persisted_bytes(&bytes)
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt {SEAL_VOTES_FILE} validator safety file"),
+            )
+        })
+}
+
+/// Loads this validator's persisted seal-voting safety record (`seal_votes.bin`).
+#[cfg(test)]
+fn load_seal_safety_state(data_dir: &Path) -> io::Result<Option<SealSafetyState>> {
+    Ok(load_seal_safety_guard(data_dir)?.map(|guard| guard.safety_state().clone()))
 }
 
 #[cfg(test)]

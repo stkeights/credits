@@ -488,10 +488,10 @@ fn a_seal_that_omits_a_certified_spend_is_refused_and_the_spend_still_applies() 
     );
     // A member's votes and its promise to vote no more survive a restart.
     let mut reopened = book(&w, 0);
-    assert!(reopened.my_votes.contains_key(&spend.id));
+    assert!(reopened.vote_state.my_votes.contains_key(&spend.id));
     reopened.begin_seal(EPOCH).unwrap();
     let reopened = book(&w, 0);
-    assert!(reopened.seal_began);
+    assert!(reopened.vote_state.seal_began);
     let late = pay_bob(&w, other_pos, 50, 0x34);
     assert!(
         reopened

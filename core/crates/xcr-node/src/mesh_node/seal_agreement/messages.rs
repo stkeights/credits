@@ -35,8 +35,9 @@
 //! Seal proposals, votes and decisions arriving from peers.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Inbound seal-proposal, vote, and decision admission rules control
-//!   consensus engine inputs; diverging round-gating or acceptance rules forks validator agreement.
+//! - `[CONSENSUS-FROZEN]`: Inbound seal-proposal pre-vote judgment delegates directly to
+//!   `xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`; this module retains live P2P
+//!   missing-op/missing-relay/missing-DAG fetch hooks and round-gating orchestration.
 
 use super::*;
 
@@ -48,102 +49,184 @@ impl NodeState {
         from: Option<SocketAddr>,
     ) -> io::Result<()> {
         let now_unix = current_unix_secs();
-        let Some(state) = self.seal.round.as_ref() else {
-            return Ok(());
-        };
-        // `NODE-02`: Never evaluate or bind reserves/pool_book for an unstarted epoch seal window
-        // or a future round ahead of `state.engine.round()`.
-        if !state.started || proposal.round > state.engine.round() {
-            return Ok(());
-        }
         type RelayCommitment = (Address, u32, Hash32);
+        type CandidateSealBody = (
+            Vec<Hash32>,
+            SealReserves,
+            u64,
+            Vec<RelayCommitment>,
+            SealJudgeOutcome,
+        );
         let mut reserve_check = None;
-        let mut candidate_body: Option<(Vec<Hash32>, SealReserves, u64, Vec<RelayCommitment>)> =
-            None;
-        let base_verdict = if state.rejected.contains(&proposal.seal_id) {
-            Verdict::Invalid
-        } else if let Some(body) = state.bodies.get(&proposal.seal_id) {
-            if !state.engine.is_validator() {
-                Verdict::Valid
-            } else if !self.contract_ops.missing(&body.ops).is_empty() {
-                Verdict::AwaitingOps
-            } else {
-                let check = check_reserves(&body.reserves, &self.ledger);
-                if check.account_ahead.is_some() {
-                    // A payment from a reserved Account became final after the seal was built.
-                    Verdict::Invalid
-                } else if !check.ready() {
-                    reserve_check = Some(check);
-                    Verdict::AwaitingReserves
-                } else {
-                    let prev_cert_mtp = self
-                        .rules
-                        .rules_at(self.active_epoch)
-                        .median_seal_clock
-                        .then_some(self.seal.prev_cert_mtp_unix)
-                        .flatten();
-                    let judged = judge_seal(
-                        body,
-                        proposal.valid_round.is_none(),
-                        now_unix,
-                        self.seal.last_seal_time_unix,
-                        self.seal_time_cap_epoch(),
-                        prev_cert_mtp,
-                        &self.seal.known_work,
-                        &self.share_dag,
-                        &self.share_meta,
-                        self.unsettled_fee_bits,
-                    );
-                    if judged == Verdict::Valid {
-                        candidate_body = Some((
-                            body.ops.clone(),
-                            body.reserves.clone(),
-                            body.time_unix,
-                            body.verified.dag.edge_relay_commitments(),
-                        ));
-                    }
-                    judged
-                }
+        let mut candidate_body: Option<CandidateSealBody> = None;
+        let (pre_verdict, pre_judge_args) = {
+            let Some(state) = self.seal.round.as_ref() else {
+                return Ok(());
+            };
+            // `NODE-02`: Never evaluate or bind reserves/pool_book for an unstarted epoch seal window
+            // or a future round ahead of `state.engine.round()`.
+            if !state.started || proposal.round > state.engine.round() {
+                return Ok(());
             }
+            if state.rejected.contains(&proposal.seal_id) {
+                (Some(Verdict::Invalid), None)
+            } else if let Some(body) = state.bodies.get(&proposal.seal_id) {
+                if !state.engine.is_validator() {
+                    (Some(Verdict::Valid), None)
+                } else if !self.contract_ops.missing(&body.ops).is_empty() {
+                    (Some(Verdict::AwaitingOps), None)
+                } else {
+                    let check = check_reserves(&body.reserves, &self.ledger);
+                    if check.account_ahead.is_some() {
+                        // A payment from a reserved Account became final after the seal was built.
+                        (Some(Verdict::Invalid), None)
+                    } else if !check.ready() {
+                        reserve_check = Some(check);
+                        (Some(Verdict::AwaitingReserves), None)
+                    } else {
+                        (None, Some((body.reserves.clone(), body.time_unix)))
+                    }
+                }
+            } else {
+                return Ok(());
+            }
+        };
+        let base_verdict = if let Some(v) = pre_verdict {
+            v
         } else {
-            return Ok(());
+            let (body_reserves, body_time_unix) = pre_judge_args.expect("body checked above");
+            let runnable_certified = self.runnable_certified_ops_for_seal(
+                self.active_epoch,
+                &body_reserves,
+                body_time_unix,
+            );
+            let Some(state) = self.seal.round.as_ref() else {
+                return Ok(());
+            };
+            let Some(body) = state.bodies.get(&proposal.seal_id) else {
+                return Ok(());
+            };
+            let prev_cert_mtp = self
+                .rules
+                .rules_at(self.active_epoch)
+                .median_seal_clock
+                .then_some(self.seal.prev_cert_mtp_unix)
+                .flatten();
+            let max_silence = consensus_silence_intervals(
+                self.seal.last_seal_time_unix,
+                body.time_unix,
+                self.cfg.epoch_interval.as_secs().max(1),
+                proposal.round,
+            );
+            let locked_payment_accounts: BTreeSet<Address> = body
+                .reserves
+                .account_nonce_pins
+                .iter()
+                .filter(|&&(acct, pin_nonce)| {
+                    self.unapplied_payment_vote(acct, pin_nonce).is_some()
+                })
+                .map(|&(acct, _)| acct)
+                .collect();
+            let locked_payment_stealth: BTreeSet<Address> = body
+                .reserves
+                .stealth
+                .iter()
+                .filter(|&&(s, _)| self.unapplied_stealth_payment_vote(s).is_some())
+                .map(|&(s, _)| s)
+                .collect();
+            let outcome = judge_proposed_seal(
+                &self.rules,
+                self.active_epoch,
+                &self.active_epoch_seed,
+                &self.last_seal_shares,
+                max_silence,
+                body,
+                proposal.valid_round.is_none(),
+                now_unix,
+                self.seal.last_seal_time_unix,
+                self.seal_time_cap_epoch(),
+                prev_cert_mtp,
+                &self.seal.known_work,
+                &self.share_dag,
+                &self.share_meta,
+                self.unsettled_fee_bits,
+                &self.bft_dag.certified_waves,
+                runnable_certified.as_ref(),
+                self.relay_book.bundles_by_root(),
+                &locked_payment_accounts,
+                &locked_payment_stealth,
+            );
+            let judged = outcome.verdict;
+            candidate_body = Some((
+                body.ops.clone(),
+                body.reserves.clone(),
+                body.time_unix,
+                body.verified.dag.edge_relay_commitments(),
+                outcome,
+            ));
+            judged
         };
 
-        // `NODE-02`: Execute `judge_seal` AND canonical `SealReserves` verification BEFORE
-        // touching `pool_book.begin_seal` or `bind_to_seal` (`SealReserves` Account freezes)!
+        // `NODE-02`: Execute `judge_proposed_seal_step` AND canonical `SealReserves` verification
+        // BEFORE touching `pool_book.begin_seal` or freezing reserved inputs!
         let verdict = match (base_verdict, candidate_body) {
-            (Verdict::Valid, Some((ops, reserves, seal_time_unix, relay_commitments))) => {
+            (Verdict::Valid, Some((ops, reserves, seal_time_unix, _, outcome))) => {
                 if !self.verify_canonical_seal_reserves(&ops, &reserves, seal_time_unix) {
                     Verdict::Invalid
-                } else if let Some(relay_verdict) = self.judge_seal_relay_commitments(
+                } else if let Some(pool_verdict) = self.judge_seal_pool_spends(&reserves, from) {
+                    pool_verdict
+                } else if self.rules.rules_at(self.active_epoch).fast_pool_spends
+                    && let Err(e) = self.pool_book.begin_seal(self.active_epoch)
+                {
+                    eprintln!("[pool] not accepting seal: could not save seal_began ({e})");
+                    Verdict::Invalid
+                } else if let Err(e) = self.freeze_reserved_inputs(
+                    outcome.required_frozen_accounts,
+                    outcome.required_frozen_stealth,
+                ) {
+                    eprintln!(
+                        "[seal] not accepting a seal in epoch {}: the Pockets it reserves could \
+                         not be saved ({e})",
+                        self.active_epoch.0
+                    );
+                    Verdict::Invalid
+                } else {
+                    Verdict::Valid
+                }
+            }
+            (Verdict::AwaitingOps, Some((ops, reserves, seal_time_unix, relay_commitments, _))) => {
+                // Live P2P fetch hooks for missing EdgeRelay bundles or missing BFT DAG waves/ops.
+                let _ = self.judge_seal_relay_commitments(
                     self.active_epoch,
                     &relay_commitments,
                     &reserves,
                     from,
-                ) {
-                    relay_verdict
-                } else if let Some(dag_verdict) = self.judge_seal_dag_order(
+                );
+                let _ = self.judge_seal_dag_order(
                     self.active_epoch,
                     &ops,
                     &reserves,
                     seal_time_unix,
                     from,
-                ) {
-                    dag_verdict
-                } else if let Some(pool_verdict) = self.judge_seal_pool_spends(&reserves, from) {
-                    pool_verdict
-                } else {
-                    if self.rules.rules_at(self.active_epoch).fast_pool_spends
-                        && let Err(e) = self.pool_book.begin_seal(self.active_epoch)
-                    {
-                        eprintln!("[pool] not accepting seal: could not save seal_began ({e})");
-                        Verdict::Invalid
-                    } else if !self.bind_to_seal(&reserves) {
-                        Verdict::Invalid
-                    } else {
-                        Verdict::Valid
-                    }
+                );
+                Verdict::AwaitingOps
+            }
+            (Verdict::AwaitingReserves, Some((_, reserves, _, _, _))) => {
+                if let Some((account, number)) = self.reserve_blocked_by_payment(&reserves) {
+                    self.adopt_unfinished_payment(account, number);
                 }
+                Verdict::AwaitingReserves
+            }
+            (Verdict::Invalid, Some((ops, reserves, seal_time_unix, _, _))) => {
+                // On BFT DAG mismatch/omission, share our certified waves so the next round converges.
+                let _ = self.judge_seal_dag_order(
+                    self.active_epoch,
+                    &ops,
+                    &reserves,
+                    seal_time_unix,
+                    from,
+                );
+                Verdict::Invalid
             }
             (other, _) => other,
         };

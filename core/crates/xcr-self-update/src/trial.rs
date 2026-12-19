@@ -1,4 +1,45 @@
-//! How a node runs a release it has not installed yet.
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! How a node runs and monitors a release it has not installed yet.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Watchdog timeout, crash-loop, latency degradation, money-rule
+//!   violation, and trial conduct breach verdicts live solely in
+//!   `xcr_wire_protocol::update_machine::{TrialConductGate, TrialConductPolicy, TrialVerdict,
+//!   TrialRollbackReason, ConductBreachKind}` and are delegated here; this module retains only OS
+//!   environment isolation and `/proc`/`netstat` inspection.
 //!
 //! The trial process gets a cleared environment, plus the few variables the operating system
 //! needs to start a program. It is not given the node identity or the node wallet. The shadow
@@ -6,6 +47,12 @@
 //! or prints anything other than a checkpoint.
 
 use std::process::Command;
+
+#[cfg(test)]
+use xcr_wire_protocol::update_machine::TrialRollbackReason;
+use xcr_wire_protocol::update_machine::{
+    ConductBreachKind, TrialConductGate, TrialConductPolicy, TrialVerdict,
+};
 
 /// Variables a freshly started program needs from the operating system. Nothing else is passed
 /// through, so a release on trial cannot see the parent's secrets by inheriting them.
@@ -31,6 +78,70 @@ pub fn isolate(command: &mut Command) {
             command.env(key, value);
         }
     }
+}
+
+/// Inspects an active trial subprocess (`pid`) for prohibited network sockets or opened secret
+/// files, feeding any breach directly into `xcr-protocol`'s [`TrialConductGate`].
+pub(super) fn inspect_trial_process(pid: u32, gate: &mut TrialConductGate) -> TrialVerdict {
+    if process_has_socket(pid) {
+        return gate.record_conduct_breach(ConductBreachKind::OpenedNetworkSocket);
+    }
+    if process_opened_secret(pid) {
+        return gate.record_conduct_breach(ConductBreachKind::OpenedSecretFile);
+    }
+    gate.verdict()
+}
+
+/// Evaluates `attempts` failed boot startups against [`TrialConductGate`] under `policy`.
+pub(super) fn evaluate_boot_attempts(attempts: u32, policy: TrialConductPolicy) -> TrialVerdict {
+    let mut gate = TrialConductGate::new(policy);
+    for _ in 0..attempts {
+        if matches!(gate.record_crash(), TrialVerdict::Rollback(_)) {
+            break;
+        }
+    }
+    gate.verdict()
+}
+
+/// Evaluates post-swap watchdog silence and seal/confirmation latency degradation through
+/// `xcr-protocol`'s [`TrialConductGate`].
+pub(super) fn evaluate_health_conduct(
+    baseline_seal_ms: Option<u64>,
+    observed_seal_ms: Option<u64>,
+    baseline_confirm_ms: Option<u64>,
+    observed_confirm_ms: Option<u64>,
+    silence_timed_out: bool,
+    connected_peers: usize,
+) -> TrialVerdict {
+    let mut gate = TrialConductGate::default();
+    if silence_timed_out {
+        let v = gate.record_watchdog_miss(connected_peers);
+        if !matches!(v, TrialVerdict::Healthy) {
+            return v;
+        }
+    }
+    gate.evaluate_latency_degradation(
+        baseline_seal_ms,
+        observed_seal_ms,
+        baseline_confirm_ms,
+        observed_confirm_ms,
+    )
+}
+
+/// Evaluates whether a build that has already experienced `prior_misses` transient network-silence
+/// rollbacks should enter cooldown retry or escalate to a permanent rollback under `policy`.
+pub(super) fn evaluate_watchdog_escalation(
+    prior_misses: u32,
+    policy: TrialConductPolicy,
+) -> TrialVerdict {
+    let mut gate = TrialConductGate::new(policy);
+    let total = prior_misses.saturating_add(1);
+    for _ in 0..total {
+        if matches!(gate.record_watchdog_miss(1), TrialVerdict::Rollback(_)) {
+            break;
+        }
+    }
+    gate.verdict()
 }
 
 /// `true` when `text`, as `netstat -ano` prints it, lists a TCP or UDP row owned by `pid`.
@@ -129,5 +240,30 @@ Active Connections\n\
         assert!(netstat_lists_pid(text, 4242));
         assert!(netstat_lists_pid(text, 7));
         assert!(!netstat_lists_pid(text, 1));
+    }
+
+    #[test]
+    fn trial_conduct_helpers_delegate_to_update_machine() {
+        let policy = TrialConductPolicy::default();
+        assert_eq!(evaluate_boot_attempts(0, policy), TrialVerdict::Healthy);
+        assert_eq!(
+            evaluate_boot_attempts(1, policy),
+            TrialVerdict::Warning { crashes: 1 }
+        );
+        assert_eq!(
+            evaluate_boot_attempts(2, policy),
+            TrialVerdict::Rollback(TrialRollbackReason::CrashLoop { crashes: 2 })
+        );
+        assert_eq!(
+            evaluate_watchdog_escalation(0, policy),
+            TrialVerdict::CooldownRetry {
+                retry_after_secs: policy.silence_cooldown_secs,
+                misses: 1
+            }
+        );
+        assert_eq!(
+            evaluate_watchdog_escalation(2, policy),
+            TrialVerdict::Rollback(TrialRollbackReason::WatchdogTimeout { misses: 3 })
+        );
     }
 }

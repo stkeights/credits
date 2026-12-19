@@ -33,8 +33,19 @@
 // ============================================================================================== //
 
 //! Peers: configuration, established sessions, the saved-peers file, handshakes and encrypted sends.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Session table capacities, per-IP/per-subnet admission limits, ban
+//!   scoring, and idle timeout constants delegate to
+//!   `xcr_wire_protocol::session_machine::{IpSubnetBucket, PeerAdmissionTable}`; this module
+//!   retains local saved-peers file I/O, Noise handshakes, and background peer discovery.
 
 use super::*;
+#[cfg(test)]
+pub(super) use xcr_wire_protocol::session_machine::IpSubnetBucket as WireSubnetBucket;
+pub(super) use xcr_wire_protocol::session_machine::{
+    DEFAULT_BAN_SCORE_THRESHOLD, PeerAdmissionConfig, PeerAdmissionTable, PeerDirection,
+};
 
 /// Configuration for a standalone P2P mesh validator / laptop participant node.
 #[derive(Clone, Debug)]
@@ -90,16 +101,39 @@ pub(super) const SAVED_PEERS_MAX: usize = 128;
 /// otherwise grow the list without bound.
 pub(super) const MAX_KNOWN_TARGETS: usize = 512;
 /// Hard cap on concurrent established sessions (`NODE-08`), plus per-IP and per-subnet limits.
-pub(super) const MAX_ESTABLISHED_SESSIONS: usize = 2_048;
+pub(super) const MAX_ESTABLISHED_SESSIONS: usize =
+    xcr_wire_protocol::session_machine::MAX_ESTABLISHED_SESSIONS;
 /// Dedicated outbound session slot reservation (25% of [`MAX_ESTABLISHED_SESSIONS`]) so inbound
 /// peer floods can never consume 100% of the session table and eclipse outbound connectivity (`H-4`).
-pub(super) const OUTBOUND_SESSION_RESERVE: usize = MAX_ESTABLISHED_SESSIONS / 4;
+#[allow(dead_code)]
+pub(super) const OUTBOUND_SESSION_RESERVE: usize =
+    xcr_wire_protocol::session_machine::OUTBOUND_SESSION_RESERVE;
 /// Maximum concurrent inbound sessions admitted without eating into [`OUTBOUND_SESSION_RESERVE`].
-pub(super) const MAX_INBOUND_SESSIONS: usize = MAX_ESTABLISHED_SESSIONS - OUTBOUND_SESSION_RESERVE;
-pub(super) const MAX_SESSIONS_PER_IP: usize = 4;
+pub(super) const MAX_INBOUND_SESSIONS: usize =
+    xcr_wire_protocol::session_machine::MAX_INBOUND_SESSIONS;
+pub(super) const MAX_SESSIONS_PER_IP: usize =
+    xcr_wire_protocol::session_machine::MAX_SESSIONS_PER_IP;
 /// Maximum concurrent active peer sessions or directory entries admitted from any single public
 /// `/16` IPv4 (including `::ffff:` IPv4-mapped IPv6) or `/32` IPv6 routing prefix (`IFR-09`).
-pub const MAX_PEER_SESSIONS_PER_SUBNET: usize = 4;
+pub const MAX_PEER_SESSIONS_PER_SUBNET: usize =
+    xcr_wire_protocol::session_machine::MAX_PEER_SESSIONS_PER_SUBNET;
+
+/// Constructs a [`PeerAdmissionTable`] configured with this node's caps and explicit `seed_peers`
+/// exemptions (`xcr_wire_protocol::session_machine`).
+pub(super) fn new_peer_admission_table(seed_peers: &[SocketAddr]) -> PeerAdmissionTable {
+    let mut table = PeerAdmissionTable::new(PeerAdmissionConfig::default());
+    for &seed in seed_peers {
+        table.add_seed_peer(seed);
+    }
+    table
+}
+
+/// Classifies `addr` into its wire-protocol IPv4 `/24` or IPv6 `/32` eclipse-defence bucket
+/// (`xcr_wire_protocol::session_machine::IpSubnetBucket`).
+#[cfg(test)]
+pub(super) fn wire_subnet_bucket(addr: SocketAddr) -> WireSubnetBucket {
+    WireSubnetBucket::of_socket(addr)
+}
 /// Bounded untrusted candidate pool for Mainline DHT / LAN-discovered peers (`C-1`): strictly
 /// separated from immutable `cfg.seed_peers` with zero eviction-protection privileges and a max
 /// cap of [`MAX_DISCOVERED_PER_SUBNET`] per `/16` IPv4 or `/32` IPv6 bucket.
@@ -230,7 +264,8 @@ pub(super) const PEERS_PER_RANGE: usize = 2;
 /// (60 s on the public testnet), so a live peer is never quiet for this long.
 pub(super) const PEER_ONLINE_WINDOW: Duration = Duration::from_secs(180);
 /// Sessions silent for this long are dropped. A peer that comes back re-handshakes.
-pub(super) const PEER_SESSION_IDLE_DROP: Duration = Duration::from_secs(600);
+pub(super) const PEER_SESSION_IDLE_DROP: Duration =
+    Duration::from_millis(xcr_wire_protocol::session_machine::DEFAULT_SESSION_IDLE_TIMEOUT_MS);
 /// How long a session must have carried nothing this node could open before a packet it
 /// cannot open, from that address, makes it handshake again.
 pub(super) const REHANDSHAKE_SILENCE: Duration = Duration::from_secs(20);
@@ -767,5 +802,26 @@ mod tests {
 
         drop(node);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_peer_admission_table_enforces_subnet_buckets_and_ban_scoring() {
+        let seed: SocketAddr = "203.0.113.99:9730".parse().unwrap();
+        let mut table = new_peer_admission_table(&[seed]);
+        let peer: SocketAddr = "203.0.113.10:9730".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.11]:9730".parse().unwrap();
+        assert_eq!(
+            wire_subnet_bucket(peer),
+            WireSubnetBucket::V4Slash24([203, 0, 113])
+        );
+        assert_eq!(wire_subnet_bucket(mapped), wire_subnet_bucket(peer));
+        assert!(table.try_admit(peer, PeerDirection::Inbound, 10).is_ok());
+        let verdict = table.record_misbehavior(peer, DEFAULT_BAN_SCORE_THRESHOLD, 20);
+        assert!(matches!(
+            verdict,
+            xcr_wire_protocol::session_machine::MisbehaviorVerdict::Banned { .. }
+        ));
+        assert!(table.is_banned(peer, 25));
+        assert!(table.try_admit(peer, PeerDirection::Inbound, 25).is_err());
     }
 }

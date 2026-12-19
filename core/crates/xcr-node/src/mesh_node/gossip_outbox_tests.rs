@@ -63,7 +63,7 @@ fn unacknowledged_gossip_is_resent_until_acked_or_given_up() {
         sends += out.due(t).len();
     }
     assert_eq!(sends, usize::from(GOSSIP_ATTEMPTS));
-    assert!(out.pending.is_empty());
+    assert_eq!(out.pending_len(), 0);
 }
 
 #[test]
@@ -78,8 +78,8 @@ fn duplicates_are_delivered_once() {
         out.first_delivery(a, 1_000 + id);
     }
     assert!(
-        out.seen.len() <= SEEN_GOSSIP,
-        "the memory of ids is bounded"
+        out.first_delivery(a, 5),
+        "the memory of ids is bounded at SEEN_GOSSIP so evicted ids are accepted again"
     );
 }
 
@@ -153,28 +153,31 @@ fn epidemic_gossip_bounds_fanout_and_per_peer_outbox_prevents_saturation() {
     let healthy_peer: SocketAddr = "127.0.0.1:21002".parse().unwrap();
     let mut outbox = GossipOutbox::new(1);
     let payload = Arc::new(vec![1u8; 64]);
+    let mut healthy_ids = Vec::new();
     for i in 0..10u64 {
-        outbox.track(
+        healthy_ids.push(outbox.track(
             healthy_peer,
             Arc::clone(&payload),
             now + Duration::from_millis(i),
-        );
+        ));
     }
+    let mut slow_ids = Vec::new();
     for i in 0..100u64 {
-        outbox.track(
+        slow_ids.push(outbox.track(
             slow_peer,
             Arc::clone(&payload),
             now + Duration::from_millis(100 + i),
-        );
+        ));
     }
-    let slow_count = outbox
-        .pending
-        .range((slow_peer, 0)..=(slow_peer, u64::MAX))
+    let slow_count = slow_ids
+        .iter()
+        .filter(|&&id| outbox.has_pending(slow_peer, id))
         .count();
-    let healthy_count = outbox
-        .pending
-        .range((healthy_peer, 0)..=(healthy_peer, u64::MAX))
+    let healthy_count = healthy_ids
+        .iter()
+        .filter(|&&id| outbox.has_pending(healthy_peer, id))
         .count();
     assert_eq!(slow_count, MAX_PENDING_GOSSIP_PER_PEER);
     assert_eq!(healthy_count, 10);
+    assert_eq!(outbox.pending_len(), MAX_PENDING_GOSSIP_PER_PEER + 10);
 }

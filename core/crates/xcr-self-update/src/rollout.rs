@@ -32,14 +32,120 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! When a downloaded release may replace the running binary, and the status shown to the
-//! operator.
+//! When a downloaded release may replace the running binary, 5-gate swap authorization, and the
+//! status shown to the operator.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Notice-period enforcement, deterministic per-node canary/early/main
+//!   rollout slot scheduling, and indivisible 5-gate binary-swap authorization live solely in
+//!   `xcr_wire_protocol::update_machine::{NoticePeriodAndRolloutGate, RolloutSchedule,
+//!   RolloutGateRefused, authorize_binary_swap, MaySwapBinary}` and are delegated here.
+
+use xcr_wire_protocol::release_wire::ReleaseInstallContext;
 
 use super::*;
 
 impl NodeSwarmUpdater {
-    /// Evaluates Canary Wave timing, consensus liveness, and `AutoUpdateMode` to decide whether a
-    /// staged & `--self-check`-verified binary should now replace the running process.
+    /// Returns `true` when this updater holds full live pre-flight, chunk-assembler, and shadow
+    /// transcript evidence for `build` (excluding local devnet `XCR_SHADOW_SEALS` shortcuts).
+    fn has_live_swap_evidence(&self, build: u64) -> bool {
+        let Some(target) = PlatformTarget::current() else {
+            return false;
+        };
+        if self.safeguards.network == NetworkProfile::LocalDevnet
+            && env::var("XCR_SHADOW_SEALS").is_ok()
+        {
+            return false;
+        }
+        self.verified_assemblers.contains_key(&(build, target))
+            && self.safeguards.preflight_evidence.contains_key(&build)
+            && self.safeguards.shadow_transcripts.contains_key(&build)
+    }
+
+    /// Runs all five `xcr-protocol` pre-swap gates atomically via
+    /// [`authorize_binary_swap`] and returns the sealed [`MaySwapBinary`] capability token
+    /// required by [`swap_authorized_binary`]:
+    ///
+    /// 1. Release authority & Frozen Mainnet / Phase-2 supermajority installability;
+    /// 2. Notice period and deterministic staggered rollout slot ([`NoticePeriodAndRolloutGate`]);
+    /// 3. 100% verified `32 KiB` chunk assembly ([`SwarmChunkAssembler`]);
+    /// 4. Pre-flight `--self-check` banner matching `manifest.build_number`;
+    /// 5. Complete `--constitution-report` + healthy [`TrialConductGate`] + strict consecutive
+    ///    `--shadow-replay` agreement.
+    pub fn authorize_swap(
+        &self,
+        build: u64,
+        active_epoch: u64,
+        rules: &RuleSchedule,
+    ) -> Result<MaySwapBinary, SwapAuthorizationError> {
+        let manifest = self
+            .manifests
+            .get(&build)
+            .ok_or(SwapAuthorizationError::ManifestBuildHashMismatch)?;
+        let target = PlatformTarget::current().ok_or(
+            SwapAuthorizationError::ChunkAssemblyFailed(ChunkAssemblyError::MissingTargetArtifact),
+        )?;
+        let assembler = self.verified_assemblers.get(&(build, target)).ok_or(
+            SwapAuthorizationError::ChunkAssemblyFailed(ChunkAssemblyError::Incomplete {
+                missing: manifest
+                    .artifacts
+                    .get(&target)
+                    .map_or(1, NodeBinaryArtifact::total_chunks),
+            }),
+        )?;
+        let preflight = self
+            .safeguards
+            .preflight_evidence
+            .get(&build)
+            .ok_or(SwapAuthorizationError::SelfCheckParseFailed)?;
+        let transcript = self.safeguards.shadow_transcripts.get(&build).ok_or(
+            SwapAuthorizationError::InsufficientShadowSeals {
+                agreed: 0,
+                required: super::shadow::required_shadow_seals(
+                    manifest.required_by_epoch,
+                    active_epoch,
+                ),
+            },
+        )?;
+
+        let build_hash = manifest.reproducible_build_hash();
+        let install_ctx = ReleaseInstallContext {
+            network: self.safeguards.network,
+            current_epoch: EpochId(active_epoch),
+            authority: self.chain.head(),
+            phase: self.phase,
+            handover_rules: self.handover_rules,
+            compute_window: &self.compute_window,
+            signals: &self.signals,
+            backed_since_epoch: self.backed_since.get(&build_hash).copied().map(EpochId),
+            current_rules: rules,
+            candidate_rules: None,
+            candidate_rule_entries: None,
+        };
+        let rollout_gate = self.rollout_gate_for(manifest, active_epoch);
+        let shadow_evidence = ShadowReplayEvidence {
+            constitution_report_lines: &preflight.constitution_report_lines,
+            expected_checkpoints: &transcript.expected_checkpoints,
+            observed_shadow_lines: &transcript.observed_shadow_lines,
+            trial_conduct: &transcript.conduct,
+        };
+        authorize_binary_swap(
+            manifest,
+            &install_ctx,
+            &rollout_gate,
+            &self.local_address,
+            active_epoch,
+            target,
+            assembler,
+            &preflight.self_check_stdout,
+            &shadow_evidence,
+        )
+    }
+
+    /// Evaluates Canary Wave timing, notice period, consensus liveness, `AutoUpdateMode`, and
+    /// (whenever live swap evidence is present) all 5 `xcr-protocol` pre-swap gates via
+    /// [`authorize_binary_swap`] to decide whether a staged & verified binary should now replace
+    /// the running process.
     pub fn ready_to_apply(
         &self,
         active_epoch: u64,
@@ -61,9 +167,11 @@ impl NodeSwarmUpdater {
         if !self.release_installable(manifest, active_epoch, rules) {
             return None;
         }
-        // The money-rule check passed when the build was staged; the shadow run must have
-        // passed too, in every mode (`docs/UPGRADES.md` §12). Its day is the notice period.
-        let cleared_at = self.shadow_passed_at(build)?;
+        // Notice-period and deterministic canary/early/main rollout wave evaluation delegated
+        // solely to `xcr_wire_protocol::update_machine::NoticePeriodAndRolloutGate`.
+        let schedule = self
+            .evaluate_notice_and_rollout(manifest, active_epoch)
+            .ok()?;
         let max_known_ver = rules.max_known_version();
 
         // WAL Audit C-9: Never allow unauthenticated peer `Hello` counts (`peers_ahead`) to
@@ -76,20 +184,11 @@ impl NodeSwarmUpdater {
             }
         }
 
-        if self.mode == AutoUpdateMode::Eager {
-            return Some((staged_path.clone(), manifest.clone()));
-        }
-
-        // The rollout waves count from the end of the shadow run.
-        let (wave, unlock_epoch) =
-            manifest.rollout_schedule_for_node(&self.local_address, cleared_at);
-        if active_epoch < unlock_epoch {
-            return None;
-        }
         // Live consensus health gate for non-Canary waves (`99%` of the network): if peers are
         // already connected and `rollout_window_epochs > 0`, require at least 1 epoch seal since
         // the release appeared (unless `required_by_epoch` is imminent!).
-        if wave != CanaryWave::CanaryOnePercent
+        if self.mode != AutoUpdateMode::Eager
+            && schedule.wave != CanaryWave::CanaryOnePercent
             && manifest.rollout_window_epochs > 0
             && !peer_hellos.is_empty()
             && manifest
@@ -105,7 +204,55 @@ impl NodeSwarmUpdater {
                 return None;
             }
         }
+
+        // Enforce all 5 `xcr-protocol` pre-swap gates atomically via `authorize_binary_swap`
+        // whenever live pre-flight, chunk-assembly, and shadow-replay evidence is present.
+        if self.has_live_swap_evidence(build) {
+            self.authorize_swap(build, active_epoch, rules).ok()?;
+        }
+
         Some((staged_path.clone(), manifest.clone()))
+    }
+
+    /// Like [`Self::ready_to_apply`], additionally requiring and returning the sealed
+    /// [`MaySwapBinary`] capability token minted by [`authorize_binary_swap`] across all 5
+    /// `xcr-protocol` gates.
+    pub fn ready_to_apply_authorized(
+        &self,
+        active_epoch: u64,
+        rules: &RuleSchedule,
+        peer_hellos: &[(u16, u16, u64)],
+    ) -> Option<(PathBuf, NodeReleaseManifest, MaySwapBinary)> {
+        let (staged_path, manifest) = self.ready_to_apply(active_epoch, rules, peer_hellos)?;
+        let token = self
+            .authorize_swap(manifest.build_number, active_epoch, rules)
+            .ok()?;
+        Some((staged_path, manifest, token))
+    }
+
+    /// Runs all 5 `xcr-protocol` pre-swap gates via [`Self::authorize_swap`] and atomically swaps
+    /// the running executable using [`swap_authorized_binary`].
+    pub fn apply_authorized_update(
+        &self,
+        build: u64,
+        active_epoch: u64,
+        rules: &RuleSchedule,
+    ) -> io::Result<PathBuf> {
+        let manifest = self.manifests.get(&build).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("manifest for build {build} not found"),
+            )
+        })?;
+        let token = self
+            .authorize_swap(build, active_epoch, rules)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        crate::binary_swap::swap_authorized_binary(
+            &token,
+            self.safeguards.network,
+            &self.data_dir,
+            manifest,
+        )
     }
 
     /// Builds the `NodeUpdateStatusWire` telemetry response for `GetNodeUpdateStatus`.
@@ -133,19 +280,14 @@ impl NodeSwarmUpdater {
             self.manifests.get(&latest_seen_build)
             && latest_seen_build > self.current_build
         {
-            let seen = self
-                .first_seen_epoch
-                .get(&latest_seen_build)
-                .copied()
-                .unwrap_or(active_epoch.0);
-            let base = self.shadow_passed_at(latest_seen_build).unwrap_or(seen);
-            let (w, u) = m.rollout_schedule_for_node(&self.local_address, base);
-            // Eager installs as soon as the shadow run has passed, without waiting for a wave.
-            let u = if self.mode == AutoUpdateMode::Eager {
-                base
-            } else {
-                u
-            };
+            let gate = self.rollout_gate_for(m, active_epoch.0);
+            let schedule = gate
+                .schedule_for_node(&self.local_address, &m.reproducible_build_hash())
+                .ok();
+            let (w, u, notice_ready) = schedule.map_or(
+                (CanaryWave::CanaryOnePercent, active_epoch.0, active_epoch.0),
+                |s| (s.wave, s.unlock_unix, s.notice_ready_unix),
+            );
             let label = match w {
                 CanaryWave::CanaryOnePercent => "canary-1%",
                 CanaryWave::EarlyNinePercent => "early-9%",
@@ -156,12 +298,7 @@ impl NodeSwarmUpdater {
             match self.safeguard_status(latest_seen_build) {
                 Some(stage) => {
                     let soonest = match &self.safeguards.shadow {
-                        Some(s) if s.build == latest_seen_build => {
-                            let (agreed, required) = s.progress();
-                            active_epoch
-                                .0
-                                .saturating_add(required.saturating_sub(agreed))
-                        }
+                        Some(s) if s.build == latest_seen_build => notice_ready,
                         _ => u,
                     };
                     (stage, soonest)

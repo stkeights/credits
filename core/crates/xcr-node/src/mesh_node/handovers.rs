@@ -36,6 +36,12 @@
 //! a certificate, and passing both on (`xcr_epoch_kernel::seal_chain`, `docs/CONSENSUS_PONC.md`
 //! §4.2.3).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Checkpoint handover vote verification, deduplication, bounded slot
+//!   retention, and `HandoverCertificate` assembly delegate directly to
+//!   `xcr_wire_protocol::sync_machine::HandoverAggregator`; this module retains live P2P sending
+//!   and query rotation.
+//!
 //! When a node applies a checkpoint seal, every member of the committee that the previous
 //! checkpoint seal elected signs a handover to it. Every node gathers the handovers it hears;
 //! once members holding a quorum of that committee's weight have signed, it records the
@@ -43,21 +49,30 @@
 //! between the two checkpoints, and the node no longer keeps them.
 
 use super::*;
-use xcr_consensus::{HandoverCertificate, HandoverVote, seal_handover_message};
+use xcr_consensus::{HandoverVote, seal_handover_message};
 use xcr_epoch_kernel::seal_chain::{checkpoint_interval, is_checkpoint};
+use xcr_wire_protocol::sync_machine::{
+    DEFAULT_MAX_HANDOVER_SLOTS, HandoverAggregator, HandoverVoteOutcome,
+};
 
-/// Checkpoints whose handovers a node gathers at once.
-const HANDOVERS_GATHERED: usize = 4;
-
-/// The handovers this node has heard and not yet made into a certificate, by the checkpoint
-/// they hand over to.
-#[derive(Default)]
+/// The handovers this node has heard and not yet made into a certificate, backed by
+/// [`HandoverAggregator`].
 pub(super) struct HandoverGossip {
-    votes: BTreeMap<u64, BTreeMap<Address, HandoverVote>>,
+    aggregator: HandoverAggregator,
     /// When this node last sent its own handover or asked for a certificate.
     last_sent: Option<Instant>,
     /// How many times it asked a peer for a certificate (the peers are asked in turn).
     asked: usize,
+}
+
+impl Default for HandoverGossip {
+    fn default() -> Self {
+        Self {
+            aggregator: HandoverAggregator::new(DEFAULT_MAX_HANDOVER_SLOTS, None),
+            last_sent: None,
+            asked: 0,
+        }
+    }
 }
 
 impl NodeState {
@@ -182,34 +197,30 @@ impl NodeState {
             return Ok(false);
         }
         let committee = self.elected_with_bundles(&from);
-        if vote.verify(&self.chain, &committee).is_none() {
-            return Ok(false);
-        }
-        let to_epoch = vote.to_epoch.0;
-        let votes = self.handovers.votes.entry(to_epoch).or_default();
-        if votes.contains_key(&vote.validator) {
-            return Ok(false);
-        }
-        votes.insert(vote.validator, vote);
-        let gathered: Vec<HandoverVote> = votes.values().cloned().collect();
-        while self.handovers.votes.len() > HANDOVERS_GATHERED {
-            self.handovers.votes.pop_first();
-        }
-        if let Some(certificate) =
-            HandoverCertificate::from_votes(&self.chain, &committee, &gathered)
-            && self
-                .seal_chain
-                .add_handover(&self.chain, certificate.clone())?
+        match self
+            .handovers
+            .aggregator
+            .add_vote(&self.chain, &committee, vote)
         {
-            self.handovers.votes.remove(&to_epoch);
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                None,
-                &P2pMessage::SealHandover { certificate },
-            );
+            Ok(HandoverVoteOutcome::Accepted { .. }) => Ok(true),
+            Ok(HandoverVoteOutcome::CertificateFormed(certificate)) => {
+                if self
+                    .seal_chain
+                    .add_handover(&self.chain, certificate.clone())?
+                {
+                    broadcast_encrypted(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        None,
+                        &P2pMessage::SealHandover { certificate },
+                    );
+                }
+                Ok(true)
+            }
+            Ok(HandoverVoteOutcome::Duplicate | HandoverVoteOutcome::AlreadyCompleted) | Err(_) => {
+                Ok(false)
+            }
         }
-        Ok(true)
     }
 
     pub(super) fn on_seal_handover_vote(
@@ -251,7 +262,6 @@ impl NodeState {
                 .seal_chain
                 .add_handover(&self.chain, certificate.clone())?
         {
-            self.handovers.votes.remove(&certificate.to_epoch.0);
             broadcast_encrypted(
                 &mut self.endpoint,
                 &mut self.sessions,

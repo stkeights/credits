@@ -34,6 +34,11 @@
 
 //! Automated market-maker liquidity pools (`PoolLiquidity`, `BestPriceSwap`, `GetPoolsAndPrices`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: AMM execution and indivisible WAL batch commits delegate to
+//!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
+//!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
+//!
 //! Reference-price reports and local-currency payments live in [`crate::oracle_feeds`].
 //! The sealed rules live in `xcr_state_transition::amm_pools` and
 //! `xcr_state_transition::smart_order_router`.
@@ -82,15 +87,14 @@ pub fn execute_amm_pools_rpc_at(
     if !is_amm_pool_request(req) {
         return Ok(None);
     }
-    let Some(outcome) = xcr_state_transition::execute(
+    crate::contracts::execute_from_state_transition(
         chain,
         req,
         ledger,
-        &xcr_state_transition::Ctx::new(rules, now_unix),
-    ) else {
-        return Ok(None);
-    };
-    crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome).map(Some)
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
 }
 
 #[cfg(test)]

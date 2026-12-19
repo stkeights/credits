@@ -72,10 +72,18 @@ use xcr_crypto::{Keypair, Scalar, SignatureScheme};
 use xcr_p2p::{NodeUpdateStatusWire, P2pMessage, SeedNodeReleaseChunkWire};
 use xcr_ponc::{ComputeShare, PoncVmConfig};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
+#[cfg(test)]
+use xcr_release::verify_binary_chunk;
 use xcr_release::{
     BinaryChunkTree, CanaryWave, NODE_RELEASE_CHUNK_BYTES, NodeBinaryArtifact, NodeReleaseManifest,
     PlatformTarget, ReleaseAuthority, ReleaseAuthorityChain, ReleaseAuthorityPhase,
-    ReleaseHandoverRules, ReleaseSignalTally, SealedComputeWindow, verify_binary_chunk,
+    ReleaseHandoverRules, ReleaseSignalTally, SealedComputeWindow,
+};
+pub use xcr_wire_protocol::update_machine::{
+    ChunkAssemblyError, ChunkIngestStatus, ConductBreachKind, MaySwapBinary,
+    NoticePeriodAndRolloutGate, RolloutGateRefused, RolloutSchedule, ShadowReplayEvidence,
+    SwapAuthorizationError, SwarmChunkAssembler, TrialConductGate, TrialConductPolicy,
+    TrialRollbackReason, TrialVerdict, authorize_binary_swap,
 };
 
 /// Max concurrent `32 KiB` chunks requested in flight across P2P peers (`3 * 33 KiB = 99 KiB`),

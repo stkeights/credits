@@ -375,7 +375,7 @@ fn write_small_wal(wal_path: &Path) -> (u64, Hash32) {
             ),
         })
         .unwrap();
-    (ledger.next_seq, ledger.state_merkle_root())
+    (ledger.record_count(), ledger.state_merkle_root())
 }
 
 /// One complete WAL frame with a correct checksum, whatever its tag and payload.
@@ -539,7 +539,7 @@ fn wal_torn_or_corrupt_tail_is_still_truncated() {
         assert!(fs::metadata(&wal_path).unwrap().len() > good_len);
         let ledger = PersistentLedger::open(&wal_path).unwrap();
         assert_eq!(ledger.state_merkle_root(), root);
-        assert_eq!(ledger.next_seq, next_seq);
+        assert_eq!(ledger.record_count(), next_seq);
         drop(ledger);
         assert_eq!(fs::metadata(&wal_path).unwrap().len(), good_len);
     }
@@ -606,7 +606,7 @@ fn wal_every_torn_or_flipped_byte_of_the_last_record_drops_only_that_record() {
         let out = (
             fs::read(&path).unwrap(),
             ledger.state_merkle_root(),
-            ledger.next_seq,
+            ledger.record_count(),
         );
         drop(ledger);
         out
@@ -633,7 +633,7 @@ fn wal_every_torn_or_flipped_byte_of_the_last_record_drops_only_that_record() {
         let ledger = PersistentLedger::open(&case_path).unwrap_or_else(|e| {
             panic!("{what}: a damaged last record must not stop the node: {e}")
         });
-        let (root, next_seq) = (ledger.state_merkle_root(), ledger.next_seq);
+        let (root, next_seq) = (ledger.state_merkle_root(), ledger.record_count());
         drop(ledger);
         let after = fs::read(&case_path).unwrap();
         if damaged == full {
@@ -1485,7 +1485,7 @@ fn a_copied_frame_is_cut_and_a_skipped_sequence_stops_the_open() {
     append_raw(&wal, &raw_wal_frame(next_seq - 1, 1, b"again"));
     let opened = PersistentLedger::open(&wal).unwrap();
     assert_eq!(opened.state_merkle_root(), root);
-    assert_eq!(opened.next_seq, next_seq);
+    assert_eq!(opened.record_count(), next_seq);
     drop(opened);
     assert_eq!(fs::read(&wal).unwrap(), before, "the copied frame was kept");
 
@@ -1509,7 +1509,7 @@ fn a_torn_group_is_rewritten_whole_from_its_pending_file() {
     let (kept, kept_record) = account_record(0xa1, 5);
     ledger.append(kept_record).unwrap();
     let len_before = fs::metadata(&wal).unwrap().len();
-    let next = ledger.next_seq;
+    let next = ledger.record_count();
     drop(ledger);
 
     let (b, record_b) = account_record(0xa2, 6);
@@ -1608,7 +1608,7 @@ fn relative_wal_path_group_commit_and_pending_recovery_succeed() {
     ledger.commit_group().unwrap();
     assert!(!pending_path.exists());
     let len_before = fs::metadata(&wal).unwrap().len();
-    let next = ledger.next_seq;
+    let next = ledger.record_count();
     drop(ledger);
 
     // Simulate a torn group write leaving a `.pending` sidecar next to the relative WAL path.
@@ -3066,7 +3066,7 @@ fn smuggled_wal_frames_inside_torn_eof_payload_are_truncated_cleanly_node_12() {
         let reopened = PersistentLedger::open(&wal)
             .expect("smuggled inner frame in torn tail must be truncated, not halt startup");
         assert_eq!(reopened.state_merkle_root(), expected_root);
-        assert_eq!(reopened.next_seq, next_seq);
+        assert_eq!(reopened.record_count(), next_seq);
         drop(reopened);
         assert_eq!(fs::metadata(&wal).unwrap().len(), good_len);
     }

@@ -36,8 +36,9 @@
 //! acting on the decision.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Seal proposal construction, reserve binding, and vote-signing
-//!   transitions enforce validator safety; unilateral changes risk invalid proposals or consensus splits.
+//! - `[CONSENSUS-FROZEN]`: Seal proposal construction, reserve binding, and write-before-send
+//!   vote signing via `xcr_epoch_kernel::vote_safety::SealVoteSafetyGuard` (`PersistedSealVote`)
+//!   enforce validator safety; unilateral changes risk invalid proposals or consensus splits.
 
 use super::*;
 
@@ -273,13 +274,15 @@ impl NodeState {
         // This validator attests the state it held right after the seal that opened the epoch.
         let state_root = self.seal_chain.last_root();
         let last_commitment = self.seal_chain.last_commitment();
-        let (reported_unix, wide_state_commitment) = {
+        let vote = {
             let Some(state) = self.seal.round.as_mut() else {
                 return Vec::new();
             };
             let persisted = state
-                .engine
+                .vote_guard
+                .safety_state()
                 .signed_vote_metadata(round, kind)
+                .or_else(|| state.engine.signed_vote_metadata(round, kind))
                 .unwrap_or((None, None));
             let reported_unix = if kind == SealVoteKind::Precommit && rules_now.median_seal_clock {
                 persisted.0.or_else(|| Some(current_unix_secs()))
@@ -307,43 +310,68 @@ impl NodeState {
             } else {
                 None
             };
+            let valid_round = state
+                .engine
+                .proposal(round)
+                .and_then(|p| p.valid_round)
+                .or_else(|| {
+                    state
+                        .engine
+                        .valid()
+                        .filter(|&(vr, vid)| vr < round && Some(vid) == seal_id)
+                        .map(|(vr, _)| vr)
+                });
+            let mut journal = SealVoteFileJournal(&self.cfg.data_dir);
+            if let Some((vr, vid)) = state.engine.valid()
+                && !(kind == SealVoteKind::Precommit && round == vr && seal_id == Some(vid))
+                && state.vote_guard.safety_state().valid != Some((vr, vid))
+                && state
+                    .vote_guard
+                    .safety_state()
+                    .valid
+                    .is_none_or(|(prev_r, _)| vr >= prev_r)
+                && let Err(e) = state.vote_guard.record_valid_polka(vr, vid, &mut journal)
+            {
+                eprintln!(
+                    "[seal] not voting in epoch {}: could not save valid polka ({e})",
+                    epoch.0
+                );
+                return Vec::new();
+            }
+            let request = SealVoteRequest {
+                epoch,
+                round,
+                kind,
+                seal_id,
+                valid_round,
+                state_root,
+                validator: self.local_address,
+                reported_unix,
+                wide_state_commitment,
+            };
+            let validator_kp = self.identity.validator_keypair_mut();
+            let persisted_vote = match state.vote_guard.sign_and_persist_seal_vote(
+                &self.chain,
+                &request,
+                &mut journal,
+                |signing_bytes| validator_kp.sign(signing_bytes).to_bytes(),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "[seal] not voting in epoch {}: the vote could not be saved ({e})",
+                        epoch.0
+                    );
+                    return Vec::new();
+                }
+            };
             state.engine.record_signed_vote_metadata(
                 round,
                 kind,
                 reported_unix,
                 wide_state_commitment,
             );
-            if let Err(e) = save_seal_safety_state(&self.cfg.data_dir, &state.engine.safety_state())
-            {
-                eprintln!(
-                    "[seal] not voting in epoch {}: the vote could not be saved ({e})",
-                    epoch.0
-                );
-                return Vec::new();
-            }
-            (reported_unix, wide_state_commitment)
-        };
-        let signing_bytes = xcr_consensus::seal_vote_signing_bytes(
-            &self.chain,
-            epoch,
-            round,
-            kind,
-            seal_id,
-            state_root,
-            reported_unix,
-            wide_state_commitment,
-        );
-        let signature = self.sign_seal_bytes(&signing_bytes);
-        let vote = SealVote {
-            epoch,
-            round,
-            kind,
-            seal_id,
-            state_root,
-            validator: self.local_address,
-            signature,
-            reported_unix,
-            wide_state_commitment,
+            persisted_vote.into_vote()
         };
         self.broadcast_to_committee(None, &P2pMessage::seal_vote(vote.clone()));
         self.seal

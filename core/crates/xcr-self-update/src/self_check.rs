@@ -94,6 +94,12 @@ pub fn execute_local_self_check() -> Result<String, String> {
 /// (WAL Audit H-3). Returns the build number the binary reports, which the caller compares with
 /// the signed manifest's.
 pub fn run_preflight_self_check(staged_bin: &Path) -> Result<u64, String> {
+    run_preflight_self_check_banner(staged_bin).map(|(build, _)| build)
+}
+
+/// Runs `<staged_bin> --self-check` and returns `(reported_build, captured_stdout)` so the
+/// verbatim `SELF_CHECK_OK` banner can be supplied to `authorize_binary_swap` (Gate 4).
+pub(super) fn run_preflight_self_check_banner(staged_bin: &Path) -> Result<(u64, String), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -128,9 +134,9 @@ pub fn run_preflight_self_check(staged_bin: &Path) -> Result<u64, String> {
             stderr.trim()
         ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if let Some((_version, build)) = parse_self_check_ok(&stdout) {
-        return Ok(build);
+        return Ok((build, stdout));
     }
     match stdout.lines().find(|l| l.starts_with(SELF_CHECK_OK_PREFIX)) {
         Some(line) => Err(format!(

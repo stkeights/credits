@@ -39,9 +39,10 @@
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: Estate claim-window payouts, proof-of-life tracking, and pro-rata
 //!   redistribution at seal close mutate ledger balances identically on every node; unilateral
-//!   edits fork Mainnet. Pure frozen consensus logic now delegates to
-//!   `xcr_state_transition::estate_cascade` in `xcr-protocol`; this module only persists emitted
-//!   WAL records and stealth announcements.
+//!   edits fork Mainnet. Pure frozen consensus logic delegates to
+//!   `xcr_state_transition::estate_cascade` and indivisible WAL batch commits delegate to
+//!   `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`); this module only
+//!   persists emitted WAL batches and stealth announcements.
 //!
 //! While an estate's window is open, each heir's share waits where only that heir can take it:
 //! - an heir named by a one-time stealth address finds it in that stealth output, as before;
@@ -79,13 +80,7 @@ pub(crate) fn apply_estate_cascade_output(
     let had_records = !output.records.is_empty();
     let records_before = ledger.record_count();
     if had_records {
-        let records = output.records;
-        ledger.execute_atomic_operation(|staged| {
-            for record in records {
-                staged.append_nosync(record)?;
-            }
-            Ok(())
-        })?;
+        ledger.append_batch(output.records)?;
     }
     let committed_to_live_wal = !had_records || ledger.record_count() > records_before;
     if committed_to_live_wal

@@ -300,28 +300,31 @@ fn stalled_download(dir: &Path, url: &str, payload: &[u8]) -> (NodeSwarmUpdater,
     } else {
         PlatformTarget::MacosX86_64
     };
+    let seed = [0x79; 32];
+    let authority = ReleaseAuthority::single_signer(&seed);
     let art = NodeBinaryArtifact::from_binary(target, payload, Some(url.to_owned())).unwrap();
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &seed,
+        "0.9.99998.0",
+        99_998,
+        1,
+        0,
+        None,
+        0,
+        "stalled download test",
+        vec![art],
+    )
+    .unwrap();
     let mut updater = NodeSwarmUpdater::open(
         dir.to_path_buf(),
         Address([3; 32]),
         AutoUpdateMode::StageOnly,
-        ReleaseAuthority::single_signer(&[0x79; 32]),
+        authority,
     );
     let stalled_at = Instant::now() - Duration::from_secs(11);
     updater.https_pinned_ip_override = Some("2606:4700:4700::1111".parse().unwrap());
-    updater.active_download = Some(ActiveSwarmDownload {
-        build_number: 99_998,
-        target,
-        total_chunks: art.total_chunks(),
-        artifact: art,
-        verified_chunks: BTreeMap::new(),
-        in_flight: BTreeMap::new(),
-        last_progress_at: stalled_at,
-        peer_penalties: BTreeMap::new(),
-        https_attempted: false,
-        https_fetch: None,
-        peer_cursor: 0,
-    });
+    updater.active_download =
+        ActiveSwarmDownload::from_manifest(&manifest, &authority, target, stalled_at);
     (updater, target)
 }
 

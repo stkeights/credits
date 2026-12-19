@@ -33,6 +33,11 @@
 // ============================================================================================== //
 
 //! The node's store of releases: the manifests it accepts and the downloads in progress.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Pure `32 KiB` Merkle chunk verification, missing-chunk tracking,
+//!   and final binary assembly delegate to `xcr_wire_protocol::update_machine::SwarmChunkAssembler`;
+//!   this module retains OS release-cache I/O, rate limiting, and peer-scheduling state.
 
 use std::net::IpAddr;
 use std::sync::mpsc::Receiver;
@@ -108,6 +113,14 @@ pub(super) struct SeededArtifact {
     pub(super) tree: BinaryChunkTree,
 }
 
+/// Verified pre-flight outputs captured off the main consensus loop for Gate 4 and Gate 5 of
+/// [`authorize_binary_swap`].
+pub(super) struct PreflightSuccess {
+    pub(super) first_new_rule: Option<u64>,
+    pub(super) self_check_stdout: String,
+    pub(super) constitution_report_lines: Vec<String>,
+}
+
 /// Result produced by the background pre-flight verification thread (`--self-check` +
 /// `--constitution-report`, `WAL Audit C-10`).
 pub(super) struct PreflightJobResult {
@@ -118,8 +131,8 @@ pub(super) struct PreflightJobResult {
     pub(super) expected_sha256: [u8; 32],
     pub(super) assembled: Vec<u8>,
     pub(super) tree: BinaryChunkTree,
-    /// `Ok(first_new_rule_epoch)` if both `--self-check` and `--constitution-report` passed.
-    pub(super) outcome: Result<Option<u64>, String>,
+    /// `Ok(PreflightSuccess)` if both `--self-check` and `--constitution-report` passed.
+    pub(super) outcome: Result<PreflightSuccess, String>,
 }
 
 /// Background pre-flight verification job currently running off the main consensus loop.
@@ -128,14 +141,16 @@ pub(super) struct PendingPreflight {
     pub(super) receiver: Receiver<PreflightJobResult>,
 }
 
-/// Active multi-peer `32 KiB` chunk download for one target binary.
+/// Active multi-peer `32 KiB` chunk download for one target binary, delegating chunk Merkle
+/// verification, missing-chunk tracking, and final byte assembly to [`SwarmChunkAssembler`].
 pub(super) struct ActiveSwarmDownload {
     pub(super) build_number: u64,
     pub(super) target: PlatformTarget,
     pub(super) artifact: NodeBinaryArtifact,
-    pub(super) total_chunks: u32,
-    /// Verified `(chunk_bytes, merkle_proof)` indexed by `chunk_index` — immediately relayable!
-    pub(super) verified_chunks: BTreeMap<u32, (Vec<u8>, Vec<Hash32>)>,
+    /// Pure `xcr-protocol` `32 KiB` Merkle chunk verifier, missing-chunk tracker, and assembler.
+    pub(super) assembler: SwarmChunkAssembler,
+    /// Verified `(chunk_bytes, merkle_proof)` cached for immediate P2P relaying before completion.
+    pub(super) relay_chunks: BTreeMap<u32, (Vec<u8>, Vec<Hash32>)>,
     pub(super) in_flight: BTreeMap<u32, (SocketAddr, Instant)>,
     /// Timestamp of download start or most recent newly verified chunk (for stall-aware HTTPS
     /// fallback even after partial progress, `WAL Audit C-10`).
@@ -146,6 +161,33 @@ pub(super) struct ActiveSwarmDownload {
     /// The HTTPS fallback download, while it runs on its worker thread.
     pub(super) https_fetch: Option<https_fallback::HttpsFetch>,
     pub(super) peer_cursor: usize,
+}
+
+impl ActiveSwarmDownload {
+    /// Initializes an active swarm download backed by `xcr-protocol`'s [`SwarmChunkAssembler`].
+    pub(super) fn from_manifest(
+        manifest: &NodeReleaseManifest,
+        authority: &ReleaseAuthority,
+        target: PlatformTarget,
+        now: Instant,
+    ) -> Option<Self> {
+        let artifact = manifest.artifacts.get(&target)?.clone();
+        let assembler =
+            SwarmChunkAssembler::from_node_manifest(manifest, authority, target).ok()?;
+        Some(Self {
+            build_number: manifest.build_number,
+            target,
+            artifact,
+            assembler,
+            relay_chunks: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            last_progress_at: now,
+            peer_penalties: BTreeMap::new(),
+            https_attempted: false,
+            https_fetch: None,
+            peer_cursor: 0,
+        })
+    }
 }
 
 /// Why an updater opened with [`NodeSwarmUpdater::open_refusing`] turned a release down.
@@ -184,6 +226,11 @@ pub struct NodeSwarmUpdater {
     pub(super) epochs_sealed_since_seen: BTreeMap<u64, u64>,
     /// Complete verified binaries keyed by `(build_number, PlatformTarget)` (capped at `MAX_CACHED_BUILDS`).
     pub(super) seeded_binaries: BTreeMap<(u64, PlatformTarget), SeededArtifact>,
+    /// In-progress RPC seed assemblies delegated to [`SwarmChunkAssembler`].
+    pub(super) rpc_seed_assemblers: BTreeMap<(u64, PlatformTarget), SwarmChunkAssembler>,
+    /// Completed `SwarmChunkAssembler`s for cached binaries (supplied to Gate 3 of
+    /// [`authorize_binary_swap`]).
+    pub(super) verified_assemblers: BTreeMap<(u64, PlatformTarget), SwarmChunkAssembler>,
     /// Builds for `PlatformTarget::current()` that passed both SHA-256 AND `--self-check`,
     /// mapped to their staged executable path on disk.
     pub(super) staged_verified_exes: BTreeMap<u64, PathBuf>,
@@ -244,6 +291,8 @@ impl NodeSwarmUpdater {
             first_seen_epoch: BTreeMap::new(),
             epochs_sealed_since_seen: BTreeMap::new(),
             seeded_binaries: BTreeMap::new(),
+            rpc_seed_assemblers: BTreeMap::new(),
+            verified_assemblers: BTreeMap::new(),
             staged_verified_exes: BTreeMap::new(),
             rejected_builds: BTreeSet::new(),
             active_download: None,
@@ -328,6 +377,10 @@ impl NodeSwarmUpdater {
         };
         self.seeded_binaries
             .retain(|(b, _), _| *b >= min_keep_build);
+        self.verified_assemblers
+            .retain(|(b, _), _| *b >= min_keep_build);
+        self.rpc_seed_assemblers
+            .retain(|(b, _), _| *b >= min_keep_build);
         self.staged_verified_exes
             .retain(|b, _| *b >= min_keep_build);
         for &b in cached_builds.iter().filter(|&&b| b < min_keep_build) {
@@ -394,6 +447,15 @@ impl NodeSwarmUpdater {
                         && art.verify_complete_binary(&bytes)
                         && let Some(tree) = BinaryChunkTree::build(&bytes)
                     {
+                        if let Some(asm) = super::swarm_chunks::build_completed_assembler(
+                            &manifest,
+                            self.chain.head(),
+                            target,
+                            &bytes,
+                            &tree,
+                        ) {
+                            self.verified_assemblers.insert((b, target), asm);
+                        }
                         self.seeded_binaries
                             .insert((b, target), SeededArtifact { bytes, tree });
                         if self.mode != AutoUpdateMode::Off
@@ -520,29 +582,19 @@ impl NodeSwarmUpdater {
             && !self.rejected_builds.contains(&build)
             && !preflight_active_for_build
             && let Some(my_target) = PlatformTarget::current()
-            && let Some(art) = manifest.artifacts.get(&my_target).cloned()
+            && manifest.artifacts.contains_key(&my_target)
             && self
                 .active_download
                 .as_ref()
                 .is_none_or(|d| build > d.build_number)
+            && let Some(download) = ActiveSwarmDownload::from_manifest(
+                &manifest,
+                self.chain.head(),
+                my_target,
+                Instant::now(),
+            )
         {
-            let total_chunks = art.total_chunks();
-            if total_chunks > 0 {
-                let now = Instant::now();
-                self.active_download = Some(ActiveSwarmDownload {
-                    build_number: build,
-                    target: my_target,
-                    artifact: art,
-                    total_chunks,
-                    verified_chunks: BTreeMap::new(),
-                    in_flight: BTreeMap::new(),
-                    last_progress_at: now,
-                    peer_penalties: BTreeMap::new(),
-                    https_attempted: false,
-                    https_fetch: None,
-                    peer_cursor: 0,
-                });
-            }
+            self.active_download = Some(download);
         }
         Ok(is_new)
     }

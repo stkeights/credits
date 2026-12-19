@@ -615,10 +615,10 @@ impl DatagramEndpoint {
                 .entry(peer)
                 .or_insert_with(|| PeerSession::new(now));
             session.established = true;
+            session.reset_guard(now);
             session.frag_tx_key = Some(tx_key);
             session.frag_rx_key = Some(rx_key);
             session.frag_replay = Default::default();
-            session.last_active = now;
             if let Some(entry) = migrated {
                 if session.send_cookie.is_none() {
                     session.send_cookie = entry.send_cookie;
@@ -629,10 +629,10 @@ impl DatagramEndpoint {
             }
         } else if let Some(session) = self.peers.get_mut(&peer) {
             session.established = true;
+            session.reset_guard(now);
             session.frag_tx_key = Some(tx_key);
             session.frag_rx_key = Some(rx_key);
             session.frag_replay = Default::default();
-            session.last_active = now;
             if let Some(entry) = migrated {
                 if session.send_cookie.is_none() {
                     session.send_cookie = entry.send_cookie;
@@ -662,6 +662,7 @@ impl DatagramEndpoint {
             session.frag_tx_key = None;
             session.frag_rx_key = None;
             session.frag_replay = Default::default();
+            session.reset_guard(Instant::now());
         }
         self.reassembler.remove_peer(peer);
     }
@@ -939,9 +940,7 @@ impl DatagramEndpoint {
         let now = Instant::now();
         // M-1: Do NOT allocate a `self.peers` slot for an unauthenticated address on send.
         let pkt_num = if let Some(session) = self.peers.get_mut(&peer) {
-            session.last_active = now;
-            session.next_1rtt_seq = session.next_1rtt_seq.wrapping_add(1);
-            session.next_1rtt_seq
+            session.next_tx_seq(now)
         } else {
             self.next_unauth_seq = self.next_unauth_seq.wrapping_add(1);
             self.next_unauth_seq

@@ -41,12 +41,12 @@
 //!   module retains local CoW snapshot caching and serving orchestration.
 
 use super::*;
-#[cfg(test)]
-pub(super) use xcr_epoch_kernel::snapshot_commitment::attested_snapshot_root;
 pub(super) use xcr_epoch_kernel::snapshot_commitment::{
-    MultiWidthSnapshotDigest, SnapshotDigest, SnapshotItemsDigest, attested_snapshot_commitment,
+    MultiWidthSnapshotDigest, SnapshotItemsDigest, attested_snapshot_commitment,
     commitment_root_prefix, snapshot_contract_anchor,
 };
+#[cfg(test)]
+pub(super) use xcr_epoch_kernel::snapshot_commitment::{SnapshotDigest, attested_snapshot_root};
 use xcr_primitives::{DigestWidth, StateCommitment};
 
 /// The ledger as it stood right after one seal this node applied, kept to serve joiners once

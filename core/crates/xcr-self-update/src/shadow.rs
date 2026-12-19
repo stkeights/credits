@@ -40,8 +40,8 @@
 //! - `[UPGRADE-ABI-FROZEN]`: The `--shadow-replay` CLI flags and `shadow_checkpoint_line`
 //!   stdout format are parsed live by older parent nodes vetting staged binaries; breaking this ABI
 //!   blocks upgrades. Pure frozen CLI flags, checkpoint formatting/parsing, heartbeat formatting,
-//!   and required-seal calculations now delegate to `xcr_wire_protocol::update_abi` in
-//!   `xcr-protocol`.
+//!   required-seal calculations, and trial conduct verdicts delegate to
+//!   `xcr_wire_protocol::{update_abi, update_machine}` in `xcr-protocol`.
 //!
 //! The release runs as `<bin> --shadow-replay <wal> --network <name> --from-epoch <epoch>`, in
 //! its own process. It replays the node's write-ahead log read-only, follows it as payments and
@@ -287,6 +287,14 @@ pub enum ShadowVerdict {
     Rejected(String),
 }
 
+/// Recorded evidence from a completed shadow run supplied to Gate 5 of [`authorize_binary_swap`].
+#[derive(Clone, Debug)]
+pub(super) struct ShadowTranscript {
+    pub(super) expected_checkpoints: Vec<ShadowCheckpointLine>,
+    pub(super) observed_shadow_lines: Vec<String>,
+    pub(super) conduct: TrialConductGate,
+}
+
 /// A shadow run of one build, as the running node drives it.
 pub struct ShadowRun {
     pub(super) build: u64,
@@ -295,6 +303,13 @@ pub struct ShadowRun {
     stderr_tail: std::sync::Arc<Mutex<Vec<String>>>,
     /// This node's own checkpoints, by epoch, not yet answered.
     expected: BTreeMap<u64, String>,
+    /// Matched checkpoints in ascending epoch order for Gate 5 (`ShadowReplayEvidence`).
+    recorded_expected: Vec<ShadowCheckpointLine>,
+    /// Observed stdout lines emitted by the shadow subprocess for Gate 5 (`ShadowReplayEvidence`).
+    recorded_observed: Vec<String>,
+    /// Pure `xcr-protocol` trial conduct gate tracking sockets, secret-file access, stdout, and
+    /// money-rule breaches.
+    conduct: TrialConductGate,
     agreed: u64,
     required: u64,
     last_heard: Instant,
@@ -387,11 +402,28 @@ impl ShadowRun {
             lines,
             stderr_tail,
             expected: BTreeMap::new(),
+            recorded_expected: Vec::new(),
+            recorded_observed: Vec::new(),
+            conduct: TrialConductGate::default(),
             agreed: 0,
             required: required.max(1),
             last_heard: Instant::now(),
             from_epoch,
             verdict: None,
+        }
+    }
+
+    /// Read-only view of this shadow run's `xcr-protocol` [`TrialConductGate`].
+    pub const fn conduct_gate(&self) -> &TrialConductGate {
+        &self.conduct
+    }
+
+    /// Extracts the verified shadow-replay transcript and conduct gate once the shadow run passes.
+    pub(super) fn take_transcript(&mut self) -> ShadowTranscript {
+        ShadowTranscript {
+            expected_checkpoints: std::mem::take(&mut self.recorded_expected),
+            observed_shadow_lines: std::mem::take(&mut self.recorded_observed),
+            conduct: self.conduct,
         }
     }
 
@@ -457,28 +489,35 @@ impl ShadowRun {
     }
 
     /// A socket, or an open identity file, means the trial is doing more than replaying the log.
-    fn conduct_breach(&self) -> Option<String> {
-        let child = self.child.as_ref()?;
-        let pid = child.id();
-        if super::trial::process_has_socket(pid) {
-            return Some("the shadow run opened a network connection".to_owned());
+    /// Delegates conduct-breach evaluation to `xcr-protocol`'s [`TrialConductGate`].
+    fn conduct_breach(&mut self) -> Option<String> {
+        let pid = self.child.as_ref()?.id();
+        match super::trial::inspect_trial_process(pid, &mut self.conduct) {
+            TrialVerdict::Rollback(TrialRollbackReason::ConductBreach(
+                ConductBreachKind::OpenedNetworkSocket,
+            )) => Some("the shadow run opened a network connection".to_owned()),
+            TrialVerdict::Rollback(TrialRollbackReason::ConductBreach(
+                ConductBreachKind::OpenedSecretFile,
+            )) => Some("the shadow run opened the node identity or the node wallet".to_owned()),
+            _ => None,
         }
-        if super::trial::process_opened_secret(pid) {
-            return Some("the shadow run opened the node identity or the node wallet".to_owned());
-        }
-        None
     }
 
     fn take_line(&mut self, line: &str) -> Option<ShadowVerdict> {
-        if line.starts_with(SHADOW_MONEY_RULE_BROKEN_PREFIX)
-            || line.starts_with(SHADOW_FAILED_PREFIX)
-        {
+        self.recorded_observed.push(line.to_owned());
+        if line.starts_with(SHADOW_MONEY_RULE_BROKEN_PREFIX) {
+            self.conduct.record_money_rule_broken();
+            return Some(self.reject(line.to_owned()));
+        }
+        if line.starts_with(SHADOW_FAILED_PREFIX) {
             return Some(self.reject(line.to_owned()));
         }
         if line.starts_with(SHADOW_ALIVE_LINE) {
             return None;
         }
         let Some(parsed) = parse_shadow_checkpoint(line) else {
+            self.conduct
+                .record_conduct_breach(ConductBreachKind::UnexpectedStdout);
             return Some(self.reject(format!(
                 "the shadow run said something other than a checkpoint: {line}"
             )));
@@ -504,6 +543,7 @@ impl ShadowRun {
                  says `{line}`, this node holds `{expected}`"
             )));
         }
+        self.recorded_expected.push(parsed);
         self.agreed += 1;
         if self.agreed >= self.required {
             self.stop();

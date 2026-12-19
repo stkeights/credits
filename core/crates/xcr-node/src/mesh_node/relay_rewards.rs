@@ -343,6 +343,11 @@ impl RelayBook {
             .map(Vec::as_slice)
     }
 
+    /// Read-only view of verified relay receipt bundles keyed by `(relay_node, receipt_root)`.
+    pub(super) fn bundles_by_root(&self) -> &BTreeMap<(Address, Hash32), Vec<SignedRelayReceipt>> {
+        &self.bundles_by_root
+    }
+
     /// Collects all verified receipts required by `commitments` (`(relay_node, packets, root)`).
     /// Returns `None` if any commitment's verified bundle is not currently held locally.
     pub(super) fn collect_receipts_for_commitments(

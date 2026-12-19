@@ -78,10 +78,17 @@ impl NodeState {
             };
             // H-5: Fail closed if `seal_votes.bin` exists but is corrupt/unreadable so this
             // validator refuses to vote rather than risking equivocation.
-            let safety = load_seal_safety_state(&self.cfg.data_dir)?;
-            let actions = match safety {
-                Some(state) if state.epoch == round.engine.epoch() => round.engine.resume(&state),
-                _ => round.engine.start(),
+            let guard = load_seal_safety_guard(&self.cfg.data_dir)?;
+            let actions = match guard {
+                Some(saved) if saved.epoch() == round.engine.epoch() => {
+                    let actions = round.engine.resume(saved.safety_state());
+                    round.vote_guard = saved;
+                    actions
+                }
+                _ => {
+                    round.vote_guard = SealVoteSafetyGuard::new(round.engine.epoch());
+                    round.engine.start()
+                }
             };
             self.run_seal_actions(actions, None)?;
         }
@@ -516,8 +523,10 @@ impl NodeState {
                 let engine = engine
                     .with_clock_policy(rules_now.median_seal_clock)
                     .with_commitment_width(rules_now.state_commitment_width);
+                let epoch = engine.epoch();
                 SealRound {
                     engine,
+                    vote_guard: SealVoteSafetyGuard::new(epoch),
                     started: false,
                     bodies: BTreeMap::new(),
                     rejected: BTreeSet::new(),

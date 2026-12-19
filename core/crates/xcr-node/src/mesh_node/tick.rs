@@ -33,6 +33,12 @@
 // ============================================================================================== //
 
 //! One turn of the node's main loop and its housekeeping: verified work, log flushes, self-update, due contracts, dialing and sync.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Fast-pay vote admission routes through
+//!   `xcr_state_transition::tx_driver::admit_and_persist_fast_pay_vote` and due-contract sweep
+//!   order delegates to `xcr_epoch_kernel::run_due_contract_sweep_order`; this module retains the
+//!   live async/socket/timer event-loop orchestration.
 
 use super::*;
 
@@ -198,42 +204,36 @@ impl NodeState {
                         );
                         continue;
                     };
-                    let min_fee_bits = self.fast_pay_min_fee_bits();
-                    if let Err(reason) = validate_fast_transfer_state(
-                        &self.chain,
-                        &tx,
-                        &value_commitment,
-                        &bulletproof_672,
-                        &self.ledger,
-                        &mut self.non_equivocation_locks,
-                        true,
-                        min_fee_bits,
-                        self.active_epoch,
-                        xcr_state_transition::day_index(self.seal.last_seal_time_unix),
-                        self.payment_guards.frozen_in(self.active_epoch),
-                        self.payment_guards.frozen_stealth_in(self.active_epoch),
-                    ) {
-                        let _ = self.send_rpc_reply_budgeted(
-                            client_addr,
-                            &NodeRpcResponse::FastPayReceipt {
-                                accepted: false,
-                                tx_id: tx.id,
-                                finality_latency_ms: 0,
-                                fee_worker: Amount::ZERO,
-                                fee_burned: Amount::ZERO,
-                                new_state_root: self.ledger.state_merkle_root(),
-                                message: reason.to_string(),
-                            },
-                        );
-                        continue;
-                    }
                     let votes_itself = comm.get_member(&self.local_address).is_some();
                     let votes_epoch = comm.epoch;
                     let has_peers = comm
                         .members()
                         .iter()
                         .any(|m| m.address != self.local_address);
-                    self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
+                    let persisted = match self.admit_and_persist_fast_pay_vote(
+                        &tx,
+                        &value_commitment,
+                        &bulletproof_672,
+                        true,
+                        |tx_id| *tx_id,
+                    ) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            let _ = self.send_rpc_reply_budgeted(
+                                client_addr,
+                                &NodeRpcResponse::FastPayReceipt {
+                                    accepted: false,
+                                    tx_id: tx.id,
+                                    finality_latency_ms: 0,
+                                    fee_worker: Amount::ZERO,
+                                    fee_burned: Amount::ZERO,
+                                    new_state_root: self.ledger.state_merkle_root(),
+                                    message: reason.to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                    };
                     let req_id = self.next_vote_req_id;
                     self.next_vote_req_id += 1;
                     let now_inst = Instant::now();
@@ -244,7 +244,7 @@ impl NodeState {
                             QueuedVote {
                                 reply_to: None,
                                 request_id: req_id,
-                                tx_id: tx.id,
+                                tx_id: persisted.into_signed_vote(),
                             },
                             now_inst,
                         );
@@ -312,34 +312,27 @@ impl NodeState {
                         continue;
                     }
                     let applied = self.ledger.finalized_txs.contains(&tx.id);
-                    let min_fee_bits = self.fast_pay_min_fee_bits();
-                    let votable = !applied
-                        && validate_fast_transfer_state(
-                            &self.chain,
+                    let admitted_tx_id = if applied {
+                        Some(tx.id)
+                    } else {
+                        self.admit_and_persist_fast_pay_vote(
                             &tx,
                             &value_commitment,
                             &bulletproof_672,
-                            &self.ledger,
-                            &mut self.non_equivocation_locks,
                             true,
-                            min_fee_bits,
-                            self.active_epoch,
-                            xcr_state_transition::day_index(self.seal.last_seal_time_unix),
-                            self.payment_guards.frozen_in(self.active_epoch),
-                            self.payment_guards.frozen_stealth_in(self.active_epoch),
+                            |tx_id| *tx_id,
                         )
-                        .is_ok();
-                    if votable {
-                        self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
-                    }
-                    if applied || votable {
+                        .ok()
+                        .map(|persisted| persisted.into_signed_vote())
+                    };
+                    if let Some(vote_tx_id) = admitted_tx_id {
                         let now_q = Instant::now();
                         for (wait_peer, wait_req_id) in waiters {
                             if self.push_vote_queue(
                                 QueuedVote {
                                     reply_to: Some(wait_peer),
                                     request_id: wait_req_id,
-                                    tx_id: tx.id,
+                                    tx_id: vote_tx_id,
                                 },
                                 now_q,
                             ) {
@@ -347,7 +340,7 @@ impl NodeState {
                                     wait_peer,
                                     xcr_ponc::RelayTrafficKind::FastPayment,
                                     1,
-                                    &tx.id,
+                                    &vote_tx_id,
                                 );
                             }
                         }
@@ -717,7 +710,7 @@ impl NodeState {
         // 2. Retry in-flight `<1,200B` WAN sync cursor, and quarantine stalled/outdated sync peers:
         if let (Some(stalled_peer), Some(last_prog)) =
             (self.wan_sync.peer, self.wan_sync.last_progress_at)
-            && last_prog.elapsed() >= Duration::from_millis(2_000)
+            && last_prog.elapsed() >= SYNC_STALL_TIMEOUT
         {
             // Try the next peer; initial sync only gives up (below) once no untried peer is left.
             // During live catch-up under transient jitter, rotate away briefly instead of locking

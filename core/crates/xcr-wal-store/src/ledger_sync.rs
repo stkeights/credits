@@ -130,7 +130,8 @@ impl PersistentLedger {
         anchor: Option<Hash32>,
         mut emit: impl FnMut(&WalRecord) -> io::Result<()>,
     ) -> io::Result<()> {
-        for (&owner, vault) in &self.state.vaults {
+        let state = self.engine.state();
+        for (&owner, vault) in &state.vaults {
             if vault.pending.is_empty() && vault.next_withdrawal_id == 1 {
                 emit(&WalRecord::UpsertVault {
                     owner,
@@ -149,40 +150,40 @@ impl PersistentLedger {
                 })?;
             }
         }
-        for htlc in self.state.htlcs.values() {
+        for htlc in state.htlcs.values() {
             emit(&WalRecord::UpsertHtlc {
                 htlc: htlc.clone(),
                 account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })?;
         }
-        for ch in self.state.pay_channels.values().filter(|c| !c.closed) {
+        for ch in state.pay_channels.values().filter(|c| !c.closed) {
             emit(&WalRecord::UpsertPayChan {
                 channel: ch.clone(),
                 account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })?;
         }
-        for sv in self.state.script_vaults.values().filter(|v| !v.spent) {
+        for sv in state.script_vaults.values().filter(|v| !v.spent) {
             emit(&WalRecord::UpsertScriptVault {
                 vault: sv.clone(),
                 account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
             })?;
         }
-        if !self.state.pq_pool_fast.is_empty() {
-            emit(&self.state.pq_pool_fast.to_record())?;
+        if !state.pq_pool_fast.is_empty() {
+            emit(&state.pq_pool_fast.to_record())?;
         }
-        if !self.state.signal_tally.is_empty() {
-            emit(&self.state.signal_tally.to_record())?;
+        if !state.signal_tally.is_empty() {
+            emit(&state.signal_tally.to_record())?;
         }
-        if !self.state.holder_tally.is_empty() {
-            emit(&self.state.holder_tally.to_record())?;
+        if !state.holder_tally.is_empty() {
+            emit(&state.holder_tally.to_record())?;
         }
 
         let mut scratch: Vec<WalRecord> = Vec::new();
         if let Some(anchor_tx) = anchor {
-            for st in self.state.session_states.values() {
+            for st in state.session_states.values() {
                 emit(&WalRecord::UpsertSessionState {
                     tx_id: anchor_tx,
                     state: st.clone(),
@@ -190,7 +191,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for a in self.state.tokens.values() {
+            for a in state.tokens.values() {
                 emit(&WalRecord::UpsertToken {
                     tx_id: anchor_tx,
                     asset: Some(a.clone()),
@@ -200,7 +201,7 @@ impl PersistentLedger {
                 })?;
             }
             let mut bal_chunk: Vec<(Address, Hash32, u64)> = Vec::with_capacity(32);
-            for (&(o, aid), &u) in &self.state.asset_balances {
+            for (&(o, aid), &u) in &state.asset_balances {
                 if u > 0 {
                     bal_chunk.push((o, aid, u));
                     if bal_chunk.len() == 32 {
@@ -223,7 +224,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for c in self.state.group_pledges.values().filter(|c| c.status == 0) {
+            for c in state.group_pledges.values().filter(|c| c.status == 0) {
                 emit(&WalRecord::UpsertGroupPledge {
                     tx_id: anchor_tx,
                     group_pledge: c.clone(),
@@ -232,8 +233,7 @@ impl PersistentLedger {
                 })?;
             }
             let mut order_chunk: Vec<StoredOrder> = Vec::with_capacity(32);
-            for o in self
-                .state
+            for o in state
                 .book_orders
                 .values()
                 .filter(|o| !o.closed && o.remaining_units > 0)
@@ -258,10 +258,10 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            if let Some(rec) = self.state.order_seq_snapshot_record(anchor_tx) {
+            if let Some(rec) = state.order_seq_snapshot_record(anchor_tx) {
                 emit(&rec)?;
             }
-            for h in self.state.handles.values() {
+            for h in state.handles.values() {
                 emit(&WalRecord::UpsertHandle {
                     tx_id: anchor_tx,
                     handle: h.clone(),
@@ -269,7 +269,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for (&(owner, lid), &lseq) in &self.state.lane_nonces {
+            for (&(owner, lid), &lseq) in &state.lane_nonces {
                 emit(&WalRecord::UpsertLaneOrBundle {
                     tx_id: anchor_tx,
                     lane_update: Some((owner, lid, lseq)),
@@ -279,7 +279,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for art in self.state.deeds.values() {
+            for art in state.deeds.values() {
                 emit(&WalRecord::UpsertDeedOrEndorsement {
                     tx_id: anchor_tx,
                     deed: Some(art.clone()),
@@ -288,7 +288,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for att in self.state.endorsements.values() {
+            for att in state.endorsements.values() {
                 emit(&WalRecord::UpsertDeedOrEndorsement {
                     tx_id: anchor_tx,
                     deed: None,
@@ -297,7 +297,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for prop in self.state.polls.values() {
+            for prop in state.polls.values() {
                 emit(&WalRecord::UpsertGovOrShield {
                     tx_id: anchor_tx,
                     poll: Some(prop.clone()),
@@ -307,7 +307,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for (&del, &delegate) in &self.state.poll_delegations {
+            for (&del, &delegate) in &state.poll_delegations {
                 emit(&WalRecord::UpsertGovOrShield {
                     tx_id: anchor_tx,
                     poll: None,
@@ -317,7 +317,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for sh in self.state.deposit_filters.values() {
+            for sh in state.deposit_filters.values() {
                 emit(&WalRecord::UpsertGovOrShield {
                     tx_id: anchor_tx,
                     poll: None,
@@ -332,19 +332,18 @@ impl PersistentLedger {
         // Stream `SnapshotPqPool` even when `spent_nullifiers` is empty (`anchor == None`), and
         // attach `pq_pool_frontier` ONLY on chunk 0 (`apply_pq_pool_mutations` preserves the
         // frontier whenever subsequent chunks pass an empty slice), avoiding per-chunk clones.
-        let mut rolling_roots_iter = self
-            .state
+        let mut rolling_roots_iter = state
             .pq_pool_roots
             .iter()
-            .filter(|r| !self.state.pq_pool_frozen_era_roots.contains(*r))
+            .filter(|r| !state.pq_pool_frozen_era_roots.contains(*r))
             .copied()
             .peekable();
-        let has_pq_pool = !self.state.pq_pool_notes.is_empty()
-            || !self.state.pq_pool_balance.is_zero()
-            || !self.state.pq_pool_frontier.is_empty()
+        let has_pq_pool = !state.pq_pool_notes.is_empty()
+            || !state.pq_pool_balance.is_zero()
+            || !state.pq_pool_frontier.is_empty()
             || rolling_roots_iter.peek().is_some();
         if has_pq_pool {
-            let mut note_chunks = self.state.pq_pool_notes.chunks(16);
+            let mut note_chunks = state.pq_pool_notes.chunks(16);
             let mut chunk_idx = 0usize;
             loop {
                 let notes_chunk = note_chunks.next();
@@ -363,11 +362,11 @@ impl PersistentLedger {
                     notes: notes_chunk.map_or_else(Vec::new, <[Vec<u8>]>::to_vec),
                     roots: roots_chunk,
                     frontier: if chunk_idx == 0 {
-                        self.state.pq_pool_frontier.clone()
+                        state.pq_pool_frontier.clone()
                     } else {
                         Vec::new()
                     },
-                    pool_balance: self.state.pq_pool_balance,
+                    pool_balance: state.pq_pool_balance,
                 };
                 emit(&rec)?;
                 chunk_idx += 1;
@@ -375,7 +374,7 @@ impl PersistentLedger {
         }
 
         if let Some(anchor_tx) = anchor {
-            for pool in self.state.liquidity_pools.values() {
+            for pool in state.liquidity_pools.values() {
                 if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0
                 {
                     emit(&WalRecord::UpsertLiquidityPool {
@@ -390,7 +389,7 @@ impl PersistentLedger {
                 }
             }
             let mut lp_chunk: Vec<(Address, Hash32, u64)> = Vec::with_capacity(32);
-            for (&(o, aid), &s) in &self.state.amm_lp_shares {
+            for (&(o, aid), &s) in &state.amm_lp_shares {
                 if s > 0 {
                     lp_chunk.push((o, aid, s));
                     if lp_chunk.len() == 32 {
@@ -417,7 +416,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for (feed, reps) in &self.state.price_feeds {
+            for (feed, reps) in &state.price_feeds {
                 for (&rep, &(price, ts)) in reps {
                     emit(&WalRecord::UpsertPriceOrFreeTransfer {
                         tx_id: anchor_tx,
@@ -428,7 +427,7 @@ impl PersistentLedger {
                     })?;
                 }
             }
-            for (&(snd, day), &used) in &self.state.free_transfers_used_today {
+            for (&(snd, day), &used) in &state.free_transfers_used_today {
                 emit(&WalRecord::UpsertPriceOrFreeTransfer {
                     tx_id: anchor_tx,
                     oracle_report: None,
@@ -437,7 +436,7 @@ impl PersistentLedger {
                     fee_burned: Amount::ZERO,
                 })?;
             }
-            for cl in self.state.held_payments.values().filter(|c| !c.closed) {
+            for cl in state.held_payments.values().filter(|c| !c.closed) {
                 emit(&WalRecord::UpsertHeldFundsOrBurn {
                     tx_id: anchor_tx,
                     held_payment: Some(cl.clone()),
@@ -449,10 +448,9 @@ impl PersistentLedger {
                     total_burned_delta: Amount::ZERO,
                 })?;
             }
-            self.state
-                .offline_allowance_snapshot(anchor_tx, &mut scratch);
+            state.offline_allowance_snapshot(anchor_tx, &mut scratch);
             flush_snapshot_scratch(&mut scratch, &mut emit)?;
-            for rp in self.state.drops.values().filter(|r| r.remaining_claims > 0) {
+            for rp in state.drops.values().filter(|r| r.remaining_claims > 0) {
                 emit(&WalRecord::UpsertHeldFundsOrBurn {
                     tx_id: anchor_tx,
                     held_payment: None,
@@ -464,7 +462,7 @@ impl PersistentLedger {
                     total_burned_delta: Amount::ZERO,
                 })?;
             }
-            for (&(owner, _), &(pk, role, bind_id)) in &self.state.role_proxies {
+            for (&(owner, _), &(pk, role, bind_id)) in &state.role_proxies {
                 if role > 0 {
                     emit(&WalRecord::UpsertRestrictedKey {
                         tx_id: anchor_tx,
@@ -477,48 +475,46 @@ impl PersistentLedger {
                     })?;
                 }
             }
-            for rec in self.state.trade_key_snapshot(anchor_tx) {
+            for rec in state.trade_key_snapshot(anchor_tx) {
                 emit(&rec)?;
             }
-            for rec in self.state.cancellable_send_snapshot(anchor_tx) {
+            for rec in state.cancellable_send_snapshot(anchor_tx) {
                 emit(&rec)?;
             }
-            self.state.push_copilot_snapshot(anchor_tx, &mut scratch);
+            state.push_copilot_snapshot(anchor_tx, &mut scratch);
             flush_snapshot_scratch(&mut scratch, &mut emit)?;
-            self.state
-                .push_milestone_pledge_snapshot(anchor_tx, &mut scratch);
+            state.push_milestone_pledge_snapshot(anchor_tx, &mut scratch);
             flush_snapshot_scratch(&mut scratch, &mut emit)?;
-            self.state
-                .push_recurring_mandate_snapshot(anchor_tx, &mut scratch);
+            state.push_recurring_mandate_snapshot(anchor_tx, &mut scratch);
             flush_snapshot_scratch(&mut scratch, &mut emit)?;
         }
 
         // Unanchored consensus state subsystems: always emitted even if `spent_nullifiers` is empty.
-        self.state.push_guardian_snapshot(anchor, &mut scratch);
+        state.push_guardian_snapshot(anchor, &mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_family_snapshot(anchor, &mut scratch);
+        state.push_family_snapshot(anchor, &mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_legacy_snapshot(&mut scratch);
+        state.push_legacy_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_estate_escrow_snapshot(&mut scratch);
+        state.push_estate_escrow_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_key_record_snapshot(&mut scratch);
+        state.push_key_record_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_archive_snapshot(&mut scratch);
+        state.push_archive_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_release_handover_snapshot(&mut scratch);
+        state.push_release_handover_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_fee_year_snapshot(&mut scratch);
+        state.push_fee_year_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_work_rate_snapshot(&mut scratch);
+        state.push_work_rate_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_forwarding_phi_snapshot(&mut scratch);
+        state.push_forwarding_phi_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_extensions_snapshot(&mut scratch);
+        state.push_extensions_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_extension_locked_snapshot(&mut scratch);
+        state.push_extension_locked_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
-        self.state.push_swap_offers_snapshot(&mut scratch);
+        state.push_swap_offers_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
         Ok(())
     }
@@ -567,8 +563,8 @@ impl PersistentLedger {
     ) -> io::Result<()> {
         let spent_nullifiers = spent_nullifiers.into();
         let finalized_txs = finalized_txs.into();
-        let floor_bps = self.state.legacy_supply_floor_bps;
-        let floor_from_epoch = self.state.legacy_supply_floor_from_epoch;
+        let floor_bps = self.engine.state().legacy_supply_floor_bps;
+        let floor_from_epoch = self.engine.state().legacy_supply_floor_from_epoch;
         // Keep only key bundles that still match an imported account, and re-record them in the
         // rewritten WAL so they survive a restart.
         let retained_bundles: BTreeMap<Address, HybridKeyBundle> = self
@@ -586,6 +582,7 @@ impl PersistentLedger {
             let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
             tmp.write_all(&WAL_MAGIC)?;
             let mut seq = 1u64;
+            let mut write_buf = Vec::with_capacity(512);
 
             let minted_total = circulating_supply
                 .checked_add(total_burned)
@@ -602,7 +599,7 @@ impl PersistentLedger {
                 burned_fees: total_burned,
                 payouts: Vec::new(),
             };
-            write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &epoch_rec)?;
+            write_buffered_frame(&mut tmp, &mut write_buf, seq, &epoch_rec)?;
             seq = seq.saturating_add(1);
 
             let mut null_iter = spent_nullifiers.iter().copied();
@@ -633,7 +630,7 @@ impl PersistentLedger {
                         nullifier: null_iter.next(),
                         epoch: ep,
                     };
-                    write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                     seq = seq.saturating_add(1);
                 }
             }
@@ -658,7 +655,7 @@ impl PersistentLedger {
                     nullifier: null_iter.next(),
                     epoch: latest_epoch,
                 };
-                write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                 seq = seq.saturating_add(1);
             }
             // Any stealth UTXOs beyond `finalized_txs` use `KeepStealthRemainder` so synthetic
@@ -668,7 +665,7 @@ impl PersistentLedger {
                     one_time_address,
                     amount,
                 };
-                write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                 seq = seq.saturating_add(1);
             }
             // Stream remaining spent nullifiers in `MAX_NULLIFIERS_PER_RECORD` chunks without
@@ -680,7 +677,7 @@ impl PersistentLedger {
                     let rec = WalRecord::RecordSpentNullifiers {
                         nullifiers: std::mem::take(&mut nf_chunk),
                     };
-                    write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                     seq = seq.saturating_add(1);
                     nf_chunk.reserve(MAX_NULLIFIERS_PER_RECORD);
                 }
@@ -689,7 +686,7 @@ impl PersistentLedger {
                 let rec = WalRecord::RecordSpentNullifiers {
                     nullifiers: nf_chunk,
                 };
-                write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                 seq = seq.saturating_add(1);
             }
 
@@ -705,7 +702,7 @@ impl PersistentLedger {
                         public_key: stored.public_key,
                         state: stored.state.clone(),
                     };
-                    write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                     seq = seq.saturating_add(1);
                 }
             }
@@ -718,7 +715,7 @@ impl PersistentLedger {
                     public_key: stored.public_key,
                     state: stored.state.clone(),
                 };
-                write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                 seq = seq.saturating_add(1);
             }
             for (&address, bundle) in &retained_bundles {
@@ -726,7 +723,7 @@ impl PersistentLedger {
                     address,
                     bundle: bundle.clone(),
                 };
-                write_buffered_frame(&mut tmp, &mut self.write_buf, seq, &rec)?;
+                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                 seq = seq.saturating_add(1);
             }
 
@@ -749,11 +746,10 @@ impl PersistentLedger {
         // (`NODE-05`), then generate fresh RAID-6 parity syndromes for the newly imported WAL.
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
-        // H-1: Advance `next_seq` only after atomic replacement succeeds.
-        self.next_seq = seq;
         let wal_path = self.wal_path.clone();
         *self = Self::open_with_legacy_supply_floor(&wal_path, floor_bps, floor_from_epoch)?;
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
+        debug_assert_eq!(self.engine.next_seq(), seq);
         debug_assert_eq!(self.latest_epoch, latest_epoch);
         debug_assert_eq!(self.circulating_supply, circulating_supply);
         Ok(())
@@ -763,8 +759,8 @@ impl PersistentLedger {
     /// (`staged_path`) and reloads in-memory state from it. The staged file is `fsync`ed before
     /// the rename and its folder after it, whatever the caller already synced.
     pub fn adopt_staged_wal(&mut self, staged_path: &Path) -> io::Result<()> {
-        let floor_bps = self.state.legacy_supply_floor_bps;
-        let floor_from_epoch = self.state.legacy_supply_floor_from_epoch;
+        let floor_bps = self.engine.state().legacy_supply_floor_bps;
+        let floor_from_epoch = self.engine.state().legacy_supply_floor_from_epoch;
         OpenOptions::new()
             .write(true)
             .open(staged_path)?
@@ -788,7 +784,8 @@ impl PersistentLedger {
         htlc_preimage_grace_secs: u64,
     ) -> usize {
         self.pruned_at_unix = self.pruned_at_unix.max(now_unix);
-        self.state
+        self.engine
+            .state_mut()
             .prune_closed_contracts(now_unix, htlc_preimage_grace_secs)
     }
 
@@ -796,7 +793,7 @@ impl PersistentLedger {
     /// [`WalRecord`]s, delegated to [`xcr_state::LedgerState::contract_snapshot_records`]
     /// (`Boundary Audit P0.2`).
     pub fn contract_snapshot_records(&self, anchor: Option<Hash32>) -> Vec<WalRecord> {
-        self.state.contract_snapshot_records(anchor)
+        self.engine.state().contract_snapshot_records(anchor)
     }
 
     /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot preserving the
@@ -805,54 +802,60 @@ impl PersistentLedger {
     /// swap offers, archival waterlines/retired eras, and active open contracts while streaming
     /// records directly to disk (`WAL Audit C-4`).
     pub fn compact_checkpoint(&mut self) -> io::Result<()> {
-        debug_assert!(self.group.is_none(), "compaction inside a group");
+        debug_assert!(!self.engine.has_open_group(), "compaction inside a group");
         // Closed contracts go at the time the node last pruned them, which is a seal's time:
         // the node's own clock must not decide what the ledger holds.
         let _ =
             self.prune_closed_contracts(self.pruned_at_unix, xcr_state::HTLC_PREIMAGE_GRACE_SECS);
 
-        let anchor_tx = self.state.default_snapshot_anchor();
+        let floor_bps = self.engine.state().legacy_supply_floor_bps;
+        let floor_from_epoch = self.engine.state().legacy_supply_floor_from_epoch;
+        let pruned_at_unix = self.pruned_at_unix;
+        let seal_clock = self.engine.state().seal_clock;
+        let spend_guard = self.engine.spend_guard().cloned();
+        let preflight = self.engine.is_preflight();
+        let preflight_stopped = self.preflight_stopped;
+
+        let anchor_tx = self.engine.state().default_snapshot_anchor();
         let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&self.wal_path)?;
         let write_res: io::Result<u64> = (|| {
+            let state = self.engine.state();
             let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
             tmp.write_all(&WAL_MAGIC)?;
             let mut seq = 1u64;
             let mut write_buf = Vec::with_capacity(512);
 
-            if self.state.latest_epoch.0 > 0
-                || !self.state.circulating_supply.is_zero()
-                || !self.state.total_burned.is_zero()
-                || !self.state.miner_balances.is_empty()
+            if state.latest_epoch.0 > 0
+                || !state.circulating_supply.is_zero()
+                || !state.total_burned.is_zero()
+                || !state.miner_balances.is_empty()
             {
                 // H-4: Stream `miner_balances` payouts in <= 65_536-entry slices without
                 // materializing all lifetime miners into one `Vec`.
-                let minted_emission = self
-                    .state
-                    .circulating_supply
-                    .saturating_add(self.state.total_burned);
-                if self.state.miner_balances.is_empty() {
+                let minted_emission = state.circulating_supply.saturating_add(state.total_burned);
+                if state.miner_balances.is_empty() {
                     let rec = WalRecord::RecordEpochSettlement {
-                        epoch: self.state.latest_epoch,
+                        epoch: state.latest_epoch,
                         minted_emission,
                         worker_fees: Amount::ZERO,
-                        burned_fees: self.state.total_burned,
+                        burned_fees: state.total_burned,
                         payouts: Vec::new(),
                     };
                     write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                     seq = seq.saturating_add(1);
                 } else {
                     let mut payout_chunk: Vec<(Address, Amount)> = Vec::with_capacity(
-                        self.state
+                        state
                             .miner_balances
                             .len()
                             .min(MAX_PAYOUTS_PER_SETTLEMENT_FRAME),
                     );
                     let mut chunk_idx = 0usize;
-                    for (&addr, &amt) in &self.state.miner_balances {
+                    for (&addr, &amt) in &state.miner_balances {
                         payout_chunk.push((addr, amt));
                         if payout_chunk.len() == MAX_PAYOUTS_PER_SETTLEMENT_FRAME {
                             let rec = WalRecord::RecordEpochSettlement {
-                                epoch: self.state.latest_epoch,
+                                epoch: state.latest_epoch,
                                 minted_emission: if chunk_idx == 0 {
                                     minted_emission
                                 } else {
@@ -860,7 +863,7 @@ impl PersistentLedger {
                                 },
                                 worker_fees: Amount::ZERO,
                                 burned_fees: if chunk_idx == 0 {
-                                    self.state.total_burned
+                                    state.total_burned
                                 } else {
                                     Amount::ZERO
                                 },
@@ -873,7 +876,7 @@ impl PersistentLedger {
                     }
                     if !payout_chunk.is_empty() {
                         let rec = WalRecord::RecordEpochSettlement {
-                            epoch: self.state.latest_epoch,
+                            epoch: state.latest_epoch,
                             minted_emission: if chunk_idx == 0 {
                                 minted_emission
                             } else {
@@ -881,7 +884,7 @@ impl PersistentLedger {
                             },
                             worker_fees: Amount::ZERO,
                             burned_fees: if chunk_idx == 0 {
-                                self.state.total_burned
+                                state.total_burned
                             } else {
                                 Amount::ZERO
                             },
@@ -896,16 +899,14 @@ impl PersistentLedger {
             // Open HTLC snapshot records re-insert their `htlc_opened_marker` when replayed, and
             // `apply_upsert_htlc` refuses an open HTLC whose marker is already in
             // `spent_nullifiers`. Defer those markers to the `UpsertHtlc` records written below.
-            let open_htlc_markers: BTreeSet<Hash32> = self
-                .state
+            let open_htlc_markers: BTreeSet<Hash32> = state
                 .htlcs
                 .values()
                 .filter(|h| h.status == 0)
                 .map(|h| xcr_state::htlc_opened_marker(h.escrow_id.as_bytes()))
                 .collect();
-            let mut utxo_iter = self.state.stealth_utxos.iter().map(|(&a, &amt)| (a, amt));
-            let mut null_iter = self
-                .state
+            let mut utxo_iter = state.stealth_utxos.iter().map(|(&a, &amt)| (a, amt));
+            let mut null_iter = state
                 .spent_nullifiers
                 .iter()
                 .copied()
@@ -915,8 +916,8 @@ impl PersistentLedger {
             // `finalized_tx_order`, preserving the exact real `EpochId` of every transaction
             // instead of hardcoding `EpochId(0)` (`WAL Audit C-4`).
             let mut emitted_ordered_count = 0usize;
-            for &(ep, tx_id) in self.state.finalized_tx_order.iter() {
-                if !self.state.finalized_txs.contains(&tx_id) {
+            for &(ep, tx_id) in state.finalized_tx_order.iter() {
+                if !state.finalized_txs.contains(&tx_id) {
                     continue;
                 }
                 emitted_ordered_count += 1;
@@ -942,14 +943,13 @@ impl PersistentLedger {
             }
             // Fallback for any `finalized_txs` entry not tracked in `finalized_tx_order` (e.g.
             // contract records that inserted into `finalized_txs` directly).
-            if emitted_ordered_count < self.state.finalized_txs.len() {
-                let ordered_set: BTreeSet<Hash32> = self
-                    .state
+            if emitted_ordered_count < state.finalized_txs.len() {
+                let ordered_set: BTreeSet<Hash32> = state
                     .finalized_tx_order
                     .iter()
                     .map(|&(_, tx_id)| tx_id)
                     .collect();
-                for &tx_id in self.state.finalized_txs.iter() {
+                for &tx_id in state.finalized_txs.iter() {
                     if ordered_set.contains(&tx_id) {
                         continue;
                     }
@@ -968,7 +968,7 @@ impl PersistentLedger {
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
                         nullifier: null_iter.next(),
-                        epoch: self.state.latest_epoch,
+                        epoch: state.latest_epoch,
                     };
                     write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
                     seq = seq.saturating_add(1);
@@ -1009,8 +1009,8 @@ impl PersistentLedger {
             // Emit accounts in ascending `AccountIndexRegistry` ID order so dense account indices
             // (`[CONSENSUS-FROZEN]`) are never scrambled across compaction (`WAL Audit C-4`).
             let mut emitted_indexed = 0usize;
-            for &address in self.state.account_index.index_to_addr.values() {
-                if let Some(stored) = self.state.accounts.get(&address) {
+            for &address in state.account_index.index_to_addr.values() {
+                if let Some(stored) = state.accounts.get(&address) {
                     emitted_indexed += 1;
                     let rec = WalRecord::UpsertAccount {
                         address,
@@ -1021,14 +1021,9 @@ impl PersistentLedger {
                     seq = seq.saturating_add(1);
                 }
             }
-            if emitted_indexed < self.state.accounts.len() {
-                for (&address, stored) in &self.state.accounts {
-                    if self
-                        .state
-                        .account_index
-                        .addr_to_index
-                        .contains_key(&address)
-                    {
+            if emitted_indexed < state.accounts.len() {
+                for (&address, stored) in &state.accounts {
+                    if state.account_index.addr_to_index.contains_key(&address) {
                         continue;
                     }
                     let rec = WalRecord::UpsertAccount {
@@ -1040,7 +1035,7 @@ impl PersistentLedger {
                     seq = seq.saturating_add(1);
                 }
             }
-            for (&address, bundle) in &self.state.key_bundles {
+            for (&address, bundle) in &state.key_bundles {
                 let rec = WalRecord::PublishKeyBundle {
                     address,
                     bundle: bundle.clone(),
@@ -1069,19 +1064,21 @@ impl PersistentLedger {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        // H-1: Remove stale `.parity` and `.pending` sidecars for the replaced WAL and only
-        // advance `self.next_seq` after atomic replacement succeeds.
+        // H-1: Remove stale `.parity` and `.pending` sidecars for the replaced WAL and reload
+        // `WalEngine` from the newly compacted WAL so `next_seq` and `unflushed_count` match disk.
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
-        self.next_seq = seq;
-        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&self.wal_path);
-        let mut reopened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.wal_path)?;
-        reopened.seek(SeekFrom::End(0))?;
-        self.wal_file = Some(reopened);
-        self.unflushed_count = 0;
+        let wal_path = self.wal_path.clone();
+        *self = Self::open_with_legacy_supply_floor(&wal_path, floor_bps, floor_from_epoch)?;
+        self.pruned_at_unix = pruned_at_unix;
+        self.engine.state_mut().seal_clock = seal_clock;
+        if let Some(guard) = spend_guard {
+            self.engine.set_spend_guard(guard);
+        }
+        self.engine.set_preflight(preflight);
+        self.preflight_stopped = preflight_stopped;
+        debug_assert_eq!(self.engine.next_seq(), seq);
+        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         Ok(())
     }
 }

@@ -35,6 +35,11 @@
 //! Exchange and identity contracts: the order book, converting payments and fees paid in
 //! tokens, `@name.xcr` handles, payment lanes and bundles, and deeds and endorsements.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Contract execution and indivisible WAL batch commits delegate to
+//!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
+//!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
+//!
 //! The operations themselves are sealed rules in `xcr-request-handlers` (`orders`, `token_payments`,
 //! `handles`, `lanes`, `bundles`, `deeds`, `endorsements`). Advisory polls and deposit filters
 //! are [`crate::polls`]. Freeing the handles of abandoned wallets at a seal stays here
@@ -123,13 +128,15 @@ pub fn execute_exchange_rpc_at(
             now_unix,
         );
     }
-    if let Some(outcome) = xcr_state_transition::execute(
+    if let Some(res) = crate::contracts::execute_from_state_transition(
         chain,
         req,
         ledger,
-        &xcr_state_transition::Ctx::new(rules, now_unix),
-    ) {
-        return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )? {
+        return Ok(res);
     }
     crate::execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
 }

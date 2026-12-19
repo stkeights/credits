@@ -124,3 +124,44 @@ fn dry_run_restores_root_after_multi_record_probe() {
     assert_eq!(ledger.state_merkle_root(), root);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Explicit `begin_stage`/`abort_stage`/`commit_stage` and `abort_group` delegate cleanly to
+/// `WalEngine`, restoring state bit-for-bit on abort and persisting cleanly on commit.
+#[test]
+fn explicit_stage_and_group_abort_and_commit_delegate_to_wal_engine() {
+    let (dir, wal) = temp_wal("stage_group");
+    let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x71; 32]);
+    let a = kp.address();
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    ledger.append(upsert(a, kp.public_key(), 10)).unwrap();
+    let base_root = ledger.state_merkle_root();
+    let base_seq = ledger.record_count();
+
+    ledger.begin_stage().unwrap();
+    ledger.append_nosync(set_balances(1, &[(a, 3)])).unwrap();
+    assert_ne!(ledger.state_merkle_root(), base_root);
+    assert_eq!(ledger.record_count(), base_seq);
+    ledger.abort_stage().unwrap();
+    assert_eq!(ledger.state_merkle_root(), base_root);
+    assert_eq!(ledger.record_count(), base_seq);
+
+    ledger.begin_stage().unwrap();
+    ledger.append_nosync(set_balances(2, &[(a, 6)])).unwrap();
+    ledger.commit_stage(true).unwrap();
+    let staged_root = ledger.state_merkle_root();
+    assert_ne!(staged_root, base_root);
+    assert_eq!(ledger.record_count(), base_seq + 1);
+
+    ledger.begin_group();
+    ledger.append_nosync(set_balances(3, &[(a, 2)])).unwrap();
+    assert_ne!(ledger.state_merkle_root(), staged_root);
+    ledger.abort_group().unwrap();
+    assert_eq!(ledger.state_merkle_root(), staged_root);
+    assert_eq!(ledger.record_count(), base_seq + 1);
+
+    drop(ledger);
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), staged_root);
+    assert_eq!(reopened.record_count(), base_seq + 1);
+    let _ = fs::remove_dir_all(&dir);
+}

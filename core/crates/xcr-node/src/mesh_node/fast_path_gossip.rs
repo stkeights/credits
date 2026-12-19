@@ -33,6 +33,11 @@
 // ============================================================================================== //
 
 //! Handlers for fast-path quorum votes, finality commits, and commit anti-entropy from peers.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Fast-pay vote admission routes through
+//!   `xcr_state_transition::tx_driver::admit_and_persist_fast_pay_vote` so `XCRPGRD1` is `fsync`ed
+//!   before queuing any validator vote; this module retains live P2P ingress and anti-entropy I/O.
 
 use super::*;
 
@@ -180,13 +185,17 @@ impl NodeState {
                         if self.verified_cache.get(&tx.id)
                             == Some(&verified_key(&tx, &value_commitment))
                         {
-                            self.non_equivocation_locks.insert(slot, tx.id);
-                            self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
-                            if self.push_vote_queue(
+                            if let Ok(persisted) = self.admit_and_persist_fast_pay_vote(
+                                &tx,
+                                &value_commitment,
+                                &bulletproof_672,
+                                true,
+                                |tx_id| *tx_id,
+                            ) && self.push_vote_queue(
                                 QueuedVote {
                                     reply_to: Some(src),
                                     request_id,
-                                    tx_id: tx.id,
+                                    tx_id: persisted.into_signed_vote(),
                                 },
                                 Instant::now(),
                             ) {

@@ -36,9 +36,10 @@
 //! the same money (`docs/CONSENSUS_PONC.md` §4.3).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure cross-path `SealReserves`/fast-pay conflict checks delegate to
-//!   `xcr_state_transition::fast_pay`; this module retains live P2P adoption/request orchestration
-//!   and durable journal file I/O.
+//! - `[CONSENSUS-FROZEN]`: Pure cross-path `SealReserves`/fast-pay conflict checks and
+//!   write-before-send vote admission delegate to `xcr_state_transition::fast_pay` and
+//!   `xcr_state_transition::tx_driver`; this module retains live P2P adoption/request
+//!   orchestration and durable `DurableGuardSink` journal file I/O.
 //! - `[CUSTODY-STORAGE-FROZEN]`: Pure `payment_guards.bin` (`XCRPGRD1`) journal entry codecs
 //!   delegate to `xcr_state::disk_formats`.
 //!
@@ -81,6 +82,7 @@ use xcr_state::disk_formats::{
     encode_payment_guard_entry_into, encode_payment_guards_journal,
 };
 pub(crate) use xcr_state_transition::fast_pay::ReserveCheck;
+use xcr_state_transition::tx_driver::DurableGuardSink;
 
 /// The shortest time between two attempts by this node to finish the same payment.
 const ADOPT_EVERY: Duration = Duration::from_secs(3);
@@ -326,6 +328,40 @@ impl PaymentGuards {
         Ok(())
     }
 
+    /// Records a payment lock whose `XCRPGRD1` journal entry has already been durably flushed via
+    /// [`PaymentGuardJournalSink`].
+    pub(crate) fn record_persisted_lock(&mut self, slot: (Address, u64), payment: LockedPayment) {
+        self.locked.entry(slot).or_insert(payment);
+    }
+
+    /// Appends a pre-encoded `XCRPGRD1` entry to `payment_guards.bin` and `fsync`s it BEFORE any
+    /// fast-pay validator vote is signed or transmitted.
+    fn append_raw_entry_and_fsync(
+        &mut self,
+        data_dir: &Path,
+        encoded_entry: &[u8],
+    ) -> io::Result<()> {
+        if self.journal.is_none() {
+            self.rewrite(data_dir)?;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            return Err(io::Error::other("payment guards journal handle missing"));
+        };
+        let written = (|| -> io::Result<()> {
+            if !self.unsaved.is_empty() {
+                journal.write_all(&self.unsaved)?;
+            }
+            journal.write_all(encoded_entry)?;
+            journal.sync_data()
+        })();
+        if written.is_err() {
+            self.journal = None;
+        }
+        written?;
+        self.unsaved.clear();
+        Ok(())
+    }
+
     /// Writes the journal out afresh, holding exactly what is held now.
     fn rewrite(&mut self, data_dir: &Path) -> io::Result<()> {
         self.journal = None;
@@ -334,6 +370,29 @@ impl PaymentGuards {
         self.journal = Some(fs::OpenOptions::new().append(true).open(&path)?);
         self.unsaved.clear();
         Ok(())
+    }
+}
+
+/// Thin local [`DurableGuardSink`] writing & `fsync`ing `XCRPGRD1` entries into
+/// `<data_dir>/payment_guards.bin` BEFORE [`xcr_state_transition::tx_driver::admit_and_persist_fast_pay_vote`]
+/// signs any validator fast-pay vote.
+pub(crate) struct PaymentGuardJournalSink<'a> {
+    guards: &'a mut PaymentGuards,
+    data_dir: &'a Path,
+}
+
+impl<'a> PaymentGuardJournalSink<'a> {
+    pub(crate) fn new(guards: &'a mut PaymentGuards, data_dir: &'a Path) -> Self {
+        Self { guards, data_dir }
+    }
+}
+
+impl DurableGuardSink for PaymentGuardJournalSink<'_> {
+    type Error = io::Error;
+
+    fn append_and_fsync(&mut self, encoded_entry: &[u8]) -> Result<(), Self::Error> {
+        self.guards
+            .append_raw_entry_and_fsync(self.data_dir, encoded_entry)
     }
 }
 
@@ -388,6 +447,7 @@ fn release_applied_payment_votes(
 impl NodeState {
     /// Notes a payment this validator is about to vote for. The vote is signed only after
     /// [`Self::save_payment_guards`] has put the note on disk.
+    #[allow(dead_code)]
     pub(super) fn remember_locked_payment(
         &mut self,
         tx: &Transaction,
@@ -399,7 +459,12 @@ impl NodeState {
             value_commitment,
             bulletproof_672: bulletproof_672.to_vec(),
         });
-        // Payments that have since been applied need not stay in memory until the next seal.
+        self.tidy_locked_payments_if_needed();
+    }
+
+    /// Drops applied payment votes from memory once the in-memory lock table grows past its tidy
+    /// threshold.
+    pub(super) fn tidy_locked_payments_if_needed(&mut self) {
         if self.payment_guards.locked.len() >= self.payment_guards.tidy_at.max(TIDY_LOCKED_AT) {
             self.forget_applied_payment_votes();
             self.payment_guards.tidy_at = self.payment_guards.locked.len() * 2;

@@ -643,6 +643,7 @@ pub(super) fn build_mesh_node_state(
     let mut relay_book = relay_rewards::RelayBook::new(active_epoch);
     relay_book.seed_peer_reward_addrs(&last_seal_shares);
     let bft_dag = bft_dag_ordering::BftDagCoordinator::load(&cfg.data_dir, active_epoch)?;
+    let peer_admission = new_peer_admission_table(&cfg.seed_peers);
     let mut node = NodeState {
         active_epoch,
         active_epoch_seed,
@@ -717,6 +718,7 @@ pub(super) fn build_mesh_node_state(
         nat_detector,
         next_vote_req_id,
         non_equivocation_locks,
+        peer_admission,
         peers_seen,
         pending_handshakes,
         pending_hole_punch_plans: BTreeMap::new(),

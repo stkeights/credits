@@ -34,6 +34,12 @@
 
 //! Canonical [`ConsensusTx`] envelope execution, delegating pure validation and opcode dispatch
 //! to `xcr_state_transition::consensus_dispatch`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Canonical envelope decoding, fee checking, and opcode dispatch delegate
+//!   to `xcr_state_transition::consensus_dispatch` + `xcr_state_transition::tx_driver`, and
+//!   indivisible WAL batch commits delegate to `xcr_state::wal_engine::WalEngine` (via
+//!   `crate::contracts::write_outcome` / `PersistentLedger::append_batch`).
 
 use std::io;
 

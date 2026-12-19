@@ -33,6 +33,11 @@
 // ============================================================================================== //
 
 //! Reconciling commits, retrying votes that are overdue, and signing queued votes.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Idle/silent peer session eviction and ban-table expiry synchronize with
+//!   `xcr_wire_protocol::session_machine::{PeerAdmissionTable, GossipRetryQueue}`; this module
+//!   retains live commit anti-entropy and vote-batch signing orchestration.
 
 use super::*;
 
@@ -193,8 +198,12 @@ impl NodeState {
                 .collect();
             for addr in idle_addrs {
                 self.sessions.remove(&addr);
+                self.peer_admission.remove_peer(addr);
+                self.gossip_outbox.remove_peer(addr);
                 self.endpoint.clear_peer_session(&addr);
             }
+            self.peer_admission
+                .prune_expired_bans(self.elapsed_boot_ms());
             self.hello_backoff
                 .retain(|_, t| t.elapsed() < HELLO_BACKOFF);
             self.refresh_anchors();
@@ -229,6 +238,8 @@ impl NodeState {
             .collect();
         for addr in silent {
             self.sessions.remove(&addr);
+            self.peer_admission.remove_peer(addr);
+            self.gossip_outbox.remove_peer(addr);
             self.endpoint.clear_peer_session(&addr);
             const MAX_HELLO_BACKOFF: usize = 4_096;
             if !self.hello_backoff.contains_key(&addr)

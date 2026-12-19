@@ -34,6 +34,12 @@
 
 //! Layer-1 **Zero-Custody Programmable Settlement Contracts** (`HTLC`, `PayChan`, `Check`, `SwapOffer`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Contract execution and indivisible WAL batch application mirror
+//!   `xcr_state_transition::tx_driver::execute_contract_op_into_wal` and delegate pure transition
+//!   rules to `xcr_state_transition` and atomic WAL validation/staging to
+//!   `xcr_state::wal_engine::WalEngine` (via `PersistentLedger::append_batch`).
+//!
 //! Every node runs these handlers on the same operations, in the same order and at the same
 //! time: the order and the time come from the epoch's seal (`contract_ops`,
 //! `docs/CONSENSUS_PONC.md` §4.2.1). A handler must therefore decide everything from the
@@ -137,13 +143,10 @@ fn execute_contract_rpc_unchecked(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    if let Some(outcome) = xcr_state_transition::execute(
-        chain,
-        req,
-        ledger,
-        &xcr_state_transition::Ctx::new(rules, now_unix),
-    ) {
-        return write_outcome(ledger, unsettled_fee_bits, outcome);
+    if let Some(res) =
+        execute_from_state_transition(chain, req, ledger, unsettled_fee_bits, rules, now_unix)?
+    {
+        return Ok(res);
     }
     crate::exchange::execute_exchange_rpc_at(
         chain,
@@ -153,6 +156,28 @@ fn execute_contract_rpc_unchecked(
         rules,
         now_unix,
     )
+}
+
+/// Single-path contract dispatch mirroring `xcr_state_transition::tx_driver::execute_contract_op_into_wal`:
+/// evaluates `req` via `xcr_state_transition::execute` and commits any emitted `Vec<WalRecord>`
+/// atomically through `PersistentLedger::append_batch` (`xcr_state::wal_engine::WalEngine`).
+pub(crate) fn execute_from_state_transition(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<Option<(NodeRpcResponse, bool)>> {
+    let Some(outcome) = xcr_state_transition::execute(
+        chain,
+        req,
+        ledger,
+        &xcr_state_transition::Ctx::new(rules, now_unix),
+    ) else {
+        return Ok(None);
+    };
+    write_outcome(ledger, unsettled_fee_bits, outcome).map(Some)
 }
 
 mod cheques;
@@ -169,12 +194,7 @@ pub fn settle_milestone_pledges(
 ) -> io::Result<usize> {
     let records = xcr_state_transition::milestone_pledges::settle(ledger, time_unix);
     let changed = records.len();
-    for record in records {
-        ledger.append_nosync(record)?;
-    }
-    if changed > 0 {
-        ledger.flush_wal()?;
-    }
+    ledger.append_batch(records)?;
     Ok(changed)
 }
 
@@ -191,7 +211,7 @@ fn clamp_utf8_bytes(mut s: String, max_bytes: usize) -> String {
 }
 
 /// Ensures wire-bounded string fields in `resp` fit within the RPC wire codec's `Str(256)` cap.
-fn clamp_wire_response(resp: NodeRpcResponse) -> NodeRpcResponse {
+pub(crate) fn clamp_wire_response(resp: NodeRpcResponse) -> NodeRpcResponse {
     match resp {
         NodeRpcResponse::ContractReceipt {
             accepted,
@@ -211,9 +231,11 @@ fn clamp_wire_response(resp: NodeRpcResponse) -> NodeRpcResponse {
     }
 }
 
-/// Carries out what a sealed operation decided: writes its records to the log (which applies
-/// them), holds its unburned fees until the seal, and replies with the state root after the
-/// write. Returns `(response, newly_mutated)`.
+/// Carries out what a sealed operation decided, matching the indivisible batch semantics of
+/// `xcr_state_transition::tx_driver::execute_contract_op_into_wal`: commits all `change.records`
+/// atomically via `PersistentLedger::append_batch` (`xcr_state::wal_engine::WalEngine`), updates
+/// `unsettled_fee_bits` only after the WAL batch succeeds, and replies with the post-commit state
+/// root. Returns `(response, newly_mutated)`.
 pub(crate) fn write_outcome(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
@@ -224,19 +246,16 @@ pub(crate) fn write_outcome(
             Ok((clamp_wire_response(response), false))
         }
         xcr_state_transition::Outcome::Write(change) => {
-            let records_before = ledger.record_count();
+            let mut next_fees = *unsettled_fee_bits;
             for split in &change.fees {
-                crate::try_add_unsettled_fee(unsettled_fee_bits, split)?;
+                crate::try_add_unsettled_fee(&mut next_fees, split)?;
             }
-            for record in change.records {
-                ledger.append_nosync(record)?;
-            }
-            if ledger.record_count() > records_before {
-                ledger.flush_wal()?;
-            }
+            let records_applied = change.records.len();
+            ledger.append_batch(change.records)?;
+            *unsettled_fee_bits = next_fees;
             Ok((
                 clamp_wire_response(change.reply.into_response(ledger.state_merkle_root())),
-                true,
+                records_applied > 0,
             ))
         }
     }

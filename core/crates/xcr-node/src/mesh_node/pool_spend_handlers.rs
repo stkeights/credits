@@ -35,6 +35,11 @@
 //! The node's side of private payments (`docs/CONSENSUS_PONC.md` §4.3.1): a wallet's pool
 //! spend, the committee's votes and certificates, and the lists seals carry. The rules are in
 //! `pool_spends.rs`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Validator pool-spend vote admission and write-before-send persistence
+//!   delegate to `xcr_state_transition::tx_driver::admit_and_persist_pool_spend_vote`; this module
+//!   retains STARK verifier-pool orchestration, RPC/P2P ingress, and vote collection I/O.
 
 use super::*;
 
@@ -436,21 +441,35 @@ impl NodeState {
         if committee.get_member(&self.local_address).is_none() {
             return Ok(Flow::Continue);
         }
-        let cap = member_vote_cap(self.rules.rules_at(epoch).max_committee_members);
-        if self.pool_book.may_vote(epoch, spend, cap).is_err() {
-            return Ok(Flow::Continue);
-        }
-        // The vote binds this member's seal vote: it is on disk before it is signed.
-        if let Err(e) = self.pool_book.record_vote(epoch, spend) {
-            eprintln!("[pool] not voting: the vote could not be saved ({e})");
-            return Ok(Flow::Continue);
-        }
-        let digest = pool_spend_vote_digest(&self.chain, &spend.id);
-        let Some(batch) = VoteBatch::new(vec![digest]) else {
-            return Ok(Flow::Continue);
+        let min_fee_bits = self.pool_min_fee();
+        let max_committee_members = self.rules.rules_at(epoch).max_committee_members;
+        let ctx = PoolSpendAdmissionCtx {
+            chain: &self.chain,
+            state: &self.ledger,
+            min_fee_bits,
+            active_epoch: epoch,
+            max_committee_members,
         };
-        let signature = batch.sign(self.identity.validator_keypair_mut(), &self.chain, epoch);
-        let Some(proof) = batch.proof(0) else {
+        let chain = self.chain;
+        let validator_kp = self.identity.validator_keypair_mut();
+        // The vote binds this member's seal vote: `XCRPSV01` is on disk and `fsync`ed BEFORE signing.
+        let persisted = match self
+            .pool_book
+            .admit_and_persist_vote(&ctx, spend, |digest| {
+                let batch = VoteBatch::new(vec![*digest])?;
+                let signature = batch.sign(validator_kp, &chain, epoch);
+                let proof = batch.proof(0)?;
+                Some((proof, signature))
+            }) {
+            Ok(v) => v,
+            Err(PoolSpendVoteError::Sink(e)) => {
+                eprintln!("[pool] not voting: the vote could not be saved ({e})");
+                return Ok(Flow::Continue);
+            }
+            Err(_) => return Ok(Flow::Continue),
+        };
+        let digest = persisted.vote_digest();
+        let Some((proof, signature)) = persisted.into_signed_vote() else {
             return Ok(Flow::Continue);
         };
         match reply_to {
@@ -819,8 +838,8 @@ impl NodeState {
             enabled,
             reserves,
             list,
-            self.pool_book.votes_epoch,
-            &self.pool_book.my_votes,
+            self.pool_book.vote_state.votes_epoch,
+            &self.pool_book.vote_state.my_votes,
             epoch,
             &self.ledger.pq_pool_fast,
             |id| self.pool_book.held.get(id).map(|(spend, _)| spend),
@@ -840,6 +859,7 @@ impl NodeState {
                 // Pass on the spends this member voted for, so the next proposer lists them.
                 let mine: Vec<Vec<u8>> = self
                     .pool_book
+                    .vote_state
                     .my_votes
                     .keys()
                     .filter_map(|id| self.pool_book.held.get(id))

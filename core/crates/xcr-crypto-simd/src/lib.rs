@@ -38,7 +38,10 @@
 //! - `[CONSENSUS-FROZEN]`: Output bytes must stay bit-for-bit identical to `ScalarBackend`;
 //!   any hash or keystream divergence forks Mainnet consensus and breaks signatures.
 //! - `[SAFE-LOCAL]`: Internal SIMD instruction selection and runtime CPU dispatch may be
-//!   optimized locally while preserving exact bit-for-bit parity with `ScalarBackend`.
+//!   optimized locally while preserving exact bit-for-bit parity with `ScalarBackend`;
+//!   process-wide backend registration via [`install_simd_backend`] / [`SimdBackend::install`]
+//!   is gated by [`xcr_crypto::verify_backend_bit_exact`] (through
+//!   [`xcr_crypto::register_verified_crypto_backend`]), refusing installation on any divergence.
 //!
 //! [`SimdBackend`] detects available hardware acceleration at runtime via `std::arch` and
 //! dispatches to specialized vector routines while staying bit-for-bit identical to
@@ -53,7 +56,12 @@
 //! `unsafe` code is denied crate-wide in `Cargo.toml` and scoped exclusively to the two
 //! architecture-gated intrinsic modules (`x86_64` and `aarch64`).
 
-use xcr_crypto::backend::{CryptoBackend, ScalarBackend};
+use std::sync::OnceLock;
+
+use xcr_crypto::backend::{
+    BackendParityError, CryptoBackend, ScalarBackend, register_verified_crypto_backend,
+    verify_backend_bit_exact,
+};
 use xcr_crypto::zeroize::zeroize_slice;
 
 #[cfg(target_arch = "x86_64")]
@@ -164,6 +172,9 @@ impl SimdCapabilities {
     }
 }
 
+/// Process-static detected [`SimdBackend`] registered via [`SimdBackend::install`].
+static DETECTED_SIMD_BACKEND: OnceLock<SimdBackend> = OnceLock::new();
+
 /// SIMD-accelerated [`CryptoBackend`] with runtime feature detection and scalar fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimdBackend {
@@ -199,6 +210,20 @@ impl SimdBackend {
             },
             force_scalar: true,
         }
+    }
+
+    /// Verifies that this backend produces bit-for-bit identical outputs to [`ScalarBackend`]
+    /// across every [`CryptoBackend`] primitive via [`xcr_crypto::verify_backend_bit_exact`].
+    pub fn verify_bit_exact(&self) -> Result<(), BackendParityError> {
+        verify_backend_bit_exact(self)
+    }
+
+    /// Detects host CPU SIMD capabilities, verifies bit-exact parity against [`ScalarBackend`],
+    /// and registers the backend process-wide via [`xcr_crypto::register_verified_crypto_backend`].
+    pub fn install() -> Result<&'static Self, BackendParityError> {
+        let backend = DETECTED_SIMD_BACKEND.get_or_init(Self::detect);
+        register_verified_crypto_backend(backend)?;
+        Ok(backend)
     }
 
     /// Returns the CPU capabilities recorded when this backend was constructed.
@@ -287,6 +312,12 @@ impl CryptoBackend for SimdBackend {
         }
         ScalarBackend.chacha20_xor(key, counter, nonce, data);
     }
+}
+
+/// Detects, bit-exact-verifies, and registers the process-wide [`SimdBackend`] via
+/// [`xcr_crypto::register_verified_crypto_backend`].
+pub fn install_simd_backend() -> Result<&'static SimdBackend, BackendParityError> {
+    SimdBackend::install()
 }
 
 #[cfg(test)]
@@ -484,6 +515,31 @@ mod tests {
         assert_bounds::<SimdBackend>();
         let dyn_backend: &dyn CryptoBackend = &detected;
         assert_eq!(dyn_backend.sha256(b"xcr"), ScalarBackend.sha256(b"xcr"));
+    }
+
+    #[test]
+    fn verified_simd_backend_passes_parity_gate_and_registers_cleanly() {
+        let detected = SimdBackend::detect();
+        assert_eq!(xcr_crypto::verify_backend_bit_exact(&detected), Ok(()));
+        assert_eq!(detected.verify_bit_exact(), Ok(()));
+        assert_eq!(
+            xcr_crypto::verify_backend_bit_exact(&SimdBackend::scalar()),
+            Ok(())
+        );
+
+        let installed = install_simd_backend().expect("verified SIMD backend must install cleanly");
+        assert_eq!(*installed, detected);
+        assert_eq!(
+            SimdBackend::install(),
+            Err(BackendParityError::AlreadyRegistered)
+        );
+
+        let active = xcr_crypto::active_crypto_backend();
+        assert_eq!(xcr_crypto::verify_backend_bit_exact(active), Ok(()));
+        assert_eq!(
+            active.sha256(b"xcr-verified-simd"),
+            ScalarBackend.sha256(b"xcr-verified-simd")
+        );
     }
 
     #[test]

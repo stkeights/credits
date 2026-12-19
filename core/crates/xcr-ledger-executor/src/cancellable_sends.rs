@@ -36,6 +36,12 @@
 //! (`xcr_state_transition::cancellable_sends`, with the co-pilot's cancel in `xcr_state_transition::cosigner_cancel`);
 //! this module runs them for the contract dispatch, settles the sends that have fallen due at
 //! each seal, and answers `GetCancellableSends`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Cancellable-send execution, settlement, and indivisible WAL batch
+//!   commits delegate to `xcr_state_transition::tx_driver` semantics (via
+//!   `crate::contracts::execute_from_state_transition`) + `xcr_state::wal_engine::WalEngine`
+//!   (`PersistentLedger::append_batch`).
 
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,15 +83,15 @@ pub fn execute_cancellable_send_rpc(
         | NodeRpcRequest::CancelCancellableSend { .. }
         | NodeRpcRequest::RegisterCopilot { .. }
         | NodeRpcRequest::CopilotCancelSend { .. } => {
-            match xcr_state_transition::execute(
+            match crate::contracts::execute_from_state_transition(
                 chain,
                 req,
                 ledger,
-                &xcr_state_transition::Ctx::new(rules, now_unix),
-            ) {
-                Some(outcome) => {
-                    crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
-                }
+                unsettled_fee_bits,
+                rules,
+                now_unix,
+            )? {
+                Some(res) => Ok(res),
                 None => unreachable!("a sealed operation"),
             }
         }
@@ -110,12 +116,7 @@ pub fn settle_due_cancellable_sends(
         now_unix,
     );
     let settled = records.len();
-    for record in records {
-        ledger.append_nosync(record)?;
-    }
-    if settled > 0 {
-        ledger.flush_wal()?;
-    }
+    ledger.append_batch(records)?;
     Ok(settled)
 }
 

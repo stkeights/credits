@@ -35,10 +35,11 @@
 //! Checking the shares of an epoch seal and applying a verified seal to the ledger.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure epoch settlement WAL planning, reward upserts, signal/holder
-//!   tallies, and daily cold-Account archival planning delegate to
-//!   `xcr_epoch_kernel::seal_apply_plan`; this module retains local WAL persistence, share-DAG
-//!   rollover, and checkpoint compaction orchestration.
+//! - `[CONSENSUS-FROZEN]`: Pure epoch settlement WAL planning, money-rule mint verification,
+//!   reward upserts, signal/holder tallies, and daily cold-Account archival planning delegate to
+//!   `xcr_epoch_kernel::seal_apply_plan`, `xcr_epoch_kernel::money`, and
+//!   `xcr_epoch_kernel::consensus_driver` invariants; this module retains local `PersistentLedger`
+//!   WAL persistence, share-DAG rollover, and checkpoint compaction orchestration.
 
 use super::*;
 
@@ -289,8 +290,19 @@ pub(crate) fn apply_verified_seal_with_relay(
         verified,
         relay_context,
     );
+    // Match `xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`: enforce the money-rule
+    // supply-conservation invariant and build the canonical WAL batch against a cloned candidate
+    // `RuleSchedule` so any WAL or durability error leaves `rules` completely untouched.
+    xcr_epoch_kernel::money::check_settlement_mint(
+        rules.network(),
+        seal_apply_plan::issued_before_seal(ledger),
+        sealing_epoch,
+        outcome.settlement.minted_emission,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut candidate_rules = rules.clone();
     let batch_records = seal_apply_plan::build_seal_wal_records(
-        rules,
+        &mut candidate_rules,
         ledger,
         sealing_epoch,
         settled_fees,
@@ -389,6 +401,9 @@ pub(crate) fn apply_verified_seal_with_relay(
         }
     })?;
     ledger.flush_wal()?;
+    // Commit updated signal/holder tallies into `rules` ONLY after WAL durability succeeded
+    // (mirroring `xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`).
+    *rules = candidate_rules;
 
     *committee = Some(outcome.next_committee);
     *active_epoch = next_epoch;

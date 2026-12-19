@@ -35,9 +35,10 @@
 //! Crash-safe on-disk [`OneTimeLeafStore`] for hash-based WOTS+/Merkle guardian keys.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `XCR_WOTS_NEXT_LEAF_V1` counter formatting and parsing now
-//!   delegate to `xcr-protocol` (`xcr_crypto::wallet_derivation`), while local OS locking,
-//!   owner-only file creation, and durable atomic rename remain here.
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `XCR_WOTS_NEXT_LEAF_V1` counter formatting, parsing, and
+//!   write-before-sign monotonic leaf reservation delegate to `xcr-protocol`
+//!   (`xcr_crypto::wallet_derivation::WotsLeafGuard` via [`DurableWotsLeafSink`]), while local OS
+//!   locking, owner-only file creation, and durable atomic rename remain here.
 //!
 //! A [`SignatureScheme::WotsPlusMerkle`](xcr_crypto::SignatureScheme::WotsPlusMerkle) key holds
 //! [`WOTS_MAX_SIGNATURES`] one-time keys. Signing two different messages with the same one-time
@@ -62,7 +63,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use xcr_crypto::wallet_derivation::{format_wots_leaf_counter, parse_wots_leaf_counter};
+use xcr_crypto::wallet_derivation::{
+    DurableWotsLeafSink, WotsLeafError, WotsLeafGuard, format_wots_leaf_counter,
+};
 use xcr_crypto::{OneTimeLeafStore, WOTS_MAX_SIGNATURES};
 use xcr_primitives::Hash32;
 
@@ -90,6 +93,24 @@ fn acquire_key_lock(lock_path: &Path) -> io::Result<KeyLockGuard> {
     Ok(KeyLockGuard { file })
 }
 
+/// Durable OS-locked file sink backing [`WotsLeafGuard::reserve_leaf`].
+///
+/// Holding a shared reference to [`KeyLockGuard`] ensures the encoded `XCR_WOTS_NEXT_LEAF_V1`
+/// counter bytes are written atomically, `fsync`ed, and durably renamed only while the per-key OS
+/// exclusive lock is held.
+struct LockedFileLeafSink<'a> {
+    counter_path: &'a Path,
+    _file_lock: &'a KeyLockGuard,
+}
+
+impl DurableWotsLeafSink for LockedFileLeafSink<'_> {
+    type Error = io::Error;
+
+    fn persist_next_leaf_bytes(&mut self, encoded_counter: &[u8]) -> Result<(), Self::Error> {
+        xcr_secrets::owner_only::write_owner_only_file(self.counter_path, encoded_counter)
+    }
+}
+
 /// Durable per-key WOTS+ leaf counters stored as small files in one directory.
 #[derive(Clone, Debug)]
 pub struct FileLeafStore {
@@ -112,17 +133,6 @@ impl FileLeafStore {
         self.dir.join(format!("wots-{}.lock", key_root.to_hex()))
     }
 
-    fn write_counter_locked(&self, key_root: &Hash32, next_leaf: u32) -> io::Result<()> {
-        let path = self.counter_path(key_root);
-        let formatted = format_wots_leaf_counter(next_leaf).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("WOTS+ leaf counter {next_leaf} exceeds maximum"),
-            )
-        })?;
-        xcr_secrets::owner_only::write_owner_only_file(&path, formatted.as_bytes())
-    }
-
     /// Records a **brand-new, never-used** key so it can start signing at leaf 0.
     ///
     /// Only call this when the key was just created (e.g. right after generating a new wallet
@@ -133,7 +143,7 @@ impl FileLeafStore {
     pub fn register_new_key(&self, key_root: &Hash32) -> io::Result<()> {
         let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         xcr_secrets::owner_only::create_owner_only_dir(&self.dir)?;
-        let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
+        let file_lock = acquire_key_lock(&self.lock_path(key_root))?;
         let path = self.counter_path(key_root);
         if fs::symlink_metadata(&path).is_ok() {
             return Err(io::Error::new(
@@ -141,29 +151,49 @@ impl FileLeafStore {
                 format!("WOTS+ leaf counter {} already exists", path.display()),
             ));
         }
-        self.write_counter_locked(key_root, 0)
+        let guard = WotsLeafGuard::new(0, WOTS_MAX_SIGNATURES);
+        let encoded = format_wots_leaf_counter(guard.next_leaf()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "initial WOTS+ leaf counter exceeds maximum",
+            )
+        })?;
+        let mut sink = LockedFileLeafSink {
+            counter_path: &path,
+            _file_lock: &file_lock,
+        };
+        sink.persist_next_leaf_bytes(encoded.as_bytes())
     }
 
     /// Returns the next unused leaf for `key_root` without reserving it.
     pub fn next_unused_leaf(&self, key_root: &Hash32) -> io::Result<u32> {
-        read_counter(&self.counter_path(key_root))
+        Ok(read_guard(&self.counter_path(key_root))?.next_leaf())
     }
 
     /// One-time signatures left for `key_root`.
     pub fn remaining_signatures(&self, key_root: &Hash32) -> io::Result<u32> {
-        Ok(WOTS_MAX_SIGNATURES.saturating_sub(self.next_unused_leaf(key_root)?))
+        Ok(read_guard(&self.counter_path(key_root))?.remaining())
     }
 
     fn reserve(&self, key_root: &Hash32) -> io::Result<u32> {
         let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
+        let file_lock = acquire_key_lock(&self.lock_path(key_root))?;
         let path = self.counter_path(key_root);
-        let current = read_counter(&path)?;
-        if current >= WOTS_MAX_SIGNATURES {
-            return Ok(WOTS_MAX_SIGNATURES);
-        }
-        self.write_counter_locked(key_root, current + 1)?;
-        Ok(current)
+        let mut sink = LockedFileLeafSink {
+            counter_path: &path,
+            _file_lock: &file_lock,
+        };
+        reserve_locked(&path, &mut sink)
+    }
+
+    #[cfg(test)]
+    fn reserve_with_sink<S>(&self, key_root: &Hash32, sink: &mut S) -> io::Result<u32>
+    where
+        S: DurableWotsLeafSink<Error = io::Error>,
+    {
+        let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
+        reserve_locked(&self.counter_path(key_root), sink)
     }
 }
 
@@ -183,11 +213,23 @@ impl OneTimeLeafStore for FileLeafStore {
     }
 }
 
-fn read_counter(path: &Path) -> io::Result<u32> {
-    let text = fs::read_to_string(path)?;
+fn reserve_locked<S>(path: &Path, sink: &mut S) -> io::Result<u32>
+where
+    S: DurableWotsLeafSink<Error = io::Error>,
+{
+    let mut guard = read_guard(path)?;
+    match guard.reserve_leaf(sink) {
+        Ok(reserved) => Ok(reserved.index()),
+        Err(WotsLeafError::Exhausted) => Ok(WOTS_MAX_SIGNATURES),
+        Err(WotsLeafError::PersistFailed(err)) => Err(err),
+    }
+}
+
+fn read_guard(path: &Path) -> io::Result<WotsLeafGuard> {
+    let bytes = fs::read(path)?;
     // A record a newer version wrote is refused, never reset: it may count leaves already used.
-    xcr_secrets::key_file::WOTS_LEAF_COUNTER.refuse_newer(path, text.as_bytes())?;
-    parse_wots_leaf_counter(text.as_bytes()).map_err(|_| {
+    xcr_secrets::key_file::WOTS_LEAF_COUNTER.refuse_newer(path, &bytes)?;
+    WotsLeafGuard::from_persisted_bytes(&bytes, WOTS_MAX_SIGNATURES).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("malformed WOTS+ leaf counter file {}", path.display()),
@@ -417,6 +459,64 @@ mod tests {
         assert_eq!(worker.join().unwrap(), 1);
         assert_eq!(store.next_unused_leaf(&root).unwrap(), 2);
         assert!(lock_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_failure_refuses_leaf_and_leaves_on_disk_counter_unchanged() {
+        struct FailingSink {
+            attempted: Vec<u8>,
+        }
+
+        impl DurableWotsLeafSink for FailingSink {
+            type Error = io::Error;
+
+            fn persist_next_leaf_bytes(
+                &mut self,
+                encoded_counter: &[u8],
+            ) -> Result<(), Self::Error> {
+                self.attempted = encoded_counter.to_vec();
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "simulated fsync/rename failure",
+                ))
+            }
+        }
+
+        let dir = scratch_dir("wots-persist-failure");
+        let root = Hash32([0xcd; 32]);
+        let mut store = FileLeafStore::open(&dir).unwrap();
+        store.register_new_key(&root).unwrap();
+        assert_eq!(store.reserve_next_leaf(&root), Ok(0));
+
+        let counter_path = store.counter_path(&root);
+        let before_bytes = fs::read_to_string(&counter_path).unwrap();
+        assert_eq!(before_bytes, format!("{LEAF_FILE_MAGIC} 1\n"));
+
+        let mut failing_sink = FailingSink {
+            attempted: Vec::new(),
+        };
+        let err = store
+            .reserve_with_sink(&root, &mut failing_sink)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert!(err.to_string().contains("simulated fsync/rename failure"));
+        assert_eq!(
+            String::from_utf8(failing_sink.attempted).unwrap(),
+            format!("{LEAF_FILE_MAGIC} 2\n")
+        );
+
+        // On-disk counter must remain completely unchanged at 1.
+        assert_eq!(fs::read_to_string(&counter_path).unwrap(), before_bytes);
+        assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
+
+        // Once persistence recovers, normal reservation cleanly allocates leaf 1 and persists 2.
+        assert_eq!(store.reserve_next_leaf(&root), Ok(1));
+        assert_eq!(
+            fs::read_to_string(&counter_path).unwrap(),
+            format!("{LEAF_FILE_MAGIC} 2\n")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

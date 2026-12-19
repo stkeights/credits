@@ -66,7 +66,7 @@ use xcr_wire_protocol::wire_test_kit;
 
 pub use xcr_wire_protocol::{
     ChannelTag, RelayReceipt, WIRE_MAGIC, WIRE_VERSION, WireFrame, p2p, rpc_family, rpc_guardian,
-    rpc_inheritance, rpc_key_rotation, rpc_node_update, rpc_vault,
+    rpc_inheritance, rpc_key_rotation, rpc_node_update, rpc_vault, session_machine, sync_machine,
 };
 
 pub use alt_transport::{
@@ -165,7 +165,8 @@ pub use sketch_reconcile::{
 };
 pub use transport::{
     DatagramEndpoint, MAX_PREAUTH_COOKIES, PREAUTH_RPC_RESPONSE_AMPLIFICATION, QUIC_UDP_MAGIC,
-    Xq02Header, can_dial, can_dial_from, can_dial_mode, canonical_peer_addr, wire_peer_addr,
+    Session, SessionOpenError, Xq02Header, can_dial, can_dial_from, can_dial_mode,
+    canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{
     MAX_NEARBY_NODES, PeerBook, PeerSource, find_nearby_nodes, network_lan_discovery_ports,

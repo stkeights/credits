@@ -32,7 +32,13 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Regression tests for WAL Audit C-5, C-6, H-1, H-7 and Boundary Audit P2.1, P2.6.
+//! Regression tests for WAL Audit C-5, C-6, H-1, H-7, Boundary Audit P2.1, P2.6, and
+//! `xcr_state_transition::tx_driver` / `xcr_state::wal_engine::WalEngine` execution parity.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[OPERATIONAL-ONLY]`: Regression test suite verifying bit-identical parity between
+//!   `xcr-ledger-executor`'s `PersistentLedger` execution and `xcr_state_transition::tx_driver` +
+//!   `xcr_state::wal_engine::WalEngine`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -452,6 +458,260 @@ fn dry_run_never_mutates_live_state_or_disk() {
     assert_eq!(proj_fees, 99);
     assert_eq!(count, 0);
     assert_eq!(ledger.state_merkle_root(), root_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves bit-identical parity between `xcr-ledger-executor`'s `PersistentLedger` execution
+/// (`contracts::execute_contract_rpc_at`) and `xcr_state_transition::tx_driver::execute_contract_op_into_wal`
+/// (identical `NodeRpcResponse`, identical `mutated` flag, identical `unsettled_fee_bits`, and
+/// bit-identical `state_merkle_root()`), plus exact parity of `dry_run_contract_op_on_state` and
+/// `WalEngine`-backed `dry_run_outcome_on_state`.
+#[test]
+fn persistent_ledger_execution_matches_tx_driver_bit_for_bit() {
+    use xcr_contracts::burn_receipts::sign_burn_receipt_with_fee;
+    use xcr_contracts::cancellable_sends::{sign_cancellable_send, sign_cancellable_send_cancel};
+    use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+    use xcr_state::{WalByteSink, WalEngine};
+
+    struct MemSink(Vec<u8>);
+    impl WalByteSink for MemSink {
+        type Error = io::Error;
+        fn append_bytes(&mut self, bytes: &[u8], _sync_now: bool) -> io::Result<()> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn sync_durably(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = scratch_dir("tx_driver_parity");
+    let wal_path = dir.join("credit.wal");
+    let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+    let mut engine = WalEngine::new_empty();
+    let mut mem_sink = MemSink(Vec::new());
+
+    let chain = crate::test_chain();
+    let rules = crate::test_genesis_rules();
+    let t0 = 1_900_000_000u64;
+    let alice_seed = [0xD1; 32];
+    let bob_seed = [0xD2; 32];
+    let alice = xcr_contracts::keys::account_keypair(&alice_seed);
+    let bob = xcr_contracts::keys::account_keypair(&bob_seed);
+    let init = Amount::from_credits(500).unwrap();
+
+    let seed_records = vec![
+        WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(1_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        },
+        WalRecord::UpsertAccount {
+            address: alice.address(),
+            public_key: alice.public_key(),
+            state: AccountState::new(init, Amount::from_credits(1_000).unwrap()),
+        },
+        WalRecord::UpsertAccount {
+            address: bob.address(),
+            public_key: bob.public_key(),
+            state: AccountState::new(init, Amount::from_credits(1_000).unwrap()),
+        },
+    ];
+    ledger.append_batch(seed_records.clone()).unwrap();
+    engine
+        .validate_and_append_batch(&mut mem_sink, seed_records, true)
+        .unwrap();
+    assert_eq!(
+        ledger.state_merkle_root(),
+        engine.state().state_merkle_root()
+    );
+
+    let fee = Amount::from_bits(rules.min_base_fee_bits.saturating_mul(32));
+
+    // 1. Mutating BurnWithReceipt
+    let burn_amount = Amount::from_credits(12).unwrap();
+    let (burner, burner_pubkey, burn_id, burn_sig) = sign_burn_receipt_with_fee(
+        &chain,
+        &alice_seed,
+        None,
+        burn_amount.bits(),
+        "parity-burn",
+        fee,
+        [0x11; 16],
+    )
+    .unwrap();
+    let burn_req = NodeRpcRequest::BurnWithReceipt {
+        burn_id,
+        burner,
+        burner_pubkey,
+        asset_id: None,
+        amount_bits_or_units: burn_amount.bits(),
+        memo: "parity-burn".to_owned(),
+        fee,
+        salt: [0x11; 16],
+        signature_bytes: burn_sig,
+    };
+
+    // 2. Mutating CreateCancellableSend
+    let cs = sign_cancellable_send(
+        &chain,
+        &alice_seed,
+        &bob.address(),
+        Amount::from_credits(25).unwrap(),
+        t0 + rules.cancel_window.min_secs.max(600),
+        fee,
+        [0x22; 16],
+    )
+    .unwrap();
+    let send_id = cs.send_id;
+    let create_send_req = NodeRpcRequest::CreateCancellableSend {
+        send_id: cs.send_id,
+        sender: cs.sender,
+        sender_pubkey: cs.sender_pubkey,
+        recipient: cs.recipient,
+        amount: cs.amount,
+        cancel_until_unix: cs.cancel_until_unix,
+        fee: cs.fee,
+        salt: cs.salt,
+        sig: cs.sig,
+    };
+
+    // 3. Mutating CancelCancellableSend
+    let (cancel_sender, cancel_pk, _, cancel_sig) =
+        sign_cancellable_send_cancel(&chain, &alice_seed, &send_id);
+    let cancel_send_req = NodeRpcRequest::CancelCancellableSend {
+        send_id,
+        sender: cancel_sender,
+        sender_pubkey: cancel_pk,
+        sig: cancel_sig,
+    };
+
+    // 4. Read-only query (`GetHtlcs`)
+    let query_req = NodeRpcRequest::GetHtlcs;
+
+    // 5. Rejected mutating request (replay of burn with wrong signature)
+    let mut bad_burn_req = burn_req.clone();
+    if let NodeRpcRequest::BurnWithReceipt {
+        ref mut signature_bytes,
+        ref mut salt,
+        ..
+    } = bad_burn_req
+    {
+        salt[0] ^= 0xFF;
+        if let Some(first) = signature_bytes.first_mut() {
+            *first ^= 0xAA;
+        }
+    }
+
+    let requests: [(u64, NodeRpcRequest, bool); 5] = [
+        (t0, burn_req, true),
+        (t0 + 1, create_send_req, true),
+        (t0 + 2, cancel_send_req, true),
+        (t0 + 3, query_req, false),
+        (t0 + 4, bad_burn_req, false),
+    ];
+
+    let mut exec_fees = 0i128;
+    let mut driver_fees = 0i128;
+    let mut swap_offers = BTreeMap::new();
+
+    for (now_unix, req, expected_mutated) in requests {
+        let ctx = xcr_state_transition::Ctx::new(&rules, now_unix);
+
+        // Dry-run via `dry_run_contract_op_on_state` (backed by `tx_driver::execute_contract_op_into_wal`)
+        // must match the live post-commit state root and leave `ledger` untouched.
+        let root_before = ledger.state_merkle_root();
+        let (dry_resp, dry_root, dry_fees, dry_count) =
+            crate::dry_run_contract_op_on_state(&chain, &req, &mut ledger, exec_fees, &ctx)
+                .unwrap()
+                .expect("handled by xcr_state_transition");
+        assert_eq!(ledger.state_merkle_root(), root_before);
+
+        // Execute on `PersistentLedger` through `xcr-ledger-executor`
+        let (exec_resp, exec_mutated) = crate::contracts::execute_contract_rpc_at(
+            &chain,
+            &req,
+            &mut ledger,
+            &mut swap_offers,
+            &mut exec_fees,
+            &rules,
+            now_unix,
+        )
+        .unwrap();
+
+        // Execute on pure `WalEngine` through `xcr_state_transition::tx_driver`
+        let driver_out = crate::tx_driver::execute_contract_op_into_wal(
+            &mut engine,
+            &mut mem_sink,
+            &chain,
+            &req,
+            &ctx,
+            true,
+        )
+        .unwrap();
+        for split in &driver_out.fees {
+            try_add_unsettled_fee(&mut driver_fees, split).unwrap();
+        }
+
+        // Exact parity assertions:
+        assert_eq!(exec_mutated, expected_mutated);
+        assert_eq!(driver_out.mutated, expected_mutated);
+        assert_eq!(dry_count > 0, expected_mutated);
+        assert_eq!(exec_fees, driver_fees);
+        assert_eq!(dry_fees, driver_fees);
+        assert_eq!(
+            ledger.state_merkle_root(),
+            engine.state().state_merkle_root(),
+            "PersistentLedger and WalEngine state_merkle_root must be bit-identical"
+        );
+        assert_eq!(dry_root, engine.state().state_merkle_root());
+        assert_eq!(
+            format!("{exec_resp:?}"),
+            format!("{:?}", driver_out.response),
+            "NodeRpcResponse must match tx_driver::execute_contract_op_into_wal identically"
+        );
+        assert_eq!(
+            format!("{dry_resp:?}"),
+            format!("{:?}", driver_out.response)
+        );
+        // Double-check `ContractReceipt::new_state_root` matches both roots when present.
+        if let NodeRpcResponse::ContractReceipt { new_state_root, .. } = exec_resp {
+            assert_eq!(new_state_root, engine.state().state_merkle_root());
+        }
+    }
+
+    // Verify `dry_run_outcome_on_state` delegates unknown-account refusal to `WalEngine`
+    // and leaves `ledger` bit-identical on refusal.
+    let root_before_unknown = ledger.state_merkle_root();
+    let unknown_addr = xcr_primitives::Address::from_bytes([0xFE; 32]);
+    let bad_outcome = xcr_state_transition::Outcome::Write(xcr_state_transition::Change {
+        records: vec![WalRecord::UpsertHtlc {
+            htlc: xcr_wal_store::StoredHtlc {
+                escrow_id: Hash32([0x99; 32]),
+                sender: unknown_addr,
+                recipient: bob.address(),
+                amount: Amount::from_bits(1),
+                hashlock: Hash32([0x88; 32]),
+                expiry_unix: t0 + 100,
+                status: 0,
+                revealed_preimage: None,
+            },
+            account_updates: vec![(unknown_addr, Amount::ZERO)],
+            fee_burned: Amount::ZERO,
+        }],
+        fees: Vec::new(),
+        reply: xcr_state_transition::Reply::Receipt {
+            contract_id: Hash32([0x99; 32]),
+            amount: Amount::from_bits(1),
+            message: "bad".to_owned(),
+        },
+    });
+    let err = dry_run_outcome_on_state(&mut ledger, exec_fees, &bad_outcome).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(ledger.state_merkle_root(), root_before_unknown);
 
     let _ = fs::remove_dir_all(&dir);
 }

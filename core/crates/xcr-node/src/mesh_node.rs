@@ -290,6 +290,9 @@ struct NodeState {
     nat_detector: NatDetector,
     next_vote_req_id: u64,
     non_equivocation_locks: BTreeMap<(Address, u64), Hash32>,
+    /// Pure Sans-I/O peer admission, IPv4 `/24` + IPv6 `/32` subnet cap, and misbehavior/ban table
+    /// (`xcr_wire_protocol::session_machine::PeerAdmissionTable`).
+    peer_admission: PeerAdmissionTable,
     peers_seen: BTreeMap<Address, Instant>,
     pending_handshakes: BTreeMap<SocketAddr, (InitiatorHandshake, Instant)>,
     /// Short-lived local hole-punch plans awaiting matching probes (`C-5`).
@@ -367,6 +370,11 @@ struct NodeState {
 }
 
 impl NodeState {
+    /// Monotonic milliseconds elapsed since this node booted (for Sans-I/O session/sync machines).
+    pub(super) fn elapsed_boot_ms(&self) -> u64 {
+        u64::try_from(self.boot_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Returns active committee member sessions (excluding `exclude`), falling back to a bounded
     /// epidemic subset of sessions only when no committee member session is mapped (`C-2`).
     pub(super) fn committee_or_mesh_targets(

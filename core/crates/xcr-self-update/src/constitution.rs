@@ -310,6 +310,18 @@ pub(super) fn run_constitution_check_with_challenge(
     first_seen_epoch: u64,
     challenge: Hash32,
 ) -> Result<Option<u64>, String> {
+    run_constitution_check_with_evidence(staged_bin, network, first_seen_epoch, challenge)
+        .map(|(first_new_rule, _)| first_new_rule)
+}
+
+/// Runs the `--constitution-report` verification and returns `(first_new_rule_epoch, report_lines)`
+/// so the verified report lines can be forwarded to `authorize_binary_swap` (Gate 5).
+pub(super) fn run_constitution_check_with_evidence(
+    staged_bin: &Path,
+    network: NetworkProfile,
+    first_seen_epoch: u64,
+    challenge: Hash32,
+) -> Result<(Option<u64>, Vec<String>), String> {
     verify_pool_turnstile_guards().map_err(|e| format!("money rules broken: {e}"))?;
     let hex = xcr_primitives::hex_encode(challenge.as_bytes());
     let printed = run_bounded(
@@ -333,7 +345,7 @@ pub(super) fn run_constitution_check_with_challenge(
                 .to_owned(),
         );
     }
-    Ok(first_new_rule)
+    Ok((first_new_rule, theirs))
 }
 
 #[cfg(test)]

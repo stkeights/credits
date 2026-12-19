@@ -35,11 +35,14 @@
 //! Live three-round pipelined BFT DAG ordering for shared contract state (`CLAIM-CONS-01`).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure `SealDagOrderRef` commitments, wave flattening, and prefix/order/
-//!   anti-omission validation delegate to `xcr_epoch_kernel::bft_dag_order`; this module retains
-//!   live P2P vertex/vote gossip, timers, and `dag_votes.bin` filesystem orchestration.
+//! - `[CONSENSUS-FROZEN]`: Pure `SealDagOrderRef` commitments, wave flattening, prefix/order/
+//!   anti-omission validation (`xcr_epoch_kernel::bft_dag_order`), and write-before-send
+//!   anti-equivocation signing (`xcr_epoch_kernel::vote_safety::DagVoteSafetyGuard`) delegate to
+//!   `xcr-epoch-kernel`; this module retains live P2P vertex/vote gossip, timers, and
+//!   `dag_votes.bin` filesystem orchestration.
 //! - `[CUSTODY-STORAGE-FROZEN]`: Persistent `dag_votes.bin` anti-equivocation log format must
-//!   remain backwards-readable across upgrades and fail closed on corruption.
+//!   remain backwards-readable across upgrades and fail closed on corruption via
+//!   `DagVoteSafetyGuard::from_persisted_bytes`.
 //!
 //! Design invariants:
 //! 1. **Zero overhead when idle**: When an epoch has no pending eligible contract operations and
@@ -65,9 +68,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use xcr_consensus::dag_order_vote_message;
 use xcr_consensus::{
-    BftDagEngine, CommittedDagWave, DagOrderCertificate, DagOrderVote, DagSafetyState, DagVertex,
-    MAX_DAG_VERTEX_PARENTS, QuorumCommittee, dag_order_vote_message,
+    BftDagEngine, CommittedDagWave, DagOrderCertificate, DagOrderVote, DagVertex,
+    MAX_DAG_VERTEX_PARENTS, QuorumCommittee,
 };
 use xcr_epoch_kernel::bft_dag_order::{
     DagOrderRefCheck, check_seal_dag_order_ref, verify_certified_wave,
@@ -77,6 +82,7 @@ pub(super) use xcr_epoch_kernel::bft_dag_order::{
     flatten_certified_ops, verify_certified_op_order,
 };
 use xcr_epoch_kernel::seal::Verdict;
+use xcr_epoch_kernel::vote_safety::{DagVoteRequest, DagVoteSafetyGuard, DurableVoteJournal};
 use xcr_p2p::p2p::{MAX_SEAL_OPS, SealDagOrderRef};
 
 use super::*;
@@ -102,28 +108,37 @@ const WAVE_ADVANCE_GRACE: Duration = Duration::from_millis(500);
 /// Maximum relay fanout per hop on partial/wide meshes.
 const DAG_RELAY_FANOUT: usize = 3;
 
-/// Persists `state` durably to `<data_dir>/dag_votes.bin` BEFORE signing any vertex or vote.
-pub(super) fn save_dag_safety_state(data_dir: &Path, state: &DagSafetyState) -> io::Result<()> {
-    xcr_durable_fs::replace_file_durably(&data_dir.join(DAG_VOTES_FILE), &state.encode())
+/// Thin local [`DurableVoteJournal`] writing & `fsync`ing `<data_dir>/dag_votes.bin` BEFORE
+/// [`DagVoteSafetyGuard`] signs any DAG vertex or wave order vote.
+struct DagVoteFileJournal<'a>(&'a Path);
+
+impl DurableVoteJournal for DagVoteFileJournal<'_> {
+    type Error = io::Error;
+
+    fn persist_and_fsync(&mut self, encoded_state: &[u8]) -> Result<(), Self::Error> {
+        xcr_durable_fs::replace_file_durably(&self.0.join(DAG_VOTES_FILE), encoded_state)
+    }
 }
 
-/// Loads persisted [`DagSafetyState`] from `<data_dir>/dag_votes.bin`.
+/// Loads persisted [`DagVoteSafetyGuard`] from `<data_dir>/dag_votes.bin`.
 ///
 /// Fails closed (`Err`) on any corrupt or unreadable existing file so a restarted validator can
 /// never forget prior authored rounds or wave order votes and equivocate; only
 /// `ErrorKind::NotFound` is treated as fresh state.
-pub(super) fn load_dag_safety_state(data_dir: &Path) -> io::Result<Option<DagSafetyState>> {
+pub(super) fn load_dag_safety_guard(data_dir: &Path) -> io::Result<Option<DagVoteSafetyGuard>> {
     let bytes = match fs::read(data_dir.join(DAG_VOTES_FILE)) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    DagSafetyState::decode(&bytes).map(Some).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("corrupt {DAG_VOTES_FILE} validator safety file"),
-        )
-    })
+    DagVoteSafetyGuard::from_persisted_bytes(&bytes)
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt {DAG_VOTES_FILE} validator safety file"),
+            )
+        })
 }
 
 /// One quorum-certified BFT DAG wave commit together with its linearized op IDs.
@@ -135,7 +150,7 @@ pub(super) struct BftDagCoordinator {
     data_dir: PathBuf,
     epoch: EpochId,
     engine: Option<BftDagEngine>,
-    safety: DagSafetyState,
+    safety: DagVoteSafetyGuard,
     /// Authenticated vertices for `epoch` whose parent vertices have not all arrived yet.
     orphan_vertices: BTreeMap<Hash32, DagVertex>,
     /// Linearized committed waves awaiting quorum `DagOrderVote`s: `(wave, anchor_id, batch_digest) -> ordered_ops`.
@@ -174,11 +189,16 @@ impl BftDagCoordinator {
     /// Opens the coordinator for `active_epoch`, restoring `dag_votes.bin` if it matches
     /// `active_epoch` (and failing closed if `dag_votes.bin` is corrupt).
     pub(super) fn load(data_dir: &Path, active_epoch: EpochId) -> io::Result<Self> {
-        let safety = match load_dag_safety_state(data_dir)? {
-            Some(saved) if saved.epoch == active_epoch => saved,
-            _ => DagSafetyState::new(active_epoch),
+        let safety = match load_dag_safety_guard(data_dir)? {
+            Some(saved) if saved.epoch() == active_epoch => saved,
+            _ => DagVoteSafetyGuard::new(active_epoch),
         };
-        let last_authored_round = safety.authored_rounds.keys().next_back().copied();
+        let last_authored_round = safety
+            .safety_state()
+            .authored_rounds
+            .keys()
+            .next_back()
+            .copied();
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             epoch: active_epoch,
@@ -221,8 +241,8 @@ impl BftDagCoordinator {
         }
         self.epoch = new_epoch;
         self.engine = None;
-        if self.safety.epoch != new_epoch {
-            self.safety = DagSafetyState::new(new_epoch);
+        if self.safety.epoch() != new_epoch {
+            self.safety = DagVoteSafetyGuard::new(new_epoch);
         }
         self.orphan_vertices.clear();
         self.linearized_waves.clear();
@@ -534,19 +554,39 @@ impl BftDagCoordinator {
         keypair: &mut Keypair,
     ) -> Option<(DagVertex, Vec<CommittedDagWave>, Vec<CertifiedDagBatch>)> {
         let author = keypair.address();
+        let public_key = keypair.public_key();
         let id =
             DagVertex::compute_id(&chain, self.epoch, round, &author, &parents, &shared_tx_ids)?;
-        if !self.safety.record_authored_round(round, id) {
-            return None;
-        }
-        if let Err(e) = save_dag_safety_state(&self.data_dir, &self.safety) {
-            eprintln!(
-                "[bft-dag] refusing to author vertex at epoch {} round {}: could not save {DAG_VOTES_FILE} ({e})",
-                self.epoch.0, round
-            );
-            return None;
-        }
-        let vertex = DagVertex::sign(chain, self.epoch, round, keypair, parents, shared_tx_ids)?;
+        let mut journal = DagVoteFileJournal(&self.data_dir);
+        let persisted = match self.safety.sign_and_persist_dag_vertex(
+            self.epoch,
+            round,
+            id,
+            &mut journal,
+            |vid| keypair.sign(vid.as_bytes()).to_bytes(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "[bft-dag] refusing to author vertex at epoch {} round {}: {e}",
+                    self.epoch.0, round
+                );
+                return None;
+            }
+        };
+        let signature = xcr_crypto::Signature::from_bytes(persisted.signature())?;
+        let vertex = DagVertex {
+            id: persisted.vertex_id(),
+            chain,
+            epoch: persisted.epoch(),
+            round: persisted.round(),
+            author,
+            public_key,
+            parents,
+            shared_tx_ids,
+            timestamp_ms: 0,
+            signature,
+        };
         self.last_authored_round = Some(round);
         self.own_vertices.push(vertex.clone());
         let (_added, committed, certified) =
@@ -569,35 +609,30 @@ impl BftDagCoordinator {
         {
             return None;
         }
-        if !self
-            .safety
-            .record_order_vote(wave.wave, wave.anchor_id, wave.batch_digest)
-        {
-            return None;
-        }
-        if let Err(e) = save_dag_safety_state(&self.data_dir, &self.safety) {
-            eprintln!(
-                "[bft-dag] refusing to sign order vote at epoch {} wave {}: could not save {DAG_VOTES_FILE} ({e})",
-                self.epoch.0, wave.wave
-            );
-            return None;
-        }
-        let msg = dag_order_vote_message(
-            chain,
-            wave.epoch,
-            wave.wave,
-            wave.anchor_id,
-            wave.batch_digest,
-        );
-        let signature = keypair.sign(msg.as_bytes()).to_bytes();
-        let vote = DagOrderVote {
+        let req = DagVoteRequest {
             epoch: wave.epoch,
             wave: wave.wave,
             anchor_id: wave.anchor_id,
             batch_digest: wave.batch_digest,
             validator: keypair.address(),
-            signature,
         };
+        let mut journal = DagVoteFileJournal(&self.data_dir);
+        let persisted =
+            match self
+                .safety
+                .sign_and_persist_dag_vote(chain, &req, &mut journal, |msg| {
+                    keypair.sign(msg.as_bytes()).to_bytes()
+                }) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "[bft-dag] refusing to sign order vote at epoch {} wave {}: {e}",
+                        self.epoch.0, wave.wave
+                    );
+                    return None;
+                }
+            };
+        let vote = persisted.into_vote();
         self.own_votes.push(vote.clone());
         let maybe_cert = self
             .ingest_order_vote(chain, committee, vote.clone())
@@ -1238,6 +1273,45 @@ impl NodeState {
             .remember_seal_batches(epoch, dag_ref.digest, commits);
         self.broadcast_certified_dag_waves();
         Some(dag_ref)
+    }
+
+    /// Computes the locally runnable subset of certified BFT DAG ops for
+    /// [`xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`], returning `None` if any
+    /// certified op body is missing locally.
+    pub(super) fn runnable_certified_ops_for_seal(
+        &mut self,
+        epoch: EpochId,
+        reserves: &SealReserves,
+        seal_time_unix: u64,
+    ) -> Option<BTreeSet<Hash32>> {
+        let DagOrderRefCheck::CheckOps { certified_ops } = check_seal_dag_order_ref(
+            self.rules.rules_at(epoch).certified_bft_dag_ordering,
+            epoch,
+            reserves,
+            &self.bft_dag.certified_waves,
+        ) else {
+            return Some(BTreeSet::new());
+        };
+        let mut runnable_certified = BTreeSet::new();
+        for &op_id in &certified_ops {
+            let (encoded_len, req) = self.contract_ops.body(&op_id).and_then(|enc| {
+                xcr_state_transition::epoch_ordering::decode_contract_op(enc)
+                    .map(|r| (enc.len(), r))
+            })?;
+            if let Ok(contract_ops::OpCheck::WouldRun { spenders }) =
+                self.check_contract_op_at(&req, encoded_len, seal_time_unix)
+            {
+                let blocked = spenders.iter().any(|acc| {
+                    self.ledger.accounts.get(acc).is_none_or(|sp| {
+                        self.unapplied_payment_vote(*acc, sp.state.nonce).is_some()
+                    })
+                });
+                if !blocked {
+                    runnable_certified.insert(op_id);
+                }
+            }
+        }
+        Some(runnable_certified)
     }
 
     /// Judges a proposed seal's `ops` and `reserves.dag_batches` against all certified BFT DAG

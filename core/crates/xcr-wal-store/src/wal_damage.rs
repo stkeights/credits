@@ -74,9 +74,6 @@ const MAX_CANDIDATE_PROBES: usize = 65_536;
 
 /// One verified frame, handed to the caller of [`walk_wal`] in log order.
 pub(crate) struct ReplayFrame<'a> {
-    /// Byte offset of the frame in the file.
-    pub offset: u64,
-    pub seq: u64,
     pub tag: u8,
     pub payload: &'a [u8],
 }
@@ -236,8 +233,6 @@ pub(crate) fn walk_wal_with_scan_cap(
             });
         }
         on_frame(ReplayFrame {
-            offset,
-            seq,
             tag,
             payload: &payload,
         })?;

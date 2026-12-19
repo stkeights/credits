@@ -39,7 +39,8 @@
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: Abandoned-handle sweep cadence (`HANDLE_SWEEP_EVERY_EPOCHS`), batch
 //!   cap, and deterministic release ordering run at epoch seals; unilateral edits fork Mainnet.
-//!   Pure frozen sweep rules now delegate to `xcr_state_transition::handle_sweep` in `xcr-protocol`.
+//!   Pure frozen sweep rules delegate to `xcr_state_transition::handle_sweep` and indivisible WAL
+//!   batch commits delegate to `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
 
 use super::*;
 
@@ -61,8 +62,6 @@ pub fn release_abandoned_handles_at_epoch(
         next_epoch,
         seal_time_unix,
     );
-    for record in sweep.records {
-        ledger.append_nosync(record)?;
-    }
+    ledger.append_batch(sweep.records)?;
     Ok(sweep.freed_names)
 }

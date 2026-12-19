@@ -34,6 +34,12 @@
 
 //! Replacing the running binary, and going back to the previous one if the new one does not
 //! start.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Pre-swap 5-gate authorization (`MaySwapBinary` minted solely by
+//!   `xcr_wire_protocol::update_machine::authorize_binary_swap`) and boot crash-loop rollback
+//!   thresholds (`TrialConductGate`) live in `xcr-protocol` and are enforced here; this module
+//!   retains only atomic OS file replacement, symlink refusal, and `exec`/spawn replacement.
 
 use super::*;
 
@@ -70,7 +76,12 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
     }
     let cur_exe = canonical_node_exe(cur_exe);
     let prev_exe = prev_exe_for(&cur_exe);
-    if attempts >= 2 {
+    let boot_verdict =
+        crate::trial::evaluate_boot_attempts(attempts, TrialConductPolicy::default());
+    if matches!(
+        boot_verdict,
+        TrialVerdict::Rollback(TrialRollbackReason::CrashLoop { .. })
+    ) {
         match regular_file_status(&prev_exe)? {
             None => {}
             Some(()) => {
@@ -452,6 +463,109 @@ pub fn verified_staged_binary(
     Ok(bytes)
 }
 
+/// Strictly on `TestnetBeta` when `practice_network_run` increments, backs up `<data_dir>` while
+/// preserving `node_identity.bin`, `node.wallet`, an earlier `miner.wallet`, `peers.txt`, and
+/// `releases/`. Never runs on Mainnet.
+fn maybe_backup_testnet_run(
+    network: NetworkProfile,
+    data_dir: &Path,
+    manifest: &NodeReleaseManifest,
+) -> io::Result<()> {
+    if network != NetworkProfile::TestnetBeta || manifest.practice_network_run <= network.run() {
+        return Ok(());
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let backup_dir = data_dir.with_file_name(format!(
+        "{}-run{}-backup-{ts}",
+        data_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("testnet-data"),
+        network.run()
+    ));
+    eprintln!(
+        "[self-update] Practice network run {} -> {}: backing up {} to {}",
+        network.run(),
+        manifest.practice_network_run,
+        data_dir.display(),
+        backup_dir.display()
+    );
+    xcr_secrets::ensure_owner_only_dir(&backup_dir)?;
+    if let Ok(entries) = fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let fname = entry.file_name();
+            let name_s = fname.to_string_lossy();
+            if matches!(
+                name_s.as_ref(),
+                "node_identity.bin" | "node.wallet" | "miner.wallet"
+            ) {
+                if let Ok(mut secret_bytes) = read_regular_bytes(&p) {
+                    let _ =
+                        xcr_secrets::write_owner_only_file(&backup_dir.join(&fname), &secret_bytes);
+                    xcr_secrets::wipe_vec(&mut secret_bytes);
+                }
+                continue;
+            }
+            if matches!(name_s.as_ref(), "peers.txt" | "releases") {
+                if let Ok(bytes) = read_regular_bytes(&p) {
+                    let _ = write_regular_file_atomically(&backup_dir.join(&fname), &bytes);
+                }
+                continue;
+            }
+            let _ = fs::rename(&p, backup_dir.join(&fname));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically swaps the running executable using a sealed [`MaySwapBinary`] capability token
+/// minted by [`authorize_binary_swap`] after all 5 `xcr-protocol` pre-swap gates pass.
+pub fn swap_authorized_binary(
+    authorized: &MaySwapBinary,
+    network: NetworkProfile,
+    data_dir: &Path,
+    manifest: &NodeReleaseManifest,
+) -> io::Result<PathBuf> {
+    if authorized.build_number() != manifest.build_number
+        || authorized.reproducible_build_hash() != manifest.reproducible_build_hash()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MaySwapBinary capability token does not match release manifest",
+        ));
+    }
+    if authorized.build_number() <= xcr_primitives::BUILD_NUMBER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "authorized build {} is not newer than running build {}",
+                authorized.build_number(),
+                xcr_primitives::BUILD_NUMBER
+            ),
+        ));
+    }
+    maybe_backup_testnet_run(network, data_dir, manifest)?;
+    install_authorized_executable(authorized, &env::current_exe()?, data_dir)
+}
+
+/// Atomically installs the verified bytes carried by a sealed [`MaySwapBinary`] capability token
+/// over `cur_exe` (backing up `<cur_exe>.prev` and arming `update_boot_guard.txt`).
+pub fn install_authorized_executable(
+    authorized: &MaySwapBinary,
+    cur_exe: &Path,
+    data_dir: &Path,
+) -> io::Result<PathBuf> {
+    install_staged_executable(
+        cur_exe,
+        authorized.verified_bytes(),
+        data_dir,
+        authorized.build_number(),
+    )
+}
+
 /// Atomically swaps `staged_bin` over the current `xcr-headless-node` executable (preserving `<exe>.prev`
 /// and arming `update_boot_guard.txt`) and, strictly on `TestnetBeta` when `practice_network_run`
 /// increments, backs up `<data_dir>` while preserving `node_identity.bin`, `node.wallet`,
@@ -466,54 +580,7 @@ pub fn stage_atomic_binary_swap(
     let bytes = verified_staged_binary(staged_bin, manifest, xcr_primitives::BUILD_NUMBER)?;
 
     // 1. Practice-network run auto-migration (NEVER on Mainnet!):
-    if network == NetworkProfile::TestnetBeta && manifest.practice_network_run > network.run() {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let backup_dir = data_dir.with_file_name(format!(
-            "{}-run{}-backup-{ts}",
-            data_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("testnet-data"),
-            network.run()
-        ));
-        eprintln!(
-            "[self-update] Practice network run {} -> {}: backing up {} to {}",
-            network.run(),
-            manifest.practice_network_run,
-            data_dir.display(),
-            backup_dir.display()
-        );
-        xcr_secrets::ensure_owner_only_dir(&backup_dir)?;
-        if let Ok(entries) = fs::read_dir(data_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let fname = entry.file_name();
-                let name_s = fname.to_string_lossy();
-                if matches!(
-                    name_s.as_ref(),
-                    "node_identity.bin" | "node.wallet" | "miner.wallet"
-                ) {
-                    if let Ok(mut secret_bytes) = read_regular_bytes(&p) {
-                        let _ = xcr_secrets::write_owner_only_file(
-                            &backup_dir.join(&fname),
-                            &secret_bytes,
-                        );
-                        xcr_secrets::wipe_vec(&mut secret_bytes);
-                    }
-                    continue;
-                }
-                if matches!(name_s.as_ref(), "peers.txt" | "releases") {
-                    if let Ok(bytes) = read_regular_bytes(&p) {
-                        let _ = write_regular_file_atomically(&backup_dir.join(&fname), &bytes);
-                    }
-                    continue;
-                }
-                let _ = fs::rename(&p, backup_dir.join(&fname));
-            }
-        }
-    }
+    maybe_backup_testnet_run(network, data_dir, manifest)?;
 
     // 2–3. Backup `<exe>` -> `<exe>.prev`, place the checked bytes, and arm the boot watchdog.
     install_staged_executable(

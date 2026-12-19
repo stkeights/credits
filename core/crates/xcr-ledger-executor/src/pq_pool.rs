@@ -39,7 +39,9 @@
 //! - `[CONSENSUS-FROZEN]`: Shielded-pool execution, note-tree frontier updates, and
 //!   `PoolTx::legacy_sweep` estate sweeps determine post-seal ledger state; unilateral edits fork
 //!   Mainnet. Pure frozen consensus rules (including legacy-sweep inline-credit stripping and
-//!   estate-cascade expansion) now delegate to `xcr_state_transition::pq_pool` in `xcr-protocol`.
+//!   estate-cascade expansion) delegate to `xcr_state_transition::pq_pool` +
+//!   `xcr_state_transition::tx_driver` and indivisible WAL batch commits delegate to
+//!   `xcr_state::wal_engine::WalEngine` (via `PersistentLedger::append_batch`).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -218,35 +220,38 @@ fn write_outcome(
     data_dir: Option<&Path>,
     unsettled_fee_bits: &mut i128,
 ) -> io::Result<PoolRpcOutcome> {
+    let Some(e) = estate else {
+        let (resp, mutated) = crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
+        return Ok((resp, mutated, Vec::new()));
+    };
     let change = match outcome {
         xcr_state_transition::Outcome::Answer(response) => {
-            return Ok((response, false, Vec::new()));
+            return Ok((
+                crate::contracts::clamp_wire_response(response),
+                false,
+                Vec::new(),
+            ));
         }
         xcr_state_transition::Outcome::Write(change) => change,
     };
-    let records_before = ledger.record_count();
+    let mut next_fees = *unsettled_fee_bits;
     for split in &change.fees {
-        crate::try_add_unsettled_fee(unsettled_fee_bits, split)?;
+        crate::try_add_unsettled_fee(&mut next_fees, split)?;
     }
-    let new_announcements = if let Some(e) = estate {
-        let expanded = xcr_state_transition::pq_pool::expand_legacy_sweep_with_estate_cascade(
-            change.records,
-            &e,
-            ledger,
-        );
-        apply_estate_cascade_output(expanded, ledger, stealth_announcements, data_dir)?
-    } else {
-        for record in change.records {
-            ledger.append_nosync(record)?;
-        }
-        Vec::new()
-    };
-    if ledger.record_count() > records_before {
-        ledger.flush_wal()?;
-    }
+    let expanded = xcr_state_transition::pq_pool::expand_legacy_sweep_with_estate_cascade(
+        change.records,
+        &e,
+        ledger,
+    );
+    let mutated = !expanded.records.is_empty();
+    let new_announcements =
+        apply_estate_cascade_output(expanded, ledger, stealth_announcements, data_dir)?;
+    *unsettled_fee_bits = next_fees;
     Ok((
-        change.reply.into_response(ledger.state_merkle_root()),
-        true,
+        crate::contracts::clamp_wire_response(
+            change.reply.into_response(ledger.state_merkle_root()),
+        ),
+        mutated,
         new_announcements,
     ))
 }

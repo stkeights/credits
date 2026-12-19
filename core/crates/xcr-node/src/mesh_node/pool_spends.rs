@@ -36,11 +36,13 @@
 //! settled at the epoch seal (`docs/CONSENSUS_PONC.md` §4.3.1).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure shielded-pool vote digests, anchor checks, seal-list judging, and
-//!   seal-ordered settlement delegate to `xcr_state_transition::pool_spends`; this module retains
-//!   local spend/status caching and durable WAL/vote-file orchestration.
+//! - `[CONSENSUS-FROZEN]`: Pure shielded-pool vote digests, anchor checks, write-before-send vote
+//!   admission (`xcr_state_transition::tx_driver::admit_and_persist_pool_spend_vote`,
+//!   `PoolSpendVoteState`), seal-list judging, and seal-ordered settlement delegate to
+//!   `xcr-state-transition`; this module retains local spend/status caching and durable
+//!   `DurableGuardSink` file I/O.
 //! - `[CUSTODY-STORAGE-FROZEN]`: Pure `pool_spend_votes.bin` (`XCRPSV01`) encoding and decoding
-//!   delegate to `xcr_state::disk_formats`.
+//!   delegate to `xcr_state::disk_formats` and `PoolSpendVoteState`.
 //!
 //! A member locks a spend's nullifiers and votes for it; votes worth a quorum certify it, and
 //! it is final. The seal of the epoch must list every spend its committee voted for: a member
@@ -54,11 +56,15 @@ use super::*;
 use xcr_p2p::{MAX_SEAL_POOL_SPENDS, SealPoolSpendList};
 use xcr_stark_circuits::pool_tx::note_bytes;
 pub(super) use xcr_state::disk_formats::POOL_SPEND_VOTES_FILE;
-use xcr_state::disk_formats::{decode_pool_spend_votes, encode_pool_spend_votes};
+use xcr_state::disk_formats::decode_pool_spend_votes;
 #[cfg(test)]
 pub(crate) use xcr_state_transition::pool_spends::{ListVerdict, POOL_ANCHOR_WINDOW};
 pub(crate) use xcr_state_transition::pool_spends::{
     PoolSpend, PoolSpendOutcomes, is_fast_spend, member_vote_cap, pool_spend_vote_digest,
+};
+pub(crate) use xcr_state_transition::tx_driver::{
+    DurableGuardSink, PersistedPoolSpendVote, PoolSpendAdmissionCtx, PoolSpendVoteError,
+    PoolSpendVoteState, admit_and_persist_pool_spend_vote,
 };
 #[cfg(test)]
 use xcr_wal_store::PqPoolFastState;
@@ -101,6 +107,21 @@ pub(crate) fn check_spend(
     )
 }
 
+/// Thin local [`DurableGuardSink`] writing & `fsync`ing `<data_dir>/pool_spend_votes.bin`
+/// (`XCRPSV01`) BEFORE [`admit_and_persist_pool_spend_vote`] signs any validator vote.
+struct PoolSpendVoteFileSink<'a>(Option<&'a Path>);
+
+impl DurableGuardSink for PoolSpendVoteFileSink<'_> {
+    type Error = io::Error;
+
+    fn append_and_fsync(&mut self, encoded_entry: &[u8]) -> Result<(), Self::Error> {
+        let Some(dir) = self.0 else {
+            return Ok(());
+        };
+        xcr_durable_fs::replace_file_durably(&dir.join(POOL_SPEND_VOTES_FILE), encoded_entry)
+    }
+}
+
 /// What a node knows of pool spends: the spends it holds, their certificates, this member's own
 /// votes, and the lists seals name.
 #[derive(Default)]
@@ -109,12 +130,8 @@ pub(crate) struct PoolSpendBook {
     pub(crate) held: BTreeMap<Hash32, (PoolSpend, EpochId)>,
     /// Certificates of held spends.
     pub(crate) certs: BTreeMap<Hash32, QuorumCertificate>,
-    /// The epoch of [`Self::my_votes`] and [`Self::seal_began`].
-    pub(crate) votes_epoch: EpochId,
-    /// This member's votes in `votes_epoch`: each spend with its nullifiers.
-    pub(crate) my_votes: BTreeMap<Hash32, Vec<Hash32>>,
-    /// Whether this member has begun voting on `votes_epoch`'s seal: it votes for no more spends.
-    pub(crate) seal_began: bool,
+    /// Per-epoch anti-equivocation vote book backed by `XCRPSV01` (`pool_spend_votes.bin`).
+    pub(crate) vote_state: PoolSpendVoteState,
     /// What happened to recent spends, for wallets: `(state, epoch)`.
     pub(crate) status: BTreeMap<Hash32, (u8, u64)>,
     status_order: VecDeque<Hash32>,
@@ -143,31 +160,31 @@ impl PoolSpendBook {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(book),
             Err(e) => return Err(e),
         };
-        let Some((epoch, began, votes)) = decode_pool_spend_votes(&bytes) else {
+        let Some(recorded) = decode_pool_spend_votes(&bytes) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("corrupt {POOL_SPEND_VOTES_FILE} validator safety file"),
             ));
         };
-        book.votes_epoch = epoch;
-        book.seal_began = began;
-        book.my_votes = votes;
+        book.vote_state = PoolSpendVoteState::from_recorded(recorded);
         Ok(book)
     }
 
     /// Moves this member's record to `epoch`: votes of an earlier epoch no longer bind once its
     /// seal is applied.
+    #[cfg(test)]
     fn roll_to(&mut self, epoch: EpochId) {
-        if self.votes_epoch != epoch {
-            self.votes_epoch = epoch;
-            self.my_votes.clear();
-            self.seal_began = false;
+        if self.vote_state.votes_epoch != epoch {
+            self.vote_state.votes_epoch = epoch;
+            self.vote_state.my_votes.clear();
+            self.vote_state.seal_began = false;
         }
     }
 
     /// Whether this member may vote for `spend` in `epoch`: it has not begun voting on the
     /// epoch's seal, has room for another vote, and has locked none of the spend's nullifiers to
     /// another spend. Voting again for a spend it already voted for is allowed.
+    #[cfg(test)]
     pub(crate) fn may_vote(
         &self,
         epoch: EpochId,
@@ -175,9 +192,9 @@ impl PoolSpendBook {
         cap: usize,
     ) -> Result<(), &'static str> {
         xcr_state_transition::pool_spends::may_vote_pool_spend(
-            self.votes_epoch,
-            &self.my_votes,
-            self.seal_began,
+            self.vote_state.votes_epoch,
+            &self.vote_state.my_votes,
+            self.vote_state.seal_began,
             epoch,
             spend,
             cap,
@@ -185,36 +202,42 @@ impl PoolSpendBook {
     }
 
     /// Records a vote for `spend` in `epoch`, on disk before the caller signs it.
+    #[cfg(test)]
     pub(crate) fn record_vote(&mut self, epoch: EpochId, spend: &PoolSpend) -> io::Result<()> {
         self.roll_to(epoch);
         if self
+            .vote_state
             .my_votes
             .insert(spend.id, spend.nullifiers.clone())
             .is_none()
         {
-            self.save()?;
+            let encoded = self.vote_state.encode_xcrpsv01();
+            PoolSpendVoteFileSink(self.data_dir.as_deref()).append_and_fsync(&encoded)?;
         }
         Ok(())
+    }
+
+    /// Admits `spend` and durably persists & `fsync`s `XCRPSV01` BEFORE invoking `sign_vote`,
+    /// minting a sealed [`PersistedPoolSpendVote`].
+    pub(crate) fn admit_and_persist_vote<V>(
+        &mut self,
+        ctx: &PoolSpendAdmissionCtx<'_>,
+        spend: &PoolSpend,
+        sign_vote: impl FnOnce(&Hash32) -> V,
+    ) -> Result<PersistedPoolSpendVote<V>, PoolSpendVoteError<io::Error>> {
+        let mut sink = PoolSpendVoteFileSink(self.data_dir.as_deref());
+        admit_and_persist_pool_spend_vote(ctx, spend, &mut self.vote_state, &mut sink, sign_vote)
     }
 
     /// Records, on disk, that this member has begun voting on the seal of `epoch`: it votes for
     /// no more spends of that epoch. Called before any seal vote is decided on.
     pub(crate) fn begin_seal(&mut self, epoch: EpochId) -> io::Result<()> {
-        self.roll_to(epoch);
-        if !self.seal_began {
-            self.seal_began = true;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    fn save(&mut self) -> io::Result<()> {
-        let Some(dir) = &self.data_dir else {
+        if self.vote_state.votes_epoch == epoch && self.vote_state.seal_began {
             return Ok(());
-        };
-        let path = dir.join(POOL_SPEND_VOTES_FILE);
-        let bytes = encode_pool_spend_votes(self.votes_epoch, self.seal_began, &self.my_votes);
-        xcr_durable_fs::replace_file_durably(&path, &bytes)
+        }
+        let mut sink = PoolSpendVoteFileSink(self.data_dir.as_deref());
+        self.vote_state.begin_seal_and_persist(epoch, &mut sink)?;
+        Ok(())
     }
 
     /// Keeps a spend this node has checked. `false` if it was held already or there is no room.
@@ -307,8 +330,8 @@ impl PoolSpendBook {
             epoch,
             ledger,
             min_fee_bits,
-            self.votes_epoch,
-            &self.my_votes,
+            self.vote_state.votes_epoch,
+            &self.vote_state.my_votes,
             self.held.values().map(|(spend, _)| spend),
             &self.certs,
             |id| self.held.get(id).map(|(spend, _)| spend),
@@ -326,8 +349,8 @@ impl PoolSpendBook {
         frozen: &PqPoolFastState,
     ) -> ListVerdict {
         xcr_state_transition::pool_spends::judge_pool_spend_list(
-            self.votes_epoch,
-            &self.my_votes,
+            self.vote_state.votes_epoch,
+            &self.vote_state.my_votes,
             epoch,
             list,
             frozen,

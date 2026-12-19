@@ -58,11 +58,12 @@ impl PersistentLedger {
         check: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let before = self
-            .state
+            .engine
+            .state_mut()
             .seal_clock
             .replace(SealClock::at(epoch, time_unix));
         let out = check(self);
-        self.state.seal_clock = before;
+        self.engine.state_mut().seal_clock = before;
         out
     }
 
@@ -95,7 +96,8 @@ impl PersistentLedger {
         key_bundle: Option<HybridKeyBundle>,
     ) -> Result<(), RevivalError> {
         let records = self
-            .state
+            .engine
+            .state()
             .revival_records(archive_root, leaf, proof, key_bundle)?;
         self.append_batch(records)
             .map_err(|e| RevivalError::StorageIo(e.to_string()))

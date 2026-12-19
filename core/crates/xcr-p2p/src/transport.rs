@@ -60,6 +60,7 @@ mod xq02_header;
 pub use datagram_endpoint::*;
 pub use fragments::*;
 pub use retry_cookie::*;
+pub use session::{Session, SessionOpenError};
 pub use xq02_header::*;
 
 pub use xcr_wire_protocol::transport_frame::QUIC_UDP_MAGIC;

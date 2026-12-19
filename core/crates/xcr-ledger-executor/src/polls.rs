@@ -34,6 +34,11 @@
 
 //! Advisory polls (practice network only). Deposit filters live in [`crate::deposit_filter`].
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Poll execution and indivisible WAL batch commits delegate to
+//!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
+//!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
+//!
 //! The sealed rules are `xcr_state_transition::polls`.
 
 use std::io;
@@ -84,14 +89,16 @@ pub fn execute_polls_rpc_at(
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     if is_poll_only_request(req)
-        && let Some(outcome) = xcr_state_transition::execute(
+        && let Some(res) = crate::contracts::execute_from_state_transition(
             chain,
             req,
             ledger,
-            &xcr_state_transition::Ctx::new(rules, now_unix),
-        )
+            unsettled_fee_bits,
+            rules,
+            now_unix,
+        )?
     {
-        return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
+        return Ok(res);
     }
     if let Some(res) = crate::deposit_filter::execute_deposit_filter_rpc_at(
         chain,

@@ -36,11 +36,16 @@
 //! reconciliation, and contract record parsing/import.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[P2P-WIRE-FROZEN]`: Paged WAN state-sync request/response sequencing and `SyncItem`
-//!   record decoding must stay wire-compatible with live snapshot servers; breaking changes strand joining nodes.
+//! - `[P2P-WIRE-FROZEN]`: Paged WAN state-sync bounds, retry/stall intervals, item-digest
+//!   coverage (`xcr_wire_protocol::sync_machine`), and `SyncItem` record decoding must stay
+//!   wire-compatible with live snapshot servers; breaking changes strand joining nodes.
 
 use super::*;
 use xcr_epoch_kernel::seal_chain::{ChainTip, backs_rival_genesis, check_seal_link};
+use xcr_wire_protocol::sync_machine::{
+    DEFAULT_MAX_SYNC_TOTAL_BYTES, DEFAULT_SYNC_RETRY_INTERVAL_MS, DEFAULT_SYNC_STALL_TIMEOUT_MS,
+    sync_item_covered_by_digest,
+};
 
 /// The contents of the seal a snapshot was taken right after: its epoch, contract operations,
 /// reserves, settled fees and shares.
@@ -577,7 +582,7 @@ impl InFlightWanSync {
             .get_or_insert_with(MultiWidthSnapshotDigest::new);
         for item in items {
             let item_len = item.framed_len();
-            if SnapshotDigest::covers(&item) || matches!(item, SyncItem::KeyBundle { .. }) {
+            if sync_item_covered_by_digest(&item) || matches!(item, SyncItem::KeyBundle { .. }) {
                 self.saw_state_item = true;
             }
             digest.add(&item);
@@ -746,9 +751,12 @@ pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = 16 * 1024 * 1024 * 1024;
 pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = 1024 * 1024 * 1024;
 /// Tight pre-certificate byte bound (`4 MiB`) allowed before the peer's leading `SealLink`
 /// quorum certificates have been verified (`NODE-06`).
-pub(super) const MAX_PRE_CERT_SYNC_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PRE_CERT_SYNC_BYTES: usize = DEFAULT_MAX_SYNC_TOTAL_BYTES;
 /// How long a joiner waits for a page before asking for it again.
-pub(super) const SYNC_PAGE_RETRY: Duration = Duration::from_millis(300);
+pub(super) const SYNC_PAGE_RETRY: Duration = Duration::from_millis(DEFAULT_SYNC_RETRY_INTERVAL_MS);
+/// How long a joiner waits without forward cursor progress before dropping a stalled sync peer.
+pub(super) const SYNC_STALL_TIMEOUT: Duration =
+    Duration::from_millis(DEFAULT_SYNC_STALL_TIMEOUT_MS);
 
 /// A catch-up snapshot split into pages once, so every request for page `p` gets the same items.
 pub(super) struct SyncPages {

@@ -33,14 +33,19 @@
 // ============================================================================================== //
 
 //! A proposed seal as a validator holds it, and its verdict on it (the rules are
+//! `xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step` and
 //! `xcr_epoch_kernel::seal::judge_seal`).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Validator seal-proposal evaluation, reserve checks, and `Verdict`
-//!   rules govern committee voting; unilateral edits split validator agreement and fork Mainnet.
+//! - `[CONSENSUS-FROZEN]`: Indivisible validator seal-proposal evaluation, reserve checks, and
+//!   `Verdict` rules delegate to `xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`;
+//!   unilateral edits split validator agreement and fork Mainnet.
 
 use super::*;
 
+pub(super) use xcr_epoch_kernel::consensus_driver::{
+    ProposedSealJudgeInput, SealJudgeOutcome, judge_proposed_seal_step,
+};
 pub(in crate::mesh_node) use xcr_epoch_kernel::seal::SupplyBeforeSeal;
 pub(super) use xcr_epoch_kernel::seal::Verdict;
 use xcr_epoch_kernel::seal::{
@@ -61,6 +66,7 @@ pub(super) struct SealBody {
     pub(super) settled_fees: Amount,
     pub(super) shares: SealShares,
     pub(super) verified: VerifiedSeal,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) authors: BTreeMap<Address, AuthorShares>,
     /// What the seal's id commits to, its outcome as this node computed it included.
     pub(super) header: SealHeader,
@@ -156,7 +162,67 @@ pub(in crate::mesh_node) fn epoch_interval_ms(epoch_interval: Duration) -> u64 {
     u64::try_from(epoch_interval.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Runs the indivisible canonical validator pre-vote seal judgment pipeline via
+/// [`xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn judge_proposed_seal(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    body: &SealBody,
+    first_proposal: bool,
+    now_unix: u64,
+    last_seal_time_unix: u64,
+    seal_time_cap_epoch: Option<Duration>,
+    prev_cert_mtp_unix: Option<u64>,
+    known: &KnownWork,
+    dag: &EpochShareDag,
+    share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
+    unsettled_fee_bits: i128,
+    certified_waves: &BTreeMap<u64, (xcr_consensus::DagOrderCertificate, Vec<Hash32>)>,
+    runnable_certified_ops: Option<&BTreeSet<Hash32>>,
+    relay_bundles_by_root: &BTreeMap<(Address, Hash32), Vec<xcr_ponc::SignedRelayReceipt>>,
+    locked_payment_accounts: &BTreeSet<Address>,
+    locked_payment_stealth: &BTreeSet<Address>,
+) -> SealJudgeOutcome {
+    let settled = known.settled();
+    let view = ValidatorView {
+        now_unix,
+        last_seal_time_unix,
+        seal_time_cap_epoch_ms: seal_time_cap_epoch.map(epoch_interval_ms),
+        prev_cert_mtp_unix,
+        settled_work: &settled,
+        dag,
+        share_meta,
+        unsettled_fee_bits,
+    };
+    let input = ProposedSealJudgeInput {
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8: None,
+        last_seal_shares,
+        max_silent_intervals,
+        time_unix: body.time_unix,
+        settled_fees: body.settled_fees,
+        sealed_shares: &body.shares,
+        ops: &body.ops,
+        reserves: &body.reserves,
+        first_proposal,
+        view: &view,
+        certified_waves,
+        runnable_certified_ops,
+        relay_bundles_by_root,
+        locked_payment_accounts,
+        locked_payment_stealth,
+    };
+    judge_proposed_seal_step(&input)
+}
+
 /// A validator's verdict on a seal whose shares already verified (`xcr_epoch_kernel::seal::judge_seal`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn judge_seal(
     body: &SealBody,

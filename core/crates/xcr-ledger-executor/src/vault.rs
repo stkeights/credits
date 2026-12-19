@@ -34,6 +34,12 @@
 
 //! On-chain Safety Vaults (`VaultState` + WOTS+ guardian cancel).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Safety Vault execution, matured withdrawal settlement, and indivisible
+//!   WAL batch commits delegate to `xcr_state_transition::vault` +
+//!   `xcr_state_transition::tx_driver` semantics + `xcr_state::wal_engine::WalEngine`
+//!   (`PersistentLedger::append_batch`).
+//!
 //! The Bitcoin header fetch this vault's genesis proof uses lives in
 //! [`crate::btc_genesis_fetch`].
 
@@ -123,9 +129,7 @@ pub fn settle_matured_vault_withdrawals(
     now_ms: u64,
 ) -> io::Result<usize> {
     let (records, released) = xcr_state_transition::vault::settle_matured(ledger, now_ms);
-    for record in records {
-        ledger.append_nosync(record)?;
-    }
+    ledger.append_batch(records)?;
     Ok(released)
 }
 
