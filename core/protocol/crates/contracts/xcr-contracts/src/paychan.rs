@@ -45,7 +45,10 @@
 //!    reclaim, only [`PAYCHAN_RECLAIM_GRACE_SECS`] after expiry. A close must always pay the
 //!    payee more than before, so nobody can end a channel early with a zero or stale voucher.
 
-use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use xcr_crypto::{PublicKey, Signature, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
@@ -123,8 +126,8 @@ pub struct PayChanVoucher {
 
 impl PayChanVoucher {
     pub const PREFIX: &'static str = "xcrchan1_";
-    /// Length of the body before the payer signature.
-    pub const BODY_LEN: usize = 32 + 8;
+    /// Length of the body before the payer signature (`channel_id` 32B + `cumulative_amount` 16B).
+    pub const BODY_LEN: usize = 32 + 16;
     /// Largest encoded voucher (hybrid signature with embedded key bundle).
     pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
@@ -182,12 +185,16 @@ impl PayChanVoucher {
 
     pub fn from_uri(uri: &str) -> Option<Self> {
         let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
+        if hex_part.len() > Self::MAX_RAW_LEN * 2 {
+            return None;
+        }
         let raw = hex_decode(hex_part)?;
         if raw.len() <= Self::BODY_LEN || raw.len() > Self::MAX_RAW_LEN {
             return None;
         }
         let channel_id = Hash32::from_bytes(raw[0..32].try_into().ok()?);
-        let cumulative_amount = Amount::from_bits(u64::from_le_bytes(raw[32..40].try_into().ok()?));
+        let cumulative_amount =
+            Amount::from_bits(u128::from_le_bytes(raw[32..48].try_into().ok()?));
         let signature_bytes = raw[Self::BODY_LEN..].to_vec();
         Some(Self {
             channel_id,
@@ -198,10 +205,10 @@ impl PayChanVoucher {
 }
 
 /// Sub-bit resolution inside `PayChan` streaming vouchers (`1 bit = 1,000,000 pico_xcr`, so
-/// `1 pico_xcr = 10^-12 XCR` — 12 decimal places, `docs/LONG_TERM_SUSTAINABILITY.md` #13).
+/// `1 pico_xcr = 10^-18 XCR` — 18 decimal places, `docs/LONG_TERM_SUSTAINABILITY.md` #13).
 pub const PICO_PER_BIT: u128 = 1_000_000;
 
-/// Canonical digest signed by each sub-bit (`10^-12 XCR`) streaming voucher.
+/// Canonical digest signed by each sub-bit (`10^-18 XCR`) streaming voucher.
 #[inline]
 pub fn paychan_subbit_tick_digest(
     chain: &ChainDomain,
@@ -215,8 +222,8 @@ pub fn paychan_subbit_tick_digest(
     )
 }
 
-/// High-precision (`10^-12 XCR`) off-chain streaming voucher (`xcrchanp1_<hex>`) allowing AI
-/// inference, per-packet mesh routing, and joule-scale energy metering even if `1 bit` (`10^-6 XCR`)
+/// High-precision (`10^-18 XCR`) off-chain streaming voucher (`xcrchanp1_<hex>`) allowing AI
+/// inference, per-packet mesh routing, and joule-scale energy metering even if `1 bit` (`10^-12 XCR`)
 /// appreciates above `$0.01` over centuries. Rounds down to whole `bits` at L1 channel close.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubBitPayChanVoucher {
@@ -249,8 +256,7 @@ impl SubBitPayChanVoucher {
     /// Whole-bit Layer-1 settlement amount (`floor(cumulative_pico_xcr / 1_000_000)`), clamped to `channel_deposit`.
     #[inline]
     pub fn settleable_l1_amount(&self, channel_deposit: Amount) -> Amount {
-        let bits =
-            (self.cumulative_pico_xcr / PICO_PER_BIT).min(channel_deposit.bits() as u128) as u64;
+        let bits = (self.cumulative_pico_xcr / PICO_PER_BIT).min(channel_deposit.bits());
         Amount::from_bits(bits)
     }
 
@@ -262,7 +268,7 @@ impl SubBitPayChanVoucher {
         channel_deposit: Amount,
         previous_pico_xcr: u128,
     ) -> bool {
-        let max_pico = (channel_deposit.bits() as u128).saturating_mul(PICO_PER_BIT);
+        let max_pico = channel_deposit.bits().saturating_mul(PICO_PER_BIT);
         if self.channel_id != *expected_channel
             || self.cumulative_pico_xcr <= previous_pico_xcr
             || self.cumulative_pico_xcr > max_pico
@@ -291,6 +297,9 @@ impl SubBitPayChanVoucher {
 
     pub fn from_uri(uri: &str) -> Option<Self> {
         let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
+        if hex_part.len() > Self::MAX_RAW_LEN * 2 {
+            return None;
+        }
         let raw = hex_decode(hex_part)?;
         if raw.len() <= Self::BODY_LEN || raw.len() > Self::MAX_RAW_LEN {
             return None;
@@ -347,6 +356,23 @@ impl core::fmt::Display for ChannelCloseError {
             Self::Stale => "stale PayChan voucher does not advance settled amount",
         })
     }
+}
+
+/// Reserved blockspace quota for payment-channel dispute transactions (`2,000 bps = 20%`, `E-05`).
+pub const PAYCHAN_DISPUTE_QUOTA_BPS: u16 = 2_000;
+
+/// Returns `true` when an Eltoo channel update strictly advances `state_seq` (`new_seq > old_seq`).
+#[inline]
+pub const fn is_valid_eltoo_replacement(old_seq: u64, new_seq: u64) -> bool {
+    new_seq > old_seq
+}
+
+/// Encrypted state backup and bounty held by an outsourcing watchtower (`E-05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchtowerBlob {
+    pub encrypted_state: Vec<u8>,
+    pub bounty: Amount,
+    pub channel_id: Hash32,
 }
 
 /// How long after a channel's expiry the payee alone may still close it with a voucher. Only
@@ -475,6 +501,143 @@ impl ChannelCloseProof {
     }
 }
 
+/// Maximum number of off-chain streaming micro-vouchers collapsed in one batch (`Stage-2 #17`).
+pub const MAX_CHANNEL_BATCH_VOUCHERS: usize = 1_024;
+
+/// Single off-chain streaming micropayment voucher compressed into one L1 settlement delta
+/// (`Stage-2 #17`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingMicroVoucher {
+    pub seq: u64,
+    pub cumulative_paid: Amount,
+    pub hash_chain_preimage: Option<[u8; 32]>,
+}
+
+/// Collapsed L1 settlement delta produced by [`verify_and_compress_voucher_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompressedChannelSettlement {
+    pub channel_id: Hash32,
+    pub voucher_count: u16,
+    pub first_seq: u64,
+    pub final_seq: u64,
+    pub final_cumulative_paid: Amount,
+    pub settlement_delta: Amount,
+    pub new_hash_chain_anchor: Option<Hash32>,
+}
+
+/// Single domain-separated PayWord hash-chain step bound to `channel_id`.
+#[inline]
+pub fn paychan_hash_chain_step(channel_id: &Hash32, value: &[u8; 32]) -> Hash32 {
+    domain_hash("XCR.PAYCHAN.HASH_CHAIN.V1", &[channel_id.as_bytes(), value])
+}
+
+/// Advances a PayWord hash-chain value `steps` times (`steps <= MAX_CHANNEL_BATCH_VOUCHERS`).
+pub fn paychan_hash_chain_advance(
+    channel_id: &Hash32,
+    preimage: &[u8; 32],
+    steps: u64,
+) -> Option<Hash32> {
+    if steps > MAX_CHANNEL_BATCH_VOUCHERS as u64 {
+        return None;
+    }
+    let mut cur = *preimage;
+    for _ in 0..steps {
+        cur = paychan_hash_chain_step(channel_id, &cur).0;
+    }
+    Some(Hash32(cur))
+}
+
+/// Verifies and compresses up to [`MAX_CHANNEL_BATCH_VOUCHERS`] (`1,024`) off-chain streaming
+/// micropayments starting from `seq = 0` / `already_settled = 0` into a single L1 settlement
+/// delta.
+///
+/// When `hash_chain_anchor` is `Some(anchor)`, every supplied `hash_chain_preimage` (and
+/// mandatorily the final voucher's preimage) is verified against the channel-bound PayWord hash
+/// chain in bounded `<= 1,024` total hash steps.
+pub fn verify_and_compress_voucher_batch(
+    channel_id: &Hash32,
+    hash_chain_anchor: Option<&Hash32>,
+    vouchers: &[StreamingMicroVoucher],
+) -> Result<CompressedChannelSettlement, &'static str> {
+    verify_and_compress_voucher_batch_from(channel_id, 0, Amount::ZERO, hash_chain_anchor, vouchers)
+}
+
+/// Like [`verify_and_compress_voucher_batch`], resuming from an existing on-chain checkpoint
+/// `(base_seq, already_settled, hash_chain_anchor)` and computing `settlement_delta = final_cumulative_paid - already_settled`.
+pub fn verify_and_compress_voucher_batch_from(
+    channel_id: &Hash32,
+    base_seq: u64,
+    already_settled: Amount,
+    hash_chain_anchor: Option<&Hash32>,
+    vouchers: &[StreamingMicroVoucher],
+) -> Result<CompressedChannelSettlement, &'static str> {
+    if vouchers.is_empty() {
+        return Err("voucher batch must not be empty");
+    }
+    if vouchers.len() > MAX_CHANNEL_BATCH_VOUCHERS {
+        return Err("voucher batch exceeds MAX_CHANNEL_BATCH_VOUCHERS");
+    }
+
+    let mut prev_seq = base_seq;
+    let mut prev_paid = already_settled;
+    let mut chain_seq = base_seq;
+    let mut chain_head = hash_chain_anchor.copied();
+    let mut total_hash_steps = 0u64;
+
+    for (idx, v) in vouchers.iter().enumerate() {
+        if v.seq <= prev_seq {
+            return Err("streaming micro-voucher sequence must strictly increase");
+        }
+        if v.cumulative_paid <= prev_paid {
+            return Err("streaming micro-voucher cumulative_paid must strictly increase");
+        }
+        if let Some(expected_head) = chain_head {
+            let is_last = idx + 1 == vouchers.len();
+            match v.hash_chain_preimage {
+                Some(preimage) => {
+                    let delta_steps = v
+                        .seq
+                        .checked_sub(chain_seq)
+                        .ok_or("streaming hash-chain sequence underflow")?;
+                    total_hash_steps = total_hash_steps
+                        .checked_add(delta_steps)
+                        .ok_or("streaming hash-chain step overflow")?;
+                    if total_hash_steps > MAX_CHANNEL_BATCH_VOUCHERS as u64 {
+                        return Err("streaming hash-chain step budget exceeded");
+                    }
+                    let derived = paychan_hash_chain_advance(channel_id, &preimage, delta_steps)
+                        .ok_or("streaming hash-chain verification failed")?;
+                    if derived != expected_head {
+                        return Err("streaming hash-chain preimage mismatch");
+                    }
+                    chain_seq = v.seq;
+                    chain_head = Some(Hash32(preimage));
+                }
+                None if is_last => {
+                    return Err("final voucher missing hash_chain_preimage for anchored channel");
+                }
+                None => {}
+            }
+        }
+        prev_seq = v.seq;
+        prev_paid = v.cumulative_paid;
+    }
+
+    let final_cumulative_paid = prev_paid;
+    let settlement_delta = final_cumulative_paid
+        .checked_sub(already_settled)
+        .ok_or("settlement delta underflow")?;
+    Ok(CompressedChannelSettlement {
+        channel_id: *channel_id,
+        voucher_count: vouchers.len() as u16,
+        first_seq: vouchers[0].seq,
+        final_seq: prev_seq,
+        final_cumulative_paid,
+        settlement_delta,
+        new_hash_chain_anchor: chain_head,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,7 +690,7 @@ mod tests {
         );
         assert!(!over.verify_offchain(&crate::TEST_CHAIN, &channel_id, &payer_pk, deposit, prev));
 
-        // Sub-bit (`10^-12 XCR`) streaming ticks accumulate fractional bits and settle floor(bits) on L1:
+        // Sub-bit (`10^-18 XCR`) streaming ticks accumulate fractional bits and settle floor(bits) on L1:
         let mut prev_pico = 0u128;
         for step in 1..=5u128 {
             let cum_pico = step * 350_000; // 0.35 bits per tick (`0.000000350000 XCR`)
@@ -572,7 +735,7 @@ mod tests {
         (id, pk)
     }
 
-    fn whole(id: Hash32, bits: u64) -> ChannelCloseProof {
+    fn whole(id: Hash32, bits: u128) -> ChannelCloseProof {
         ChannelCloseProof::WholeBit(PayChanVoucher::sign_tick(
             &crate::TEST_CHAIN,
             &SEED,
@@ -590,7 +753,7 @@ mod tests {
         ))
     }
 
-    fn bits(n: u64) -> Amount {
+    fn bits(n: u128) -> Amount {
         Amount::from_bits(n)
     }
 
@@ -675,11 +838,11 @@ mod tests {
         );
         // Sums that do not fit are refused, not wrapped.
         assert_eq!(
-            sub(id, 5).settle_amount_bits(&crate::TEST_CHAIN, &id, &pk, bits(u64::MAX), bits(1)),
+            sub(id, 5).settle_amount_bits(&crate::TEST_CHAIN, &id, &pk, bits(u128::MAX), bits(1)),
             Err(ChannelCloseError::CapacityOverflow)
         );
         assert_eq!(
-            whole(id, 5).settle_amount_bits(&crate::TEST_CHAIN, &id, &pk, bits(u64::MAX), bits(1)),
+            whole(id, 5).settle_amount_bits(&crate::TEST_CHAIN, &id, &pk, bits(u128::MAX), bits(1)),
             Err(ChannelCloseError::CapacityOverflow)
         );
         assert_eq!(
@@ -687,10 +850,10 @@ mod tests {
                 &crate::TEST_CHAIN,
                 &id,
                 &pk,
-                bits(u64::MAX),
+                bits(u64::MAX.into()),
                 Amount::ZERO
             ),
-            Ok(bits(u64::MAX))
+            Ok(bits(u64::MAX.into()))
         );
     }
 
@@ -769,7 +932,7 @@ mod tests {
     #[test]
     fn close_refuses_vouchers_of_the_wrong_channel_key_or_kind() {
         let (id, pk) = channel();
-        let dep = bits(u64::MAX);
+        let dep = bits(u64::MAX.into());
         let none = Amount::ZERO;
         let other_id = Hash32::from_bytes([0x77; 32]);
         let other_pk = crate::keys::account_keypair(&[0x92; 32]).public_key();
@@ -836,10 +999,10 @@ mod tests {
             Err(ChannelCloseError::BadSignature)
         );
         // The two digests differ for every equal number, including the ones that fit both.
-        for n in [0u64, 1, 5_000_000, u64::MAX] {
+        for n in [0u128, 1, 5_000_000, u64::MAX.into()] {
             assert_ne!(
                 paychan_tick_digest(&crate::TEST_CHAIN, &id, bits(n)),
-                paychan_subbit_tick_digest(&crate::TEST_CHAIN, &id, u128::from(n))
+                paychan_subbit_tick_digest(&crate::TEST_CHAIN, &id, n)
             );
         }
         // A raised amount under an honest signature.
@@ -881,9 +1044,9 @@ mod tests {
     fn whole_bit_rule_written_out() {
         // The rule's conditions, written out, against the rule for a spread of states.
         let (id, pk) = channel();
-        for deposit in [0u64, 1, 700, 1_000] {
-            for settled in [0u64, 1, 300] {
-                for cumulative in [0u64, 1, 299, 300, 301, 1_000, 1_001, 1_300, 1_301] {
+        for deposit in [0u128, 1, 700, 1_000] {
+            for settled in [0u128, 1, 300] {
+                for cumulative in [0u128, 1, 299, 300, 301, 1_000, 1_001, 1_300, 1_301] {
                     let capacity = deposit + settled;
                     let expected = if cumulative > capacity {
                         Err(ChannelCloseError::ExceedsDeposit)
@@ -905,5 +1068,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_streaming_vouchers_compress_1024_ticks_and_verify_hash_chain() {
+        let channel_id = Hash32([0x4c; 32]);
+        let secret_tip = [0x9e; 32];
+        let count = MAX_CHANNEL_BATCH_VOUCHERS;
+
+        // Build full 1,024-step PayWord chain: chain[0] = secret_tip (seq = count),
+        // chain[count] = anchor (seq = 0).
+        let mut chain = Vec::with_capacity(count + 1);
+        chain.push(secret_tip);
+        let mut cur = secret_tip;
+        for _ in 0..count {
+            cur = paychan_hash_chain_step(&channel_id, &cur).0;
+            chain.push(cur);
+        }
+        let anchor = Hash32(chain[count]);
+
+        let vouchers: Vec<StreamingMicroVoucher> = (1..=count)
+            .map(|seq| StreamingMicroVoucher {
+                seq: seq as u64,
+                cumulative_paid: Amount::from_bits(seq as u128 * 25),
+                hash_chain_preimage: Some(chain[count - seq]),
+            })
+            .collect();
+
+        let settled =
+            verify_and_compress_voucher_batch(&channel_id, Some(&anchor), &vouchers).unwrap();
+        assert_eq!(settled.channel_id, channel_id);
+        assert_eq!(settled.voucher_count, count as u16);
+        assert_eq!(settled.first_seq, 1);
+        assert_eq!(settled.final_seq, count as u64);
+        assert_eq!(
+            settled.final_cumulative_paid,
+            Amount::from_bits(count as u128 * 25)
+        );
+        assert_eq!(
+            settled.settlement_delta,
+            Amount::from_bits(count as u128 * 25)
+        );
+        assert_eq!(settled.new_hash_chain_anchor, Some(Hash32(secret_tip)));
+
+        // Sparse batch (only final voucher carries preimage) also verifies in one pass.
+        let sparse = [
+            StreamingMicroVoucher {
+                seq: 1,
+                cumulative_paid: Amount::from_bits(25),
+                hash_chain_preimage: None,
+            },
+            StreamingMicroVoucher {
+                seq: 10,
+                cumulative_paid: Amount::from_bits(250),
+                hash_chain_preimage: Some(chain[count - 10]),
+            },
+        ];
+        let sparse_settled =
+            verify_and_compress_voucher_batch(&channel_id, Some(&anchor), &sparse).unwrap();
+        assert_eq!(sparse_settled.settlement_delta, Amount::from_bits(250));
+
+        // Chained follow-up settlement resumes directly from previous checkpoint anchor!
+        let next_batch = [StreamingMicroVoucher {
+            seq: 11,
+            cumulative_paid: Amount::from_bits(275),
+            hash_chain_preimage: Some(chain[count - 11]),
+        }];
+        let chained = verify_and_compress_voucher_batch_from(
+            &channel_id,
+            sparse_settled.final_seq,
+            sparse_settled.final_cumulative_paid,
+            sparse_settled.new_hash_chain_anchor.as_ref(),
+            &next_batch,
+        )
+        .unwrap();
+        assert_eq!(chained.settlement_delta, Amount::from_bits(25));
+        assert_eq!(chained.final_cumulative_paid, Amount::from_bits(275));
+
+        // Wrong channel_id or tampered preimage fails verification.
+        assert!(
+            verify_and_compress_voucher_batch(&Hash32([0x4d; 32]), Some(&anchor), &sparse).is_err()
+        );
+        let mut forged = sparse;
+        forged[1].hash_chain_preimage = Some([0x00; 32]);
+        assert!(verify_and_compress_voucher_batch(&channel_id, Some(&anchor), &forged).is_err());
+
+        // Non-monotonic seq / amount and > 1,024 vouchers rejected.
+        assert!(verify_and_compress_voucher_batch(&channel_id, None, &[]).is_err());
+        let mut over = vouchers;
+        over.push(StreamingMicroVoucher {
+            seq: (count + 1) as u64,
+            cumulative_paid: Amount::from_bits((count + 1) as u128 * 25),
+            hash_chain_preimage: None,
+        });
+        assert!(verify_and_compress_voucher_batch(&channel_id, None, &over).is_err());
+        let non_mono = [
+            StreamingMicroVoucher {
+                seq: 2,
+                cumulative_paid: Amount::from_bits(50),
+                hash_chain_preimage: None,
+            },
+            StreamingMicroVoucher {
+                seq: 2,
+                cumulative_paid: Amount::from_bits(75),
+                hash_chain_preimage: None,
+            },
+        ];
+        assert!(verify_and_compress_voucher_batch(&channel_id, None, &non_mono).is_err());
     }
 }

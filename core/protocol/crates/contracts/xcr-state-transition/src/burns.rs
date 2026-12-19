@@ -35,13 +35,19 @@
 //! **Burn receipts**: [`NodeRpcRequest::BurnWithReceipt`] destroys coins or token units from
 //! the burner's Account and records the burn's id, so the same burn is recorded once.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::burn_receipts::burn_receipt_digest;
 use xcr_contracts::held_payments::verify_gift_or_burn_sig_in;
 use xcr_primitives::{Amount, ChainDomain};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged,
+};
 
 /// Runs a [`NodeRpcRequest::BurnWithReceipt`] of coins, or of a token's units when `asset_id` is set.
 pub fn burn_with_receipt(
@@ -51,7 +57,6 @@ pub fn burn_with_receipt(
     ctx: &Ctx,
 ) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
-    let min_fee = ctx.min_fee;
     let NodeRpcRequest::BurnWithReceipt {
         burn_id,
         burner,
@@ -85,19 +90,22 @@ pub fn burn_with_receipt(
             signature_bytes,
         );
         if expected != *burn_id
-            || !burn_sig_ok
             || *amount_bits_or_units == 0
             || memo.len() > 48
-            || *fee < min_fee
+            || require_weight_fee(req, *fee, ctx).is_err()
+            || !burn_sig_ok
         {
             return reject(state, *burn_id, "invalid BurnReceipt signature");
         }
-        let Some(b_cur) = state.accounts.get(burner).map(|p| p.state.balance) else {
+        if !state.accounts.contains_key(burner) {
             return reject(state, *burn_id, "burner Pocket not found");
-        };
+        }
         let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
 
         if let Some(aid) = asset_id {
+            let Ok(burn_units) = u64::try_from(*amount_bits_or_units) else {
+                return reject(state, *burn_id, "burn units exceed u64");
+            };
             let Some(na) = state.tokens.get(aid) else {
                 return reject(state, *burn_id, "token not found");
             };
@@ -106,21 +114,22 @@ pub fn burn_with_receipt(
                 .get(&(*burner, *aid))
                 .copied()
                 .unwrap_or(0);
-            if cur_u < *amount_bits_or_units || na.total_supply < *amount_bits_or_units {
+            if cur_u < burn_units || na.total_supply < burn_units {
                 return reject(state, *burn_id, "insufficient asset units");
             }
-            let Some(b_new) = b_cur.checked_sub(*fee) else {
-                return reject(state, *burn_id, "insufficient XCR for fee");
+            let b_new = match debit_balance_checked(state, burner, *fee) {
+                Ok(b) => b,
+                Err(e) => return reject(state, *burn_id, e),
             };
             let ticker = na.ticker.clone();
-            let new_sup = na.total_supply - *amount_bits_or_units;
+            let new_sup = na.total_supply - burn_units;
             records.push(WalRecord::UpsertHeldFundsOrBurn {
                 tx_id: *burn_id,
                 held_payment: None,
                 drop_entry: None,
                 auto_onboard_account: None,
                 asset_supply_update: Some((*aid, new_sup)),
-                asset_updates: vec![(*burner, *aid, cur_u - *amount_bits_or_units)],
+                asset_updates: vec![(*burner, *aid, cur_u - burn_units)],
                 account_updates: vec![(*burner, b_new)],
                 total_burned_delta: fs.burned,
             });
@@ -130,8 +139,7 @@ pub fn burn_with_receipt(
                 *burn_id,
                 Amount::ZERO,
                 format!(
-                    "burn receipt: destroyed {} `{ticker}` (new supply={new_sup}, memo=\"{memo}\")",
-                    amount_bits_or_units
+                    "burn receipt: destroyed {burn_units} `{ticker}` (new supply={new_sup}, memo=\"{memo}\")"
                 ),
             )
         } else {
@@ -139,8 +147,9 @@ pub fn burn_with_receipt(
             let Some(tot) = burn_amt.checked_add(*fee) else {
                 return reject(state, *burn_id, "overflow");
             };
-            let Some(b_new) = b_cur.checked_sub(tot) else {
-                return reject(state, *burn_id, "insufficient XCR to burn");
+            let b_new = match debit_balance_checked(state, burner, tot) {
+                Ok(b) => b,
+                Err(e) => return reject(state, *burn_id, e),
             };
             let Some(burned_delta) = burn_amt.checked_add(fs.burned) else {
                 return reject(state, *burn_id, "burn delta overflow");

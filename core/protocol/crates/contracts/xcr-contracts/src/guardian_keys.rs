@@ -40,7 +40,7 @@
 //! - **Only the account key can register one.** The registration is signed by the account's
 //!   hybrid Schnorr + ML-DSA-65 key, so a stolen guardian key can never replace the guardian,
 //!   and it can't stop or delay its own replacement either.
-//! - **A replacement waits a day.** The first guardian key an account registers is in force at
+//! - **A replacement waits 7 days.** The first guardian key an account registers is in force at
 //!   once. A later one takes over [`GUARDIAN_ROTATION_DELAY_SECS`] after it was registered; until
 //!   then the key it replaces stays in force.
 //! - **Generations only go up.** Each registration names the next generation number and is
@@ -50,11 +50,12 @@
 //! The network's record keeps the latest key and the one in force before it, which is all a
 //! verifier needs: [`GuardianRecord::key_in_force`].
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, ChainDomain, Hash32};
 
-/// How long a replacement guardian key waits before it takes over: one day.
-pub const GUARDIAN_ROTATION_DELAY_SECS: u64 = 86_400;
+/// How long a replacement guardian key waits before it takes over: 7 days (matching `vault.rs`).
+pub const GUARDIAN_ROTATION_DELAY_SECS: u64 = 604_800;
 
 /// How far the time a registration names may be from the receiving node's clock.
 pub const GUARDIAN_CLOCK_SLACK_SECS: u64 = 600;
@@ -83,13 +84,13 @@ pub enum GuardianError {
     KeyAlreadyUsed,
     /// The registration's start time isn't later than the latest key's.
     StartsTooEarly,
-    /// The start time doesn't match the receiving node's clock (now for a first key, one day
+    /// The start time doesn't match the receiving node's clock (now for a first key, 7 days
     /// from now for a replacement, give or take [`GUARDIAN_CLOCK_SLACK_SECS`]).
     WrongStartTime { expected_about: u64 },
 }
 
-impl std::fmt::Display for GuardianError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for GuardianError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::EmptyKey => f.write_str("the guardian key is empty"),
             Self::WrongGeneration { expected } => {
@@ -131,7 +132,7 @@ impl GuardianRecord {
     }
 
     /// When a registration sent at `now_unix` should take over: at once for an account's first
-    /// guardian key, a day later for a replacement.
+    /// guardian key, 7 days later for a replacement.
     pub fn start_time_for(record: Option<&Self>, now_unix: u64) -> u64 {
         match record {
             None => now_unix,
@@ -195,6 +196,32 @@ impl GuardianRecord {
             active_from_unix,
             previous_root,
         })
+    }
+
+    /// Returns `true` if `new_root` matches the active root, previous root, or any entry in the
+    /// account's recorded guardian `history` (blocking key reuse across `> 2` generations).
+    pub fn is_root_reused(record: Option<&Self>, history: &[Hash32], new_root: &Hash32) -> bool {
+        if let Some(r) = record
+            && (*new_root == r.root || *new_root == r.previous_root)
+        {
+            return true;
+        }
+        history.contains(new_root)
+    }
+
+    /// [`Self::after_registration`] plus a full `history` check blocking reuse across `> 2`
+    /// generations.
+    pub fn after_registration_with_history(
+        record: Option<&Self>,
+        history: &[Hash32],
+        generation: u32,
+        new_root: Hash32,
+        active_from_unix: u64,
+    ) -> Result<Self, GuardianError> {
+        if Self::is_root_reused(record, history, &new_root) {
+            return Err(GuardianError::KeyAlreadyUsed);
+        }
+        Self::after_registration(record, generation, new_root, active_from_unix)
     }
 }
 

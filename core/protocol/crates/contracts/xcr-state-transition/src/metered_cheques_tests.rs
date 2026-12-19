@@ -52,7 +52,7 @@ const DRAWER: [u8; 32] = [1; 32];
 const PAYEE: [u8; 32] = [2; 32];
 const METER: [u8; 32] = [3; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 

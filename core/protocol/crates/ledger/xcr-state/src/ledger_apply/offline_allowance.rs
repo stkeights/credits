@@ -34,6 +34,7 @@
 
 //! UpsertOfflineAllowance.
 
+use alloc::vec::Vec;
 use xcr_crypto::PublicKey;
 use xcr_primitives::{AccountState, Address, Amount, Hash32};
 

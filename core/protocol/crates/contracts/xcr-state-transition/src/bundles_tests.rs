@@ -91,28 +91,38 @@ fn bundle_applies_all_ops_or_none() {
         },
     ];
     let request = |max_xcr_debit: Amount| {
-        let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
-            sign_bundle(&chain, &[1; 32], &ops, max_xcr_debit, ctx.min_fee, [5; 16]).unwrap();
+        let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) = sign_bundle(
+            &chain,
+            &[1; 32],
+            &ops,
+            max_xcr_debit,
+            crate::test_fee(&ctx),
+            [5; 16],
+        )
+        .unwrap();
         NodeRpcRequest::ExecuteBundle {
             batch_id,
             sender,
             sender_pubkey,
             ops_bytes,
             max_xcr_debit,
-            fee: ctx.min_fee,
+            fee: crate::test_fee(&ctx),
             salt: [5; 16],
             signature_bytes,
         }
     };
     let net = Amount::from_credits(6)
         .unwrap()
-        .checked_add(ctx.min_fee)
+        .checked_add(crate::test_fee(&ctx))
         .unwrap();
     let Some(Outcome::Write(change)) = crate::execute(&chain, &request(net), &state, &ctx) else {
         panic!("a bundle within its guard writes");
     };
     assert_eq!(change.records.len(), 1);
-    assert_eq!(change.fees, vec![crate::charge_split(0, ctx.min_fee)]);
+    assert_eq!(
+        change.fees,
+        vec![crate::charge_split(0, crate::test_fee(&ctx))]
+    );
     let guarded = request(Amount::from_credits(6).unwrap());
     assert!(matches!(
         crate::execute(&chain, &guarded, &state, &ctx),

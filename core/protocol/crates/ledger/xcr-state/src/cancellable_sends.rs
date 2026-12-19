@@ -43,7 +43,8 @@
 //! Every change is one WAL record (`UpsertCancellableSend`, tag 44) carrying the send's new
 //! state and the Account balances it moved.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Hash, Opt, Pubkey, U64};
@@ -133,7 +134,7 @@ pub fn accumulate(
 ) -> u128 {
     let mut locked = 0u128;
     for s in sends.values().filter(|s| s.is_pending()) {
-        locked += s.amount.bits() as u128;
+        locked += s.amount.bits();
         tree.insert(leaf_hash(s));
     }
     locked
@@ -143,14 +144,14 @@ impl LedgerState {
     /// Records a send's new state: its money stays counted as locked while it is pending.
     pub fn apply_cancellable_send_mem(&mut self, send: StoredCancellableSend, update_acc: bool) {
         let new_locked = if send.is_pending() {
-            send.amount.bits() as u128
+            send.amount.bits()
         } else {
             0
         };
         let new_leaf = send.is_pending().then(|| leaf_hash(&send));
         let old = self.cancellable_sends.insert(send.send_id, send);
         let old_pending = old.filter(StoredCancellableSend::is_pending);
-        let old_locked = old_pending.as_ref().map_or(0, |o| o.amount.bits() as u128);
+        let old_locked = old_pending.as_ref().map_or(0, |o| o.amount.bits());
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_locked + new_locked;
         if update_acc {

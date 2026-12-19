@@ -34,6 +34,7 @@
 
 //! UpsertHtlc.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount};
 
 use crate::ledger_state::LedgerState;
@@ -69,7 +70,11 @@ impl LedgerState {
             2 => stored.sender,
             _ => return SettlementEffect::Refuse,
         };
-        let Some(&(_, new_bal)) = account_updates.iter().find(|(addr, _)| *addr == payee) else {
+        let Some(&(_, new_bal)) = account_updates
+            .iter()
+            .rev()
+            .find(|(addr, _)| *addr == payee)
+        else {
             return SettlementEffect::Apply;
         };
         let Some(current) = self.accounts.get(&payee).map(|pocket| pocket.state.balance) else {
@@ -109,20 +114,23 @@ impl LedgerState {
                 SettlementEffect::Apply => {}
             }
         }
-        let new_locked = if is_open {
-            htlc.amount.bits() as u128
-        } else {
-            0
-        };
+        let new_locked = if is_open { htlc.amount.bits() } else { 0 };
         let new_h = (update_acc && is_open).then(|| htlc_leaf_hash(&htlc));
-        let old = self.htlcs.insert(eid, htlc);
+        // Terminal HTLCs (`status != 0`: claimed or refunded) do not enter `state_tree` and
+        // replay is already blocked by `htlc_opened_marker` in `spent_nullifiers` + `RecordOnly`,
+        // so remove them from hot RAM instead of leaking settled escrows.
+        let old = if is_open {
+            self.htlcs.insert(eid, htlc)
+        } else {
+            self.htlcs.remove(&eid)
+        };
         if is_open && old.is_none() {
             self.insert_nullifier_mem(marker, update_acc);
         }
         let old_locked = old
             .as_ref()
             .filter(|o| o.status == 0)
-            .map_or(0, |o| o.amount.bits() as u128);
+            .map_or(0, |o| o.amount.bits());
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_locked + new_locked;
         if update_acc {
@@ -130,7 +138,7 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
-        self.finalized_txs.insert(eid);
+        self.record_finalized_tx(eid);
         applied_balance_updates
     }
 }
@@ -148,7 +156,7 @@ mod tests {
             WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: AccountState::new(balance, Amount::from_bits(u64::MAX)),
+                state: AccountState::new(balance, Amount::from_bits(u128::MAX)),
             },
             true,
         );
@@ -221,9 +229,15 @@ mod tests {
         );
         assert_eq!(balance(&state, &alice), Amount::from_bits(900));
         assert_eq!(balance(&state, &bob), Amount::from_bits(1_100));
-        assert_eq!(state.htlcs[&id].status, 1);
+        assert!(
+            !state.htlcs.contains_key(&id),
+            "claimed HTLC must be pruned from hot RAM"
+        );
         assert_eq!(state.total_burned, Amount::ZERO);
         assert_eq!(state.locked_contracts_total_bits, 0);
+        let root_inc = state.state_merkle_root();
+        state.recompute_state_tree();
+        assert_eq!(state.state_merkle_root(), root_inc);
 
         let mut state = LedgerState::new();
         let alice = pocket(&mut state, &[0x11; 32], Amount::from_bits(1_000));
@@ -249,13 +263,16 @@ mod tests {
         );
         assert_eq!(balance(&state, &alice), Amount::from_bits(1_000));
         assert_eq!(balance(&state, &bob), Amount::from_bits(1_000));
-        assert_eq!(state.htlcs[&id].status, 2);
+        assert!(
+            !state.htlcs.contains_key(&id),
+            "refunded HTLC must be pruned from hot RAM"
+        );
     }
 
     #[test]
     fn htlc_settlement_refuses_a_truncated_credit_and_does_not_burn_it() {
         let amount = Amount::from_bits(100);
-        let bob_balance = Amount::from_bits(u64::MAX - 50);
+        let bob_balance = Amount::from_bits(u128::MAX - 50);
         let mut state = LedgerState::new();
         let alice = pocket(&mut state, &[0x11; 32], Amount::from_bits(1_000));
         let bob = pocket(&mut state, &[0x22; 32], bob_balance);
@@ -296,7 +313,7 @@ mod tests {
         );
         assert_eq!(balance(&state, &bob), Amount::from_bits(500));
         assert_eq!(balance(&state, &alice), Amount::from_bits(1_000));
-        assert_eq!(state.htlcs[&id].status, 1);
+        assert!(!state.htlcs.contains_key(&id));
         assert_eq!(state.total_burned, Amount::ZERO);
         assert_eq!(state.locked_contracts_total_bits, 0);
     }

@@ -82,7 +82,11 @@ pub fn schnorr_sign_hedged(
 }
 
 /// Verifies a 64-byte Curve25519 Schnorr signature (`s * B - e * PK == R`) via Straus MSM,
-/// rejecting the identity point and any `pk` or `R` outside the prime-order subgroup (`!is_prime_order()`).
+/// rejecting the identity point and any `pk` outside the prime-order subgroup (`!is_prime_order()`).
+///
+/// Because `B` and `pk` both have prime order `l`, `s * B - e * pk == R` implies `l * R == O`,
+/// so rejecting `R == identity()` guarantees `R` has exact prime order `l` without a redundant
+/// scalar multiplication by `l`.
 pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) -> bool {
     let Some(pk) = EdwardsPoint::from_bytes(pub_bytes) else {
         return false;
@@ -90,6 +94,28 @@ pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) ->
     if !pk.is_prime_order() {
         return false;
     }
+    schnorr_verify_with_prime_order_point(pub_bytes, pk, message, sig64)
+}
+
+/// Verifies a Schnorr signature against `pub_bytes` that has already been validated to be a
+/// prime-order Edwards25519 point (e.g. inside `HybridKeyBundle::from_parts`).
+pub(crate) fn schnorr_verify_validated_pk(
+    pub_bytes: &[u8; 32],
+    message: &[u8],
+    sig64: &[u8; 64],
+) -> bool {
+    let Some(pk) = EdwardsPoint::from_bytes(pub_bytes) else {
+        return false;
+    };
+    schnorr_verify_with_prime_order_point(pub_bytes, pk, message, sig64)
+}
+
+fn schnorr_verify_with_prime_order_point(
+    pub_bytes: &[u8; 32],
+    pk: EdwardsPoint,
+    message: &[u8],
+    sig64: &[u8; 64],
+) -> bool {
     let mut r_arr = [0u8; 32];
     r_arr.copy_from_slice(&sig64[..32]);
     let mut s_arr = [0u8; 32];
@@ -97,17 +123,20 @@ pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) ->
     let Some(r_pt) = EdwardsPoint::from_bytes(&r_arr) else {
         return false;
     };
-    if !r_pt.is_prime_order() {
+    if r_pt == EdwardsPoint::identity() {
         return false;
     }
     let Some(s) = Scalar::from_canonical_bytes(&s_arr) else {
         return false;
     };
     let e = Scalar::hash_from_parts("XCR.SCHNORR.CHAL.V1", &[&r_arr, pub_bytes, message]);
-    let calc_r = EdwardsPoint::vartime_multiscalar_mul_with_tables(
-        &[(s, EdwardsPoint::basepoint_table())],
-        &[(-e, pk)],
-    );
+    #[cfg(feature = "std")]
+    let b_tbl = EdwardsPoint::basepoint_table();
+    #[cfg(not(feature = "std"))]
+    let b_tbl_owned = crate::PrecomputedPointTable::new(&EdwardsPoint::basepoint_b());
+    #[cfg(not(feature = "std"))]
+    let b_tbl = &b_tbl_owned;
+    let calc_r = EdwardsPoint::vartime_multiscalar_mul_with_tables(&[(s, b_tbl)], &[(-e, pk)]);
     ct_eq_slice(&calc_r.to_bytes(), &r_arr)
 }
 

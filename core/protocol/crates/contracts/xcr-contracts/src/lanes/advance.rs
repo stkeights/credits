@@ -37,6 +37,7 @@
 //! on that lane with a lower sequence number can never be made.
 
 use super::MAX_LANE_ID;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 

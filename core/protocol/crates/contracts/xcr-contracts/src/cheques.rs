@@ -40,7 +40,12 @@
 //! - Authorizes a specific `payee` to claim **any `actual_amount <= max_amount`** once before `expiry_unix`.
 //! - Drawer can revoke an uncashed check in `1-RTT` (`~200 ms`) via [`sign_check_cancel`].
 
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
@@ -63,7 +68,7 @@ pub struct DigitalCheque {
 impl DigitalCheque {
     pub const PREFIX: &'static str = "xcrcheck1_";
     /// Length of the fixed body before the drawer signature.
-    pub const BODY_LEN: usize = 32 + 32 + 1 + 32 + 32 + 8 + 8 + 16; // 161 bytes
+    pub const BODY_LEN: usize = 32 + 32 + 1 + 32 + 32 + 16 + 8 + 16; // 169 bytes
     /// Largest encoded check (hybrid drawer signature with embedded key bundle).
     pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
@@ -173,9 +178,9 @@ impl DigitalCheque {
         raw[64] = self.drawer_pubkey.scheme as u8;
         raw[65..97].copy_from_slice(self.drawer_pubkey.merkle_root.as_bytes());
         raw[97..129].copy_from_slice(self.payee.as_bytes());
-        raw[129..137].copy_from_slice(&self.max_amount.bits().to_le_bytes());
-        raw[137..145].copy_from_slice(&self.expiry_unix.to_le_bytes());
-        raw[145..161].copy_from_slice(&self.salt);
+        raw[129..145].copy_from_slice(&self.max_amount.bits().to_le_bytes());
+        raw[145..153].copy_from_slice(&self.expiry_unix.to_le_bytes());
+        raw[153..169].copy_from_slice(&self.salt);
         raw.extend_from_slice(&self.drawer_signature_bytes);
         raw
     }
@@ -200,10 +205,10 @@ impl DigitalCheque {
         let scheme = SignatureScheme::from_u8(raw[64])?;
         let merkle_root = Hash32::from_bytes(raw[65..97].try_into().ok()?);
         let payee = Address::from_bytes(raw[97..129].try_into().ok()?);
-        let max_amount = Amount::from_bits(u64::from_le_bytes(raw[129..137].try_into().ok()?));
-        let expiry_unix = u64::from_le_bytes(raw[137..145].try_into().ok()?);
+        let max_amount = Amount::from_bits(u128::from_le_bytes(raw[129..145].try_into().ok()?));
+        let expiry_unix = u64::from_le_bytes(raw[145..153].try_into().ok()?);
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&raw[145..161]);
+        salt.copy_from_slice(&raw[153..169]);
         let drawer_signature_bytes = raw[Self::BODY_LEN..].to_vec();
         let chk = Self {
             check_id,
@@ -242,10 +247,43 @@ pub fn check_cash_digest(chain: &ChainDomain, check_id: &Hash32, actual_amount: 
     )
 }
 
+/// Digest signed by `payee` when cashing `actual_amount <= check.max_amount`, binding `max_fee`.
+#[inline]
+pub fn check_cash_digest_with_fee(
+    chain: &ChainDomain,
+    check_id: &Hash32,
+    actual_amount: Amount,
+    max_fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.CHECK.CASH.V3",
+        chain,
+        &[
+            check_id.as_bytes(),
+            &actual_amount.bits().to_le_bytes(),
+            &max_fee.bits().to_le_bytes(),
+        ],
+    )
+}
+
 /// Digest signed by `drawer` to cancel an uncashed `check_id` on-chain in 1-RTT.
 #[inline]
 pub fn check_cancel_digest(chain: &ChainDomain, check_id: &Hash32) -> Hash32 {
     chain_domain_hash("XCR.CHECK.CANCEL.V2", chain, &[check_id.as_bytes()])
+}
+
+/// Digest signed by `drawer` to cancel `check_id`, binding `max_fee`.
+#[inline]
+pub fn check_cancel_digest_with_fee(
+    chain: &ChainDomain,
+    check_id: &Hash32,
+    max_fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.CHECK.CANCEL.V3",
+        chain,
+        &[check_id.as_bytes(), &max_fee.bits().to_le_bytes()],
+    )
 }
 
 /// Signs a `CashCheck` claim as `payee` for `actual_amount <= check.max_amount`.
@@ -309,13 +347,13 @@ pub fn cheque_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `DigitalCheque` (docs/NAMING_MIGRATION.md)"
 )]
 pub type DigitalCheck = DigitalCheque;
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `cheque_cancelled_marker` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -324,7 +362,7 @@ pub fn check_cancelled_marker(check_id: &Hash32) -> Hash32 {
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `cheque_status` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -332,6 +370,159 @@ pub fn check_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u8
     cheque_status(is_spent, check_id)
 }
 // xcr-rename: keep-end
+
+/// Delay-Tolerant Offline Store-and-Forward Voucher (`Stage-2 #16b`) for interplanetary,
+/// satellite-relay, and disaster-recovery settlement across partitioned networks.
+///
+/// Implements a canonical total [`Ord`] merge-priority order so independent partitions reconnecting
+/// after arbitrary delay deterministically resolve conflicting vouchers in the exact same order
+/// (earlier `issued_epoch`, then `tie_breaker`, then `voucher_id`, then remaining fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtnOfflineVoucher {
+    pub voucher_id: Hash32,
+    pub issuer: Address,
+    pub recipient: Address,
+    pub amount: Amount,
+    pub issued_epoch: u64,
+    pub valid_until_epoch: u64,
+    pub max_hops: u8,
+    pub tie_breaker: Hash32,
+}
+
+impl Ord for DtnOfflineVoucher {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.issued_epoch
+            .cmp(&other.issued_epoch)
+            .then_with(|| {
+                self.tie_breaker
+                    .as_bytes()
+                    .cmp(other.tie_breaker.as_bytes())
+            })
+            .then_with(|| self.voucher_id.as_bytes().cmp(other.voucher_id.as_bytes()))
+            .then_with(|| self.valid_until_epoch.cmp(&other.valid_until_epoch))
+            .then_with(|| self.amount.bits().cmp(&other.amount.bits()))
+            .then_with(|| self.issuer.as_bytes().cmp(other.issuer.as_bytes()))
+            .then_with(|| self.recipient.as_bytes().cmp(other.recipient.as_bytes()))
+            .then_with(|| self.max_hops.cmp(&other.max_hops))
+    }
+}
+
+impl PartialOrd for DtnOfflineVoucher {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl DtnOfflineVoucher {
+    /// Exact canonical encoded byte length (`32 + 32 + 32 + 16 + 8 + 8 + 1 + 32 = 161`).
+    pub const ENCODED_LEN: usize = 32 + 32 + 32 + 16 + 8 + 8 + 1 + 32;
+
+    /// Computes the canonical chain-bound `voucher_id` for a DTN offline voucher.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_voucher_id(
+        chain: &ChainDomain,
+        issuer: &Address,
+        recipient: &Address,
+        amount: Amount,
+        issued_epoch: u64,
+        valid_until_epoch: u64,
+        max_hops: u8,
+        tie_breaker: &Hash32,
+    ) -> Hash32 {
+        chain_domain_hash(
+            "XCR.DTN_VOUCHER.ID.V1",
+            chain,
+            &[
+                issuer.as_bytes(),
+                recipient.as_bytes(),
+                &amount.bits().to_le_bytes(),
+                &issued_epoch.to_le_bytes(),
+                &valid_until_epoch.to_le_bytes(),
+                &[max_hops],
+                tie_breaker.as_bytes(),
+            ],
+        )
+    }
+
+    /// Domain-separated replay-protection identifier recorded on settlement so re-relayed DTN
+    /// store-and-forward copies can never settle twice.
+    pub fn replay_id(&self) -> Hash32 {
+        domain_hash(
+            "XCR.DTN_VOUCHER.REPLAY.V1",
+            &[
+                self.voucher_id.as_bytes(),
+                self.issuer.as_bytes(),
+                self.recipient.as_bytes(),
+                &self.amount.bits().to_le_bytes(),
+                &self.issued_epoch.to_le_bytes(),
+                &self.valid_until_epoch.to_le_bytes(),
+                self.tie_breaker.as_bytes(),
+            ],
+        )
+    }
+
+    /// Returns `true` when the voucher has positive amount, valid epoch window, is active at
+    /// `current_epoch`, and has not exceeded `max_hops`.
+    #[inline]
+    pub const fn is_valid_at(&self, current_epoch: u64, hop_count: u8) -> bool {
+        !self.amount.is_zero()
+            && self.valid_until_epoch >= self.issued_epoch
+            && current_epoch >= self.issued_epoch
+            && current_epoch <= self.valid_until_epoch
+            && hop_count <= self.max_hops
+    }
+
+    /// Appends canonical bytes (`ENCODED_LEN = 161`) into `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.voucher_id.as_bytes());
+        out.extend_from_slice(self.issuer.as_bytes());
+        out.extend_from_slice(self.recipient.as_bytes());
+        out.extend_from_slice(&self.amount.bits().to_le_bytes());
+        out.extend_from_slice(&self.issued_epoch.to_le_bytes());
+        out.extend_from_slice(&self.valid_until_epoch.to_le_bytes());
+        out.push(self.max_hops);
+        out.extend_from_slice(self.tie_breaker.as_bytes());
+    }
+
+    /// Encodes `self` into canonical bytes (`ENCODED_LEN = 161`).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::ENCODED_LEN);
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// Decodes a [`DtnOfflineVoucher`] at `*pos`, leaving `*pos` unchanged on failure.
+    pub fn decode_at(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let end = pos.checked_add(Self::ENCODED_LEN)?;
+        let slice = bytes.get(*pos..end)?;
+        let voucher_id = Hash32::from_bytes(slice[0..32].try_into().ok()?);
+        let issuer = Address::from_bytes(slice[32..64].try_into().ok()?);
+        let recipient = Address::from_bytes(slice[64..96].try_into().ok()?);
+        let amount = Amount::from_bits(u128::from_le_bytes(slice[96..112].try_into().ok()?));
+        let issued_epoch = u64::from_le_bytes(slice[112..120].try_into().ok()?);
+        let valid_until_epoch = u64::from_le_bytes(slice[120..128].try_into().ok()?);
+        let max_hops = slice[128];
+        let tie_breaker = Hash32::from_bytes(slice[129..161].try_into().ok()?);
+        *pos = end;
+        Some(Self {
+            voucher_id,
+            issuer,
+            recipient,
+            amount,
+            issued_epoch,
+            valid_until_epoch,
+            max_hops,
+            tie_breaker,
+        })
+    }
+
+    /// Decodes a canonical [`DtnOfflineVoucher`], rejecting short inputs and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let voucher = Self::decode_at(bytes, &mut pos)?;
+        (pos == bytes.len()).then_some(voucher)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -398,5 +589,68 @@ mod tests {
         );
         // A marker alone (never written without the id) does not make a cheque spent.
         assert_eq!(cheque_status(|h| *h == marker, &id), CHECK_STATUS_OPEN);
+    }
+
+    #[test]
+    fn dtn_offline_voucher_roundtrip_merge_priority_and_replay_id() {
+        let issuer = Address::from_bytes([0x10; 32]);
+        let recipient = Address::from_bytes([0x20; 32]);
+        let mk = |issued_epoch: u64, tie: u8| {
+            let tie_breaker = Hash32([tie; 32]);
+            let amount = Amount::from_bits(5_000);
+            let valid_until_epoch = issued_epoch + 1_000;
+            let voucher_id = DtnOfflineVoucher::compute_voucher_id(
+                &crate::TEST_CHAIN,
+                &issuer,
+                &recipient,
+                amount,
+                issued_epoch,
+                valid_until_epoch,
+                8,
+                &tie_breaker,
+            );
+            DtnOfflineVoucher {
+                voucher_id,
+                issuer,
+                recipient,
+                amount,
+                issued_epoch,
+                valid_until_epoch,
+                max_hops: 8,
+                tie_breaker,
+            }
+        };
+
+        let v_early = mk(100, 0x99);
+        let v_tie_low = mk(200, 0x01);
+        let v_tie_high = mk(200, 0x02);
+
+        // Canonical encode/decode roundtrip + trailing byte rejection.
+        let raw = v_early.encode();
+        assert_eq!(raw.len(), DtnOfflineVoucher::ENCODED_LEN);
+        assert_eq!(DtnOfflineVoucher::decode(&raw), Some(v_early));
+        assert!(DtnOfflineVoucher::decode(&raw[..raw.len() - 1]).is_none());
+        let mut trailing = raw;
+        trailing.push(0);
+        assert!(DtnOfflineVoucher::decode(&trailing).is_none());
+
+        // Deterministic merge-priority ordering is invariant to partition arrival order.
+        let mut partition_a = vec![v_tie_high, v_early, v_tie_low];
+        let mut partition_b = vec![v_tie_low, v_tie_high, v_early];
+        partition_a.sort();
+        partition_b.sort();
+        assert_eq!(partition_a, vec![v_early, v_tie_low, v_tie_high]);
+        assert_eq!(partition_a, partition_b);
+
+        // Replay ID is domain-separated from voucher_id and unique across vouchers.
+        assert_ne!(v_early.replay_id(), v_early.voucher_id);
+        assert_ne!(v_tie_low.replay_id(), v_tie_high.replay_id());
+
+        // Epoch window and hop cap enforcement.
+        assert!(v_early.is_valid_at(100, 0));
+        assert!(v_early.is_valid_at(1_100, 8));
+        assert!(!v_early.is_valid_at(99, 0));
+        assert!(!v_early.is_valid_at(1_101, 0));
+        assert!(!v_early.is_valid_at(150, 9));
     }
 }

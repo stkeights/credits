@@ -38,23 +38,30 @@
 //! The record table (`wal_table`) names these for the fields of each record. The objects that
 //! belong to one feature have their layouts in that feature's module.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
-use xcr_contracts::wire::{Addr, Amt, Flag, Hash, Opt, Pubkey, Raw, U8, U16, U64, ZeroIsUnset};
-use xcr_crypto::STEALTH_URI_MAX_LEN;
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
+use xcr_contracts::wire::{
+    Addr, Amt, Epoch, Flag, Hash, Opt, Pubkey, Raw, U8, U16, U64, U128, ZeroIsUnset,
+};
+use xcr_crypto::{HYBRID_SIGNATURE_WITH_KEY_BYTES, STEALTH_URI_MAX_LEN};
 use xcr_primitives::{AccountState, PendingWithdrawal, VaultState};
+
+use crate::archival::ArchivedBatchRoot;
 
 use crate::records::{
     MAX_POLL_VOTERS, StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement,
     StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle,
     StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
-use crate::wal_fields::{ANY, Counted16, Fixed, Many, Text8, Text16};
+use crate::wal_fields::{ANY, Blob16, Counted16, Fixed, Many, Text8, Text16};
 
 struct_codec! {
-    /// An Account's balance, nonce, daily spending and spare commitment.
+    /// An Account's balance, nonce, daily spending, last-touched epoch, and spare commitment.
     pub Account for AccountState {
         balance: Amt, nonce: U64, daily_spent: Amt, daily_limit: Amt, current_day: U64,
-        aux_commitment: ZeroIsUnset,
+        last_touched_epoch: Epoch, aux_commitment: ZeroIsUnset,
     }
 }
 
@@ -99,15 +106,16 @@ struct_codec! {
 
 struct_codec! {
     /// A limit order. Refused if it is open with units left and no price, or an open bid
-    /// whose total cost does not fit in a `u64`.
+    /// whose total cost does not fit in a `u128`.
     pub Order for StoredOrder {
         order_id: Hash, seq_priority: U64, maker: Addr, asset_id: Hash, is_sell_asset: Flag,
-        remaining_units: U64, price_bits_per_unit: U64, escrowed_xcr: Amt, closed: Flag,
+        remaining_units: U64, price_bits_per_unit: U128, escrowed_xcr: Amt, closed: Flag,
     } accept order_is_valid
 }
 
 impl Fixed for Order {
-    const BYTES: usize = 130;
+    // 32 + 8 + 32 + 32 + 1 + 8 + 16 + 16 + 1 = 146
+    const BYTES: usize = 146;
 }
 
 fn order_is_valid(o: &StoredOrder) -> bool {
@@ -116,7 +124,7 @@ fn order_is_valid(o: &StoredOrder) -> bool {
     }
     let priced = o.remaining_units == 0 || o.price_bits_per_unit != 0;
     let cost_fits = o.is_sell_asset
-        || o.remaining_units
+        || u128::from(o.remaining_units)
             .checked_mul(o.price_bits_per_unit)
             .is_some();
     priced && cost_fits
@@ -187,9 +195,34 @@ struct_codec! {
 }
 
 struct_codec! {
-    /// A Savings Vault with its queued withdrawals.
+    /// A Savings Vault with its version and queued withdrawals.
     pub Vault for VaultState {
-        balance: Amt, timelock_ms: U64, guardian_threshold: U8, pq_guardian_root: Hash,
-        next_withdrawal_id: U64, pending: Counted16(ANY, Pending),
+        version: U8, balance: Amt, timelock_ms: U64, guardian_threshold: U8,
+        pq_guardian_root: Hash, next_withdrawal_id: U64, pending: Counted16(ANY, Pending),
+    }
+}
+
+struct_codec! {
+    /// Root-only cold-archive batch summary (`T-02`).
+    pub ArchivedBatchRootCodec for ArchivedBatchRoot {
+        epoch: Epoch, root: Hash, leaf_count: U64, total_archived_bits: U128,
+    }
+}
+
+struct_codec! {
+    /// Extension rollup registry record (`S-05`).
+    pub ExtensionEntry for ExtensionRegistryEntry {
+        extension_id: Hash, verifier_suite_id: U8, state_root: Hash, batch_nonce: U64,
+        owner: Addr, bond: Amt, paused: Flag,
+    }
+}
+
+struct_codec! {
+    /// Active cross-chain atomic swap offer intent.
+    pub SwapOffer for AtomicSwapOffer {
+        offer_id: Hash, maker_address: Addr, maker_pubkey: Pubkey, xcr_amount: Amt,
+        counter_asset: Text8(1..=24), counter_amount: Text8(1..=32), hashlock: Hash,
+        timelock_secs: U64, expiry_unix: U64,
+        signature_bytes: Blob16(HYBRID_SIGNATURE_WITH_KEY_BYTES),
     }
 }

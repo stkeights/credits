@@ -68,7 +68,8 @@
 //!   [`SealEngine::gossip_messages`] at intervals. A round's timeouts only start once a quorum
 //!   has been heard from, so validators that can't hear a quorum simply wait.
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
 use xcr_crypto::{
     Signature, SignatureScheme, chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512,
@@ -264,12 +265,13 @@ pub fn seal_vote_signing_bytes(
 
 /// Checks `signature` over raw `message` bytes (32B, 48B, or 64B digest) against committee member
 /// `validator` and returns the member's weight. Hybrid members verify through the committee's key
-/// bundle registry.
-pub(crate) fn verify_member_signature_bytes(
+/// bundle registry, optionally reusing a [`xcr_crypto::PreparedKeyCache`].
+pub(crate) fn verify_member_signature_bytes_cached(
     committee: &QuorumCommittee,
     validator: &Address,
     message: &[u8],
     signature: &[u8],
+    cache: Option<&xcr_crypto::PreparedKeyCache>,
 ) -> Option<u64> {
     let member = committee.get_member(validator)?;
     if signature.len() > MAX_SEAL_SIGNATURE_BYTES {
@@ -278,14 +280,44 @@ pub(crate) fn verify_member_signature_bytes(
     let sig = Signature::from_bytes(signature)?;
     let valid = if member.public_key.scheme == SignatureScheme::HybridSchnorr25519MlDsa65 {
         committee.key_bundle(validator).is_some_and(|bundle| {
-            member
-                .public_key
-                .verify_with_key_bundle(message, &sig, bundle)
+            if let Some(c) = cache {
+                member
+                    .public_key
+                    .verify_with_key_bundle_cached(message, &sig, bundle, c)
+            } else {
+                member
+                    .public_key
+                    .verify_with_key_bundle(message, &sig, bundle)
+            }
         })
     } else {
         member.public_key.verify(message, &sig)
     };
     valid.then_some(member.weight)
+}
+
+/// Checks `signature` over raw `message` bytes (32B, 48B, or 64B digest) against committee member
+/// `validator` and returns the member's weight. Hybrid members verify through the committee's key
+/// bundle registry.
+pub(crate) fn verify_member_signature_bytes(
+    committee: &QuorumCommittee,
+    validator: &Address,
+    message: &[u8],
+    signature: &[u8],
+) -> Option<u64> {
+    verify_member_signature_bytes_cached(committee, validator, message, signature, None)
+}
+
+/// Checks `signature` over `message` against committee member `validator` using an optional
+/// [`xcr_crypto::PreparedKeyCache`], returning the member's weight.
+pub(crate) fn verify_member_signature_cached(
+    committee: &QuorumCommittee,
+    validator: &Address,
+    message: &Hash32,
+    signature: &[u8],
+    cache: Option<&xcr_crypto::PreparedKeyCache>,
+) -> Option<u64> {
+    verify_member_signature_bytes_cached(committee, validator, message.as_bytes(), signature, cache)
 }
 
 /// Checks `signature` over `message` against committee member `validator` and returns the
@@ -296,7 +328,7 @@ pub(crate) fn verify_member_signature(
     message: &Hash32,
     signature: &[u8],
 ) -> Option<u64> {
-    verify_member_signature_bytes(committee, validator, message.as_bytes(), signature)
+    verify_member_signature_bytes_cached(committee, validator, message.as_bytes(), signature, None)
 }
 
 mod engine;

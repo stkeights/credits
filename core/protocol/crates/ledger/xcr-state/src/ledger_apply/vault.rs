@@ -34,6 +34,7 @@
 
 //! UpsertVault and UpsertVaultState.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32, VaultState};
 
 use crate::ledger_state::LedgerState;

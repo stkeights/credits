@@ -39,11 +39,12 @@
 //! `undo_window_secs` escrows each pulled installment so the payer can undo an unwanted charge
 //! inside the window or cancel the mandate outright at any time and reclaim 100% of the bond.
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
-/// Refundable storage bond locked when creating a recurring mandate (`0.10 XCR` = `100,000 bits`).
-pub const MANDATE_DEPOSIT_BOND_BITS: u64 = 100_000;
+/// Refundable storage bond locked when creating a recurring mandate (`0.10 XCR` = `10^11 bits`).
+pub const MANDATE_DEPOSIT_BOND_BITS: u128 = 100_000_000_000;
 /// Shortest allowed recurring billing period (`60 seconds`).
 pub const MIN_MANDATE_PERIOD_SECS: u64 = 60;
 /// Longest allowed recurring billing period (`366 days`).

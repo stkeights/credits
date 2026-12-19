@@ -43,6 +43,8 @@ use crate::governance::{
     DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, SUPERMAJORITY_COMPUTE_BPS,
 };
 use crate::rules::RuleSchedule;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_primitives::EpochId;
 
 /// Authors, largest-first, needed to make more than half a day's compute (release handover).

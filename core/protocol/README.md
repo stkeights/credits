@@ -25,4 +25,8 @@ The workspace has 14 crates. The operating-system random source (`xcr-csprng`) l
 | Contracts | `xcr-contracts` | Signing digests and signature checks |
 | Contracts | `xcr-state-transition` | What each request writes to the ledger |
 
-`crates/contracts/xcr-contracts/tests/layers.rs` lists every crate, and `tests/firewall.rs` keeps the sealed crates away from files, sockets, clocks, and randomness.
+`crates/contracts/xcr-contracts/tests/layers.rs` enforces the 9-tier dependency DAG across all 14 crates, and `tests/firewall.rs` keeps the protocol crates away from files, sockets, clocks, threads, floats, `HashMap`, `OnceLock`, and ambient randomness.
+
+All 14 crate root files carry `// Frozen. A change here breaks the network.`, and every crate's `release_probe()` harness is gated behind `#[cfg(any(test, feature = "release-suite"))]` so default production builds exclude probe code.
+
+See [Post-launch change boundaries](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md) for the standardized source-comment tags, non-obvious consensus traps, and which modules inside `xcr-protocol` are `[SAFE-LOCAL]`, off-chain only, or governed.

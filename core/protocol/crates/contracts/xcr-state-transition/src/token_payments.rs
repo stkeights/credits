@@ -35,6 +35,9 @@
 //! Payments that convert on the way through the order book, and token transfers that pay their
 //! fee in the token.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
 use xcr_contracts::lanes::verify_lane_sig_in;
 use xcr_contracts::token_payments::{converting_payment_digest, token_fee_transfer_digest};
 use xcr_primitives::{Amount, ChainDomain};
@@ -42,7 +45,10 @@ use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
 use crate::staged_ledger::StagedLedger;
-use crate::{Change, Ctx, Outcome, already_done, charge_split, reject};
+use crate::{
+    Change, Ctx, Outcome, already_done, charge_split, debit_balance_checked, reject,
+    require_weight_fee, weight_min_fee,
+};
 
 /// `ConvertingPayment`: sells the payer's token into the book's bids and delivers XCR, or buys
 /// another token with the proceeds and delivers that. One `UpsertOrderBook` record.
@@ -87,14 +93,19 @@ pub fn converting_payment(
         *fee,
         salt,
     );
+    let recipient_ok = state.accounts.contains_key(recipient)
+        || (out_asset_id.is_none() && state.is_archived(recipient));
     if expected != *tx_id
+        || require_weight_fee(req, *fee, ctx).is_err()
         || !verify_lane_sig_in(state, payer_pubkey, payer, tx_id, signature_bytes)
-        || *fee < ctx.min_fee
-        || !state.accounts.contains_key(recipient)
+        || !recipient_ok
     {
         return reject(state, *tx_id, "invalid bridged payment");
     }
 
+    if let Err(e) = debit_balance_checked(state, payer, *fee) {
+        return reject(state, *tx_id, e);
+    }
     let mut stage = StagedLedger::new(state);
     if let Err(e) = stage.debit_xcr(payer, *fee) {
         return reject(state, *tx_id, e);
@@ -102,54 +113,64 @@ pub fn converting_payment(
     if let Err(e) = stage.debit_asset(payer, in_asset_id, *max_in_units) {
         return reject(state, *tx_id, e);
     }
-    let (sold, bridge_xcr_bits) = match stage.sell_into_bids(in_asset_id, *max_in_units, 1) {
-        Ok(v) => v,
-        Err(e) => return reject(state, *tx_id, e),
+    // Stop selling once `min_out_amount_or_units` is covered on direct token->XCR conversions so
+    // an attacker cannot force a full-cap market dump of `max_in_units` at 1 bit.
+    let target_xcr = if out_asset_id.is_none() {
+        Some(*min_out_amount_or_units)
+    } else {
+        None
     };
-    if sold < *max_in_units {
-        stage.credit_asset(payer, in_asset_id, *max_in_units - sold);
+    let (sold, bridge_xcr_bits) =
+        match stage.sell_into_bids_up_to_xcr(in_asset_id, *max_in_units, 1, target_xcr) {
+            Ok(v) => v,
+            Err(e) => return reject(state, *tx_id, e),
+        };
+    if sold < *max_in_units
+        && let Err(e) = stage.credit_asset(payer, in_asset_id, *max_in_units - sold)
+    {
+        return reject(state, *tx_id, e);
     }
 
     let settled_amt: Amount;
     let msg: String;
     if let Some(target_aid) = out_asset_id {
         let (bought, spent_bits) =
-            match stage.buy_from_asks(target_aid, u64::MAX / 2, u64::MAX, bridge_xcr_bits) {
+            match stage.buy_from_asks(target_aid, u64::MAX / 2, u128::MAX, bridge_xcr_bits) {
                 Ok(v) => v,
                 Err(e) => return reject(state, *tx_id, e),
             };
-        if bought < *min_out_amount_or_units {
+        if u128::from(bought) < *min_out_amount_or_units {
             return reject(
                 state,
                 *tx_id,
                 "insufficient orderbook liquidity for bridged min_out units",
             );
         }
-        stage.credit_asset(recipient, target_aid, bought);
+        if let Err(e) = stage.credit_asset(recipient, target_aid, bought) {
+            return reject(state, *tx_id, e);
+        }
         if let Err(e) = stage.credit_xcr(payer, Amount::from_bits(bridge_xcr_bits - spent_bits)) {
             return reject(state, *tx_id, e);
         }
         settled_amt = Amount::ZERO;
         msg = format!("converting payment settled ({sold} in -> XCR -> {bought} out)");
     } else {
-        if bridge_xcr_bits < *min_out_amount_or_units {
+        let min_out_bits = *min_out_amount_or_units;
+        if bridge_xcr_bits < min_out_bits {
             return reject(
                 state,
                 *tx_id,
                 "insufficient Bid liquidity for min XCR delivery",
             );
         }
-        let deliver = Amount::from_bits(*min_out_amount_or_units);
+        let deliver = Amount::from_bits(min_out_bits);
         if let Err(e) = state.check_deposit_filter_allowed(payer, recipient, deliver) {
             return reject(state, *tx_id, e);
         }
         if let Err(e) = stage.credit_xcr(recipient, deliver) {
             return reject(state, *tx_id, e);
         }
-        if let Err(e) = stage.credit_xcr(
-            payer,
-            Amount::from_bits(bridge_xcr_bits - *min_out_amount_or_units),
-        ) {
+        if let Err(e) = stage.credit_xcr(payer, Amount::from_bits(bridge_xcr_bits - min_out_bits)) {
             return reject(state, *tx_id, e);
         }
         settled_amt = deliver;
@@ -182,7 +203,7 @@ pub fn token_fee_transfer(
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
-    let min_fee = ctx.min_fee;
+    let min_fee = weight_min_fee(req, ctx);
     let NodeRpcRequest::TokenFeeTransfer {
         xfer_id,
         asset_id,
@@ -231,21 +252,27 @@ pub fn token_fee_transfer(
     if let Err(e) = stage.debit_asset(sender, asset_id, total_asset_debit) {
         return reject(state, *xfer_id, e);
     }
-    let (sold_fee_units, fee_xcr_bits) = match stage.sell_into_bids(asset_id, *fee_token_units, 1) {
-        Ok(v) => v,
-        Err(e) => return reject(state, *xfer_id, e),
-    };
+    // Stop selling once `min_fee` is covered so we never dump all `fee_token_units` at 1 bit.
+    let (sold_fee_units, fee_xcr_bits) =
+        match stage.sell_into_bids_up_to_xcr(asset_id, *fee_token_units, 1, Some(min_fee.bits())) {
+            Ok(v) => v,
+            Err(e) => return reject(state, *xfer_id, e),
+        };
     if fee_xcr_bits < min_fee.bits() {
         return reject(
             state,
             *xfer_id,
-            "token fee offered does not cover 0.0005 XCR at the order book's bids",
+            "token fee offered does not cover minimum fee at the order book's bids",
         );
     }
-    if sold_fee_units < *fee_token_units {
-        stage.credit_asset(sender, asset_id, *fee_token_units - sold_fee_units);
+    if sold_fee_units < *fee_token_units
+        && let Err(e) = stage.credit_asset(sender, asset_id, *fee_token_units - sold_fee_units)
+    {
+        return reject(state, *xfer_id, e);
     }
-    stage.credit_asset(recipient, asset_id, *units);
+    if let Err(e) = stage.credit_asset(recipient, asset_id, *units) {
+        return reject(state, *xfer_id, e);
+    }
     let surplus_xcr = Amount::from_bits(fee_xcr_bits - min_fee.bits());
     if let Err(e) = stage.credit_xcr(sender, surplus_xcr) {
         return reject(state, *xfer_id, e);

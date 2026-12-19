@@ -34,6 +34,8 @@
 
 //! The order book: place and cancel a limit order, and read the open orders.
 
+use alloc::format;
+use alloc::vec;
 use xcr_consensus::StateHygieneRules;
 use xcr_contracts::lanes::verify_lane_sig_in;
 use xcr_contracts::order_book::{LimitOrder, order_cancel_digest};
@@ -41,8 +43,11 @@ use xcr_primitives::{Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredOrder, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::staged_ledger::StagedLedger;
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{StagedLedger, checked_quote_bits_u128};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged,
+};
 
 /// `PlaceOrder`: matches a signed limit order against the book and rests what is left (unless
 /// it is immediate-or-cancel). One `UpsertOrderBook` record carries every order, token and
@@ -80,9 +85,16 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         salt: *salt,
         signature_bytes: signature_bytes.clone(),
     };
-    if !ord.verify_in(state, chain) || *fee < ctx.min_fee || !state.tokens.contains_key(asset_id) {
+    if require_weight_fee(req, *fee, ctx).is_err()
+        || !ord.verify_in(state, chain)
+        || !state.tokens.contains_key(asset_id)
+    {
         return reject(state, *order_id, "invalid LimitOrder or unknown asset");
     }
+    let Some(initial_maker_bal) = state.accounts.get(maker).map(|p| p.state.balance) else {
+        return reject(state, *order_id, "Pocket not found");
+    };
+    let price_u128 = *price_bits_per_unit;
     let mut stage = StagedLedger::new(state);
     if let Err(e) = stage.debit_xcr(maker, *fee) {
         return reject(state, *order_id, e);
@@ -92,18 +104,19 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         if let Err(e) = stage.debit_asset(maker, asset_id, *asset_units) {
             return reject(state, *order_id, e);
         }
-        let (sold, xcr_bits) =
-            match stage.sell_into_bids(asset_id, *asset_units, *price_bits_per_unit) {
-                Ok(v) => v,
-                Err(e) => return reject(state, *order_id, e),
-            };
+        let (sold, xcr_bits) = match stage.sell_into_bids(asset_id, *asset_units, price_u128) {
+            Ok(v) => v,
+            Err(e) => return reject(state, *order_id, e),
+        };
         if let Err(e) = stage.credit_xcr(maker, Amount::from_bits(xcr_bits)) {
             return reject(state, *order_id, e);
         }
         let rem = asset_units - sold;
         if rem > 0 {
             if *immediate_or_cancel {
-                stage.credit_asset(maker, asset_id, rem);
+                if let Err(e) = stage.credit_asset(maker, asset_id, rem) {
+                    return reject(state, *order_id, e);
+                }
             } else {
                 let bond = Amount::from_bits(ctx.state_hygiene.order_storage_bond_bits);
                 if !bond.is_zero()
@@ -122,7 +135,7 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
                         asset_id: *asset_id,
                         is_sell_asset: true,
                         remaining_units: rem,
-                        price_bits_per_unit: *price_bits_per_unit,
+                        price_bits_per_unit: price_u128,
                         escrowed_xcr: bond,
                         closed: false,
                     },
@@ -134,26 +147,28 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             Amount::from_bits(xcr_bits).format_symbolic()
         )
     } else {
-        let Some(max_quote_bits) =
-            LimitOrder::checked_quote_bits(*asset_units, *price_bits_per_unit)
-        else {
+        let Some(max_quote_bits) = checked_quote_bits_u128(*asset_units, price_u128) else {
             return reject(state, *order_id, "order quote overflow");
         };
         if let Err(e) = stage.debit_xcr(maker, Amount::from_bits(max_quote_bits)) {
             return reject(state, *order_id, e);
         }
         let (bought, spent_bits) =
-            match stage.buy_from_asks(asset_id, *asset_units, *price_bits_per_unit, max_quote_bits)
-            {
+            match stage.buy_from_asks(asset_id, *asset_units, price_u128, max_quote_bits) {
                 Ok(v) => v,
                 Err(e) => return reject(state, *order_id, e),
             };
-        stage.credit_asset(maker, asset_id, bought);
+        if let Err(e) = stage.credit_asset(maker, asset_id, bought) {
+            return reject(state, *order_id, e);
+        }
         let rem_units = asset_units - bought;
         let rem_escrow_bits = if *immediate_or_cancel {
             0
         } else {
-            rem_units * (*price_bits_per_unit)
+            match checked_quote_bits_u128(rem_units, price_u128) {
+                Some(v) => v,
+                None => return reject(state, *order_id, "order escrow overflow"),
+            }
         };
         let refund_bits = max_quote_bits - spent_bits - rem_escrow_bits;
         if let Err(e) = stage.credit_xcr(maker, Amount::from_bits(refund_bits)) {
@@ -180,7 +195,7 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
                     asset_id: *asset_id,
                     is_sell_asset: false,
                     remaining_units: rem_units,
-                    price_bits_per_unit: *price_bits_per_unit,
+                    price_bits_per_unit: price_u128,
                     escrowed_xcr: Amount::from_bits(total_escrow_bits),
                     closed: false,
                 },
@@ -191,6 +206,14 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             Amount::from_bits(rem_escrow_bits).format_symbolic()
         )
     };
+
+    let final_maker_bal = stage.account_bal(maker).unwrap_or(Amount::ZERO);
+    if let Some(net_debit) = initial_maker_bal.checked_sub(final_maker_bal)
+        && !net_debit.is_zero()
+        && let Err(e) = debit_balance_checked(state, maker, net_debit)
+    {
+        return reject(state, *order_id, e);
+    }
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let ((order_updates, asset_updates, account_updates), archive_rec) =
@@ -262,17 +285,18 @@ fn cancel_inner(
         existing.escrowed_xcr.bits()
     } else {
         let quote_bits =
-            LimitOrder::checked_quote_bits(existing.remaining_units, existing.price_bits_per_unit)
+            checked_quote_bits_u128(existing.remaining_units, existing.price_bits_per_unit)
                 .unwrap_or(0);
         existing.escrowed_xcr.bits().saturating_sub(quote_bits)
     };
+    // Compute retention strictly against the bond actually locked with this order, not the current
+    // `state_hygiene.order_storage_bond_bits` (which may have changed after the order was placed).
     let retention_bits = if state_hygiene.is_enabled()
-        && state_hygiene.order_storage_bond_bits > 0
+        && locked_bond_bits > 0
         && state_hygiene.early_cancel_retention_bps > 0
     {
-        ((state_hygiene.order_storage_bond_bits as u128
-            * state_hygiene.early_cancel_retention_bps as u128)
-            / 10_000) as u64
+        locked_bond_bits.saturating_mul(u128::from(state_hygiene.early_cancel_retention_bps))
+            / 10_000
     } else {
         0
     }
@@ -285,8 +309,10 @@ fn cancel_inner(
         .unwrap_or(Amount::ZERO);
 
     let mut stage = StagedLedger::new(state);
-    if existing.is_sell_asset {
-        stage.credit_asset(maker, &existing.asset_id, existing.remaining_units);
+    if existing.is_sell_asset
+        && let Err(e) = stage.credit_asset(maker, &existing.asset_id, existing.remaining_units)
+    {
+        return reject(state, *order_id, e);
     }
     if let Err(e) = stage.credit_xcr(maker, refund) {
         return reject(state, *order_id, e);
@@ -397,7 +423,7 @@ mod tests {
                     true,
                 );
 
-                let fee = ctx.min_fee;
+                let fee = crate::test_fee(&ctx);
                 let ord = LimitOrder::sign_new(
                     &chain,
                     &seed,
@@ -428,7 +454,7 @@ mod tests {
                 else {
                     panic!("expected resting order write");
                 };
-                let mut unsettled_bits: u64 =
+                let mut unsettled_bits: u128 =
                     place_change.fees.iter().map(|f| f.unburned().bits()).sum();
                 for rec in place_change.records {
                     state.apply_in_memory(rec, true);
@@ -458,8 +484,9 @@ mod tests {
                     panic!("expected cancel write");
                 };
 
-                // 1% of 10,000 bits = 100 bits retained via charge_split.
-                let expected_retention = Amount::from_bits(100);
+                // 1% of the locked storage bond retained via charge_split.
+                let expected_retention =
+                    Amount::from_bits(ctx.state_hygiene.order_storage_bond_bits / 100);
                 let expected_split = charge_split(legacy_supply_floor_bps, expected_retention);
                 assert_eq!(cancel_change.fees, vec![expected_split]);
                 let [WalRecord::UpsertOrderBook { fee_burned, .. }] =
@@ -473,13 +500,13 @@ mod tests {
                     .fees
                     .iter()
                     .map(|f| f.unburned().bits())
-                    .sum::<u64>();
+                    .sum::<u128>();
                 for rec in cancel_change.records {
                     state.apply_in_memory(rec, true);
                 }
 
-                assert!(state.book_orders[&ord.order_id].closed);
-                assert!(state.book_orders[&ord.order_id].escrowed_xcr.is_zero());
+                assert!(!state.book_orders.contains_key(&ord.order_id));
+                assert_eq!(state.locked_contracts_total_bits, 0);
                 assert_eq!(state.asset_balances[&(maker, asset)], 500);
 
                 let final_account_bits = state.accounts[&maker].state.balance.bits();

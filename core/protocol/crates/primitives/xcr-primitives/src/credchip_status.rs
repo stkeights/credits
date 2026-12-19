@@ -33,6 +33,10 @@
 // ============================================================================================== //
 
 //! Four-dot Credchip hardware and wallet status indicator.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local hardware-card and wallet UI status struct; never serialized on-chain
+//!   or committed into consensus state.
 
 /// 4-Dot Credchip visual status indicator surfaced on hardware cards and mobile wallets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

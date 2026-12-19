@@ -34,7 +34,13 @@
 
 //! Url-safe base64 without padding (RFC 4648 §5): the text form of codes that travel by QR
 //! code or text message.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: Off-chain text/QR encoding (no L1 consensus fork); changing the alphabet
+//!   or decoding rules breaks cross-wallet link and QR interoperability.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Url-safe base64 without padding (RFC 4648 §5).

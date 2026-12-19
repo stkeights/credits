@@ -44,6 +44,7 @@ const SMALL: HandoverThresholds = HandoverThresholds {
     day_epochs: 4,
     window_days: 3,
     release_supermajority_bps: 8_500,
+    sunset_epoch: 0,
 };
 
 fn addr(i: u32) -> Address {
@@ -68,7 +69,7 @@ fn feed(
 ) -> Option<u64> {
     let mut retired = None;
     for e in from..to {
-        if s.observe_seal(e, fee, authors, &SMALL, None) {
+        if s.observe_seal(e, u128::from(fee), authors, &SMALL, None) {
             retired = Some(e);
         }
     }
@@ -315,4 +316,41 @@ fn the_ledger_records_the_handover_and_a_snapshot_carries_it() {
         c.apply_in_memory(r, true);
     }
     assert_eq!(c.release_keys_retired_at_epoch(), Some(last));
+    // restore() must never un-retire `keys_retired_at_epoch`.
+    c.apply_restore_release_handover_mem(HandoverSummary::default(), &[(addr(1), 99)], true);
+    assert_eq!(c.release_keys_retired_at_epoch(), Some(last));
+    assert!(c.release_handover.day_compute.is_empty());
+}
+
+#[test]
+fn hybrid_hard_sunset_and_ninety_percent_fee_days_threshold() {
+    let mut s = ReleaseHandoverState::default();
+    let sunset_th = HandoverThresholds {
+        sunset_epoch: 500,
+        ..SMALL
+    };
+    assert!(!s.observe_seal(499, 0, &[], &sunset_th, None));
+    assert!(s.keys_retired_at_epoch().is_none());
+    assert!(s.observe_seal(500, 0, &[], &sunset_th, None));
+    assert_eq!(s.keys_retired_at_epoch(), Some(500));
+
+    // restore() clears stale day_compute when replacing summary.
+    let mut r = ReleaseHandoverState::default();
+    r.day_compute.insert(addr(99), 50);
+    let next = HandoverSummary {
+        day: 2,
+        ..Default::default()
+    };
+    r.restore(next, &[(addr(1), 10)], None);
+    assert_eq!(r.day_compute.len(), 1);
+    assert_eq!(r.day_compute.get(&addr(1)), Some(&10));
+
+    // 90% of 30 days = 27 non-empty days passes; 26 fails.
+    let mut days_27 = vec![0u128; 30];
+    for d in days_27.iter_mut().take(27) {
+        *d = 1;
+    }
+    assert!(fee_days_active_enough(&days_27, 30));
+    days_27[26] = 0;
+    assert!(!fee_days_active_enough(&days_27, 30));
 }

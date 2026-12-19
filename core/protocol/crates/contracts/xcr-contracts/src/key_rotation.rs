@@ -54,11 +54,12 @@
 //! never sent goes stale: it is accepted only in seals within a fixed number of epochs of the
 //! epoch it names ([`RotationLimits`]).
 
+use alloc::vec::Vec;
 use xcr_crypto::{
-    ForsFewTimeKeypair, KeyRotationCert, Keypair, PublicKey, RotationAuth, Signature,
-    SignatureScheme, domain_hash,
+    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, Keypair,
+    MAX_MULTISIG_MEMBERS, PublicKey, RotationAuth, Signature, SignatureScheme, domain_hash,
 };
-use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
 /// What the ledger keeps for an account whose key is no longer simply "the key that hashes to
 /// the address": one that has rotated, or has registered an escape root.
@@ -466,6 +467,33 @@ pub fn sign_key_rotation(
     })
 }
 
+/// Rotation signing digest binding an explicit `max_fee` cap.
+#[allow(clippy::too_many_arguments)]
+pub fn key_rotation_digest_with_fee(
+    chain: &ChainDomain,
+    account: &Address,
+    generation: u32,
+    previous_pubkey: &PublicKey,
+    new_pubkey: &PublicKey,
+    effective_epoch: EpochId,
+    max_fee: Amount,
+) -> Hash32 {
+    xcr_crypto::chain_domain_hash(
+        "XCR.ACCOUNT.KEY_ROTATION_FEE.V1",
+        chain,
+        &[
+            account.as_bytes(),
+            &generation.to_le_bytes(),
+            &[previous_pubkey.scheme as u8],
+            previous_pubkey.merkle_root.as_bytes(),
+            &[new_pubkey.scheme as u8],
+            new_pubkey.merkle_root.as_bytes(),
+            &effective_epoch.0.to_le_bytes(),
+            &max_fee.bits().to_le_bytes(),
+        ],
+    )
+}
+
 /// Signs a rotation of `account` away from `previous_pubkey` under the account's escape key,
 /// for when the outgoing key can no longer be trusted to sign.
 pub fn sign_key_rotation_with_escape(
@@ -473,7 +501,7 @@ pub fn sign_key_rotation_with_escape(
     account: &Address,
     generation: u32,
     previous_pubkey: &PublicKey,
-    escape: &ForsFewTimeKeypair,
+    escape: &mut ForsFewTimeKeypair,
     incoming_seed: &[u8; 32],
     effective_epoch: EpochId,
 ) -> Result<KeyRotationCert, &'static str> {
@@ -498,7 +526,9 @@ pub fn sign_key_rotation_with_escape(
         effective_epoch,
         auth: RotationAuth::PostLatticeEscape {
             escape_pubkey: escape.public_key(),
-            escape_sig: escape.sign(digest.as_bytes()),
+            escape_sig: escape
+                .sign(digest.as_bytes())
+                .map_err(|_| "FORS escape signature budget exhausted")?,
         },
         new_key_pop_sig: sign_cert(&mut incoming, &digest)?,
     })
@@ -509,12 +539,357 @@ fn sign_cert(kp: &mut Keypair, digest: &Hash32) -> Result<Signature, &'static st
         .ok_or("only hybrid account keys can sign a key change")
 }
 
+/// Domain tag for [`MultisigEscapePolicy::commitment`].
+pub const MULTISIG_ESCAPE_POLICY_TAG: &str = "XCR.MULTISIG.ESCAPE_POLICY.V1";
+
+/// Pure hash-based post-lattice escape key bound inside a [`MultisigEscapePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeKeyKind {
+    /// FORS-SHA256-32x8 few-time hash-based escape root (`MAX_ESCAPE_SIGNATURES = 8`).
+    ForsRoot(Hash32),
+    /// Stateless FIPS 205 SLH-DSA-SHAKE-128s/f 32-byte public key.
+    SlhDsaKey(Hash32),
+}
+
+impl EscapeKeyKind {
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::ForsRoot(_) => 1,
+            Self::SlhDsaKey(_) => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn root(self) -> Hash32 {
+        match self {
+            Self::ForsRoot(h) | Self::SlhDsaKey(h) => h,
+        }
+    }
+}
+
+/// Single hash-based escape signature share presented against a [`MultisigEscapePolicy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultisigEscapeShare {
+    /// FORS few-time escape signature matching `EscapeKeyKind::ForsRoot` at `index`.
+    Fors {
+        index: u8,
+        escape_pubkey: ForsFewTimePublicKey,
+        escape_sig: ForsFewTimeSignature,
+    },
+    /// Stateless SLH-DSA signature matching `EscapeKeyKind::SlhDsaKey` at `index`.
+    SlhDsa { index: u8, signature: Signature },
+}
+
+impl MultisigEscapeShare {
+    #[inline]
+    pub const fn index(&self) -> u8 {
+        match self {
+            Self::Fors { index, .. } | Self::SlhDsa { index, .. } => *index,
+        }
+    }
+}
+
+/// Post-lattice escape policy binding a `k`-of-`n` `HybridMultisig` account to one or more
+/// pure hash-based (`FORS` / `SLH-DSA`) escape keys with an explicit `escape_threshold`.
+///
+/// Allows `HybridMultisig` accounts to register a hash-based escape root and execute either
+/// routine `k`-of-`n` multisig key rotations or emergency post-lattice escapes to `SlhDsa`,
+/// `HybridMlDsa87`, or a replacement `HybridMultisig` policy without barring multisig accounts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigEscapePolicy {
+    pub account: Address,
+    pub escape_threshold: u8,
+    pub escape_keys: Vec<EscapeKeyKind>,
+    pub escape_signed_only: bool,
+}
+
+impl MultisigEscapePolicy {
+    /// Constructs a canonical [`MultisigEscapePolicy`], sorting `escape_keys` deterministically
+    /// and enforcing `1 <= escape_threshold <= escape_keys.len() <= MAX_MULTISIG_MEMBERS` with
+    /// distinct, non-zero hash-based roots.
+    pub fn new(
+        account: Address,
+        escape_threshold: u8,
+        mut escape_keys: Vec<EscapeKeyKind>,
+        escape_signed_only: bool,
+    ) -> Option<Self> {
+        if escape_threshold == 0
+            || usize::from(escape_threshold) > escape_keys.len()
+            || escape_keys.len() > MAX_MULTISIG_MEMBERS
+        {
+            return None;
+        }
+        if escape_keys.iter().any(|k| k.root() == Hash32::ZERO) {
+            return None;
+        }
+        escape_keys.sort_by(|a, b| {
+            a.tag()
+                .cmp(&b.tag())
+                .then_with(|| a.root().as_bytes().cmp(b.root().as_bytes()))
+        });
+        if escape_keys.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        Some(Self {
+            account,
+            escape_threshold,
+            escape_keys,
+            escape_signed_only,
+        })
+    }
+
+    /// Convenience constructor for a 1-of-1 FORS escape policy on a multisig account.
+    pub fn single_fors(
+        account: Address,
+        fors_root: Hash32,
+        escape_signed_only: bool,
+    ) -> Option<Self> {
+        Self::new(
+            account,
+            1,
+            alloc::vec![EscapeKeyKind::ForsRoot(fors_root)],
+            escape_signed_only,
+        )
+    }
+
+    /// Convenience constructor for a 1-of-1 SLH-DSA escape policy on a multisig account.
+    pub fn single_slh_dsa(
+        account: Address,
+        slh_dsa_pk: Hash32,
+        escape_signed_only: bool,
+    ) -> Option<Self> {
+        Self::new(
+            account,
+            1,
+            alloc::vec![EscapeKeyKind::SlhDsaKey(slh_dsa_pk)],
+            escape_signed_only,
+        )
+    }
+
+    /// Canonical encoding: `account (32) || threshold (1) || escape_signed_only (1) || n (1) || n * (tag (1) || root (32))`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(35 + self.escape_keys.len() * 33);
+        out.extend_from_slice(self.account.as_bytes());
+        out.push(self.escape_threshold);
+        out.push(u8::from(self.escape_signed_only));
+        out.push(self.escape_keys.len() as u8);
+        for k in &self.escape_keys {
+            out.push(k.tag());
+            out.extend_from_slice(k.root().as_bytes());
+        }
+        out
+    }
+
+    /// Decodes a canonical [`MultisigEscapePolicy`], rejecting non-canonical key order,
+    /// duplicates, zero roots, invalid flags, and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 35 {
+            return None;
+        }
+        let account = Address::from_bytes(bytes[0..32].try_into().ok()?);
+        let escape_threshold = bytes[32];
+        let escape_signed_only = match bytes[33] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let n = usize::from(bytes[34]);
+        if n == 0 || n > MAX_MULTISIG_MEMBERS || bytes.len() != 35 + n * 33 {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = 35 + i * 33;
+            let tag = bytes[off];
+            let root = Hash32::from_bytes(bytes[off + 1..off + 33].try_into().ok()?);
+            let kind = match tag {
+                1 => EscapeKeyKind::ForsRoot(root),
+                2 => EscapeKeyKind::SlhDsaKey(root),
+                _ => return None,
+            };
+            keys.push(kind);
+        }
+        let canonical = Self::new(account, escape_threshold, keys.clone(), escape_signed_only)?;
+        (canonical.escape_keys == keys).then_some(canonical)
+    }
+
+    /// Canonical 32-byte commitment stored in [`KeyRecord::escape_root`].
+    pub fn commitment(&self) -> Hash32 {
+        domain_hash(MULTISIG_ESCAPE_POLICY_TAG, &[&self.encode()])
+    }
+
+    /// Verifies exactly `escape_threshold` strictly ascending distinct hash-based escape shares
+    /// over `digest`.
+    pub fn verify_escape_shares(&self, digest: &Hash32, shares: &[MultisigEscapeShare]) -> bool {
+        if shares.len() != usize::from(self.escape_threshold) {
+            return false;
+        }
+        if !shares.windows(2).all(|w| w[0].index() < w[1].index()) {
+            return false;
+        }
+        for share in shares {
+            let Some(&kind) = self.escape_keys.get(usize::from(share.index())) else {
+                return false;
+            };
+            let ok = match (kind, share) {
+                (
+                    EscapeKeyKind::ForsRoot(expected_root),
+                    MultisigEscapeShare::Fors {
+                        escape_pubkey,
+                        escape_sig,
+                        ..
+                    },
+                ) => {
+                    escape_pubkey.root == expected_root
+                        && escape_pubkey.verify(digest.as_bytes(), escape_sig)
+                }
+                (
+                    EscapeKeyKind::SlhDsaKey(pk_root),
+                    MultisigEscapeShare::SlhDsa { signature, .. },
+                ) => {
+                    let pk = PublicKey {
+                        scheme: SignatureScheme::SlhDsa,
+                        merkle_root: pk_root,
+                    };
+                    pk.verify(digest.as_bytes(), signature)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Registers a [`MultisigEscapePolicy`] for a `HybridMultisig` account, verified by a `k`-of-`n`
+/// multisig signature over [`escape_root_register_digest_for`] committing to
+/// `policy.commitment()`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_multisig_escape_registration(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: Option<&KeyRecord>,
+    presented_pubkey: &PublicKey,
+    policy: &MultisigEscapePolicy,
+    fee: Amount,
+    multisig_sig_bytes: &[u8],
+) -> Result<KeyRecord, EscapeRootError> {
+    if presented_pubkey.scheme != SignatureScheme::HybridMultisig {
+        return Err(EscapeRootError::NotTheActiveKey);
+    }
+    if policy.account != *account {
+        return Err(EscapeRootError::InvalidEscapeRoot);
+    }
+    let validated =
+        MultisigEscapePolicy::decode(&policy.encode()).ok_or(EscapeRootError::InvalidEscapeRoot)?;
+    let commitment = validated.commitment();
+    check_escape_root_registration(
+        chain,
+        account,
+        current_key_record,
+        presented_pubkey,
+        &commitment,
+        fee,
+        validated.escape_signed_only,
+        multisig_sig_bytes,
+    )
+}
+
+/// Verifies an emergency post-lattice escape rotation of a `HybridMultisig` account authorized by
+/// its registered [`MultisigEscapePolicy`] (`FORS` and/or `SLH-DSA` threshold shares) plus
+/// proof-of-possession from `new_pubkey` (e.g. `SlhDsa`, `HybridMlDsa87`, or a new
+/// `HybridMultisig`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_multisig_escape_rotation(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: Option<&KeyRecord>,
+    previous_pubkey: &PublicKey,
+    new_pubkey: &PublicKey,
+    generation: u32,
+    effective_epoch: EpochId,
+    seal_epoch: EpochId,
+    limits: &RotationLimits<'_>,
+    policy: &MultisigEscapePolicy,
+    escape_shares: &[MultisigEscapeShare],
+    new_key_pop_sig: &Signature,
+) -> Result<KeyRecord, KeyRotationError> {
+    if policy.account != *account {
+        return Err(KeyRotationError::WrongAccount);
+    }
+    let stored_generation = current_key_record.map_or(0, |r| r.generation);
+    let expected = stored_generation
+        .checked_add(1)
+        .ok_or(KeyRotationError::GenerationExhausted)?;
+    if generation != expected {
+        return Err(KeyRotationError::WrongGeneration {
+            expected,
+            got: generation,
+        });
+    }
+    if !authorised_spend_key(account, current_key_record, previous_pubkey) {
+        return Err(KeyRotationError::NotTheActiveKey);
+    }
+    if *new_pubkey == *previous_pubkey {
+        return Err(KeyRotationError::SameKey);
+    }
+    if !limits.allowed_new_schemes.contains(&new_pubkey.scheme) || !new_pubkey.scheme.is_pq_safe() {
+        return Err(KeyRotationError::SchemeNotAllowed);
+    }
+    let effective = effective_epoch.0;
+    if effective > seal_epoch.0.saturating_add(limits.max_future_epochs) {
+        return Err(KeyRotationError::NotYetValid {
+            effective_epoch: effective,
+            seal_epoch: seal_epoch.0,
+        });
+    }
+    if seal_epoch.0 > effective.saturating_add(limits.max_age_epochs) {
+        return Err(KeyRotationError::Expired {
+            effective_epoch: effective,
+            seal_epoch: seal_epoch.0,
+        });
+    }
+    let digest = KeyRotationCert::signing_digest(
+        chain,
+        account,
+        generation,
+        previous_pubkey,
+        new_pubkey,
+        effective_epoch,
+    );
+    if !new_pubkey.verify(digest.as_bytes(), new_key_pop_sig) {
+        return Err(KeyRotationError::NoProofOfPossession);
+    }
+    let Some(stored_root) = current_key_record.and_then(|r| r.escape_root) else {
+        return Err(KeyRotationError::NoEscapeRoot);
+    };
+    let Some(validated) = MultisigEscapePolicy::decode(&policy.encode()) else {
+        return Err(KeyRotationError::WrongEscapeKey);
+    };
+    if validated.commitment() != stored_root {
+        return Err(KeyRotationError::WrongEscapeKey);
+    }
+    if !validated.verify_escape_shares(&digest, escape_shares) {
+        return Err(KeyRotationError::BadEscapeSignature);
+    }
+    Ok(KeyRecord {
+        generation: expected,
+        active_pubkey: *new_pubkey,
+        escape_root: Some(stored_root),
+        escape_signed_only: current_key_record.is_some_and(|r| r.escape_signed_only),
+    })
+}
+
 mod escape_root;
 pub use escape_root::{
     ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeRootError, MAX_ESCAPE_SIGNATURES,
     check_escape_root_registration, check_escape_root_replacement, escape_keypair,
-    escape_root_register_digest, escape_root_register_digest_for, escape_root_replace_digest,
-    escape_sig_use_nullifier, sign_escape_root_register, sign_escape_root_replace,
+    escape_root_pop_digest, escape_root_register_digest, escape_root_register_digest_for,
+    escape_root_replace_digest, escape_sig_use_nullifier, sign_escape_root_register,
+    sign_escape_root_replace,
 };
 
 #[cfg(test)]
@@ -878,7 +1253,7 @@ mod tests {
     #[test]
     fn escape_rotation_needs_the_registered_root() {
         let a = account();
-        let escape = escape_keypair(&S0);
+        let mut escape = escape_keypair(&S0);
         let root = escape.public_key().root;
         // Registration by the active key creates a generation-0 record.
         let fee = Amount::from_bits(500);
@@ -911,8 +1286,9 @@ mod tests {
         );
 
         // Rotate with the escape key alone: the outgoing key signs nothing.
-        let c = sign_key_rotation_with_escape(&crate::TEST_CHAIN, &a, 1, &pk(&S0), &escape, &S1, E)
-            .unwrap();
+        let c =
+            sign_key_rotation_with_escape(&crate::TEST_CHAIN, &a, 1, &pk(&S0), &mut escape, &S1, E)
+                .unwrap();
         assert!(c.verify(&crate::TEST_CHAIN, 1, &pk(&S0), Some(&root)));
         let r1 = rotate(Some(&r0), &c, 1_000).unwrap();
         assert_eq!(r1.generation, 1);
@@ -931,13 +1307,13 @@ mod tests {
             Err(KeyRotationError::NoEscapeRoot)
         );
         // A thief's own escape key against an account with a root.
-        let thief_escape = escape_keypair(&THIEF);
+        let mut thief_escape = escape_keypair(&THIEF);
         let t = sign_key_rotation_with_escape(
             &crate::TEST_CHAIN,
             &a,
             1,
             &pk(&S0),
-            &thief_escape,
+            &mut thief_escape,
             &THIEF,
             E,
         )
@@ -974,7 +1350,7 @@ mod tests {
         );
         // The escape path still requires the outgoing key to be the active key...
         let wrong_prev =
-            sign_key_rotation_with_escape(&crate::TEST_CHAIN, &a, 1, &pk(&S2), &escape, &S1, E)
+            sign_key_rotation_with_escape(&crate::TEST_CHAIN, &a, 1, &pk(&S2), &mut escape, &S1, E)
                 .unwrap();
         assert_eq!(
             rotate(Some(&r0), &wrong_prev, 1_000),
@@ -1324,7 +1700,7 @@ mod tests {
     #[test]
     fn escape_signed_only_refuses_the_outgoing_key_form() {
         let a = account();
-        let escape = escape_keypair(&S0);
+        let mut escape = escape_keypair(&S0);
         let root = escape.public_key().root;
         let r0 = KeyRecord {
             generation: 0,
@@ -1334,7 +1710,7 @@ mod tests {
         };
         let routine = sign_key_rotation(&crate::TEST_CHAIN, &a, 1, &S0, &S1, E).unwrap();
         let by_escape =
-            sign_key_rotation_with_escape(&crate::TEST_CHAIN, &a, 1, &pk(&S0), &escape, &S1, E)
+            sign_key_rotation_with_escape(&crate::TEST_CHAIN, &a, 1, &pk(&S0), &mut escape, &S1, E)
                 .unwrap();
         // The network flag.
         let strict = RotationLimits {
@@ -1392,5 +1768,197 @@ mod tests {
                 .unwrap();
         assert!(after.escape_signed_only);
         assert_eq!(after.escape_root, Some(root));
+    }
+
+    #[test]
+    fn two_of_three_multisig_registers_post_lattice_escape_and_rotates_to_slh_dsa_and_hybrid87() {
+        use xcr_crypto::{MultisigPolicy, SlhDsaParams};
+
+        let mut m0 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa1; 32]);
+        let mut m1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa2; 32]);
+        let mut m2 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa3; 32]);
+        let msig_policy =
+            MultisigPolicy::new(2, vec![m0.public_key(), m1.public_key(), m2.public_key()])
+                .unwrap();
+        let msig_pk = msig_policy.account_public_key();
+        let msig_account = msig_pk.to_address();
+        assert_eq!(msig_pk.scheme, SignatureScheme::HybridMultisig);
+
+        // Bind a 2-of-2 post-lattice escape policy (one FORS root + one SLH-DSA key) to the
+        // 2-of-3 HybridMultisig account, authorized by a 2-of-3 multisig signature.
+        let mut escape_fors = ForsFewTimeKeypair::from_seed([0xb1; 32]);
+        let mut escape_slh = Keypair::from_slh_dsa_seed(SlhDsaParams::SHAKE_128F, [0xb2; 48]);
+        let escape_policy = MultisigEscapePolicy::new(
+            msig_account,
+            2,
+            vec![
+                EscapeKeyKind::ForsRoot(escape_fors.public_key().root),
+                EscapeKeyKind::SlhDsaKey(escape_slh.public_key().merkle_root),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            MultisigEscapePolicy::decode(&escape_policy.encode()),
+            Some(escape_policy.clone())
+        );
+        // Indices in canonical policy order: 0 = ForsRoot (tag 1), 1 = SlhDsaKey (tag 2).
+        assert_eq!(
+            escape_policy.escape_keys[0],
+            EscapeKeyKind::ForsRoot(escape_fors.public_key().root)
+        );
+        assert_eq!(
+            escape_policy.escape_keys[1],
+            EscapeKeyKind::SlhDsaKey(escape_slh.public_key().merkle_root)
+        );
+
+        let fee = Amount::from_bits(500);
+        let reg_digest = escape_root_register_digest_for(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            &msig_pk,
+            &escape_policy.commitment(),
+            fee,
+            false,
+        );
+        let sh0 = msig_policy
+            .sign_share(&mut m0, reg_digest.as_bytes())
+            .unwrap();
+        let sh1 = msig_policy
+            .sign_share(&mut m1, reg_digest.as_bytes())
+            .unwrap();
+        let msig_reg_sig = msig_policy
+            .combine(&[sh0, sh1], reg_digest.as_bytes())
+            .unwrap();
+
+        let rec0 = check_multisig_escape_registration(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            None,
+            &msig_pk,
+            &escape_policy,
+            fee,
+            &msig_reg_sig.to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(rec0.generation, 0);
+        assert_eq!(rec0.active_pubkey, msig_pk);
+        assert_eq!(rec0.escape_root, Some(escape_policy.commitment()));
+
+        let all_pq_limits = RotationLimits {
+            max_future_epochs: 2,
+            max_age_epochs: 100,
+            allowed_new_schemes: &[
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                SignatureScheme::HybridMlDsa87,
+                SignatureScheme::HybridMultisig,
+                SignatureScheme::SlhDsa,
+            ],
+            escape_signed_only: false,
+        };
+
+        // 1. Routine 2-of-3 multisig key rotation directly to HybridMlDsa87 (without barring multisig!):
+        let mut cat5_target = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0xc1; 32]);
+        let rot1_digest = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            1,
+            &msig_pk,
+            &cat5_target.public_key(),
+            E,
+        );
+        let rsh1 = msig_policy
+            .sign_share(&mut m1, rot1_digest.as_bytes())
+            .unwrap();
+        let rsh2 = msig_policy
+            .sign_share(&mut m2, rot1_digest.as_bytes())
+            .unwrap();
+        let msig_rot_sig = msig_policy
+            .combine(&[rsh1, rsh2], rot1_digest.as_bytes())
+            .unwrap();
+        let cert_to_hybrid87 = KeyRotationCert {
+            account: msig_account,
+            generation: 1,
+            previous_pubkey: msig_pk,
+            new_pubkey: cat5_target.public_key(),
+            effective_epoch: E,
+            auth: RotationAuth::OutgoingSpendKey(msig_rot_sig),
+            new_key_pop_sig: cat5_target
+                .sign_publishing_key_bundle(rot1_digest.as_bytes())
+                .unwrap(),
+        };
+        let rec1 = check_key_rotation(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            Some(&rec0),
+            &cert_to_hybrid87,
+            E,
+            &all_pq_limits,
+        )
+        .unwrap();
+        assert_eq!(rec1.generation, 1);
+        assert_eq!(rec1.active_pubkey, cat5_target.public_key());
+        assert_eq!(rec1.escape_root, Some(escape_policy.commitment()));
+
+        // 2. Emergency post-lattice escape rotation from the 2-of-3 multisig (rec0) directly to
+        //    pure hash-based SlhDsa using the 2-of-2 FORS + SLH-DSA escape policy:
+        let mut slh_target = Keypair::from_slh_dsa_seed(SlhDsaParams::SHAKE_128F, [0xd1; 48]);
+        let esc_digest = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            1,
+            &msig_pk,
+            &slh_target.public_key(),
+            E,
+        );
+        let slh_pop = slh_target.sign(esc_digest.as_bytes());
+        let share_fors = MultisigEscapeShare::Fors {
+            index: 0,
+            escape_pubkey: escape_fors.public_key(),
+            escape_sig: escape_fors.sign(esc_digest.as_bytes()).unwrap(),
+        };
+        let share_slh = MultisigEscapeShare::SlhDsa {
+            index: 1,
+            signature: escape_slh.sign(esc_digest.as_bytes()),
+        };
+
+        // 1-of-2 escape shares must fail (below threshold = 2).
+        assert_eq!(
+            check_multisig_escape_rotation(
+                &crate::TEST_CHAIN,
+                &msig_account,
+                Some(&rec0),
+                &msig_pk,
+                &slh_target.public_key(),
+                1,
+                E,
+                E,
+                &all_pq_limits,
+                &escape_policy,
+                core::slice::from_ref(&share_fors),
+                &slh_pop,
+            ),
+            Err(KeyRotationError::BadEscapeSignature)
+        );
+
+        // Full 2-of-2 escape shares succeed and migrate the multisig account to SlhDsa!
+        let rec_escaped = check_multisig_escape_rotation(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            Some(&rec0),
+            &msig_pk,
+            &slh_target.public_key(),
+            1,
+            E,
+            E,
+            &all_pq_limits,
+            &escape_policy,
+            &[share_fors, share_slh],
+            &slh_pop,
+        )
+        .unwrap();
+        assert_eq!(rec_escaped.generation, 1);
+        assert_eq!(rec_escaped.active_pubkey, slh_target.public_key());
+        assert_eq!(rec_escaped.active_pubkey.scheme, SignatureScheme::SlhDsa);
     }
 }

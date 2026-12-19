@@ -1,0 +1,816 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Pure, zero-I/O transport datagram framing (`XQ02`), packet fragmentation (`XQF2`/`XQF3`),
+//! stateless return-routability cookie codecs (`XQC1`/`XQR1`), and inbound handshake ID
+//! derivation.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: `XQ02` header layout, `XQF2`/`XQF3` fragment headers and MAC domains,
+//!   `XQC1`/`XQR1` cookie frames, and `XCR.NET.INBOUND_HANDSHAKE_ID.V1` are live peer wire
+//!   formats; incompatible edits partition the mesh or break multi-datagram traffic.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+use core::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+use xcr_crypto::{HandshakeInit, ct_eq_slice, domain_hash};
+use xcr_primitives::Hash32;
+
+use crate::{ChannelTag, MAX_FRAGMENTED_PACKET_BYTES, WireFrame};
+
+// ── XQ02 1-RTT Datagram Header ──────────────────────────────────────────────────────────────────
+
+/// 4-byte transport header magic (`"XQ02"`). `"XQ01"`, the header with acknowledgement fields,
+/// is retired.
+pub const QUIC_UDP_MAGIC: [u8; 4] = *b"XQ02";
+
+/// The one packet type: an unacknowledged 1-RTT datagram carrying one frame.
+pub const FLAG_DATAGRAM_1RTT: u8 = 0x01;
+
+/// Fixed 21-byte `XQ02` header length: 4 magic + 1 packet type + 8 conn_id + 8 pkt_num.
+pub const XQ02_HEADER_LEN: usize = 21;
+
+/// Writes the 21-byte `XQ02` 1-RTT header into `out`.
+#[inline]
+pub fn write_quic_header(out: &mut Vec<u8>, connection_id: u64, packet_number: u64) {
+    out.extend_from_slice(&QUIC_UDP_MAGIC);
+    out.push(FLAG_DATAGRAM_1RTT);
+    out.extend_from_slice(&connection_id.to_le_bytes());
+    out.extend_from_slice(&packet_number.to_le_bytes());
+}
+
+/// Decoded UDP transport packet: one `XCR1` [`WireFrame`] behind the 21-byte `XQ02` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Xq02Header {
+    pub connection_id: u64,
+    pub packet_number: u64,
+    pub frame: WireFrame,
+}
+
+impl Xq02Header {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(XQ02_HEADER_LEN + 18 + self.frame.payload.len());
+        write_quic_header(&mut out, self.connection_id, self.packet_number);
+        WireFrame::encode_raw_into(self.frame.channel, &self.frame.payload, &mut out);
+        out
+    }
+
+    /// Parses one packet. Any packet type other than [`FLAG_DATAGRAM_1RTT`] is refused.
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < XQ02_HEADER_LEN
+            || raw[0..4] != QUIC_UDP_MAGIC
+            || raw[4] != FLAG_DATAGRAM_1RTT
+        {
+            return None;
+        }
+        Some(Self {
+            connection_id: u64::from_le_bytes(raw[5..13].try_into().ok()?),
+            packet_number: u64::from_le_bytes(raw[13..21].try_into().ok()?),
+            frame: WireFrame::decode(&raw[XQ02_HEADER_LEN..])?,
+        })
+    }
+}
+
+/// Bytes of one `XQ02` datagram before fragmentation: 21-byte header, 18-byte `WireFrame`
+/// envelope, and `payload_len`.
+#[inline]
+pub fn xq02_packet_len(payload_len: usize) -> Option<usize> {
+    XQ02_HEADER_LEN.checked_add(18)?.checked_add(payload_len)
+}
+
+/// Extracts the inner `WireFrame` [`ChannelTag`] from an encoded `XQ02` packet.
+#[inline]
+pub fn packet_channel(packet: &[u8]) -> Option<ChannelTag> {
+    packet
+        .get(XQ02_HEADER_LEN + 5)
+        .copied()
+        .and_then(ChannelTag::from_u8)
+}
+
+// ── XQF2 / XQF3 Packet Fragmentation ────────────────────────────────────────────────────────────
+
+/// Largest UDP payload sent as a single datagram: fits the IPv6 minimum MTU (1,280 bytes) after
+/// IP and UDP headers, and common VPN and tunnel overheads.
+pub const MAX_DATAGRAM_BYTES: usize = crate::MAX_SINGLE_UDP_DATAGRAM_BYTES;
+
+/// `XQF2`: fragments with return-routability cookies. `XQF1`, without them, is retired.
+pub const FRAG_MAGIC: [u8; 4] = *b"XQF2";
+
+/// `XQF3`: fragments authenticated per-datagram with a 16-byte session MAC (`NODE-04`).
+pub const FRAG_AUTH_MAGIC: [u8; 4] = *b"XQF3";
+
+/// 32-byte fragment header: magic (4) + cookie/mac (16) + message_id (8) + index (2) + count (2).
+pub const FRAG_HEADER_LEN: usize = 4 + 8 + 8 + 8 + 2 + 2;
+
+/// Payload bytes carried by every non-final fragment datagram.
+pub const FRAG_CHUNK_BYTES: usize = MAX_DATAGRAM_BYTES - FRAG_HEADER_LEN;
+
+/// Maximum fragments permitted for one [`MAX_FRAGMENTED_PACKET_BYTES`] packet.
+pub const MAX_FRAGMENTS: usize = MAX_FRAGMENTED_PACKET_BYTES.div_ceil(FRAG_CHUNK_BYTES);
+
+/// Incomplete reassemblies kept per sending address, and in segregated known-peer (`192`) vs
+/// unknown-sender (`64`) pools.
+pub const MAX_PENDING_PER_PEER: usize = 8;
+pub const MAX_KNOWN_PEER_REASSEMBLIES: usize = 192;
+pub const MAX_UNKNOWN_PEER_REASSEMBLIES: usize = 64;
+
+/// Domain tag for the 16-byte `XQF3` per-fragment session MAC.
+pub const XQF3_FRAG_MAC_DOMAIN: &str = "XCR.NET.XQF3_FRAG_MAC.V1";
+/// Domain tag for deriving the initiator-to-responder `XQF3` fragment key.
+pub const XQF3_KEY_DERIVE_I2R_DOMAIN: &str = "XCR.NET.XQF3_KEY_DERIVE.I2R.V1";
+/// Domain tag for deriving the responder-to-initiator `XQF3` fragment key.
+pub const XQF3_KEY_DERIVE_R2I_DOMAIN: &str = "XCR.NET.XQF3_KEY_DERIVE.R2I.V1";
+/// Domain tag for deriving a symmetric (non-directional) `XQF3` fragment key.
+pub const XQF3_KEY_DERIVE_DOMAIN: &str = "XCR.NET.XQF3_KEY_DERIVE.V1";
+
+/// Derives `(tx_key, rx_key)` directional `XQF3` fragment MAC keys from a 32-byte session secret.
+pub fn derive_xqf3_directional_keys(
+    session_secret: &[u8; 32],
+    is_initiator: bool,
+) -> ([u8; 32], [u8; 32]) {
+    let i2r = domain_hash(XQF3_KEY_DERIVE_I2R_DOMAIN, &[session_secret]).0;
+    let r2i = domain_hash(XQF3_KEY_DERIVE_R2I_DOMAIN, &[session_secret]).0;
+    if is_initiator { (i2r, r2i) } else { (r2i, i2r) }
+}
+
+/// Derives a symmetric `XQF3` fragment MAC key from a 32-byte session secret.
+pub fn derive_xqf3_key(session_secret: &[u8; 32]) -> [u8; 32] {
+    domain_hash(XQF3_KEY_DERIVE_DOMAIN, &[session_secret]).0
+}
+
+/// Computes the 16-byte truncated MAC for one `XQF3` fragment datagram.
+pub fn compute_frag_mac(
+    frag_key: &[u8; 32],
+    message_id: u64,
+    index: u16,
+    count: u16,
+    chunk: &[u8],
+) -> [u8; 16] {
+    let digest = domain_hash(
+        XQF3_FRAG_MAC_DOMAIN,
+        &[
+            frag_key,
+            &message_id.to_le_bytes(),
+            &index.to_le_bytes(),
+            &count.to_le_bytes(),
+            chunk,
+        ],
+    );
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest.0[..16]);
+    tag
+}
+
+/// Verifies the framing, bounds, and 16-byte MAC of an `XQF3` authenticated fragment datagram.
+pub fn verify_authenticated_fragment(datagram: &[u8], frag_key: &[u8; 32]) -> bool {
+    if datagram.len() <= FRAG_HEADER_LEN || datagram[0..4] != FRAG_AUTH_MAGIC {
+        return false;
+    }
+    let Ok(mac16) = <[u8; 16]>::try_from(&datagram[4..20]) else {
+        return false;
+    };
+    let Ok(msg_bytes) = <[u8; 8]>::try_from(&datagram[20..28]) else {
+        return false;
+    };
+    let Ok(idx_bytes) = <[u8; 2]>::try_from(&datagram[28..30]) else {
+        return false;
+    };
+    let Ok(cnt_bytes) = <[u8; 2]>::try_from(&datagram[30..32]) else {
+        return false;
+    };
+    let message_id = u64::from_le_bytes(msg_bytes);
+    let index = u16::from_le_bytes(idx_bytes);
+    let count = u16::from_le_bytes(cnt_bytes);
+    let chunk = &datagram[FRAG_HEADER_LEN..];
+    let is_last = (index as usize) + 1 == (count as usize);
+    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
+        || (index as usize) >= (count as usize)
+        || chunk.len() > FRAG_CHUNK_BYTES
+        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
+    {
+        return false;
+    }
+    let expected = compute_frag_mac(frag_key, message_id, index, count, chunk);
+    ct_eq_slice(&mac16, &expected)
+}
+
+/// Extracts the 64-bit `message_id` from a well-formed `XQF2`/`XQF3` fragment datagram.
+pub fn fragment_message_id(datagram: &[u8]) -> Option<u64> {
+    if datagram.len() <= FRAG_HEADER_LEN {
+        return None;
+    }
+    Some(u64::from_le_bytes(datagram[20..28].try_into().ok()?))
+}
+
+/// Sliding 128-bit replay window for completed `XQF3` fragment `message_id`s (`M-1`), defeating
+/// on-path replay of authenticated fragments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FragReplayWindow {
+    initialized: bool,
+    highest: u64,
+    /// Bit `k` (`0..128`) is set iff `highest.wrapping_sub(k)` was already reassembled.
+    bitmap: u128,
+}
+
+impl FragReplayWindow {
+    pub fn is_replayed(&self, message_id: u64) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let delta = message_id.wrapping_sub(self.highest) as i64;
+        if delta > 0 {
+            return false;
+        }
+        let behind = self.highest.wrapping_sub(message_id);
+        if behind >= 128 {
+            return true;
+        }
+        (self.bitmap & (1u128 << behind)) != 0
+    }
+
+    pub fn mark_completed(&mut self, message_id: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = message_id;
+            self.bitmap = 1;
+            return;
+        }
+        let delta = message_id.wrapping_sub(self.highest) as i64;
+        if delta > 0 {
+            let shift = delta as u64;
+            if shift >= 128 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest = message_id;
+        } else {
+            let behind = self.highest.wrapping_sub(message_id);
+            if behind < 128 {
+                self.bitmap |= 1u128 << behind;
+            }
+        }
+    }
+}
+
+/// The two cookies an `XQF2` fragment carries: the receiver's cookie for the sender (`echo`,
+/// zero when the sender has none) and the sender's cookie for the receiver (`ret`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentCookies {
+    pub echo: [u8; 8],
+    pub ret: [u8; 8],
+}
+
+/// Parsed fields from an `XQF2` or `XQF3` fragment header before reassembly state is allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragmentHeader {
+    pub cookies: FragmentCookies,
+    pub index: usize,
+}
+
+impl FragmentHeader {
+    pub fn parse(datagram: &[u8]) -> Option<Self> {
+        if datagram.len() <= FRAG_HEADER_LEN
+            || (datagram[0..4] != FRAG_MAGIC && datagram[0..4] != FRAG_AUTH_MAGIC)
+        {
+            return None;
+        }
+        Some(Self {
+            cookies: FragmentCookies {
+                echo: datagram[4..12].try_into().ok()?,
+                ret: datagram[12..20].try_into().ok()?,
+            },
+            index: u16::from_le_bytes(datagram[28..30].try_into().ok()?) as usize,
+        })
+    }
+}
+
+/// Error returned when a packet exceeds [`MAX_FRAGMENTED_PACKET_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketTooLarge {
+    pub len: usize,
+    pub max: usize,
+}
+
+impl fmt::Display for PacketTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "packet of {} bytes exceeds the {}-byte transport limit",
+            self.len, self.max
+        )
+    }
+}
+
+/// Splits an encoded packet into `XQF3` session-authenticated fragment datagrams (`NODE-04`),
+/// returning `[packet]` unchanged if it fits in a single [`MAX_DATAGRAM_BYTES`] datagram.
+pub fn fragment_packet_authenticated(
+    message_id: u64,
+    frag_key: &[u8; 32],
+    packet: &[u8],
+) -> Result<Vec<Vec<u8>>, PacketTooLarge> {
+    if packet.len() <= MAX_DATAGRAM_BYTES {
+        return Ok(vec![packet.to_vec()]);
+    }
+    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
+        return Err(PacketTooLarge {
+            len: packet.len(),
+            max: MAX_FRAGMENTED_PACKET_BYTES,
+        });
+    }
+    let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
+    Ok(packet
+        .chunks(FRAG_CHUNK_BYTES)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let idx = i as u16;
+            let mac = compute_frag_mac(frag_key, message_id, idx, count, chunk);
+            let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
+            d.extend_from_slice(&FRAG_AUTH_MAGIC);
+            d.extend_from_slice(&mac);
+            d.extend_from_slice(&message_id.to_le_bytes());
+            d.extend_from_slice(&idx.to_le_bytes());
+            d.extend_from_slice(&count.to_le_bytes());
+            d.extend_from_slice(chunk);
+            d
+        })
+        .collect())
+}
+
+/// Splits an encoded packet into `XQF2` cookie-bearing fragment datagrams (one datagram,
+/// unchanged, if it fits in [`MAX_DATAGRAM_BYTES`]).
+pub fn fragment_packet(
+    message_id: u64,
+    cookies: FragmentCookies,
+    packet: &[u8],
+) -> Result<Vec<Vec<u8>>, PacketTooLarge> {
+    if packet.len() <= MAX_DATAGRAM_BYTES {
+        return Ok(vec![packet.to_vec()]);
+    }
+    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
+        return Err(PacketTooLarge {
+            len: packet.len(),
+            max: MAX_FRAGMENTED_PACKET_BYTES,
+        });
+    }
+    let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
+    Ok(packet
+        .chunks(FRAG_CHUNK_BYTES)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
+            d.extend_from_slice(&FRAG_MAGIC);
+            d.extend_from_slice(&cookies.echo);
+            d.extend_from_slice(&cookies.ret);
+            d.extend_from_slice(&message_id.to_le_bytes());
+            d.extend_from_slice(&(i as u16).to_le_bytes());
+            d.extend_from_slice(&count.to_le_bytes());
+            d.extend_from_slice(chunk);
+            d
+        })
+        .collect())
+}
+
+/// Total UDP payload bytes emitted on the wire for an encoded packet of `packet_len`.
+pub fn datagrams_on_wire(packet_len: usize) -> u64 {
+    if packet_len <= MAX_DATAGRAM_BYTES {
+        return u64::try_from(packet_len).unwrap_or(u64::MAX);
+    }
+    let chunks = packet_len.div_ceil(FRAG_CHUNK_BYTES);
+    let full = chunks.saturating_sub(1);
+    let last_chunk = packet_len - full * FRAG_CHUNK_BYTES;
+    let wire = full
+        .saturating_mul(MAX_DATAGRAM_BYTES)
+        .saturating_add(FRAG_HEADER_LEN)
+        .saturating_add(last_chunk);
+    u64::try_from(wire).unwrap_or(u64::MAX)
+}
+
+// ── Address Normalization & Dialing Eligibility ─────────────────────────────────────────────────
+
+/// Formats `peer` for a dual-stack IPv6 socket (mapping IPv4 to `::ffff:a.b.c.d`) or IPv4 socket.
+pub fn wire_peer_addr(socket_is_ipv6: bool, peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V4(v4) if socket_is_ipv6 => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        other => other,
+    }
+}
+
+/// Canonical peer key: unwraps IPv4-mapped IPv6 (`::ffff:a.b.c.d`) back to native IPv4.
+pub fn canonical_peer_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
+/// Whether `peer` is a routable unicast address with a non-zero port.
+pub fn is_unicast_peer(peer: &SocketAddr) -> bool {
+    let peer = canonical_peer_addr(*peer);
+    if peer.port() == 0 {
+        return false;
+    }
+    match peer.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && o[0] != 0
+                && o[0] < 240
+        }
+        IpAddr::V6(v6) => !v6.is_multicast() && !v6.is_unspecified(),
+    }
+}
+
+/// Whether a socket with the given IPv6 and dual-stack mode may dial `peer`.
+pub fn can_dial_mode(socket_is_ipv6: bool, socket_is_dual_stack: bool, peer: SocketAddr) -> bool {
+    let canonical = canonical_peer_addr(peer);
+    let family_ok = if socket_is_dual_stack {
+        true
+    } else if socket_is_ipv6 {
+        canonical.is_ipv6()
+    } else {
+        canonical.is_ipv4()
+    };
+    family_ok && peer.port() != 0 && is_unicast_peer(&canonical)
+}
+
+/// Whether a socket bound to `local_addr` may dial `peer`.
+pub fn can_dial_from(local_addr: SocketAddr, peer: SocketAddr) -> bool {
+    let socket_is_ipv6 = local_addr.is_ipv6();
+    let socket_is_dual_stack = socket_is_ipv6 && local_addr.ip().is_unspecified();
+    can_dial_mode(socket_is_ipv6, socket_is_dual_stack, peer)
+}
+
+/// Whether a dual-stack IPv6 (`true`) or IPv4 (`false`) socket may dial `peer`.
+pub fn can_dial(socket_is_ipv6: bool, peer: SocketAddr) -> bool {
+    can_dial_mode(socket_is_ipv6, socket_is_ipv6, peer)
+}
+
+/// Groups a source address into its IPv4 `/32` or IPv6 `/64` rate-limit bucket (`NODE-15`).
+pub fn handshake_source_bucket(addr: SocketAddr) -> [u8; 9] {
+    let addr = canonical_peer_addr(addr);
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            [4, o[0], o[1], o[2], o[3], 0, 0, 0, 0]
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            if v6.is_loopback() {
+                [6, 0, 0, 0, 0, 0, 0, 0, 1]
+            } else {
+                [6, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]
+            }
+        }
+    }
+}
+
+// ── Stateless Retry Cookies (XQC1 / XQR1) & Pre-Auth Amplification Guard ────────────────────────
+
+/// Domain tag for the 8-byte stateless return-routability source-address cookie.
+pub const STATELESS_COOKIE_DOMAIN: &str = "XCR.NET.STATELESS_COOKIE.V1";
+
+/// Computes the deterministic 8-byte return-routability cookie for `src` under `secret`.
+pub fn compute_addr_cookie(secret: &[u8; 32], src: SocketAddr) -> [u8; 8] {
+    let src = canonical_peer_addr(src);
+    let mut addr_buf = [0u8; 19];
+    let addr_len = match src {
+        SocketAddr::V4(v4) => {
+            addr_buf[0] = 4;
+            addr_buf[1..5].copy_from_slice(&v4.ip().octets());
+            addr_buf[5..7].copy_from_slice(&v4.port().to_le_bytes());
+            7
+        }
+        SocketAddr::V6(v6) => {
+            addr_buf[0] = 6;
+            addr_buf[1..17].copy_from_slice(&v6.ip().octets());
+            addr_buf[17..19].copy_from_slice(&v6.port().to_le_bytes());
+            19
+        }
+    };
+    let digest = domain_hash(STATELESS_COOKIE_DOMAIN, &[secret, &addr_buf[..addr_len]]);
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest.0[..8]);
+    out
+}
+
+/// `XQC1`: full-MTU cookie request (magic + 8-byte requester cookie + zero padding to 1,200 B).
+pub const COOKIE_REQUEST_MAGIC: [u8; 4] = *b"XQC1";
+
+/// `XQR1`: 20-byte stateless cookie reply (magic + 8-byte echo + 8-byte responder cookie).
+pub const COOKIE_REPLY_MAGIC: [u8; 4] = *b"XQR1";
+
+/// Fixed wire length of an `XQR1` cookie reply.
+pub const COOKIE_REPLY_LEN: usize = 4 + 8 + 8;
+
+/// Maximum bytes for a zero-receive retry cookie.
+pub const PREAUTH_ZERO_RECEIVE_COOKIE_MAX: usize = 100;
+const _: () = assert!(COOKIE_REPLY_LEN < PREAUTH_ZERO_RECEIVE_COOKIE_MAX);
+
+/// Standard pre-authentication amplification cap (`3x`).
+pub const PREAUTH_AMPLIFICATION: u64 = 3;
+
+/// Maximum wire bytes of a single tiny unverified RPC probe reply (`Status`/`NetworkTelemetry`).
+pub const PREAUTH_TINY_RPC_PROBE_MAX: u64 = 160;
+
+/// Amplification cap for tiny fixed-size RPC probe replies (`<= 160 B`).
+pub const PREAUTH_TINY_RPC_PROBE_AMPLIFICATION: u64 = 5;
+
+/// Encodes an `XQC1` cookie request padded with zeros to [`MAX_DATAGRAM_BYTES`].
+pub fn encode_cookie_request(requester_cookie: [u8; 8]) -> Vec<u8> {
+    let mut out = vec![0u8; MAX_DATAGRAM_BYTES];
+    out[..4].copy_from_slice(&COOKIE_REQUEST_MAGIC);
+    out[4..12].copy_from_slice(&requester_cookie);
+    out
+}
+
+/// Decodes the 8-byte requester cookie from an `XQC1` full-MTU zero-padded cookie request.
+pub fn decode_cookie_request(datagram: &[u8]) -> Option<[u8; 8]> {
+    if datagram.len() != MAX_DATAGRAM_BYTES
+        || datagram[..4] != COOKIE_REQUEST_MAGIC
+        || datagram[12..].iter().any(|&b| b != 0)
+    {
+        return None;
+    }
+    datagram[4..12].try_into().ok()
+}
+
+/// Encodes a 20-byte `XQR1` cookie reply.
+pub fn encode_cookie_reply(echo: [u8; 8], cookie: [u8; 8]) -> [u8; COOKIE_REPLY_LEN] {
+    let mut out = [0u8; COOKIE_REPLY_LEN];
+    out[..4].copy_from_slice(&COOKIE_REPLY_MAGIC);
+    out[4..12].copy_from_slice(&echo);
+    out[12..].copy_from_slice(&cookie);
+    out
+}
+
+/// Decodes `(echo, cookie)` from a 20-byte `XQR1` cookie reply.
+pub fn decode_cookie_reply(datagram: &[u8]) -> Option<([u8; 8], [u8; 8])> {
+    if datagram.len() != COOKIE_REPLY_LEN || datagram[..4] != COOKIE_REPLY_MAGIC {
+        return None;
+    }
+    Some((
+        datagram[4..12].try_into().ok()?,
+        datagram[12..].try_into().ok()?,
+    ))
+}
+
+/// Category of pre-authentication outbound datagram for amplification budgeting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreauthSend {
+    RetryCookie,
+    Handshake,
+    RpcResponse,
+}
+
+/// Pure byte counter enforcing pre-authentication amplification bounds per source address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreauthByteCount {
+    received: u64,
+    sent: u64,
+    zero_receive_cookie: bool,
+}
+
+impl PreauthByteCount {
+    pub fn note_received(&mut self, nbytes: u64) {
+        self.received = self.received.saturating_add(nbytes);
+    }
+
+    pub fn allow(&mut self, outgoing: u64, kind: PreauthSend) -> bool {
+        if outgoing == 0 {
+            return true;
+        }
+        if self.received == 0 {
+            let first_cookie = kind == PreauthSend::RetryCookie
+                && !self.zero_receive_cookie
+                && outgoing < PREAUTH_ZERO_RECEIVE_COOKIE_MAX as u64;
+            if !first_cookie {
+                return false;
+            }
+            self.zero_receive_cookie = true;
+            self.sent = self.sent.saturating_add(outgoing);
+            return true;
+        }
+        let Some(sum) = self.sent.checked_add(outgoing) else {
+            return false;
+        };
+        let factor = if kind == PreauthSend::RpcResponse && outgoing <= PREAUTH_TINY_RPC_PROBE_MAX {
+            PREAUTH_TINY_RPC_PROBE_AMPLIFICATION
+        } else {
+            PREAUTH_AMPLIFICATION
+        };
+        let fits = match self.received.checked_mul(factor) {
+            Some(limit) => sum <= limit,
+            None => false,
+        };
+        if fits {
+            self.sent = sum;
+        }
+        fits
+    }
+}
+
+// ── Inbound Handshake Init ID ───────────────────────────────────────────────────────────────────
+
+/// Domain tag for deduplicating retransmitted flight-1 `HandshakeInit` messages.
+pub const INBOUND_HANDSHAKE_ID_DOMAIN: &str = "XCR.NET.INBOUND_HANDSHAKE_ID.V1";
+
+/// Pure deterministic identifier for a flight-1 [`HandshakeInit`] message.
+pub fn inbound_handshake_init_id(init: &HandshakeInit) -> Hash32 {
+    domain_hash(
+        INBOUND_HANDSHAKE_ID_DOMAIN,
+        &[
+            init.network_id.as_bytes(),
+            &init.ephemeral_pub,
+            &init.kem_encapsulation_key,
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::net::Ipv4Addr;
+
+    #[test]
+    fn xq02_header_roundtrip_and_rejection() {
+        let pkt = Xq02Header {
+            connection_id: 0x0102_0304_0506_0708,
+            packet_number: 42,
+            frame: WireFrame {
+                channel: ChannelTag::ShareDagGossip,
+                payload: vec![1, 2, 3, 4, 5],
+            },
+        };
+        let raw = pkt.encode();
+        assert_eq!(&raw[0..4], &QUIC_UDP_MAGIC);
+        assert_eq!(raw[4], FLAG_DATAGRAM_1RTT);
+        assert_eq!(raw.len(), xq02_packet_len(5).unwrap());
+        assert_eq!(packet_channel(&raw), Some(ChannelTag::ShareDagGossip));
+        assert_eq!(Xq02Header::decode(&raw), Some(pkt));
+
+        // Corrupt magic
+        let mut bad_magic = raw.clone();
+        bad_magic[3] = b'1';
+        assert!(Xq02Header::decode(&bad_magic).is_none());
+
+        // Retired packet flag
+        let mut bad_flag = raw.clone();
+        bad_flag[4] = 0x02;
+        assert!(Xq02Header::decode(&bad_flag).is_none());
+
+        // Truncated
+        assert!(Xq02Header::decode(&raw[..XQ02_HEADER_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn xqf2_and_xqf3_fragmentation_and_mac_verification() {
+        let payload = vec![0xAB; 3_000];
+        let cookies = FragmentCookies {
+            echo: [1; 8],
+            ret: [2; 8],
+        };
+        let frags = fragment_packet(99, cookies, &payload).unwrap();
+        assert_eq!(frags.len(), 3);
+        assert_eq!(
+            datagrams_on_wire(payload.len()),
+            frags.iter().map(|f| f.len() as u64).sum::<u64>()
+        );
+        for (i, frag) in frags.iter().enumerate() {
+            assert_eq!(&frag[..4], &FRAG_MAGIC);
+            let hdr = FragmentHeader::parse(frag).unwrap();
+            assert_eq!(hdr.cookies, cookies);
+            assert_eq!(hdr.index, i);
+            assert_eq!(fragment_message_id(frag), Some(99));
+        }
+
+        // XQF3 directional key derivation & MAC verification
+        let secret = [0x55; 32];
+        let (init_tx, init_rx) = derive_xqf3_directional_keys(&secret, true);
+        let (resp_tx, resp_rx) = derive_xqf3_directional_keys(&secret, false);
+        assert_eq!(init_tx, resp_rx);
+        assert_eq!(init_rx, resp_tx);
+        assert_ne!(init_tx, init_rx);
+        assert_ne!(derive_xqf3_key(&secret), init_tx);
+
+        let auth_frags = fragment_packet_authenticated(77, &init_tx, &payload).unwrap();
+        assert_eq!(auth_frags.len(), 3);
+        for frag in &auth_frags {
+            assert_eq!(&frag[..4], &FRAG_AUTH_MAGIC);
+            assert!(verify_authenticated_fragment(frag, &resp_rx));
+            assert!(!verify_authenticated_fragment(frag, &resp_tx));
+            let mut tampered = frag.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            assert!(!verify_authenticated_fragment(&tampered, &resp_rx));
+        }
+
+        // Oversized packet rejected
+        let err = fragment_packet(1, cookies, &vec![0u8; MAX_FRAGMENTED_PACKET_BYTES + 1]);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn frag_replay_window_tracks_128_ids() {
+        let mut w = FragReplayWindow::default();
+        assert!(!w.is_replayed(10));
+        w.mark_completed(10);
+        assert!(w.is_replayed(10));
+        assert!(!w.is_replayed(11));
+        w.mark_completed(200);
+        assert!(w.is_replayed(200));
+        assert!(w.is_replayed(10)); // older than 128 behind highest
+        assert!(!w.is_replayed(150));
+        w.mark_completed(150);
+        assert!(w.is_replayed(150));
+    }
+
+    #[test]
+    fn cookie_wire_roundtrip_and_preauth_bounds() {
+        let req = encode_cookie_request([7; 8]);
+        assert_eq!(req.len(), MAX_DATAGRAM_BYTES);
+        assert_eq!(decode_cookie_request(&req), Some([7; 8]));
+
+        let mut non_zero_pad = req.clone();
+        non_zero_pad[100] = 1;
+        assert!(decode_cookie_request(&non_zero_pad).is_none());
+
+        let rep = encode_cookie_reply([7; 8], [9; 8]);
+        assert_eq!(rep.len(), COOKIE_REPLY_LEN);
+        assert_eq!(decode_cookie_reply(&rep), Some(([7; 8], [9; 8])));
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 9400);
+        let mapped = wire_peer_addr(true, addr);
+        assert_eq!(canonical_peer_addr(mapped), addr);
+        assert_eq!(
+            compute_addr_cookie(&[0x33; 32], addr),
+            compute_addr_cookie(&[0x33; 32], mapped)
+        );
+
+        let mut count = PreauthByteCount::default();
+        assert!(count.allow(COOKIE_REPLY_LEN as u64, PreauthSend::RetryCookie));
+        assert!(!count.allow(COOKIE_REPLY_LEN as u64, PreauthSend::RetryCookie));
+        count.note_received(100);
+        assert!(count.allow(280, PreauthSend::Handshake));
+        assert!(!count.allow(1, PreauthSend::Handshake));
+    }
+
+    #[test]
+    fn inbound_handshake_init_id_is_deterministic_and_domain_bound() {
+        let alice = xcr_crypto::PeerIdentity::from_seed([0x11; 32]);
+        let net_id = xcr_crypto::handshake_network_id("xcr-test", 1);
+        let (_, init) = xcr_crypto::InitiatorHandshake::start(&alice, &net_id, &[0x22; 32]);
+        let id1 = inbound_handshake_init_id(&init);
+        let id2 = inbound_handshake_init_id(&init);
+        assert_eq!(id1, id2);
+        let expected = domain_hash(
+            "XCR.NET.INBOUND_HANDSHAKE_ID.V1",
+            &[
+                init.network_id.as_bytes(),
+                &init.ephemeral_pub,
+                &init.kem_encapsulation_key,
+            ],
+        );
+        assert_eq!(id1, expected);
+    }
+}

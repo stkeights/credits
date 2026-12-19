@@ -37,6 +37,8 @@
 //! carry and the layout of each. The messages themselves are lines of `rpc/request_table.rs`
 //! and `rpc/response_table.rs`.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Hash, List32, NonEmptyBytes, Str, U16, U32, U64};
 use xcr_primitives::Hash32;
@@ -167,16 +169,16 @@ mod tests {
             MAX_RELEASE_CHUNK_WIRE_BYTES + 1,
             MAX_SEED_RELEASE_CHUNK_CAP_BYTES + 1,
         ] {
-            let mut out = Vec::new();
-            let bad = NodeRpcRequest::SeedNodeReleaseChunk(SeedNodeReleaseChunkWire {
-                manifest_text: String::new(),
-                target: "linux-x86_64".to_owned(),
-                chunk_index: 0,
-                total_chunks: 1,
-                chunk_bytes: vec![0xab; bad_len],
-                merkle_proof: Vec::new(),
-            });
-            bad.encode_into(&mut out);
+            let mut out = vec![191u8];
+            out.extend_from_slice(&0u32.to_le_bytes()); // manifest_text
+            let target = b"linux-x86_64";
+            out.extend_from_slice(&(target.len() as u32).to_le_bytes());
+            out.extend_from_slice(target);
+            out.extend_from_slice(&0u32.to_le_bytes()); // chunk_index
+            out.extend_from_slice(&1u32.to_le_bytes()); // total_chunks
+            out.extend_from_slice(&(bad_len as u32).to_le_bytes());
+            out.extend(std::iter::repeat_n(0xabu8, bad_len));
+            out.extend_from_slice(&0u32.to_le_bytes()); // merkle_proof
             assert!(NodeRpcRequest::decode(&out).is_none());
         }
 

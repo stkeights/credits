@@ -34,9 +34,12 @@
 
 //! Spend authorization keys, legacy sweep keys, and shielded addresses.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{ML_KEM_768, MlKemDecapsulationKey, domain_hash};
 
-use xcr_stark::field::Fp;
+use xcr_stark::field::{Fp, P};
 use xcr_stark::rpo::{self, Digest};
 
 use super::notes::{digest_bytes, digest_from_bytes};
@@ -95,14 +98,54 @@ pub struct LegacySweepKey {
     pub kem_ek: Vec<u8>,
 }
 
-/// Where to send pool notes: the owner digest, an ML-KEM-768 encapsulation key, and an optional
-/// X25519 view-tag scan public key (`Some` for V2 tagged addresses, `None` for legacy V1).
+/// Domain tag used to derive an unlinkable diversified shielded owner digest from `(owner, d)`.
+pub const DIVERSIFY_OWNER_DOMAIN: &str = "XCR.POOL.DIVERSIFY.V1";
+
+/// Length of a shielded address diversifier in bytes.
+pub const DIVERSIFIER_BYTES: usize = 16;
+
+/// Derives an unlinkable canonical 4-limb Goldilocks diversified owner digest
+/// `owner_d = H("XCR.POOL.DIVERSIFY.V1", &[owner, diversifier])` via unbiased rejection sampling.
+///
+/// An all-zero diversifier returns `owner` unchanged (canonical base address).
+pub fn diversify_owner(owner: &Digest, diversifier: &[u8; DIVERSIFIER_BYTES]) -> Digest {
+    if diversifier == &[0u8; DIVERSIFIER_BYTES] {
+        return *owner;
+    }
+    let owner_bytes = digest_bytes(owner);
+    let mut out = [Fp::ZERO; 4];
+    let mut counter = 0u64;
+    let mut i = 0;
+    while i < 4 {
+        let h = domain_hash(
+            DIVERSIFY_OWNER_DOMAIN,
+            &[&owner_bytes, diversifier, &counter.to_le_bytes()],
+        );
+        counter += 1;
+        for chunk in h.0.as_chunks::<8>().0 {
+            let v = u64::from_le_bytes(*chunk);
+            if v < P && i < 4 {
+                out[i] = Fp::new(v);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Where to send pool notes: the owner digest, an ML-KEM-768 encapsulation key, an optional
+/// X25519 view-tag scan public key (`Some` for V2/V3 tagged addresses, `None` for legacy V1),
+/// and a 16-byte `diversifier` (`[0; 16]` for the canonical base address).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShieldedAddress {
     pub owner: Digest,
     pub kem_ek: Vec<u8>,
     pub scan_pub: Option<[u8; 32]>,
+    pub diversifier: [u8; DIVERSIFIER_BYTES],
 }
+
+/// Alias emphasizing the payment-address role of [`ShieldedAddress`].
+pub type ShieldedPaymentAddress = ShieldedAddress;
 
 /// Deterministically derives the X25519 view-tag scanning keypair `(scan_sk, scan_pub)` from an
 /// ML-KEM-768 decapsulation key under `"XCR.POOL.NOTE.CHEAPKEX.V1"`.
@@ -184,10 +227,11 @@ impl SpendingKey {
             owner: self.owner(),
             kem_ek: self.kem_ek.clone(),
             scan_pub: None,
+            diversifier: [0u8; DIVERSIFIER_BYTES],
         }
     }
 
-    /// Deterministic X25519 public key used by senders to compute 1-byte cheap-KEX view tags.
+    /// Deterministic X25519 public key used by senders to compute 1-byte view tags.
     pub fn scan_pub(&self) -> [u8; 32] {
         let (mut scan_sk, scan_pub) = derive_scan_keypair(&self.kem_dk);
         zeroize_bytes(&mut scan_sk);
@@ -200,6 +244,18 @@ impl SpendingKey {
             owner: self.owner(),
             kem_ek: self.kem_ek.clone(),
             scan_pub: Some(self.scan_pub()),
+            diversifier: [0u8; DIVERSIFIER_BYTES],
+        }
+    }
+
+    /// Diversified receiving address derived from `self.owner()` and `diversifier`, allowing a
+    /// single wallet seed to generate unlimited unlinkable receiving owner digests.
+    pub fn diversified_address(&self, diversifier: [u8; DIVERSIFIER_BYTES]) -> ShieldedAddress {
+        ShieldedAddress {
+            owner: diversify_owner(&self.owner(), &diversifier),
+            kem_ek: self.kem_ek.clone(),
+            scan_pub: Some(self.scan_pub()),
+            diversifier,
         }
     }
 
@@ -235,6 +291,7 @@ impl LegacySweepKey {
             owner: self.fvk.incoming.owner,
             kem_ek: self.kem_ek.clone(),
             scan_pub: None,
+            diversifier: [0u8; DIVERSIFIER_BYTES],
         }
     }
 

@@ -34,6 +34,11 @@
 
 //! Native bearer tokens: issue a fixed supply, send units, and list balances.
 
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::tokens::{TokenIssue, token_send_digest};
 use xcr_crypto::Signature;
@@ -41,10 +46,13 @@ use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredToken, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, Outcome, charge_split, debit_balance_checked, reject,
+    unchanged, weight_min_fee,
+};
 
 /// Maximum tokens returned in one `AssetPortfolio` response (`SR-11`).
-pub const MAX_TOKEN_PORTFOLIO_PAGE: usize = 256;
+pub const MAX_TOKEN_PORTFOLIO_PAGE: usize = MAX_READ_PAGE_ITEMS;
 
 /// `IssueToken`: mints a fixed supply of a new token to its issuer, who pays the fee.
 pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
@@ -70,23 +78,20 @@ pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         issuer: *issuer,
         issuer_pubkey: *issuer_pubkey,
         ticker: ticker.clone(),
-        total_supply: *total_supply,
+        total_supply: u128::from(*total_supply),
         decimals: *decimals,
         fee: *fee,
         salt: *salt,
         signature_bytes: signature_bytes.clone(),
     };
-    let required_fee = ctx
-        .min_fee
-        .max(Amount::from_bits(ctx.state_hygiene.token_issue_bond_bits));
-    if !mint.verify_in(state, chain) || *fee < required_fee {
+    let required_fee =
+        weight_min_fee(req, ctx).max(Amount::from_bits(ctx.state_hygiene.token_issue_bond_bits));
+    if *fee < required_fee || !mint.verify_in(state, chain) {
         return reject(state, *asset_id, "invalid TokenIssue signature or params");
     }
-    let Some(iss_bal) = state.accounts.get(issuer).map(|p| p.state.balance) else {
-        return reject(state, *asset_id, "issuer Pocket not found");
-    };
-    let Some(new_iss_bal) = iss_bal.checked_sub(*fee) else {
-        return reject(state, *asset_id, "insufficient fee balance");
+    let new_iss_bal = match debit_balance_checked(state, issuer, *fee) {
+        Ok(b) => b,
+        Err(e) => return reject(state, *asset_id, e),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
@@ -137,16 +142,24 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             message: "asset transfer already finalized".to_owned(),
         });
     }
-    let expected = token_send_digest(chain, asset_id, sender, recipient, *units, *fee, salt);
+    let expected = token_send_digest(
+        chain,
+        asset_id,
+        sender,
+        recipient,
+        u128::from(*units),
+        *fee,
+        salt,
+    );
     let sig_ok = Signature::from_bytes(signature_bytes)
         .is_some_and(|s| sender_pubkey.verify(expected.as_bytes(), &s));
     if !may_act(state, sender, sender_pubkey)
         || expected != *xfer_id
-        || !sig_ok
         || *units == 0
-        || *fee < ctx.min_fee
+        || *fee < weight_min_fee(req, ctx)
+        || !sig_ok
         || !state.tokens.contains_key(asset_id)
-        || !state.accounts.contains_key(recipient)
+        || (!state.accounts.contains_key(recipient) && !state.is_archived(recipient))
     {
         return reject(state, *xfer_id, "invalid token transfer");
     }
@@ -158,11 +171,9 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     if cur_units < *units {
         return reject(state, *xfer_id, "insufficient token units");
     }
-    let Some(snd_bal) = state.accounts.get(sender).map(|p| p.state.balance) else {
-        return reject(state, *xfer_id, "sender Pocket not found");
-    };
-    let Some(new_snd_bal) = snd_bal.checked_sub(*fee) else {
-        return reject(state, *xfer_id, "insufficient fee balance");
+    let new_snd_bal = match debit_balance_checked(state, sender, *fee) {
+        Ok(b) => b,
+        Err(e) => return reject(state, *xfer_id, e),
     };
     let bal_updates = if sender == recipient {
         vec![(*sender, *asset_id, cur_units)]
@@ -172,9 +183,12 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             .get(&(*recipient, *asset_id))
             .copied()
             .unwrap_or(0);
+        let Some(next_rcv_units) = rcv_units.checked_add(*units) else {
+            return reject(state, *xfer_id, "recipient token balance overflow");
+        };
         vec![
             (*sender, *asset_id, cur_units - *units),
-            (*recipient, *asset_id, rcv_units.saturating_add(*units)),
+            (*recipient, *asset_id, next_rcv_units),
         ]
     };
     let ticker = &state.tokens[asset_id].ticker;
@@ -206,13 +220,16 @@ pub fn balances_page(
     let cap = limit.clamp(1, MAX_TOKEN_PORTFOLIO_PAGE);
     if let (Some(o), None) = (owner, start_after) {
         let mut out = Vec::with_capacity(cap.min(state.tokens.len()));
-        for a in state.tokens.values() {
-            if out.len() >= cap {
+        let mut seen = alloc::collections::BTreeSet::new();
+        for (&(addr, aid), &bal) in state.asset_balances.range((o, Hash32::ZERO)..) {
+            if addr != o || out.len() >= cap {
                 break;
             }
-            if let Some(&bal) = state.asset_balances.get(&(o, a.asset_id))
-                && bal > 0
-            {
+            if bal == 0 {
+                continue;
+            }
+            if let Some(a) = state.tokens.get(&aid) {
+                seen.insert(aid);
                 out.push((
                     a.asset_id,
                     a.ticker.clone(),
@@ -222,21 +239,16 @@ pub fn balances_page(
                 ));
             }
         }
-        for a in state.tokens.values() {
-            if out.len() >= cap {
-                break;
+        if out.len() < cap {
+            for a in state.tokens.values() {
+                if out.len() >= cap {
+                    break;
+                }
+                if seen.contains(&a.asset_id) {
+                    continue;
+                }
+                out.push((a.asset_id, a.ticker.clone(), a.total_supply, a.decimals, 0));
             }
-            let held = state.asset_balances.get(&(o, a.asset_id)).copied();
-            if held.is_some_and(|b| b > 0) {
-                continue;
-            }
-            out.push((
-                a.asset_id,
-                a.ticker.clone(),
-                a.total_supply,
-                a.decimals,
-                held.unwrap_or(0),
-            ));
         }
         return out;
     }
@@ -246,8 +258,8 @@ pub fn balances_page(
             state
                 .tokens
                 .range((
-                    std::ops::Bound::Excluded(cursor),
-                    std::ops::Bound::Unbounded,
+                    core::ops::Bound::Excluded(cursor),
+                    core::ops::Bound::Unbounded,
                 ))
                 .map(|(_, t)| t),
         ),

@@ -38,7 +38,8 @@
 use xcr_crypto::{Keypair, SignatureScheme, WORD_SHIELDED, domain_hash, parse_address_text};
 use xcr_primitives::{ChainDomain, Hash32};
 use xcr_stark_circuits::pool::{
-    FullViewingKey, IncomingViewingKey, NoteTree, SpendingKey, cheap_kex_view_tag, create_note,
+    FullViewingKey, IncomingViewingKey, NOTE_PLAINTEXT_BYTES, NoteTree, SpendingKey,
+    cheap_kex_view_tag, create_note,
 };
 use xcr_stark_circuits::pool_tx::{
     Deposit, NOTE_FLAG_X25519_VIEW_TAG, NOTE_KEM_CT_BYTES, PoolTx, address_from_uri,
@@ -382,13 +383,16 @@ fn legacy_v1_untagged_notes_remain_backward_compatible() {
     assert_eq!(enc.ephemeral_x25519, None);
 
     let wire = note_bytes(&enc);
-    // Exact V1 byte length: cm(32) + view_tag(1) + ct(1088) + len(2) + payload(32+6) + mac(32).
-    assert_eq!(wire.len(), 32 + 1 + NOTE_KEM_CT_BYTES + 2 + 38 + 32);
+    // Exact V1 byte length: cm(32) + view_tag(1) + ct(1088) + len(2) + padded_payload(546) + mac(32).
+    assert_eq!(
+        wire.len(),
+        32 + 1 + NOTE_KEM_CT_BYTES + 2 + NOTE_PLAINTEXT_BYTES + 32
+    );
     assert_eq!(wire[32], 0);
     let len_offset = 32 + 1 + NOTE_KEM_CT_BYTES;
     let raw_len = u16::from_le_bytes([wire[len_offset], wire[len_offset + 1]]);
     assert_eq!(raw_len & NOTE_FLAG_X25519_VIEW_TAG, 0);
-    assert_eq!(raw_len, 38);
+    assert_eq!(raw_len, NOTE_PLAINTEXT_BYTES as u16);
 
     let parsed = note_from_bytes(&wire).unwrap();
     assert_eq!(parsed, enc);

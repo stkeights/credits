@@ -35,8 +35,10 @@
 //! A compute share: the unit of work a miner submits, its proof, id and validity rules.
 
 use crate::vm::PONC_PAD;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_crypto::{Sha256, domain_hash};
-use xcr_primitives::{Address, EpochId, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32, ShardId};
 
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_core};
 use crate::{
@@ -108,7 +110,14 @@ pub struct ComputeShare {
     /// validators then pay it only to the author's own key. `EdgeRelay` work commits to no reward
     /// address, so those shares must leave it `None`.
     pub reward: Option<Address>,
+    /// Hash-chain VRF anchor binding this share to the canonical beacon (`C-02`, default `[0u8; 32]`).
+    pub vrf_anchor: [u8; 32],
+    /// Target shard identifier (`0` for the primary shard).
+    pub shard_id: ShardId,
 }
+
+/// Domain tag for canonical `ComputeShare` identifiers (V3 binds `vrf_anchor` and `shard_id`).
+pub const SHARE_ID_DOMAIN: &str = "XCR.SHAREDAG.ID.V3";
 
 /// Maximum number of top-weighted `CpuVm` shares retained per worker per epoch in `EpochShareDag`.
 /// Keeping each miner's top-2 distinct PoNC proofs halves single-epoch luck variance while keeping
@@ -118,8 +127,37 @@ pub const MAX_CPU_SHARES_PER_WORKER: usize = 2;
 /// Maximum number of parent share hashes a single `ComputeShare` may list (`CONS-15`).
 pub const MAX_SHARE_PARENTS: usize = 64;
 
-/// Minimum leading zero bits required on a `RecursiveZkState` 8-round folded state proof.
+/// Minimum leading zero bits required on a `RecursiveZkState` 8-round folded state proof at
+/// baseline devnet/low epoch difficulties (`<= ZK_DIFFICULTY_SCALE_BASE_CPU_BITS`).
 pub const MIN_ZK_ZERO_BITS: u32 = 6;
+
+/// Baseline CPU difficulty (in leading-zero bits) above which `RecursiveZkState` minimum zero
+/// bits scale linearly with epoch difficulty so fixed `MIN_ZK_ZERO_BITS = 6` cannot be spammed
+/// at 1M–1B node network hash rates.
+pub const ZK_DIFFICULTY_SCALE_BASE_CPU_BITS: u32 = 10;
+
+/// Maximum scaled leading-zero bit floor for `RecursiveZkState` shares.
+pub const MAX_ZK_ZERO_BITS: u32 = 64;
+
+/// Computes the effective minimum leading-zero bits required on a `RecursiveZkState` `proof_digest`
+/// for an epoch with `Q8.8` CPU difficulty floor `min_difficulty_q8`:
+///
+/// `MIN_ZK_ZERO_BITS + (min_difficulty_q8 / 256).saturating_sub(ZK_DIFFICULTY_SCALE_BASE_CPU_BITS)`
+///
+/// - Devnet / low difficulties (`<= 10` CPU bits): stays at [`MIN_ZK_ZERO_BITS`] (`6`).
+/// - Mainnet genesis (`13` CPU bits): `9` zero bits (`512` folds).
+/// - 1M nodes (`18` CPU bits): `14` zero bits (`16,384` folds).
+/// - 1B nodes (`28` CPU bits): `24` zero bits (`16.7M` folds).
+pub const fn effective_zk_min_zero_bits(min_difficulty_q8: u32) -> u32 {
+    let cpu_bits = min_difficulty_q8 / DIFFICULTY_Q8_ONE_BIT;
+    let extra = cpu_bits.saturating_sub(ZK_DIFFICULTY_SCALE_BASE_CPU_BITS);
+    let scaled = MIN_ZK_ZERO_BITS.saturating_add(extra);
+    if scaled > MAX_ZK_ZERO_BITS {
+        MAX_ZK_ZERO_BITS
+    } else {
+        scaled
+    }
+}
 
 /// `Q8.8` fixed-point scale for one full leading-zero bit (`256 == 1.00` zero bits, `0.27%` per unit).
 pub const DIFFICULTY_Q8_ONE_BIT: u32 = 256;
@@ -185,6 +223,8 @@ impl ComputeShare {
             verified_weight: weight,
             signal_bits,
             reward,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         })
     }
 
@@ -241,6 +281,8 @@ impl ComputeShare {
                 verified_weight: weight,
                 signal_bits,
                 reward,
+                vrf_anchor: [0u8; 32],
+                shard_id: 0,
             }
         });
         (share, next_nonce)
@@ -303,6 +345,8 @@ impl ComputeShare {
                 verified_weight: weight,
                 signal_bits,
                 reward,
+                vrf_anchor: [0u8; 32],
+                shard_id: 0,
             }
         });
         (share, next_nonce)
@@ -361,11 +405,35 @@ impl ComputeShare {
             verified_weight: weight,
             signal_bits,
             reward,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         }
     }
 
+    /// Sets `vrf_anchor` (`C-02`) and `shard_id`, recomputing the canonical V3 `self.id`.
+    pub fn with_vrf_anchor_and_shard(mut self, vrf_anchor: [u8; 32], shard_id: ShardId) -> Self {
+        self.vrf_anchor = vrf_anchor;
+        self.shard_id = shard_id;
+        let digest = match &self.work {
+            WorkProof::CpuVm { digest, .. } | WorkProof::EarnOnlyCpu { digest, .. } => digest,
+            WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest,
+            WorkProof::EdgeRelay { receipt_root, .. } => receipt_root,
+        };
+        self.id = compute_share_id_v3(
+            self.epoch,
+            &self.author,
+            &self.parents,
+            digest,
+            self.signal_bits,
+            &self.vrf_anchor,
+            self.shard_id,
+        );
+        self
+    }
+
     /// Returns `true` iff `self.id` equals the canonical domain-separated hash of its epoch,
-    /// author, parents, work digest, and signal bits (rejecting EdgeRelay shares without PoW).
+    /// author, parents, work digest, signal bits, VRF anchor, and shard id (rejecting EdgeRelay
+    /// shares without PoW).
     pub fn has_canonical_id(&self) -> bool {
         let digest = match &self.work {
             WorkProof::CpuVm { digest, .. } => digest,
@@ -373,18 +441,21 @@ impl ComputeShare {
             WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => return false,
         };
         self.id
-            == compute_share_id(
+            == compute_share_id_v3(
                 self.epoch,
                 &self.author,
                 &self.parents,
                 digest,
                 self.signal_bits,
+                &self.vrf_anchor,
+                self.shard_id,
             )
     }
 
     /// Returns `true` iff `self` is a well-formed `WorkProof::EdgeRelay` share whose `id` equals
-    /// the canonical domain-separated hash over `(epoch, author, parents, receipt_root, 0)` with
-    /// non-zero `relayed_packets`, non-zero `receipt_root`, zero `signal_bits`, and `reward == None`.
+    /// the canonical domain-separated hash over `(epoch, author, parents, receipt_root, 0,
+    /// vrf_anchor, shard_id)` with non-zero `relayed_packets`, non-zero `receipt_root`, zero
+    /// `signal_bits`, and `reward == None`.
     pub fn has_canonical_edge_relay_id(&self) -> bool {
         let WorkProof::EdgeRelay {
             relayed_packets,
@@ -400,7 +471,16 @@ impl ComputeShare {
         {
             return false;
         }
-        self.id == compute_share_id(self.epoch, &self.author, &self.parents, receipt_root, 0)
+        self.id
+            == compute_share_id_v3(
+                self.epoch,
+                &self.author,
+                &self.parents,
+                receipt_root,
+                0,
+                &self.vrf_anchor,
+                self.shard_id,
+            )
     }
 
     /// Returns `true` iff [`Self::has_canonical_id`] holds, or (when `allow_edge_relay` is true)
@@ -435,6 +515,8 @@ impl ComputeShare {
             verified_weight: 0,
             signal_bits: 0,
             reward: None,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         })
     }
 
@@ -510,13 +592,15 @@ impl ComputeShare {
             verified_weight: weight,
             signal_bits,
             reward,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         }
     }
 
     /// Evaluates a single `zk_nonce` and constructs a `RecursiveZkState` share paying `reward`
-    /// (see [`ComputeShare::reward`]) if it meets `MIN_ZK_ZERO_BITS`.
+    /// (see [`ComputeShare::reward`]) if it meets `min_zk_zero_bits`.
     #[allow(clippy::too_many_arguments)]
-    pub fn try_zk_prover_share_at_nonce(
+    pub fn try_zk_prover_share_at_nonce_with_difficulty(
         epoch: EpochId,
         epoch_seed: &Hash32,
         author: Address,
@@ -525,10 +609,12 @@ impl ComputeShare {
         verified_tx_count: u32,
         state_root: Hash32,
         zk_nonce: u64,
+        min_zk_zero_bits: u32,
     ) -> Option<Self> {
         if verified_tx_count == 0 {
             return None;
         }
+        let min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
         let proof_digest = execute_zk_fold_vm(
             epoch,
             epoch_seed,
@@ -538,7 +624,7 @@ impl ComputeShare {
             zk_nonce,
             0,
         );
-        let weight = canonical_zk_share_weight(&proof_digest, verified_tx_count, MIN_ZK_ZERO_BITS);
+        let weight = canonical_zk_share_weight(&proof_digest, verified_tx_count, min_bits);
         if weight == 0 {
             return None;
         }
@@ -557,12 +643,15 @@ impl ComputeShare {
             verified_weight: weight,
             signal_bits: 0,
             reward,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         })
     }
 
-    /// Mines a valid `RecursiveZkState` share paying `reward` (see [`ComputeShare::reward`]); the
-    /// CPU fallback when testing or without a GPU.
-    pub fn new_zk_prover_share(
+    /// Evaluates a single `zk_nonce` and constructs a `RecursiveZkState` share paying `reward`
+    /// (see [`ComputeShare::reward`]) if it meets `MIN_ZK_ZERO_BITS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_zk_prover_share_at_nonce(
         epoch: EpochId,
         epoch_seed: &Hash32,
         author: Address,
@@ -570,14 +659,42 @@ impl ComputeShare {
         parents: Vec<Hash32>,
         verified_tx_count: u32,
         state_root: Hash32,
+        zk_nonce: u64,
+    ) -> Option<Self> {
+        Self::try_zk_prover_share_at_nonce_with_difficulty(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            verified_tx_count,
+            state_root,
+            zk_nonce,
+            MIN_ZK_ZERO_BITS,
+        )
+    }
+
+    /// Mines a valid `RecursiveZkState` share paying `reward` at `min_zk_zero_bits` (see
+    /// [`effective_zk_min_zero_bits`]); the CPU fallback when testing or without a GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_zk_prover_share_with_difficulty(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        verified_tx_count: u32,
+        state_root: Hash32,
+        min_zk_zero_bits: u32,
     ) -> Self {
         let tx_count = verified_tx_count.max(1);
+        let min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
         let worker = share_worker(&author, reward.as_ref());
         let ctx = zk_fold_context_hash(epoch, epoch_seed, &worker, &state_root, tx_count, 0);
         let mut zk_nonce = 0u64;
         loop {
             let proof_digest = execute_zk_fold_from_context(&ctx, zk_nonce);
-            let weight = canonical_zk_share_weight(&proof_digest, tx_count, MIN_ZK_ZERO_BITS);
+            let weight = canonical_zk_share_weight(&proof_digest, tx_count, min_bits);
             if weight > 0 {
                 let id = compute_share_id(epoch, &author, &parents, &proof_digest, 0);
                 return Self {
@@ -594,25 +711,54 @@ impl ComputeShare {
                     verified_weight: weight,
                     signal_bits: 0,
                     reward,
+                    vrf_anchor: [0u8; 32],
+                    shard_id: 0,
                 };
             }
             zk_nonce = zk_nonce.wrapping_add(1);
         }
     }
+
+    /// Mines a valid `RecursiveZkState` share paying `reward` (see [`ComputeShare::reward`]); the
+    /// CPU fallback when testing or without a GPU.
+    pub fn new_zk_prover_share(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        verified_tx_count: u32,
+        state_root: Hash32,
+    ) -> Self {
+        Self::new_zk_prover_share_with_difficulty(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            verified_tx_count,
+            state_root,
+            MIN_ZK_ZERO_BITS,
+        )
+    }
 }
 
-pub(crate) fn compute_share_id(
+/// Computes the canonical V3 share identifier (`XCR.SHAREDAG.ID.V3`) binding `vrf_anchor` (`C-02`)
+/// and `shard_id` in addition to epoch, author, parents, work digest, and signal bits.
+pub fn compute_share_id_v3(
     epoch: EpochId,
     author: &Address,
     parents: &[Hash32],
     work_digest: &Hash32,
     signal_bits: u32,
+    vrf_anchor: &[u8; 32],
+    shard_id: ShardId,
 ) -> Hash32 {
-    const DOM: &[u8] = b"XCR.SHAREDAG.ID.V2";
+    let dom = SHARE_ID_DOMAIN.as_bytes();
     let mut hasher = Sha256::new();
-    hasher.update(&(DOM.len() as u32).to_le_bytes());
-    hasher.update(DOM);
-    hasher.update(&5u32.to_le_bytes());
+    hasher.update(&(dom.len() as u32).to_le_bytes());
+    hasher.update(dom);
+    hasher.update(&7u32.to_le_bytes());
 
     hasher.update(&8u64.to_le_bytes());
     hasher.update(&epoch.0.to_le_bytes());
@@ -631,7 +777,87 @@ pub(crate) fn compute_share_id(
     hasher.update(&4u64.to_le_bytes());
     hasher.update(&signal_bits.to_le_bytes());
 
+    hasher.update(&32u64.to_le_bytes());
+    hasher.update(vrf_anchor);
+
+    hasher.update(&2u64.to_le_bytes());
+    hasher.update(&shard_id.to_le_bytes());
+
     Hash32(hasher.finalize())
+}
+
+/// Computes the canonical V3 share identifier with default `vrf_anchor = [0u8; 32]` and
+/// `shard_id = 0`.
+pub fn compute_share_id(
+    epoch: EpochId,
+    author: &Address,
+    parents: &[Hash32],
+    work_digest: &Hash32,
+    signal_bits: u32,
+) -> Hash32 {
+    compute_share_id_v3(
+        epoch,
+        author,
+        parents,
+        work_digest,
+        signal_bits,
+        &[0u8; 32],
+        0,
+    )
+}
+
+/// Encodes parent share indices into a compact LSB-first bitfield of length `ceil(num_shares / 8)`
+/// bytes (e.g. `512` shares = `64` bytes instead of `64 × 32 = 2,048` bytes of full hashes).
+///
+/// Indices `>= num_shares` are ignored; duplicate indices are idempotent.
+pub fn encode_parent_bitfield(parent_indices: &[u16], num_shares: usize) -> Vec<u8> {
+    let byte_len = num_shares.div_ceil(8);
+    let mut out = vec![0u8; byte_len];
+    for &idx in parent_indices {
+        let i = idx as usize;
+        if i < num_shares {
+            out[i >> 3] |= 1u8 << (i & 7);
+        }
+    }
+    out
+}
+
+/// Decodes a canonical LSB-first parent bitfield produced by [`encode_parent_bitfield`], returning
+/// parent indices in strictly ascending order.
+///
+/// Returns `None` if `bitfield.len() != ceil(num_shares / 8)`, if `num_shares > u16::MAX + 1`, or
+/// if any unused trailing padding bit in the final byte is non-zero (rejecting non-canonical
+/// encodings).
+pub fn decode_parent_bitfield(bitfield: &[u8], num_shares: usize) -> Option<Vec<u16>> {
+    if num_shares > (u16::MAX as usize) + 1 {
+        return None;
+    }
+    let expected_len = num_shares.div_ceil(8);
+    if bitfield.len() != expected_len {
+        return None;
+    }
+    let rem = num_shares & 7;
+    if rem != 0 {
+        let padding_mask = !((1u8 << rem) - 1);
+        if bitfield[expected_len - 1] & padding_mask != 0 {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    for (byte_idx, &byte) in bitfield.iter().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        for bit in 0..8usize {
+            if (byte >> bit) & 1 != 0 {
+                let idx = (byte_idx << 3) | bit;
+                if idx < num_shares {
+                    out.push(idx as u16);
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Errors rejected when validating an incoming `ComputeShare` in the Epoch Share-DAG.
@@ -660,8 +886,17 @@ pub enum ShareError {
     EdgeRelayDisabled,
     /// Earn-only work (`WorkProof::EarnOnlyCpu`) is retired: no network accepts it.
     EarnOnlyRefused,
-    /// `RecursiveZkState` shares are disabled by the active network's protocol rules.
+    /// `RecursiveZkState` shares are disabled by the active network's protocol rules, or no
+    /// [`crate::ZkStateVerifier`] is installed on the `EpochShareDag`.
     RecursiveZkDisabled,
+    /// Installed [`crate::ZkStateVerifier`] rejected the claimed `RecursiveZkState` proof.
+    InvalidZkProof,
+    /// The `EpochShareDag` is at its bounded `max_shares` capacity and this share does not exceed
+    /// the weakest retained share.
+    DagFull {
+        min_weight: u64,
+        claimed: u64,
+    },
     InsufficientDifficulty {
         required_zeros: u32,
         actual_zeros: u32,

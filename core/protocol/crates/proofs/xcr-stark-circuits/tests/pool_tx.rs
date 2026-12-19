@@ -88,7 +88,7 @@ fn deposit_transfer_withdraw() {
         &tx.deposit_signature().unwrap()
     ));
     assert_eq!(tx.value_balance(), Some(-990));
-    let pos = tree.append(out.1.cm);
+    let pos = tree.append(out.1.cm).unwrap() as u32;
     assert_eq!(frontier.append(out.1.cm), Some(pos));
     assert_eq!(frontier.root(), tree.root());
 
@@ -109,7 +109,7 @@ fn deposit_transfer_withdraw() {
     let input = SpendInput {
         note,
         position: pos,
-        path: tree.path(pos).unwrap(),
+        path: tree.path(u64::from(pos)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };
@@ -167,8 +167,8 @@ fn legacy_sweep_branch_b_proves_without_ask_and_forbids_nonzero_change() {
     let mut tree = NoteTree::new();
     let (n1, e1) = create_note(&owner_sk.address(), 1_500, b"savings-1", &[0x11; 32]).unwrap();
     let (n2, e2) = create_note(&owner_sk.address(), 2_500, b"savings-2", &[0x22; 32]).unwrap();
-    let pos1 = tree.append(e1.cm);
-    let pos2 = tree.append(e2.cm);
+    let pos1 = tree.append(e1.cm).unwrap() as u32;
+    let pos2 = tree.append(e2.cm).unwrap() as u32;
     assert_eq!(n1.value, 1_500);
     assert_eq!(n2.value, 2_500);
 
@@ -179,7 +179,7 @@ fn legacy_sweep_branch_b_proves_without_ask_and_forbids_nonzero_change() {
         LegacySweepInput {
             note: dec1,
             position: pos1,
-            path: tree.path(pos1).unwrap(),
+            path: tree.path(u64::from(pos1)).unwrap(),
             ak: executor_key.ak,
             nk: executor_key.fvk.nk,
             lsk: executor_key.lsk,
@@ -187,7 +187,7 @@ fn legacy_sweep_branch_b_proves_without_ask_and_forbids_nonzero_change() {
         LegacySweepInput {
             note: dec2,
             position: pos2,
-            path: tree.path(pos2).unwrap(),
+            path: tree.path(u64::from(pos2)).unwrap(),
             ak: executor_key.ak,
             nk: executor_key.fvk.nk,
             lsk: executor_key.lsk,
@@ -258,14 +258,14 @@ fn the_largest_pool_transaction_fits_the_size_limit() {
     let mut tree = NoteTree::new();
     let n1 = create_note(&alice.address(), 1_000, b"", &[4; 32]).unwrap();
     let n2 = create_note(&alice.address(), 2_000, b"", &[5; 32]).unwrap();
-    let p1 = tree.append(n1.1.cm);
-    let p2 = tree.append(n2.1.cm);
+    let p1 = tree.append(n1.1.cm).unwrap() as u32;
+    let p2 = tree.append(n2.1.cm).unwrap() as u32;
     let inputs: Vec<SpendInput> = [(n1, p1), (n2, p2)]
         .into_iter()
         .map(|(n, p)| SpendInput {
             note: n.0,
             position: p,
-            path: tree.path(p).unwrap(),
+            path: tree.path(u64::from(p)).unwrap(),
             ask: alice.ask,
             nk: alice.nk,
         })
@@ -383,7 +383,7 @@ fn the_same_commitment_at_the_same_index_in_two_eras_is_two_notes() {
     let cm = enc.cm;
     // One tree stands for both eras: the note at index 0, under the same root.
     let mut tree = NoteTree::new();
-    let pos = tree.append(cm);
+    let pos = tree.append(cm).unwrap() as u32;
     assert_eq!(pos, 0);
 
     // Era 0 is unchanged: the old nullifier and clean-leaf formulas.
@@ -435,7 +435,7 @@ fn the_same_commitment_at_the_same_index_in_two_eras_is_two_notes() {
     let input = SpendInput {
         note: alice.incoming_viewing_key().decrypt(&enc).unwrap(),
         position: pos,
-        path: tree.path(pos).unwrap(),
+        path: tree.path(u64::from(pos)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };
@@ -517,4 +517,173 @@ fn the_same_commitment_at_the_same_index_in_two_eras_is_two_notes() {
     .unwrap();
     assert!(verify_pool_innocence(&CHAIN, &tx1, &poi, &[era1_clean.root()]).is_ok());
     assert!(verify_pool_innocence(&CHAIN, &tx1, &poi, &[era0_clean.root()]).is_err());
+}
+
+/// Upgrade #2 (PQ-MASP): end-to-end shielded deposit, transfer, and withdrawal of a native L1
+/// token (`asset_id != [0; 32]`) under PQ-128 (`0x02`), verifying cross-asset inflation (burning
+/// Asset A to mint Asset B) is rejected by both the builder and STARK verification.
+#[test]
+fn pq_masp_multi_asset_deposit_spend_withdraw_pq128_and_cross_asset_inflation_rejected() {
+    use xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1;
+    use xcr_stark_circuits::pool::{NOTE_PLAINTEXT_BYTES, create_note_v3_with_asset};
+    use xcr_stark_circuits::pool_tx::build_pool_tx_pq128_asset;
+
+    let alice = SpendingKey::from_seed(&[0xA1; 32]);
+    let bob = SpendingKey::from_seed(&[0xB2; 32]);
+    let mut sender_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xC3; 32]);
+
+    let asset_a = Hash32([0x11; 32]);
+    let asset_b = Hash32([0x22; 32]);
+    let mut tree = NoteTree::new();
+
+    // 1. Shielded deposit of 1,000 units of Asset A (fee 10, shielded output 990) under PQ-128.
+    let dep_out = create_note_v3_with_asset(
+        &alice.tagged_address(),
+        990,
+        asset_a,
+        b"asset-a-deposit",
+        &[0xD1; 32],
+        [0x01, 0x02, 0x03, 0x04],
+        vec![0xAA],
+    )
+    .expect("asset A note");
+    assert_eq!(dep_out.1.payload.len(), NOTE_PLAINTEXT_BYTES);
+
+    let deposit = Deposit {
+        from: sender_kp.address(),
+        amount: 1_000,
+        public_key: sender_kp.public_key(),
+        signature: Vec::new(),
+    };
+    let mut dep_tx = build_pool_tx_pq128_asset(
+        &CHAIN,
+        asset_a,
+        tree.root(),
+        &[],
+        std::slice::from_ref(&dep_out),
+        10,
+        Some(deposit),
+        None,
+        [0xD2; 32],
+    )
+    .expect("PQ-128 asset A deposit proves");
+    assert_eq!(dep_tx.proof_suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+    assert_eq!(dep_tx.asset_id, asset_a);
+    let sig = sender_kp
+        .sign_publishing_key_bundle(dep_tx.tx_id(&CHAIN).as_bytes())
+        .unwrap();
+    dep_tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
+
+    // Wire round-trip via V4 asset trailer and PQ-128 proof verification.
+    let wire = dep_tx.to_bytes();
+    let decoded_dep = PoolTx::from_bytes(&wire).expect("V4 asset PoolTx decodes");
+    assert_eq!(decoded_dep, dep_tx);
+    assert_eq!(decoded_dep.verify_proof(&CHAIN), Ok(()));
+    assert_eq!(decoded_dep.value_balance(), Some(-990));
+
+    // Canonical encoding: zeroing `asset_id` in the V4 trailer is rejected by the decoder.
+    let mut zero_asset_wire = wire;
+    let wlen = zero_asset_wire.len();
+    zero_asset_wire[wlen - 32..].fill(0);
+    assert!(PoolTx::from_bytes(&zero_asset_wire).is_none());
+
+    // 2. Append to note tree, Alice decrypts Asset A note, then transfers 600 to Bob + withdraws 380.
+    let pos = tree.append(decoded_dep.outputs[0].cm).unwrap() as u32;
+    let decrypted = alice
+        .incoming_viewing_key()
+        .decrypt(&decoded_dep.outputs[0])
+        .expect("Alice decrypts Asset A note");
+    assert_eq!(decrypted.asset_id, asset_a.0);
+    assert_eq!(decrypted.value, 990);
+    assert_eq!(decrypted.memo, b"asset-a-deposit");
+
+    let input_a = SpendInput {
+        note: decrypted,
+        position: pos,
+        path: tree.path(u64::from(pos)).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+    let to_bob_a = create_note_v3_with_asset(
+        &bob.tagged_address(),
+        600,
+        asset_a,
+        b"asset-a-pay",
+        &[0xD3; 32],
+        [0; 4],
+        Vec::new(),
+    )
+    .expect("Bob Asset A note");
+    let withdrawal = Withdrawal {
+        to: Address::from_bytes([0xEE; 32]),
+        amount: 380,
+    };
+    let spend_tx = build_pool_tx_pq128_asset(
+        &CHAIN,
+        asset_a,
+        tree.root(),
+        std::slice::from_ref(&input_a),
+        std::slice::from_ref(&to_bob_a),
+        10,
+        None,
+        Some(withdrawal),
+        [0xD4; 32],
+    )
+    .expect("PQ-128 Asset A spend + withdraw proves");
+    let spend_decoded =
+        PoolTx::from_bytes(&spend_tx.to_bytes()).expect("PQ-128 Asset A spend round-trips");
+    assert_eq!(spend_decoded.verify_proof(&CHAIN), Ok(()));
+    assert_eq!(spend_decoded.value_balance(), Some(390));
+    let bob_decrypted = bob
+        .incoming_viewing_key()
+        .decrypt(&spend_decoded.outputs[0])
+        .expect("Bob decrypts Asset A note");
+    assert_eq!(bob_decrypted.asset_id, asset_a.0);
+    assert_eq!(bob_decrypted.value, 600);
+    assert_eq!(bob_decrypted.memo, b"asset-a-pay");
+
+    // 3. Cross-asset forgery checks:
+    //    a) Relabelling a valid Asset A spend proof as Asset B or native XCR fails verification.
+    let mut swapped_to_b = spend_decoded.clone();
+    swapped_to_b.asset_id = asset_b;
+    assert_ne!(swapped_to_b.tx_id(&CHAIN), spend_decoded.tx_id(&CHAIN));
+    assert!(swapped_to_b.verify_proof(&CHAIN).is_err());
+
+    let mut swapped_to_xcr = spend_decoded.clone();
+    swapped_to_xcr.asset_id = Hash32::ZERO;
+    assert!(swapped_to_xcr.verify_proof(&CHAIN).is_err());
+
+    //    b) Attempting to mint Asset B by burning Asset A is rejected under both asset claims.
+    let forged_bob_b = create_note_v3_with_asset(
+        &bob.tagged_address(),
+        600,
+        asset_b,
+        b"forged-b",
+        &[0xD5; 32],
+        [0; 4],
+        Vec::new(),
+    )
+    .expect("Asset B note");
+    for claimed in [asset_b, asset_a, Hash32::ZERO] {
+        assert!(
+            build_pool_tx_pq128_asset(
+                &CHAIN,
+                claimed,
+                tree.root(),
+                std::slice::from_ref(&input_a),
+                std::slice::from_ref(&forged_bob_b),
+                10,
+                None,
+                Some(withdrawal),
+                [0xD6; 32],
+            )
+            .is_err(),
+            "cross-asset mint must be refused for claimed asset {claimed}"
+        );
+    }
+
+    //    c) Swapping the output commitment in a verified Asset A tx to Asset B's note fails verify_proof.
+    let mut swapped_out = spend_decoded;
+    swapped_out.outputs[0] = forged_bob_b.1;
+    assert!(swapped_out.verify_proof(&CHAIN).is_err());
 }

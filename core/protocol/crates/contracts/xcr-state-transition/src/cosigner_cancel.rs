@@ -52,6 +52,10 @@
 //! The id the co-pilot signed and the send's own cancel id are both recorded as spent, and
 //! the send's own id stays spent after pruning, so the send cannot be made again either.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
 use xcr_consensus::ProtocolRules;
 use xcr_contracts::cosigner_cancel::{
     CopilotCancelSend, CopilotChange, SendState, check_copilot_cancel, check_copilot_registration,
@@ -64,7 +68,10 @@ use xcr_state::{
 };
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged,
+};
 
 /// `RegisterCopilot`: sets, replaces or removes the owner's co-pilot, judged at the seal's
 /// time, in one record that also takes the fee from the owner.
@@ -99,14 +106,12 @@ pub fn register(
     if expected != id || !verify_gift_or_burn_sig_in(state, owner_pubkey, owner, &id, sig) {
         return reject(state, id, "invalid co-pilot registration signature");
     }
-    if *fee < ctx.min_fee {
-        return reject(state, id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, id, "fee below weight-scaled minimum");
     }
-    let Some(balance) = state.accounts.get(owner).map(|p| p.state.balance) else {
-        return reject(state, id, "owner Pocket not found");
-    };
-    let Some(new_balance) = balance.checked_sub(*fee) else {
-        return reject(state, id, "insufficient balance for the fee");
+    let new_balance = match debit_balance_checked(state, owner, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, id, err),
     };
     let record = match check_copilot_registration(
         owner,

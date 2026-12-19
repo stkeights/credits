@@ -37,6 +37,7 @@
 //! claims it, the network returns it to the sender at the first epoch seal at or after
 //! `expiry_unix`; nobody has to ask. Claiming creates and funds the recipient's `Spending Account`
 //! in one round trip.
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 pub fn held_payment_create_digest(

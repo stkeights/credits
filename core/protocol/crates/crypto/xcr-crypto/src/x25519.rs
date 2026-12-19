@@ -34,6 +34,7 @@
 
 //! Radix-2^51 arithmetic in GF(2^255 - 19) and RFC 7748 X25519 key agreement.
 
+use alloc::vec;
 /// 5-limb 64-bit radix-`2^51` field element (`x = sum_{i=0..4} o[i] * 2^(51*i) mod 2^255-19`).
 pub(crate) type Fe25519 = [u64; 5];
 
@@ -90,7 +91,7 @@ pub(crate) fn carry25519(o: &mut Fe25519) {
 
 #[inline]
 pub(crate) fn sel25519(p: &mut Fe25519, q: &mut Fe25519, b: u64) {
-    let mask = b.wrapping_neg();
+    let mask = core::hint::black_box(b.wrapping_neg());
     for i in 0..5 {
         let t = mask & (p[i] ^ q[i]);
         p[i] ^= t;
@@ -454,14 +455,73 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     sel25519(&mut a, &mut b, prev_bit);
     sel25519(&mut c, &mut d, prev_bit);
 
-    let inv_c = fe_inv(&c);
-    let out = pack25519(&fe_mul(&a, &inv_c));
+    let mut inv_c = fe_inv(&c);
+    let mut prod = fe_mul(&a, &inv_c);
+    let out = pack25519(&prod);
     crate::zeroize_bytes(&mut z);
     crate::zeroize_slice(&mut a);
     crate::zeroize_slice(&mut b);
     crate::zeroize_slice(&mut c);
     crate::zeroize_slice(&mut d);
+    crate::zeroize_slice(&mut inv_c);
+    crate::zeroize_slice(&mut prod);
     out
+}
+
+/// Canonical low-order Curve25519 (and quadratic-twist) u-coordinates `< 2^255 - 19` (`NODE-03`).
+///
+/// Together with rejecting non-canonical encodings `>= 2^255 - 19` (including any encoding with
+/// bit 255 set), rejecting these five values excludes every u-coordinate that maps a clamped
+/// RFC 7748 scalar to the all-zero shared secret.
+pub const X25519_LOW_ORDER_POINTS: [[u8; 32]; 5] = [
+    // Order 2: `0`
+    [0u8; 32],
+    // Order 4 (Curve25519): `1`
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    // Order 4 (quadratic twist): `p - 1` (`2^255 - 20`)
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // Order 8 (Curve25519): canonical u-coordinates `< p`
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+];
+
+/// Returns `true` iff `bytes` is a canonical (`< 2^255 - 19`, bit 255 clear) Curve25519
+/// u-coordinate outside the low-order torsion subgroups ([`X25519_LOW_ORDER_POINTS`]).
+pub fn is_canonical_high_order_x25519_point(bytes: &[u8; 32]) -> bool {
+    if (bytes[31] & 0x80) != 0 {
+        return false;
+    }
+    // Reject non-canonical encodings `>= 2^255 - 19` (`ed ff .. ff 7f`):
+    if bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed {
+        return false;
+    }
+    !X25519_LOW_ORDER_POINTS.contains(bytes)
+}
+
+/// Returns `true` if `point` is one of the RFC 7748 Curve25519 (or quadratic-twist) low-order
+/// u-coordinates that map every clamped scalar to the all-zero output.
+pub(crate) fn is_low_order_point(point: &[u8; 32]) -> bool {
+    // Fixed non-zero probe scalar; after RFC 7748 clamping (`8 * k'`), it is coprime to both the
+    // prime subgroup order `l` and the quadratic-twist prime order, so `x25519` yields all zeros
+    // iff `point` lies in the 8-torsion (or 4-torsion twist) subgroup.
+    const PROBE: [u8; 32] = [0x55; 32];
+    let out = x25519(&PROBE, point);
+    crate::constant_time::ct_eq_slice(&out, &[0u8; 32])
 }
 
 /// Computes `x25519(scalar, 9)` public key on Curve25519 basepoint `u = 9`.
@@ -469,4 +529,69 @@ pub fn x25519_basepoint(scalar: &[u8; 32]) -> [u8; 32] {
     let mut base = [0u8; 32];
     base[0] = 9;
     x25519(scalar, &base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_high_order_rejects_all_low_order_and_non_canonical_encodings() {
+        for pt in &X25519_LOW_ORDER_POINTS {
+            assert!(
+                !is_canonical_high_order_x25519_point(pt),
+                "low-order point must be rejected: {pt:02x?}"
+            );
+            assert!(
+                is_low_order_point(pt),
+                "every X25519_LOW_ORDER_POINTS entry must map to zero under X25519: {pt:02x?}"
+            );
+            let mut with_high_bit = *pt;
+            with_high_bit[31] |= 0x80;
+            assert!(!is_canonical_high_order_x25519_point(&with_high_bit));
+        }
+
+        // Non-canonical field encodings `>= p = 2^255 - 19` (`ed ff .. ff 7f`):
+        let mut p = [0xffu8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        assert!(!is_canonical_high_order_x25519_point(&p));
+        assert!(is_low_order_point(&p));
+
+        let mut p_plus_1 = p;
+        p_plus_1[0] = 0xee;
+        assert!(!is_canonical_high_order_x25519_point(&p_plus_1));
+        assert!(is_low_order_point(&p_plus_1));
+
+        let mut max_255 = [0xffu8; 32];
+        max_255[31] = 0x7f;
+        assert!(!is_canonical_high_order_x25519_point(&max_255));
+
+        // High-order basepoint `u = 9` is accepted canonically, rejected with bit 255 set or `+ p`.
+        let mut base = [0u8; 32];
+        base[0] = 9;
+        assert!(is_canonical_high_order_x25519_point(&base));
+        assert!(!is_low_order_point(&base));
+
+        let mut base_high_bit = base;
+        base_high_bit[31] = 0x80;
+        assert!(!is_canonical_high_order_x25519_point(&base_high_bit));
+
+        let mut p_plus_9 = p;
+        p_plus_9[0] = 0xf6;
+        assert!(!is_canonical_high_order_x25519_point(&p_plus_9));
+
+        // `p - 2` (`eb ff .. ff 7f`) is canonical and high-order.
+        let mut p_minus_2 = p;
+        p_minus_2[0] = 0xeb;
+        assert!(is_canonical_high_order_x25519_point(&p_minus_2));
+        assert!(!is_low_order_point(&p_minus_2));
+
+        // Generated X25519 public keys are canonical high-order points.
+        for seed in 1u8..=8 {
+            let pk = x25519_basepoint(&[seed; 32]);
+            assert!(is_canonical_high_order_x25519_point(&pk));
+            assert!(!is_low_order_point(&pk));
+        }
+    }
 }

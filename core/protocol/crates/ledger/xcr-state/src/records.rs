@@ -34,6 +34,8 @@
 
 //! The records the ledger keeps for each kind of contract and account object.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::PublicKey;
 use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
@@ -138,7 +140,7 @@ pub struct StoredOrder {
     pub asset_id: Hash32,
     pub is_sell_asset: bool,
     pub remaining_units: u64,
-    pub price_bits_per_unit: u64,
+    pub price_bits_per_unit: u128,
     pub escrowed_xcr: Amount,
     pub closed: bool,
 }
@@ -277,14 +279,16 @@ impl PqPoolFastState {
         Some((epoch, rows.iter().map(|(_, _, tx)| *tx).collect()))
     }
 
-    /// The state's leaf in the ledger's state root.
+    /// The state's leaf in the ledger's state root. `frozen` is sorted canonically before hashing.
     pub fn leaf_hash(&self) -> Hash32 {
         let mut anchors = Vec::with_capacity(self.anchors.len() * 32);
         for a in &self.anchors {
             anchors.extend_from_slice(a.as_bytes());
         }
-        let mut frozen = Vec::with_capacity(self.frozen.len() * 72);
-        for (nf, epoch, tx) in &self.frozen {
+        let mut sorted_frozen = self.frozen.clone();
+        sorted_frozen.sort_unstable();
+        let mut frozen = Vec::with_capacity(sorted_frozen.len() * 72);
+        for (nf, epoch, tx) in &sorted_frozen {
             frozen.extend_from_slice(nf.as_bytes());
             frozen.extend_from_slice(&epoch.0.to_le_bytes());
             frozen.extend_from_slice(tx.as_bytes());
@@ -294,7 +298,7 @@ impl PqPoolFastState {
             &[
                 &(self.anchors.len() as u32).to_le_bytes(),
                 &anchors,
-                &(self.frozen.len() as u32).to_le_bytes(),
+                &(sorted_frozen.len() as u32).to_le_bytes(),
                 &frozen,
             ],
         )

@@ -35,14 +35,19 @@
 //! The spend statement, the circuit, and the check every node runs.
 
 use super::{
-    ACC, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE, Digest, FieldElement,
-    Fp, K_AK, K_CM, K_NF, K_NKC, K_OUT, K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA,
-    MAX_NOTE_VALUE, NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS, RB, RC, RC_END, RC_WIN,
-    STATE_WIDTH, StarkError, StarkParams, StarkProof, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH,
-    digest_bytes, konst, nf_base, nullifier_in_era, nullifier_key_commitment, owner_of, push_era,
-    round_constraints, round_periodic_columns, rpo, schedule,
+    ACC, ASSET_CM_DOMAIN, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE,
+    DEFAULT_SCRIPT_ROOT, Digest, FieldElement, Fp, Hash32, K_AK, K_ASSET, K_CM, K_NF, K_NKC, K_OUT,
+    K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID, NK,
+    NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+    PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, RB, RC, RC_END, RC_WIN, STATE_WIDTH,
+    StarkError, StarkParams, StarkProof, StarkProof384, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH,
+    asset_digest, digest_bytes, konst, nf_base, nullifier_in_era, nullifier_key_commitment,
+    owner_of, push_era_and_asset, round_constraints, round_periodic_columns, rpo,
+    schedule_with_asset,
 };
 use crate::pool::{AK_DOMAIN, spend_auth_key};
+use alloc::vec;
+use alloc::vec::Vec;
 
 #[cfg(test)]
 use super::NF_DOMAIN;
@@ -55,9 +60,13 @@ pub struct SpendStatement {
     /// by the input's global position `era * 2^32 + index`. Era 0 adds nothing to the public
     /// inputs, so era-0 statements and proofs are unchanged.
     pub era: u32,
+    /// Native L1 asset identifier (`Hash32::ZERO` = native `XCR`). Every input and output note in
+    /// the spend MUST carry this exact `asset_id`; `SpendAir` enforces asset commitment binding
+    /// and per-asset value conservation so cross-asset forgery is mathematically rejected.
+    pub asset_id: Hash32,
     pub nullifiers: Vec<Digest>,
     pub commitments: Vec<Digest>,
-    /// `sum(inputs) - sum(outputs)`.
+    /// `sum(inputs) - sum(outputs)` denominated in `asset_id`.
     pub value_balance: i64,
     /// Hash of the rest of the transaction (fee, recipients of public value, ciphertexts...).
     pub binding: [u8; 32],
@@ -65,6 +74,7 @@ pub struct SpendStatement {
 
 pub struct SpendAir {
     pub(super) statement: SpendStatement,
+    pub(super) asset_digest: Option<Digest>,
     sched: Vec<Kind>,
 }
 
@@ -80,10 +90,18 @@ impl SpendAir {
         {
             return None;
         }
+        let asset_dig =
+            (statement.asset_id.0 != NATIVE_ASSET_ID).then(|| asset_digest(&statement.asset_id));
         Some(Self {
-            sched: schedule(i, o),
+            sched: schedule_with_asset(i, o, asset_dig.is_some()),
+            asset_digest: asset_dig,
             statement,
         })
+    }
+
+    #[inline]
+    pub(super) fn has_asset(&self) -> bool {
+        self.asset_digest.is_some()
     }
 
     fn rows(&self) -> usize {
@@ -120,7 +138,9 @@ impl Air for SpendAir {
     fn periodic_columns(&self) -> Vec<Vec<Fp>> {
         let mut cols = round_periodic_columns();
         let len = self.rows().next_power_of_two();
-        let mut sel = vec![vec![Fp::ZERO; len]; 11];
+        let has_asset = self.has_asset();
+        let sel_count = if has_asset { 12 } else { 11 };
+        let mut sel = vec![vec![Fp::ZERO; len]; sel_count];
         let mut set = |col: usize, row: usize, v: Fp| sel[col - K_AK][row] = v;
         for (c, kind) in self.sched.iter().enumerate() {
             let t = CYCLE * c; // start row of this cycle
@@ -128,6 +148,7 @@ impl Air for SpendAir {
                 let k = match kind {
                     Kind::Dummy => None,
                     Kind::Out(_) => Some(K_OUT),
+                    Kind::AssetBindIn(_) | Kind::AssetBindOut(_) => Some(K_ASSET),
                     Kind::Ak(_) => Some(K_AK),
                     Kind::Nkc(_) => Some(K_NKC),
                     Kind::Owner(_) => Some(K_OWNER),
@@ -142,7 +163,12 @@ impl Air for SpendAir {
                     set(LVL, t - 1, Fp::new(1 << l));
                 }
             }
-            if matches!(kind, Kind::Ak(_) | Kind::Cm(_)) {
+            let load_cmr = if has_asset {
+                matches!(kind, Kind::Ak(_) | Kind::AssetBindIn(_))
+            } else {
+                matches!(kind, Kind::Ak(_) | Kind::Cm(_))
+            };
+            if load_cmr {
                 set(LOAD_CMR, t + CYCLE - 1, Fp::ONE);
             }
             if let Kind::Out(_) = kind {
@@ -162,6 +188,7 @@ impl Air for SpendAir {
         let round = round_constraints(cur, next, &per[1..13], &per[13..25]);
         let (k_ak, k_nkc, k_owner, k_cm) = (per[K_AK], per[K_NKC], per[K_OWNER], per[K_CM]);
         let (k_path, lvl, k_nf, k_out) = (per[K_PATH], per[LVL], per[K_NF], per[K_OUT]);
+        let k_asset = self.asset_digest.map(|_| per[K_ASSET]);
         let b = next[BIT];
 
         // RPO state: rounds inside a permutation, the selected wiring between permutations.
@@ -223,7 +250,7 @@ impl Air for SpendAir {
             } else {
                 cap(0, konst(CM_DOMAIN))
             };
-            out[j] = f * round[j]
+            let mut term = f * round[j]
                 + k_ak * ak
                 + k_nkc * nkc
                 + k_owner * owner
@@ -231,6 +258,11 @@ impl Air for SpendAir {
                 + k_path * path
                 + k_nf * nf
                 + k_out * out_note;
+            if let (Some(ka), Some(ad)) = (k_asset, self.asset_digest) {
+                let asset_bind = wire(cur[j % 4], E::from(ad[j % 4]), 0, konst(ASSET_CM_DOMAIN));
+                term += ka * asset_bind;
+            }
+            out[j] = term;
         }
         let mut c = STATE_WIDTH;
         // NK: held, except when a new input starts.
@@ -275,12 +307,14 @@ impl Air for SpendAir {
                 b.push(BoundaryConstraint { column, row, value });
             }
         };
+        let has_asset = self.has_asset();
         for (c, kind) in self.sched.iter().enumerate() {
             let end = CYCLE * c + CYCLE - 1;
             match *kind {
                 Kind::Path(_, l) if l == TREE_DEPTH - 1 => digest_at(&mut b, end, &s.root),
                 Kind::Nf(i) => digest_at(&mut b, end, &s.nullifiers[i]),
-                Kind::Out(o) => digest_at(&mut b, end, &s.commitments[o]),
+                Kind::Out(o) if !has_asset => digest_at(&mut b, end, &s.commitments[o]),
+                Kind::AssetBindOut(o) if has_asset => digest_at(&mut b, end, &s.commitments[o]),
                 _ => {}
             }
         }
@@ -306,16 +340,52 @@ impl Air for SpendAir {
         }
         v.extend_from_slice(&s.value_balance.to_le_bytes());
         v.extend_from_slice(&s.binding);
-        push_era(&mut v, s.era);
+        push_era_and_asset(&mut v, s.era, &s.asset_id);
         v
     }
 }
 
 mod prover;
-pub use prover::{SpendInput, prove_spend, prove_spend_in_era, spend_trace, spend_trace_in_era};
+pub use prover::{
+    SpendInput, prove_spend, prove_spend_asset_in_era, prove_spend_envelope_in_era,
+    prove_spend_in_era, prove_spend_pq128, prove_spend_pq128_asset, prove_spend_pq128_asset_in_era,
+    prove_spend_pq128_in_era, spend_trace, spend_trace_in_era, spend_trace_in_era_for_asset,
+};
 
-/// Verifies a spend proof against its public statement.
+/// Verifies a suite `0x01` (SHA-256, [`StarkParams::DEFAULT`]) spend proof against its public
+/// statement.
 pub fn verify_spend(statement: &SpendStatement, proof: &StarkProof) -> Result<(), VerifyError> {
     let air = SpendAir::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
     xcr_stark::verify(&air, proof, &StarkParams::DEFAULT)
+}
+
+/// Verifies a suite `0x02` (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`, [`StarkParams::PQ_128`])
+/// post-quantum 128-bit BHT-hardened spend proof against its public statement.
+pub fn verify_spend_pq128(
+    statement: &SpendStatement,
+    proof: &StarkProof384,
+) -> Result<(), VerifyError> {
+    let air = SpendAir::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
+    xcr_stark::verify_384(&air, proof, &StarkParams::PQ_128)
+}
+
+/// Verifies a versioned [`ProofEnvelope`] spend proof, dispatching suite `0x01`
+/// ([`StarkParams::DEFAULT`]) and suite `0x02` ([`StarkParams::PQ_128`], SHA3-384).
+pub fn verify_spend_envelope(
+    statement: &SpendStatement,
+    envelope: &ProofEnvelope,
+) -> Result<(), VerifyError> {
+    let air = SpendAir::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
+    match envelope.suite_id {
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
+            let proof = StarkProof::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            xcr_stark::verify(&air, &proof, &StarkParams::DEFAULT)
+        }
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+            let proof =
+                StarkProof384::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            xcr_stark::verify_384(&air, &proof, &StarkParams::PQ_128)
+        }
+        _ => Err(VerifyError::BadStatement),
+    }
 }

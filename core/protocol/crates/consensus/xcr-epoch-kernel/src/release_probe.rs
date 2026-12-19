@@ -5,7 +5,7 @@
 //! flips. The money schedule is checked for every epoch of the first two years and at every
 //! later halving boundary, including the last one. It does not try every integer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use xcr_consensus::{NetworkProfile, QuorumCommittee, QuorumMember, RuleSchedule};
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
@@ -97,7 +97,7 @@ fn fail<T>(what: &str) -> Result<T, String> {
 
 fn money_lines() -> Result<(u64, String), String> {
     let mut prev = issuance_cap(EpochId(0));
-    if prev != u128::from(epoch_emission(EpochId(0)).bits()) {
+    if prev != epoch_emission(EpochId(0)).bits() {
         return Err("kernel.money the cap of epoch 0 is not its emission".to_owned());
     }
     let last = 2 * HALVING_EPOCHS;
@@ -106,7 +106,7 @@ fn money_lines() -> Result<(u64, String), String> {
         let step = cap
             .checked_sub(prev)
             .ok_or_else(|| format!("kernel.money the cap went backwards at epoch {epoch}"))?;
-        if step != u128::from(epoch_emission(EpochId(epoch)).bits()) {
+        if step != epoch_emission(EpochId(epoch)).bits() {
             return Err(format!(
                 "kernel.money the cap's step is not the emission at epoch {epoch}"
             ));
@@ -120,7 +120,7 @@ fn money_lines() -> Result<(u64, String), String> {
         }
         let cap = issuance_cap(EpochId(start));
         let before = issuance_cap(EpochId(start - 1));
-        if cap - before != u128::from(epoch_emission(EpochId(start)).bits()) {
+        if cap - before != epoch_emission(EpochId(start)).bits() {
             return Err(format!(
                 "kernel.money the cap's step is not the emission at halving {k}"
             ));
@@ -128,7 +128,7 @@ fn money_lines() -> Result<(u64, String), String> {
     }
     let far = EpochId(u64::MAX);
     let almost = EpochId(u64::MAX - 1);
-    if issuance_cap(far) - issuance_cap(almost) != u128::from(epoch_emission(far).bits()) {
+    if issuance_cap(far) - issuance_cap(almost) != epoch_emission(far).bits() {
         return Err("kernel.money the cap's last step is not the tail emission".to_owned());
     }
     if issuance_cap(far) <= issuance_cap(EpochId(u64::MAX / 2)) {
@@ -140,31 +140,25 @@ fn money_lines() -> Result<(u64, String), String> {
         || (IssuedBefore {
             issued_bits: 1,
             latest_epoch: EpochId(0),
+            settled_any: false,
         })
         .is_empty()
         || (IssuedBefore {
             issued_bits: 0,
             latest_epoch: EpochId(1),
+            settled_any: false,
         })
         .is_empty()
+        || IssuedBefore::settled(0, EpochId(0)).is_empty()
     {
         return Err("kernel.money emptiness has the wrong cases".to_owned());
     }
 
     let epoch = EpochId(5);
     let emission = epoch_emission(epoch);
-    let settled = IssuedBefore {
-        issued_bits: issuance_cap(EpochId(4)),
-        latest_epoch: EpochId(4),
-    };
-    let again = IssuedBefore {
-        issued_bits: issuance_cap(epoch),
-        latest_epoch: epoch,
-    };
-    let overfull = IssuedBefore {
-        issued_bits: issuance_cap(EpochId(4)) + 1,
-        latest_epoch: EpochId(4),
-    };
+    let settled = IssuedBefore::settled(issuance_cap(EpochId(4)), EpochId(4));
+    let again = IssuedBefore::settled(issuance_cap(epoch), epoch);
+    let overfull = IssuedBefore::settled(issuance_cap(EpochId(4)) + 1, EpochId(4));
     for network in [
         NetworkProfile::Mainnet,
         NetworkProfile::TestnetBeta,
@@ -227,10 +221,7 @@ fn money_lines() -> Result<(u64, String), String> {
         "a development network above the mainnet schedule",
     )?;
 
-    let all = Amount::from_bits(
-        u64::try_from(issuance_cap(epoch))
-            .map_err(|_| "kernel.money an early cap does not fit an amount".to_owned())?,
-    );
+    let all = Amount::from_bits(issuance_cap(epoch));
     let more = all.saturating_add(Amount::from_bits(1));
     for network in [
         NetworkProfile::Mainnet,
@@ -275,7 +266,7 @@ fn money_lines() -> Result<(u64, String), String> {
     ))
 }
 
-fn same<T: PartialEq + std::fmt::Debug>(got: T, want: T, what: &str) -> Result<(), String> {
+fn same<T: PartialEq + core::fmt::Debug>(got: T, want: T, what: &str) -> Result<(), String> {
     if got == want {
         Ok(())
     } else {
@@ -820,7 +811,7 @@ fn seal_lines() -> Result<String, String> {
                  last,
                  cap_ms,
                  fees: Amount,
-                 seen: i64,
+                 seen: i128,
                  settled: &[(Address, u64)],
                  dag: &EpochShareDag,
                  meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
@@ -1288,20 +1279,7 @@ fn constitution_lines() -> Result<String, String> {
         return fail("kernel.constitution a fee line with no amounts was treated as a fee");
     }
 
-    let soon = with_rule(
-        &own,
-        "mainnet",
-        &["activation.kind=fixed", "activation.epoch=1439"],
-    );
-    match check_successor_report(&own, &soon, NetworkProfile::Mainnet, 0) {
-        Err(ConstitutionViolation::BadNewEntry { .. }) => {}
-        other => {
-            return Err(format!(
-                "kernel.constitution a fixed entry too soon was {other:?}"
-            ));
-        }
-    }
-    let noticed = with_rule(
+    let fixed_mainnet = with_rule(
         &own,
         "mainnet",
         &[
@@ -1309,8 +1287,37 @@ fn constitution_lines() -> Result<String, String> {
             &format!("activation.epoch={FIXED_ENTRY_NOTICE_EPOCHS}"),
         ],
     );
-    if check_successor_report(&own, &noticed, NetworkProfile::Mainnet, 0).is_err() {
-        return fail("kernel.constitution a fixed entry a day out was refused");
+    match check_successor_report(&own, &fixed_mainnet, NetworkProfile::Mainnet, 0) {
+        Err(ConstitutionViolation::BadNewEntry { .. }) => {}
+        other => {
+            return Err(format!(
+                "kernel.constitution a fixed entry on mainnet was {other:?}"
+            ));
+        }
+    }
+    let soon = with_rule(
+        &own,
+        "testnet",
+        &["activation.kind=fixed", "activation.epoch=1439"],
+    );
+    match check_successor_report(&own, &soon, NetworkProfile::TestnetBeta, 0) {
+        Err(ConstitutionViolation::BadNewEntry { .. }) => {}
+        other => {
+            return Err(format!(
+                "kernel.constitution a fixed entry too soon on testnet was {other:?}"
+            ));
+        }
+    }
+    let noticed = with_rule(
+        &own,
+        "testnet",
+        &[
+            "activation.kind=fixed",
+            &format!("activation.epoch={FIXED_ENTRY_NOTICE_EPOCHS}"),
+        ],
+    );
+    if check_successor_report(&own, &noticed, NetworkProfile::TestnetBeta, 0).is_err() {
+        return fail("kernel.constitution a fixed entry a day out on testnet was refused");
     }
     let genesis = with_rule(&own, "mainnet", &["activation.kind=genesis"]);
     match check_successor_report(&own, &genesis, NetworkProfile::Mainnet, 0) {
@@ -1416,6 +1423,20 @@ fn with_rule(own: &[String], network: &str, fields: &[&str]) -> Vec<String> {
             break;
         }
     }
+    let base_prefix = format!("rule {network} 0 ");
+    let override_keys: BTreeSet<&str> = fields
+        .iter()
+        .filter_map(|f| f.split_once('=').map(|(k, _)| k))
+        .collect();
+    for line in own {
+        if let Some(rest) = line.strip_prefix(&base_prefix)
+            && let Some((k, v)) = rest.split_once('=')
+            && !k.starts_with("activation.")
+            && !override_keys.contains(k)
+        {
+            theirs.push(format!("rule {network} {index} {k}={v}"));
+        }
+    }
     for field in fields {
         theirs.push(format!("rule {network} {index} {field}"));
     }
@@ -1432,6 +1453,8 @@ fn blank_share(author: Address, id: u8, parents: Vec<Hash32>, work: WorkProof) -
         verified_weight: 10,
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
     }
 }
 

@@ -34,10 +34,31 @@
 
 //! Scoped session spending keys (`LimitedKeyGrant`, `LimitedKeyAdjustment`).
 
-use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use xcr_codec::wire::WireError;
+use xcr_crypto::{
+    Keypair, PublicKey, SigSuiteId, Signature, SignatureScheme, chain_domain_hash, domain_hash,
+    validate_p256_public_key,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
+
+/// Maximum number of allowed opcodes attached to a [`LimitedKeyGrant`].
+pub const MAX_SESSION_OPCODES: usize = 32;
+/// Maximum number of per-asset spend caps attached to a [`LimitedKeyGrant`].
+pub const MAX_SESSION_ASSET_CAPS: usize = 32;
+/// Maximum number of explicit recipients in [`LimitedKeyGrant::allowed_recipients`].
+pub const MAX_SESSION_RECIPIENTS: usize = 32;
+/// Maximum encoded length of [`LimitedKeyGrant::p256_webauthn_pk`] (uncompressed SEC1 P-256 = 65B).
+pub const MAX_SESSION_P256_PK_BYTES: usize = 65;
+
+/// Signature suite identifier reserved for hardware-enclave P-256/WebAuthn session keys (`U-02`).
+pub const SESSION_P256_SUITE: SigSuiteId = SigSuiteId::P256WebAuthnSession;
 
 /// Owner-signed delegation grant bundled with the ephemeral `session_secret` (`xcrlimitkey1_<hex>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,10 +74,40 @@ pub struct LimitedKeyGrant {
     pub owner_signature_bytes: Vec<u8>,
     /// Optional 32-byte session secret included when exporting `xcrlimitkey1_` to the authorized app.
     pub session_secret: Option<[u8; 32]>,
+    /// Optional whitelist of `ConsensusTx` opcodes this session key may invoke (`U-04`).
+    pub allowed_opcodes: Vec<u16>,
+    /// Optional per-asset `(asset_id, max_amount)` spend caps (`U-04`).
+    pub per_asset_caps: Vec<(Hash32, Amount)>,
+    /// Optional multi-recipient allowlist extending `allowed_recipient` (`U-04`).
+    pub allowed_recipients: Option<Vec<Address>>,
+    /// Optional P-256 / WebAuthn public key (compressed 33B or uncompressed 65B,
+    /// `SigSuiteId::P256WebAuthnSession`, session-only, `U-02`).
+    pub p256_webauthn_pk: Option<Vec<u8>>,
 }
 
 impl LimitedKeyGrant {
     pub const PREFIX: &'static str = "xcrlimitkey1_";
+    /// Maximum canonical encoded length in bytes of a [`LimitedKeyGrant`].
+    pub const MAX_RAW_LEN: usize = 32
+        + 32
+        + 33
+        + 33
+        + 16
+        + 33
+        + 8
+        + 16
+        + 2
+        + crate::wire::MAX_ACCOUNT_SIG_BYTES
+        + 33
+        + 1
+        + 1
+        + MAX_SESSION_OPCODES * 2
+        + 1
+        + MAX_SESSION_ASSET_CAPS * 48
+        + 2
+        + MAX_SESSION_RECIPIENTS * 32
+        + 2
+        + MAX_SESSION_P256_PK_BYTES;
 
     #[allow(clippy::too_many_arguments)]
     pub fn compute_id(
@@ -87,6 +138,69 @@ impl LimitedKeyGrant {
                 &rcpt_buf,
                 &expiry_unix.to_le_bytes(),
                 salt,
+            ],
+        )
+    }
+
+    /// Domain-separated grant id committing to all extended `U-02`/`U-04` policy fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_id_with_policy(
+        chain: &ChainDomain,
+        owner: &Address,
+        owner_pubkey: &PublicKey,
+        session_pubkey: &PublicKey,
+        max_spend: Amount,
+        allowed_recipient: Option<&Address>,
+        expiry_unix: u64,
+        salt: &[u8; 16],
+        allowed_opcodes: &[u16],
+        per_asset_caps: &[(Hash32, Amount)],
+        allowed_recipients: Option<&[Address]>,
+        p256_webauthn_pk: Option<&[u8]>,
+    ) -> Hash32 {
+        let mut rcpt_buf = [0u8; 33];
+        if let Some(r) = allowed_recipient {
+            rcpt_buf[0] = 1;
+            rcpt_buf[1..33].copy_from_slice(r.as_bytes());
+        }
+        let mut ops_buf = Vec::with_capacity(allowed_opcodes.len() * 2);
+        for op in allowed_opcodes {
+            ops_buf.extend_from_slice(&op.to_le_bytes());
+        }
+        let mut caps_buf = Vec::with_capacity(per_asset_caps.len() * 48);
+        for (aid, cap) in per_asset_caps {
+            caps_buf.extend_from_slice(aid.as_bytes());
+            caps_buf.extend_from_slice(&cap.bits().to_le_bytes());
+        }
+        let mut list_buf = Vec::new();
+        if let Some(list) = allowed_recipients {
+            list_buf.push(1);
+            for a in list {
+                list_buf.extend_from_slice(a.as_bytes());
+            }
+        } else {
+            list_buf.push(0);
+        }
+        let pk_slice = p256_webauthn_pk.unwrap_or(&[]);
+        let has_pk = [u8::from(p256_webauthn_pk.is_some())];
+        chain_domain_hash(
+            "XCR.LIMITED_KEY.GRANT_ID.V3",
+            chain,
+            &[
+                owner.as_bytes(),
+                &[owner_pubkey.scheme as u8],
+                owner_pubkey.merkle_root.as_bytes(),
+                &[session_pubkey.scheme as u8],
+                session_pubkey.merkle_root.as_bytes(),
+                &max_spend.bits().to_le_bytes(),
+                &rcpt_buf,
+                &expiry_unix.to_le_bytes(),
+                salt,
+                &ops_buf,
+                &caps_buf,
+                &list_buf,
+                &has_pk,
+                pk_slice,
             ],
         )
     }
@@ -140,7 +254,22 @@ impl LimitedKeyGrant {
             salt,
             owner_signature_bytes,
             session_secret: Some(session_secret),
+            allowed_opcodes: Vec::new(),
+            per_asset_caps: Vec::new(),
+            allowed_recipients: None,
+            p256_webauthn_pk: None,
         })
+    }
+
+    /// Returns `true` when `p256_webauthn_pk`, if present, is a valid SEC1 P-256 public key.
+    pub fn has_valid_session_p256_pk(&self) -> bool {
+        match &self.p256_webauthn_pk {
+            None => true,
+            Some(pk) => {
+                debug_assert!(SESSION_P256_SUITE.is_session_only());
+                validate_p256_public_key(pk)
+            }
+        }
     }
 
     /// Public-only certificate stripped of `session_secret` for network transmission.
@@ -167,20 +296,59 @@ impl LimitedKeyGrant {
         chain: &ChainDomain,
     ) -> bool {
         if self.max_spend.is_zero()
+            || self.owner_signature_bytes.len() > crate::wire::MAX_ACCOUNT_SIG_BYTES
+            || self.allowed_opcodes.len() > MAX_SESSION_OPCODES
+            || self.per_asset_caps.len() > MAX_SESSION_ASSET_CAPS
+            || self
+                .allowed_recipients
+                .as_ref()
+                .is_some_and(|list| list.len() > MAX_SESSION_RECIPIENTS)
+            || self
+                .p256_webauthn_pk
+                .as_ref()
+                .is_some_and(|pk| pk.is_empty() || pk.len() > MAX_SESSION_P256_PK_BYTES)
+            || !self.has_valid_session_p256_pk()
             || !crate::key_rotation::may_act(keys, &self.owner, &self.owner_pubkey)
         {
             return false;
         }
-        let expected = Self::compute_id(
-            chain,
-            &self.owner,
-            &self.owner_pubkey,
-            &self.session_pubkey,
-            self.max_spend,
-            self.allowed_recipient.as_ref(),
-            self.expiry_unix,
-            &self.salt,
-        );
+        let mut seen_assets = BTreeSet::new();
+        for (aid, _) in &self.per_asset_caps {
+            if !seen_assets.insert(*aid) {
+                return false;
+            }
+        }
+        let expected = if self.allowed_opcodes.is_empty()
+            && self.per_asset_caps.is_empty()
+            && self.allowed_recipients.is_none()
+            && self.p256_webauthn_pk.is_none()
+        {
+            Self::compute_id(
+                chain,
+                &self.owner,
+                &self.owner_pubkey,
+                &self.session_pubkey,
+                self.max_spend,
+                self.allowed_recipient.as_ref(),
+                self.expiry_unix,
+                &self.salt,
+            )
+        } else {
+            Self::compute_id_with_policy(
+                chain,
+                &self.owner,
+                &self.owner_pubkey,
+                &self.session_pubkey,
+                self.max_spend,
+                self.allowed_recipient.as_ref(),
+                self.expiry_unix,
+                &self.salt,
+                &self.allowed_opcodes,
+                &self.per_asset_caps,
+                self.allowed_recipients.as_deref(),
+                self.p256_webauthn_pk.as_deref(),
+            )
+        };
         if expected != self.session_id {
             return false;
         }
@@ -188,6 +356,49 @@ impl LimitedKeyGrant {
             return false;
         };
         self.owner_pubkey.verify(self.session_id.as_bytes(), &sig)
+    }
+
+    /// Checked canonical encoding enforcing `MAX_SESSION_*` and `MAX_ACCOUNT_SIG_BYTES`.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, WireError> {
+        let sig_max = crate::wire::MAX_ACCOUNT_SIG_BYTES.min(u16::MAX as usize);
+        if self.owner_signature_bytes.len() > sig_max {
+            return Err(WireError::LengthOverflow {
+                len: self.owner_signature_bytes.len(),
+                max: sig_max,
+            });
+        }
+        if self.allowed_opcodes.len() > MAX_SESSION_OPCODES {
+            return Err(WireError::LengthOverflow {
+                len: self.allowed_opcodes.len(),
+                max: MAX_SESSION_OPCODES,
+            });
+        }
+        if self.per_asset_caps.len() > MAX_SESSION_ASSET_CAPS {
+            return Err(WireError::LengthOverflow {
+                len: self.per_asset_caps.len(),
+                max: MAX_SESSION_ASSET_CAPS,
+            });
+        }
+        if let Some(list) = &self.allowed_recipients
+            && list.len() > MAX_SESSION_RECIPIENTS
+        {
+            return Err(WireError::LengthOverflow {
+                len: list.len(),
+                max: MAX_SESSION_RECIPIENTS,
+            });
+        }
+        if let Some(pk) = &self.p256_webauthn_pk {
+            if pk.is_empty() {
+                return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+            }
+            if pk.len() > MAX_SESSION_P256_PK_BYTES {
+                return Err(WireError::LengthOverflow {
+                    len: pk.len(),
+                    max: MAX_SESSION_P256_PK_BYTES,
+                });
+            }
+        }
+        Ok(self.to_bytes())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -218,6 +429,40 @@ impl LimitedKeyGrant {
             }
             None => out.push(0),
         }
+        let has_ext = !self.allowed_opcodes.is_empty()
+            || !self.per_asset_caps.is_empty()
+            || self.allowed_recipients.is_some()
+            || self.p256_webauthn_pk.is_some();
+        if has_ext {
+            out.push(1);
+            out.push(self.allowed_opcodes.len() as u8);
+            for op in &self.allowed_opcodes {
+                out.extend_from_slice(&op.to_le_bytes());
+            }
+            out.push(self.per_asset_caps.len() as u8);
+            for (aid, cap) in &self.per_asset_caps {
+                out.extend_from_slice(aid.as_bytes());
+                out.extend_from_slice(&cap.bits().to_le_bytes());
+            }
+            match &self.allowed_recipients {
+                None => out.push(0),
+                Some(list) => {
+                    out.push(1);
+                    out.push(list.len() as u8);
+                    for addr in list {
+                        out.extend_from_slice(addr.as_bytes());
+                    }
+                }
+            }
+            match &self.p256_webauthn_pk {
+                None => out.push(0),
+                Some(pk) => {
+                    out.push(1);
+                    out.push(pk.len() as u8);
+                    out.extend_from_slice(pk);
+                }
+            }
+        }
         out
     }
 
@@ -233,7 +478,7 @@ impl LimitedKeyGrant {
         chain: &ChainDomain,
         raw: &[u8],
     ) -> Option<Self> {
-        if raw.len() < 32 + 32 + 33 + 33 + 8 + 1 + 8 + 16 + 2 + 65 + 1 {
+        if raw.len() < 32 + 32 + 33 + 33 + 16 + 1 + 8 + 16 + 2 + 65 + 1 {
             return None;
         }
         let session_id = Hash32::from_bytes(raw[0..32].try_into().ok()?);
@@ -242,8 +487,8 @@ impl LimitedKeyGrant {
         let o_root = Hash32::from_bytes(raw[65..97].try_into().ok()?);
         let s_scheme = SignatureScheme::from_u8(raw[97])?;
         let s_root = Hash32::from_bytes(raw[98..130].try_into().ok()?);
-        let max_spend = Amount::from_bits(u64::from_le_bytes(raw[130..138].try_into().ok()?));
-        let mut pos = 138usize;
+        let max_spend = Amount::from_bits(u128::from_le_bytes(raw[130..146].try_into().ok()?));
+        let mut pos = 146usize;
         let has_rcpt = *raw.get(pos)?;
         pos += 1;
         let allowed_recipient = if has_rcpt == 1 {
@@ -261,7 +506,7 @@ impl LimitedKeyGrant {
         pos += 16;
         let sig_len = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?) as usize;
         pos += 2;
-        if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if sig_len > crate::wire::MAX_ACCOUNT_SIG_BYTES {
             return None;
         }
         let owner_signature_bytes = raw.get(pos..pos + sig_len)?.to_vec();
@@ -277,6 +522,84 @@ impl LimitedKeyGrant {
         } else {
             return None;
         };
+        let mut allowed_opcodes = Vec::new();
+        let mut per_asset_caps = Vec::new();
+        let mut allowed_recipients = None;
+        let mut p256_webauthn_pk = None;
+        if pos < raw.len() {
+            let ext_flag = *raw.get(pos)?;
+            pos += 1;
+            if ext_flag != 1 {
+                return None;
+            }
+            let n_ops = *raw.get(pos)? as usize;
+            pos += 1;
+            if n_ops > MAX_SESSION_OPCODES {
+                return None;
+            }
+            allowed_opcodes.reserve(n_ops);
+            for _ in 0..n_ops {
+                let op = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?);
+                pos += 2;
+                allowed_opcodes.push(op);
+            }
+            let n_caps = *raw.get(pos)? as usize;
+            pos += 1;
+            if n_caps > MAX_SESSION_ASSET_CAPS {
+                return None;
+            }
+            per_asset_caps.reserve(n_caps);
+            for _ in 0..n_caps {
+                let aid = Hash32::from_bytes(raw.get(pos..pos + 32)?.try_into().ok()?);
+                pos += 32;
+                let cap = Amount::from_bits(u128::from_le_bytes(
+                    raw.get(pos..pos + 16)?.try_into().ok()?,
+                ));
+                pos += 16;
+                per_asset_caps.push((aid, cap));
+            }
+            match *raw.get(pos)? {
+                0 => pos += 1,
+                1 => {
+                    pos += 1;
+                    let n_rcpts = *raw.get(pos)? as usize;
+                    pos += 1;
+                    if n_rcpts > MAX_SESSION_RECIPIENTS {
+                        return None;
+                    }
+                    let mut list = Vec::with_capacity(n_rcpts);
+                    for _ in 0..n_rcpts {
+                        let a = Address::from_bytes(raw.get(pos..pos + 32)?.try_into().ok()?);
+                        pos += 32;
+                        list.push(a);
+                    }
+                    allowed_recipients = Some(list);
+                }
+                _ => return None,
+            }
+            match *raw.get(pos)? {
+                0 => pos += 1,
+                1 => {
+                    pos += 1;
+                    let pk_len = *raw.get(pos)? as usize;
+                    pos += 1;
+                    if pk_len == 0 || pk_len > MAX_SESSION_P256_PK_BYTES {
+                        return None;
+                    }
+                    let pk = raw.get(pos..pos + pk_len)?.to_vec();
+                    pos += pk_len;
+                    p256_webauthn_pk = Some(pk);
+                }
+                _ => return None,
+            }
+            if allowed_opcodes.is_empty()
+                && per_asset_caps.is_empty()
+                && allowed_recipients.is_none()
+                && p256_webauthn_pk.is_none()
+            {
+                return None;
+            }
+        }
         if pos != raw.len() {
             return None;
         }
@@ -297,6 +620,10 @@ impl LimitedKeyGrant {
             salt,
             owner_signature_bytes,
             session_secret,
+            allowed_opcodes,
+            per_asset_caps,
+            allowed_recipients,
+            p256_webauthn_pk,
         };
         g.verify_grant_in(keys, chain).then_some(g)
     }
@@ -307,6 +634,9 @@ impl LimitedKeyGrant {
 
     pub fn from_uri(chain: &ChainDomain, uri: &str) -> Option<Self> {
         let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
+        if hex_part.len() > Self::MAX_RAW_LEN * 2 {
+            return None;
+        }
         Self::from_bytes(chain, &hex_decode(hex_part)?)
     }
 
@@ -316,6 +646,7 @@ impl LimitedKeyGrant {
         chain: &ChainDomain,
         recipient: Address,
         amount: Amount,
+        fee_cap: Amount,
         spend_salt: [u8; 16],
     ) -> Result<(Hash32, Vec<u8>), &'static str> {
         let Some(sk) = self.session_secret else {
@@ -326,12 +657,23 @@ impl LimitedKeyGrant {
         {
             return Err("recipient violates limited key allowed_recipient policy");
         }
+        if let Some(list) = &self.allowed_recipients
+            && !list.contains(&recipient)
+        {
+            return Err("recipient violates limited key allowed_recipients policy");
+        }
         let mut kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, sk);
         if kp.public_key() != self.session_pubkey {
             return Err("session_secret does not match session_pubkey");
         }
-        let spend_id =
-            limited_key_spend_digest(chain, &self.session_id, &recipient, amount, &spend_salt);
+        let spend_id = limited_key_spend_digest(
+            chain,
+            &self.session_id,
+            &recipient,
+            amount,
+            fee_cap,
+            &spend_salt,
+        );
         let sig_vec = crate::keys::sign_self_contained(&mut kp, spend_id.as_bytes());
         let signature_bytes = sig_vec;
         Ok((spend_id, signature_bytes))
@@ -343,15 +685,17 @@ pub fn limited_key_spend_digest(
     session_id: &Hash32,
     recipient: &Address,
     amount: Amount,
+    fee_cap: Amount,
     spend_salt: &[u8; 16],
 ) -> Hash32 {
     chain_domain_hash(
-        "XCR.LIMITED_KEY.SPEND.V2",
+        "XCR.LIMITED_KEY.SPEND.V3",
         chain,
         &[
             session_id.as_bytes(),
             recipient.as_bytes(),
             &amount.bits().to_le_bytes(),
+            &fee_cap.bits().to_le_bytes(),
             spend_salt,
         ],
     )
@@ -478,12 +822,14 @@ mod tests {
         assert_eq!(parsed, grant);
 
         // App can sign for allowed `game_server`, but NOT `wrong_dest`!
+        let fee_cap = Amount::from_bits(1_000);
         assert!(
             parsed
                 .sign_session_spend(
                     &crate::TEST_CHAIN,
                     wrong_dest,
                     Amount::from_chips(50).unwrap(),
+                    fee_cap,
                     [1u8; 16]
                 )
                 .is_err()
@@ -493,6 +839,7 @@ mod tests {
                 &crate::TEST_CHAIN,
                 game_server,
                 Amount::from_chips(50).unwrap(),
+                fee_cap,
                 [1u8; 16],
             )
             .unwrap();

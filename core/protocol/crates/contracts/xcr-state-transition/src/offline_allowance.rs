@@ -57,29 +57,40 @@
 //! calling [`allowances_of`] and [`states`] directly. How two partitions' copies of an
 //! allowance merge is a ledger rule and stays in `xcr-state` (`offline_allowances`).
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
+use xcr_contracts::amm_pools::mul_div_floor_u128;
 use xcr_contracts::key_rotation::{KeyRecord, may_act};
 use xcr_contracts::offline_allowance::{
     MAX_OFFLINE_PAY_WINDOW_SECS, OFFLINE_CLOSE_DELAY_SECS, OfflineAllowanceTerms, OfflinePayment,
     slices_conflict, verify_allowance_open_in,
 };
 use xcr_crypto::domain_hash;
-use xcr_primitives::{AccountState, Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::offline_allowances::{
     CLAIM_HELD, CLAIM_PAID, CLAIM_SETTLED_AT_CLOSE, MAX_STORED_OFFLINE_CLAIMS,
 };
-use xcr_state::{LedgerState, StoredOfflineAllowance, StoredOfflineClaim, WalRecord};
+use xcr_state::{
+    ArchivedAccountStub, LedgerState, StoredOfflineAllowance, StoredOfflineClaim, WalRecord,
+};
 use xcr_wire_protocol::rpc::{
     MAX_OFFLINE_ALLOWANCE_QUERY, NodeRpcRequest, NodeRpcResponse, OfflineAllowanceWire,
     OfflineClaimWire,
 };
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, auto_onboard_account, credit_account_or_archived};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, Outcome, charge_split, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// Daily limit of an account the network opens for a recipient with none yet (as for held
 /// payments).
-const ONBOARD_DAILY_LIMIT_CREDITS: u64 = 25;
+const ONBOARD_DAILY_LIMIT_CREDITS: u128 = 25;
 
 /// The id under which an allowance's close is recorded.
 pub fn close_tx_id(allowance_id: &Hash32) -> Hash32 {
@@ -142,8 +153,8 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             ),
         );
     }
-    if fee.bits() < ctx.min_fee.bits() {
-        return reject(state, *allowance_id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *allowance_id, "fee below weight-scaled minimum");
     }
     let now_unix = ctx.now_unix;
     let latest = now_unix.saturating_add(MAX_OFFLINE_PAY_WINDOW_SECS);
@@ -157,15 +168,9 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let Some(total) = amount.checked_add(*fee) else {
         return reject(state, *allowance_id, "overflow");
     };
-    let Some(balance) = state.accounts.get(owner).map(|p| p.state.balance) else {
-        return reject(state, *allowance_id, "owner account not found");
-    };
-    let Some(new_balance) = balance.checked_sub(total) else {
-        return reject(
-            state,
-            *allowance_id,
-            "insufficient balance for the allowance and its fee",
-        );
+    let new_balance = match debit_balance_checked(state, owner, total) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *allowance_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let allowance = StoredOfflineAllowance {
@@ -276,11 +281,20 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
                 (p.counter, p.slice_start, p.amount),
             )
         });
+    if conflict && p.recipient == a.owner {
+        return reject(
+            state,
+            payment_id,
+            "self-claims are rejected once an offline allowance is double-spent",
+        );
+    }
     let paid_now = if conflict { Amount::ZERO } else { p.amount };
 
-    // The recipient's account: credit it, or open one for a new recipient.
+    // The recipient's account: credit it (live or archived), or open one for a new recipient only
+    // when a non-zero payout covers the claim (stopping zero-balance Sybil auto-onboarding).
     let mut onboard = None;
     let mut account_updates = Vec::new();
+    let mut extra_records = Vec::new();
     if let Some(sp) = state.accounts.get(&p.recipient) {
         if !paid_now.is_zero() {
             let Some(nb) = sp.state.balance.checked_add(paid_now) else {
@@ -288,7 +302,35 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             };
             account_updates.push((p.recipient, nb));
         }
+    } else if state.is_archived(&p.recipient) {
+        if !paid_now.is_zero() {
+            let mut accs = BTreeMap::new();
+            let mut stubs = BTreeMap::new();
+            if let Err(err) =
+                credit_account_or_archived(state, &mut accs, &mut stubs, &p.recipient, paid_now)
+            {
+                return reject(state, payment_id, err);
+            }
+            extra_records.extend(archive_stub_record(stubs));
+        }
     } else {
+        let remaining = a.amount.checked_sub(a.paid_out).unwrap_or(Amount::ZERO);
+        let needed_for_held = ctx
+            .min_fee
+            .bits()
+            .saturating_mul((a.claims.len() as u128).saturating_add(1));
+        let can_onboard = if conflict {
+            p.amount >= ctx.min_fee && remaining.bits() >= needed_for_held
+        } else {
+            paid_now >= ctx.min_fee
+        };
+        if !can_onboard {
+            return reject(
+                state,
+                payment_id,
+                "cannot auto-onboard a new Pocket from a zero or sub-fee offline claim",
+            );
+        }
         let Some(pk) = recipient_pubkey.filter(|pk| may_act(state, &p.recipient, pk)) else {
             return reject(
                 state,
@@ -304,15 +346,22 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             );
         }
         let daily = Amount::from_credits(ONBOARD_DAILY_LIMIT_CREDITS).unwrap_or(Amount::ZERO);
-        let mut st = AccountState::new(paid_now, daily);
+        let (mut st, clear_rec) = match auto_onboard_account(state, &p.recipient, paid_now, daily) {
+            Ok(v) => v,
+            Err(err) => return reject(state, payment_id, err),
+        };
         st.current_day = ctx.now_unix / 86_400;
+        extra_records.extend(clear_rec);
         onboard = Some((p.recipient, pk, st));
     }
 
     if conflict {
         a.double_spent = true;
     } else {
-        a.paid_out = a.paid_out.saturating_add(paid_now);
+        let Some(next_paid_out) = a.paid_out.checked_add(paid_now) else {
+            return reject(state, payment_id, "offline allowance paid_out overflow");
+        };
+        a.paid_out = next_paid_out;
     }
     a.insert_claim(StoredOfflineClaim {
         payment_id,
@@ -327,19 +376,15 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         Some(c) => claim_status_message(&a, c),
         None => String::new(),
     };
-    Change::receipt(
-        vec![WalRecord::UpsertOfflineAllowance {
-            tx_id: payment_id,
-            allowance: a,
-            auto_onboard_account: onboard,
-            account_updates,
-            fee_burned: Amount::ZERO,
-        }],
-        None,
-        payment_id,
-        paid_now,
-        msg,
-    )
+    let mut records = vec![WalRecord::UpsertOfflineAllowance {
+        tx_id: payment_id,
+        allowance: a,
+        auto_onboard_account: onboard,
+        account_updates,
+        fee_burned: Amount::ZERO,
+    }];
+    records.extend(extra_records);
+    Change::receipt(records, None, payment_id, paid_now, msg)
 }
 
 fn claim_status_message(a: &StoredOfflineAllowance, c: &StoredOfflineClaim) -> String {
@@ -362,17 +407,23 @@ fn claim_status_message(a: &StoredOfflineAllowance, c: &StoredOfflineClaim) -> S
 /// proportion to their amounts, rounded down. Returns each payment's share and the bits left
 /// over by rounding (only when it doesn't cover them).
 pub fn share_remaining(remaining: Amount, held: &[Amount]) -> (Vec<Amount>, Amount) {
-    let total: u128 = held.iter().map(|a| a.bits() as u128).sum();
-    if total <= remaining.bits() as u128 {
+    let total: u128 = held
+        .iter()
+        .map(|a| a.bits())
+        .fold(0u128, u128::saturating_add);
+    if total <= remaining.bits() {
         return (held.to_vec(), Amount::ZERO);
     }
-    let r = remaining.bits() as u128;
+    let r = remaining.bits();
     let shares: Vec<Amount> = held
         .iter()
-        .map(|a| Amount::from_bits((a.bits() as u128 * r / total) as u64))
+        .map(|a| Amount::from_bits(mul_div_floor_u128(a.bits(), r, total).unwrap_or(0)))
         .collect();
-    let given: u128 = shares.iter().map(|s| s.bits() as u128).sum();
-    (shares, Amount::from_bits((r - given) as u64))
+    let given: u128 = shares
+        .iter()
+        .map(|a| a.bits())
+        .fold(0u128, u128::saturating_add);
+    (shares, Amount::from_bits(r.saturating_sub(given)))
 }
 
 /// Runs a `NodeRpcRequest::CloseOfflineAllowance`: pays the held payments from what is left,
@@ -407,7 +458,8 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let held_amounts: Vec<Amount> = held_idx.iter().map(|&i| a.claims[i].amount).collect();
     let (shares, dust) = share_remaining(remaining, &held_amounts);
 
-    let mut credits: BTreeMap<Address, u128> = BTreeMap::new();
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut archived_stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
     let burned = dust;
     let mut paid_to_held = Amount::ZERO;
     for (&i, share) in held_idx.iter().zip(&shares) {
@@ -415,49 +467,40 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         c.status = CLAIM_SETTLED_AT_CLOSE;
         c.paid = *share;
         if !share.is_zero() {
-            if !state.accounts.contains_key(&c.recipient) {
-                return reject(
-                    state,
-                    *allowance_id,
-                    "a held offline payment recipient has no active Pocket; revive the account before closing",
-                );
+            if let Err(err) = credit_account_or_archived(
+                state,
+                &mut accounts,
+                &mut archived_stubs,
+                &c.recipient,
+                *share,
+            ) {
+                return reject(state, *allowance_id, err);
             }
-            *credits.entry(c.recipient).or_default() += share.bits() as u128;
             let Some(next_paid) = paid_to_held.checked_add(*share) else {
                 return reject(state, *allowance_id, "overflow");
             };
             paid_to_held = next_paid;
         }
     }
-    let given: u128 = shares.iter().map(|s| s.bits() as u128).sum();
-    let back_to_owner = (remaining.bits() as u128).saturating_sub(given + dust.bits() as u128);
-    if back_to_owner > 0 {
-        if !state.accounts.contains_key(&a.owner) {
-            return reject(
-                state,
-                *allowance_id,
-                "the allowance owner has no active Pocket; revive the account before closing",
-            );
-        }
-        *credits.entry(a.owner).or_default() += back_to_owner;
+    let given: u128 = shares
+        .iter()
+        .map(|a| a.bits())
+        .fold(0u128, u128::saturating_add);
+    let back_to_owner = remaining
+        .bits()
+        .saturating_sub(given.saturating_add(dust.bits()));
+    if back_to_owner > 0
+        && let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut archived_stubs,
+            &a.owner,
+            Amount::from_bits(back_to_owner),
+        )
+    {
+        return reject(state, *allowance_id, err);
     }
-    let mut account_updates = Vec::with_capacity(credits.len());
-    for (addr, add) in credits {
-        let Some(cur) = state.accounts.get(&addr).map(|p| p.state.balance) else {
-            return reject(
-                state,
-                *allowance_id,
-                "missing Pocket for offline allowance payout",
-            );
-        };
-        let Ok(add_bits) = u64::try_from(add) else {
-            return reject(state, *allowance_id, "overflow");
-        };
-        let Some(nb) = cur.checked_add(Amount::from_bits(add_bits)) else {
-            return reject(state, *allowance_id, "overflow");
-        };
-        account_updates.push((addr, nb));
-    }
+    let account_updates: Vec<(Address, Amount)> = accounts.into_iter().collect();
     let Some(next_paid_out) = a.paid_out.checked_add(paid_to_held) else {
         return reject(state, *allowance_id, "overflow");
     };
@@ -466,19 +509,21 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let msg = format!(
         "offline allowance closed: {} paid to held payments, {} back to its owner",
         paid_to_held.format_symbolic(),
-        Amount::from_bits(back_to_owner as u64).format_symbolic()
+        Amount::from_bits(back_to_owner).format_symbolic()
     );
+    let mut records = vec![WalRecord::UpsertOfflineAllowance {
+        tx_id: close_tx_id(allowance_id),
+        allowance: a,
+        auto_onboard_account: None,
+        account_updates,
+        fee_burned: burned,
+    }];
+    records.extend(archive_stub_record(archived_stubs));
     Change::receipt(
-        vec![WalRecord::UpsertOfflineAllowance {
-            tx_id: close_tx_id(allowance_id),
-            allowance: a,
-            auto_onboard_account: None,
-            account_updates,
-            fee_burned: burned,
-        }],
+        records,
         None,
         *allowance_id,
-        Amount::from_bits(back_to_owner as u64),
+        Amount::from_bits(back_to_owner),
         msg,
     )
 }
@@ -487,16 +532,34 @@ pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
 /// latest last day first, at most [`MAX_OFFLINE_ALLOWANCE_QUERY`] (for
 /// `ListOfflineAllowances`).
 pub fn allowances_of(state: &LedgerState, owner: &Address) -> Vec<Hash32> {
-    let mut mine: Vec<&StoredOfflineAllowance> = state
-        .offline_allowances
-        .values()
-        .filter(|a| a.owner == *owner)
-        .collect();
-    mine.sort_by_key(|a| (a.closed, std::cmp::Reverse(a.pay_until_unix)));
-    mine.iter()
-        .take(MAX_OFFLINE_ALLOWANCE_QUERY)
-        .map(|a| a.allowance_id)
-        .collect()
+    let cap = MAX_OFFLINE_ALLOWANCE_QUERY.min(MAX_READ_PAGE_ITEMS);
+    let mut top: Vec<&StoredOfflineAllowance> = Vec::with_capacity(cap);
+    for a in state.offline_allowances.values() {
+        if a.owner != *owner {
+            continue;
+        }
+        let key = (
+            a.closed,
+            core::cmp::Reverse(a.pay_until_unix),
+            a.allowance_id,
+        );
+        let pos = top
+            .binary_search_by_key(&key, |x| {
+                (
+                    x.closed,
+                    core::cmp::Reverse(x.pay_until_unix),
+                    x.allowance_id,
+                )
+            })
+            .unwrap_or_else(|i| i);
+        if pos < cap {
+            top.insert(pos, a);
+            if top.len() > cap {
+                top.pop();
+            }
+        }
+    }
+    top.into_iter().map(|a| a.allowance_id).collect()
 }
 
 /// Answers `GetOfflineAllowances`.

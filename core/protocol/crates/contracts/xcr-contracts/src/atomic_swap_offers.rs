@@ -34,6 +34,10 @@
 
 //! P2P cross-chain atomic swap offer intents (`AtomicSwapOffer`) and counter-asset launch gates.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_codec::hex::{hex_decode, hex_encode};
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -100,7 +104,7 @@ impl AtomicSwapOffer {
         + 32
         + 1
         + 32
-        + 8
+        + 16
         + 1
         + 24
         + 1
@@ -265,15 +269,15 @@ impl AtomicSwapOffer {
         chain: &ChainDomain,
         raw: &[u8],
     ) -> Option<Self> {
-        if raw.len() < 32 + 32 + 1 + 32 + 8 + 2 + 32 + 16 + 65 {
+        if raw.len() < 32 + 32 + 1 + 32 + 16 + 2 + 32 + 16 + 65 {
             return None;
         }
         let offer_id = Hash32::from_bytes(raw[0..32].try_into().ok()?);
         let maker_address = Address::from_bytes(raw[32..64].try_into().ok()?);
         let scheme = SignatureScheme::from_u8(raw[64])?;
         let merkle_root = Hash32::from_bytes(raw[65..97].try_into().ok()?);
-        let xcr_amount = Amount::from_bits(u64::from_le_bytes(raw[97..105].try_into().ok()?));
-        let mut pos = 105usize;
+        let xcr_amount = Amount::from_bits(u128::from_le_bytes(raw[97..113].try_into().ok()?));
+        let mut pos = 113usize;
         let asset_len = *raw.get(pos)? as usize;
         pos += 1;
         if asset_len == 0 || asset_len > 24 || pos + asset_len > raw.len() {

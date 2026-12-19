@@ -64,6 +64,37 @@ const FORBIDDEN: &[&str] = &[
     "xcr_csprng",
     "xcr_os_rng",
     "unsafe ",
+    "unsafe{",
+    "extern \"C\"",
+    "HashMap",
+    "HashSet",
+    "RandomState",
+    "f32",
+    "f64",
+    "OnceLock",
+    "lazy_static",
+];
+
+/// Precise per-file allowlist for sealed crates where a single-init deterministic cache is safe.
+/// Each entry is `(crate_name, file_name, forbidden_token)`.
+const SEALED_FILE_ALLOWLIST: &[(&str, &str, &str)] = &[
+    // Deterministic generator table cache.
+    ("xcr-bulletproofs", "bulletproof.rs", "OnceLock"),
+    // Wallet-only convenience helper `encrypt_with_os_rng`; never called on-chain.
+    ("xcr-bulletproofs", "iso20022_receipt.rs", "os_random"),
+    // Temporary: static P2P field descriptor table; review in Wave 4/5.
+    ("xcr-wire-protocol", "fields.rs", "OnceLock"),
+];
+
+/// Precise per-file allowlist for unsealed rule dependencies (`xcr-stark`, `xcr-stark-circuits`).
+const UNSEALED_FILE_ALLOWLIST: &[(&str, &str, &str)] = &[
+    // Analytic soundness-bit reporting helpers (never used inside consensus verification).
+    ("xcr-stark", "soundness.rs", "f64"),
+    ("xcr-stark", "lib.rs", "f64"),
+    // Deterministic empty-node Merkle hash cache.
+    ("xcr-stark-circuits", "note_tree.rs", "OnceLock"),
+    // Ephemeral committee keygen convenience helper `RpoXmssKeypair::generate`; never called during verification.
+    ("xcr-stark", "rpo_xmss.rs", "os_random"),
 ];
 
 /// Plain values from `std::net` that a message may carry: an address is data, like a number.
@@ -103,6 +134,7 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
             "xcr-crypto",
             "xcr-ponc",
             "xcr-consensus",
+            "xcr-state",
             "xcr-wire-protocol",
         ],
     ),
@@ -114,6 +146,8 @@ const ALLOWED_DEPS: &[(&str, &[&str])] = &[
             "xcr-codec",
             "xcr-contracts",
             "xcr-bulletproofs",
+            // Not sealed (see `UNSEALED_RULE_DEPS`): light-client suite 0x04 verifies recursive STARKs.
+            "xcr-stark",
         ],
     ),
     (
@@ -267,6 +301,30 @@ fn rule_lines(text: &str) -> Vec<(usize, &str)> {
     kept
 }
 
+/// Matches `word` inside `line`, requiring identifier boundaries for short primitive type names
+/// (`f32`, `f64`) so hex literals like `0x0f32` or identifiers like `buf64` do not false-positive.
+fn line_contains_forbidden(line: &str, word: &str) -> bool {
+    if !matches!(word, "f32" | "f64") {
+        return line.contains(word);
+    }
+    let bytes = line.as_bytes();
+    let wlen = word.len();
+    let mut start = 0usize;
+    while let Some(rel) = line[start..].find(word) {
+        let idx = start + rel;
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after = idx + wlen;
+        let after_ok =
+            after == bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + wlen;
+    }
+    false
+}
+
 /// Whether every name `line` takes from `std::net` is a plain value type.
 fn names_only_net_values(line: &str) -> bool {
     line.split("std::net::").skip(1).all(|rest| {
@@ -288,6 +346,7 @@ fn names_only_net_values(line: &str) -> bool {
 #[test]
 fn sealed_crates_name_no_operating_system_api() {
     let mut problems = Vec::new();
+    let mut seen = Vec::new();
     for (name, _) in ALLOWED_DEPS {
         let mut files = Vec::new();
         rust_files(&crate_dir(name).join("src"), &mut files);
@@ -298,18 +357,33 @@ fn sealed_crates_name_no_operating_system_api() {
             if test_only.iter().any(|t| file.starts_with(t)) {
                 continue;
             }
+            let file_name = file.file_name().and_then(|f| f.to_str()).unwrap_or("");
             let text = fs::read_to_string(file).expect("read source file");
             for (number, line) in rule_lines(&text) {
                 if line.trim_start().starts_with("//") {
                     continue;
                 }
                 for word in FORBIDDEN {
-                    if line.contains(word) && !(*word == "std::net" && names_only_net_values(line))
+                    if !line_contains_forbidden(line, word)
+                        || (*word == "std::net" && names_only_net_values(line))
                     {
+                        continue;
+                    }
+                    if let Some(index) = SEALED_FILE_ALLOWLIST
+                        .iter()
+                        .position(|e| e == &(*name, file_name, *word))
+                    {
+                        seen.push(index);
+                    } else {
                         problems.push(format!("{}:{number}: {word}", file.display()));
                     }
                 }
             }
+        }
+    }
+    for (index, entry) in SEALED_FILE_ALLOWLIST.iter().enumerate() {
+        if !seen.contains(&index) {
+            problems.push(format!("stale SEALED_FILE_ALLOWLIST entry: {entry:?}"));
         }
     }
     assert!(
@@ -346,6 +420,7 @@ fn test_items_are_skipped_and_nothing_else() {
 #[test]
 fn unsealed_rule_deps_reach_outside_only_where_listed() {
     let mut problems = Vec::new();
+    let mut seen_unsealed_allowlist = Vec::new();
     for (name, allowed) in UNSEALED_RULE_DEPS {
         assert!(
             ALLOWED_DEPS.iter().any(|(_, deps)| deps.contains(name)),
@@ -367,8 +442,16 @@ fn unsealed_rule_deps_reach_outside_only_where_listed() {
                     continue;
                 }
                 for word in FORBIDDEN {
-                    if !line.contains(word) || (*word == "std::net" && names_only_net_values(line))
+                    if !line_contains_forbidden(line, word)
+                        || (*word == "std::net" && names_only_net_values(line))
                     {
+                        continue;
+                    }
+                    if let Some(index) = UNSEALED_FILE_ALLOWLIST
+                        .iter()
+                        .position(|e| e == &(*name, file_name, *word))
+                    {
+                        seen_unsealed_allowlist.push(index);
                         continue;
                     }
                     let listed = allowed
@@ -386,6 +469,11 @@ fn unsealed_rule_deps_reach_outside_only_where_listed() {
             if !seen.contains(&index) {
                 problems.push(format!("{name}: listed line no longer found: {entry:?}"));
             }
+        }
+    }
+    for (index, entry) in UNSEALED_FILE_ALLOWLIST.iter().enumerate() {
+        if !seen_unsealed_allowlist.contains(&index) {
+            problems.push(format!("stale UNSEALED_FILE_ALLOWLIST entry: {entry:?}"));
         }
     }
     assert!(
@@ -415,4 +503,90 @@ fn sealed_crates_depend_only_on_sealed_or_pure_crates() {
             assert!(allowed.contains(&dep), "{name} may not depend on {dep}");
         }
     }
+}
+
+/// Non-sealed workspace crates and their per-file allowlist for forbidden determinism/OS tokens.
+const OTHER_CRATE_ALLOWLIST: &[(&str, &str, &str)] = &[
+    // `xcr-csprng` is the sole crate allowed to call OS entropy FFI and volatile zeroize.
+    ("xcr-csprng", "csprng.rs", "unsafe "),
+    ("xcr-csprng", "csprng.rs", "extern \"C\""),
+    ("xcr-csprng", "csprng.rs", "OnceLock"),
+    ("xcr-csprng", "csprng.rs", "std::fs"),
+    ("xcr-csprng", "csprng.rs", "std::io"),
+    ("xcr-csprng", "csprng.rs", "xcr_csprng"),
+    ("xcr-csprng", "zeroize.rs", "unsafe "),
+    // `xcr-crypto` wraps `xcr-csprng` for prover/wallet keygen & zeroize, precomputed curve
+    // tables, and parallel stealth scanning (verification paths are strictly deterministic).
+    ("xcr-crypto", "lib.rs", "os_random"),
+    ("xcr-crypto", "os_random.rs", "os_random"),
+    ("xcr-crypto", "os_random.rs", "xcr_csprng"),
+    ("xcr-crypto", "edwards25519.rs", "OnceLock"),
+    ("xcr-crypto", "hd_derivation.rs", "xcr_csprng"),
+    ("xcr-crypto", "hybrid.rs", "os_random"),
+    ("xcr-crypto", "hybrid_handshake.rs", "os_random"),
+    ("xcr-crypto", "ml_kem.rs", "os_random"),
+    ("xcr-crypto", "omr.rs", "os_random"),
+    ("xcr-crypto", "signing_keys.rs", "os_random"),
+    ("xcr-crypto", "slh_dsa.rs", "xcr_csprng"),
+    ("xcr-crypto", "stealth.rs", "std::thread"),
+    ("xcr-crypto", "stealth.rs", "os_random"),
+    ("xcr-crypto", "stealth.rs", "xcr_csprng"),
+    ("xcr-crypto", "zeroize.rs", "xcr_csprng"),
+    // Deterministic genesis beacon cache.
+    ("xcr-consensus", "genesis_beacon.rs", "OnceLock"),
+];
+
+#[test]
+fn remaining_workspace_crates_respect_determinism_firewall() {
+    let others = [
+        "xcr-primitives",
+        "xcr-csprng",
+        "xcr-crypto",
+        "xcr-ponc",
+        "xcr-consensus",
+    ];
+    let mut problems = Vec::new();
+    let mut seen = Vec::new();
+    for name in others {
+        let mut files = Vec::new();
+        rust_files(&crate_dir(name).join("src"), &mut files);
+        let test_only = test_only_files(&files);
+        for file in &files {
+            if test_only.iter().any(|t| file.starts_with(t)) {
+                continue;
+            }
+            let file_name = file.file_name().and_then(|f| f.to_str()).unwrap_or("");
+            let text = fs::read_to_string(file).expect("read source file");
+            for (number, line) in rule_lines(&text) {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for word in FORBIDDEN {
+                    if !line_contains_forbidden(line, word)
+                        || (*word == "std::net" && names_only_net_values(line))
+                    {
+                        continue;
+                    }
+                    if let Some(index) = OTHER_CRATE_ALLOWLIST
+                        .iter()
+                        .position(|e| e == &(name, file_name, *word))
+                    {
+                        seen.push(index);
+                    } else {
+                        problems.push(format!("{}:{number}: {word}", file.display()));
+                    }
+                }
+            }
+        }
+    }
+    for (index, entry) in OTHER_CRATE_ALLOWLIST.iter().enumerate() {
+        if !seen.contains(&index) {
+            problems.push(format!("stale OTHER_CRATE_ALLOWLIST entry: {entry:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "remaining workspace crates have unlisted firewall tokens:\n{}",
+        problems.join("\n")
+    );
 }

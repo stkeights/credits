@@ -34,7 +34,12 @@ fn constants() -> Result<(), String> {
     if TICKER != "XCR" || SYMBOL_FALLBACK != '∀' {
         return fail("the ticker or the symbol changed");
     }
-    if BITS_PER_CREDIT != 1_000_000 || BITS_PER_CHIP != 10_000 || MIN_BASE_FEE_BITS != 10 {
+    if AMOUNT_DECIMALS != 12
+        || BITS_PER_CREDIT != 1_000_000_000_000
+        || BITS_PER_CHIP != 10_000_000_000
+        || MIN_BASE_FEE_BITS != 10_000_000
+        || ELASTIC_FEE_FLOOR_BITS != 1_000_000
+    {
         return fail("a denomination changed");
     }
     if FEE_WORKER_SHARE_BPS != 7_000
@@ -84,26 +89,27 @@ fn amounts() -> Result<(), String> {
     }
     if Amount::from_bits(1).bits() != 1
         || Amount::from_bits(1).is_zero()
-        || Amount::from_bits(u64::MAX).bits() != u64::MAX
+        || Amount::from_bits(u128::MAX).bits() != u128::MAX
+        || Amount::MAX.bits() != u128::MAX
     {
         return fail("from_bits changed 1 or the maximum");
     }
-    let max_credits = u64::MAX / BITS_PER_CREDIT;
+    let max_credits = u128::MAX / BITS_PER_CREDIT;
     if Amount::from_credits(0) != Some(Amount::ZERO)
         || Amount::from_credits(1) != Some(Amount::from_bits(BITS_PER_CREDIT))
         || Amount::from_credits(max_credits)
             != Some(Amount::from_bits(max_credits * BITS_PER_CREDIT))
         || Amount::from_credits(max_credits + 1).is_some()
-        || Amount::from_credits(u64::MAX).is_some()
+        || Amount::from_credits(u128::MAX).is_some()
     {
         return fail("from_credits took the wrong decision at 0, 1, or overflow");
     }
-    let max_chips = u64::MAX / BITS_PER_CHIP;
+    let max_chips = u128::MAX / BITS_PER_CHIP;
     if Amount::from_chips(0) != Some(Amount::ZERO)
         || Amount::from_chips(1) != Some(Amount::from_bits(BITS_PER_CHIP))
         || Amount::from_chips(max_chips) != Some(Amount::from_bits(max_chips * BITS_PER_CHIP))
         || Amount::from_chips(max_chips + 1).is_some()
-        || Amount::from_chips(u64::MAX).is_some()
+        || Amount::from_chips(u128::MAX).is_some()
     {
         return fail("from_chips took the wrong decision at 0, 1, or overflow");
     }
@@ -113,12 +119,12 @@ fn amounts() -> Result<(), String> {
 
     let zero = Amount::ZERO;
     let one = Amount::from_bits(1);
-    let max = Amount::from_bits(u64::MAX);
+    let max = Amount::MAX;
     if zero.checked_add(zero) != Some(zero)
         || zero.checked_add(one) != Some(one)
         || one.checked_add(one) != Some(Amount::from_bits(2))
         || max.checked_add(zero) != Some(max)
-        || Amount::from_bits(u64::MAX - 1).checked_add(one) != Some(max)
+        || Amount::from_bits(u128::MAX - 1).checked_add(one) != Some(max)
     {
         return fail("checked_add refused a sum that fits");
     }
@@ -129,7 +135,7 @@ fn amounts() -> Result<(), String> {
         || one.checked_sub(zero) != Some(one)
         || one.checked_sub(one) != Some(zero)
         || max.checked_sub(max) != Some(zero)
-        || max.checked_sub(one) != Some(Amount::from_bits(u64::MAX - 1))
+        || max.checked_sub(one) != Some(Amount::from_bits(u128::MAX - 1))
     {
         return fail("checked_sub refused a difference that fits");
     }
@@ -145,15 +151,15 @@ fn amounts() -> Result<(), String> {
     }
 
     let cases = [
-        (0u64, "0", ".00"),
-        (1, "0", ".000001"),
-        (10, "0", ".00001"),
-        (100_000, "0", ".10"),
-        (999_999, "0", ".999999"),
-        (1_000_000, "1", ".00"),
-        (1_000_001, "1", ".000001"),
-        (5_000_000, "5", ".00"),
-        (1_284_520_000, "1,284", ".52"),
+        (0u128, "0", ".00"),
+        (1, "0", ".000000000001"),
+        (10, "0", ".00000000001"),
+        (100_000_000_000, "0", ".10"),
+        (999_999_999_999, "0", ".999999999999"),
+        (1_000_000_000_000, "1", ".00"),
+        (1_000_000_000_001, "1", ".000000000001"),
+        (5_000_000_000_000, "5", ".00"),
+        (1_284_520_000_000_000, "1,284", ".52"),
     ];
     for (bits, whole, frac) in cases {
         let amount = Amount::from_bits(bits);
@@ -168,23 +174,23 @@ fn amounts() -> Result<(), String> {
             return fail("format_display did not use the display parts");
         }
     }
-    if Amount::from_bits(1).to_decimal_string() != "0.000001"
-        || Amount::ZERO.to_decimal_string() != "0.000000"
-        || Amount::from_credits(1).unwrap().to_decimal_string() != "1.000000"
+    if Amount::from_bits(1).to_decimal_string() != "0.000000000001"
+        || Amount::ZERO.to_decimal_string() != "0.000000000000"
+        || Amount::from_credits(1).unwrap().to_decimal_string() != "1.000000000000"
     {
         return fail("the exact decimal form rounded or dropped a digit");
     }
-    if Amount::from_bits(1).to_string() != "0.000001 XCR"
-        || Amount::from_bits(1_284_520_000).to_string() != "1284.520000 XCR"
+    if Amount::from_bits(1).to_string() != "0.000000000001 XCR"
+        || Amount::from_bits(1_284_520_000_000_000).to_string() != "1284.520000000000 XCR"
     {
         return fail("Display grouped or trimmed an amount");
     }
-    if Amount::from_credits(1).unwrap().format_symbolic() != "∀ 1.000000 XCR"
-        || Amount::ZERO.format_symbolic() != "∀ 0.000000 XCR"
+    if Amount::from_credits(1).unwrap().format_symbolic() != "∀ 1.000000000000 XCR"
+        || Amount::ZERO.format_symbolic() != "∀ 0.000000000000 XCR"
     {
         return fail("the symbolic form changed");
     }
-    for n in [0u64, 1, 999, 1_000, 1_000_000, u64::MAX] {
+    for n in [0u128, 1, 999, 1_000, 1_000_000, u64::MAX as u128, u128::MAX] {
         let grouped = group_thousands(n);
         let digits: String = grouped.chars().filter(|c| *c != ',').collect();
         if digits != n.to_string()
@@ -209,7 +215,7 @@ fn amounts() -> Result<(), String> {
     Ok(())
 }
 
-fn part_sum(split: FeeSplit) -> Option<u64> {
+fn part_sum(split: FeeSplit) -> Option<u128> {
     split
         .worker_reward
         .bits()
@@ -217,12 +223,22 @@ fn part_sum(split: FeeSplit) -> Option<u64> {
         .and_then(|sum| sum.checked_add(split.burned.bits()))
 }
 
+fn mul_div_bps(bits: u128, num: u128, denom: u128) -> u128 {
+    (bits / denom) * num + ((bits % denom) * num) / denom
+}
+
 fn fees() -> Result<(), String> {
-    for bits in [0u64, 1, 10_000, u64::MAX] {
+    for bits in [0u128, 1, 2, 10_000, u64::MAX as u128, u128::MAX] {
         let fee = Amount::from_bits(bits);
         let split = FeeSplit::compute(fee);
-        let worker = ((bits as u128) * 7_000 / 10_000) as u64;
-        let endurance = ((bits as u128) * 1_500 / 10_000) as u64;
+        let (worker, endurance) = if bits == 1 {
+            (1, 0)
+        } else {
+            (
+                mul_div_bps(bits, 7_000, 10_000),
+                mul_div_bps(bits, 1_500, 10_000),
+            )
+        };
         if split.total != fee
             || split.worker_reward.bits() != worker
             || split.endurance_deposit.bits() != endurance
@@ -235,7 +251,11 @@ fn fees() -> Result<(), String> {
 
         let settled = FeeSplit::settle_unburned(split.unburned());
         let unburned = split.unburned().bits();
-        let settled_worker = ((unburned as u128) * 7_000 / 8_500) as u64;
+        let settled_worker = if unburned == 1 {
+            1
+        } else {
+            mul_div_bps(unburned, 7_000, 8_500)
+        };
         if !settled.burned.is_zero()
             || settled.total != split.unburned()
             || settled.worker_reward.bits() != settled_worker
@@ -245,7 +265,11 @@ fn fees() -> Result<(), String> {
             return fail("settling the unburned part burned something or dropped a bit");
         }
         let whole = FeeSplit::settle_unburned(fee);
-        let whole_worker = ((bits as u128) * 7_000 / 8_500) as u64;
+        let whole_worker = if bits == 1 {
+            1
+        } else {
+            mul_div_bps(bits, 7_000, 8_500)
+        };
         if !whole.burned.is_zero()
             || whole.worker_reward.bits() != whole_worker
             || whole.endurance_deposit.bits() != bits - whole_worker
@@ -290,25 +314,29 @@ fn endurance() -> Result<(), String> {
     if !pool.release_for_epoch().is_zero() || !pool.balance.is_zero() {
         return fail("an empty endurance pool dripped");
     }
-    pool.deposit(Amount::from_bits(1));
+    pool.deposit(Amount::from_bits(1))
+        .map_err(|_| "one-bit deposit failed".to_owned())?;
     let drip = pool.release_for_epoch();
     if drip != Amount::from_bits(1) || !pool.balance.is_zero() {
         return fail("a one-bit pool did not drip that bit");
     }
-    pool.deposit(Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS));
+    let divisor = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS as u128;
+    pool.deposit(Amount::from_bits(divisor))
+        .map_err(|_| "divisor deposit failed".to_owned())?;
     let drip = pool.release_for_epoch();
-    if drip != Amount::from_bits(1)
-        || pool.balance != Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS - 1)
-    {
+    if drip != Amount::from_bits(1) || pool.balance != Amount::from_bits(divisor - 1) {
         return fail("a pool of one divisor did not drip one bit");
     }
-    pool.deposit(Amount::ZERO);
-    if pool.balance != Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS - 1) {
+    pool.deposit(Amount::ZERO)
+        .map_err(|_| "zero deposit failed".to_owned())?;
+    if pool.balance != Amount::from_bits(divisor - 1) {
         return fail("a zero deposit changed the pool");
     }
 
     let mut small = SecurityEndurancePool::new();
-    small.deposit(Amount::from_bits(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS - 1));
+    small
+        .deposit(Amount::from_bits(divisor - 1))
+        .map_err(|_| "small deposit failed".to_owned())?;
     let before = small.balance.bits();
     let drip = small.release_for_epoch();
     if drip.bits() < 1
@@ -319,20 +347,22 @@ fn endurance() -> Result<(), String> {
     }
 
     let mut full = SecurityEndurancePool {
-        balance: Amount::from_bits(u64::MAX),
+        balance: Amount::MAX,
     };
-    full.deposit(Amount::from_bits(1));
-    if full.balance != Amount::from_bits(u64::MAX) {
+    if full.deposit(Amount::from_bits(1)) != Err(AccountError::AmountOverflow) {
+        return fail("a full pool accepted a deposit past the maximum");
+    }
+    if full.balance != Amount::MAX {
         return fail("a full pool grew past the maximum");
     }
     let drip = full.release_for_epoch();
-    if drip.bits() < 1 || full.balance.bits() != u64::MAX - drip.bits() {
+    if drip.bits() < 1 || full.balance.bits() != u128::MAX - drip.bits() {
         return fail("a full pool's drip did not reduce the balance");
     }
     Ok(())
 }
 
-fn expected_base(base: u64, min_fee: u64, utilization_bps: u32) -> u64 {
+fn expected_base(base: u128, min_fee: u128, utilization_bps: u32) -> u128 {
     let target = 5_000u32;
     let capped = utilization_bps.min(10_000);
     if capped > target {
@@ -345,8 +375,9 @@ fn expected_base(base: u64, min_fee: u64, utilization_bps: u32) -> u64 {
 }
 
 fn fee_controller() -> Result<(), String> {
-    if DynamicFeeController::new_default().base_fee() != Amount::from_bits(100)
-        || DynamicFeeController::new_elastic_1bit_floor().base_fee() != Amount::from_bits(100)
+    let init = DynamicFeeController::DEFAULT_INITIAL_BASE_FEE_BITS;
+    if DynamicFeeController::new_default().base_fee() != Amount::from_bits(init)
+        || DynamicFeeController::new_elastic_1bit_floor().base_fee() != Amount::from_bits(init)
     {
         return fail("a fee controller did not start at its base fee");
     }
@@ -363,13 +394,13 @@ fn fee_controller() -> Result<(), String> {
     ] {
         let mut ctrl = DynamicFeeController::new_default();
         ctrl.on_window_utilization(util);
-        if ctrl.base_fee().bits() != expected_base(100, MIN_BASE_FEE_BITS, util) {
+        if ctrl.base_fee().bits() != expected_base(init, MIN_BASE_FEE_BITS, util) {
             return fail("the fee controller took the wrong step for a window");
         }
     }
 
     let mut ctrl = DynamicFeeController::new_default();
-    let mut base = 100u64;
+    let mut base = init;
     for _ in 0..100 {
         if base == MIN_BASE_FEE_BITS {
             break;
@@ -389,29 +420,29 @@ fn fee_controller() -> Result<(), String> {
     }
 
     let mut elastic = DynamicFeeController::new_elastic_1bit_floor();
-    let mut base = 100u64;
+    let mut base = init;
     for _ in 0..200 {
-        if base == 1 {
+        if base == ELASTIC_FEE_FLOOR_BITS {
             break;
         }
         elastic.on_window_utilization(0);
-        base = expected_base(base, 1, 0);
+        base = expected_base(base, ELASTIC_FEE_FLOOR_BITS, 0);
         if elastic.base_fee().bits() != base {
-            return fail("the elastic fee diverged on the way to one bit");
+            return fail("the elastic fee diverged on the way to its floor");
         }
     }
-    if base != 1 {
-        return fail("the elastic fee did not reach one bit");
+    if base != ELASTIC_FEE_FLOOR_BITS {
+        return fail("the elastic fee did not reach its floor");
     }
     elastic.on_window_utilization(0);
-    if elastic.base_fee().bits() != 1 {
-        return fail("the elastic fee fell through one bit");
+    if elastic.base_fee().bits() != ELASTIC_FEE_FLOOR_BITS {
+        return fail("the elastic fee fell through its floor");
     }
 
     let mut rising = DynamicFeeController::new_default();
-    let mut base = 100u64;
-    for _ in 0..500 {
-        if base == u64::MAX {
+    let mut base = init;
+    for _ in 0..1_000 {
+        if base == u128::MAX {
             break;
         }
         rising.on_window_utilization(10_000);
@@ -420,15 +451,15 @@ fn fee_controller() -> Result<(), String> {
             return fail("the fee controller diverged while rising");
         }
     }
-    if base != u64::MAX {
+    if base != u128::MAX {
         return fail("the fee controller did not reach the maximum base fee");
     }
     rising.on_window_utilization(10_000);
-    if rising.base_fee().bits() != u64::MAX {
+    if rising.base_fee().bits() != u128::MAX {
         return fail("the fee controller left the maximum while utilization stayed full");
     }
     rising.on_window_utilization(0);
-    if rising.base_fee().bits() == u64::MAX || rising.base_fee().bits() < MIN_BASE_FEE_BITS {
+    if rising.base_fee().bits() == u128::MAX || rising.base_fee().bits() < MIN_BASE_FEE_BITS {
         return fail("the fee controller stayed at the maximum when utilization was zero");
     }
     Ok(())
@@ -565,7 +596,7 @@ fn accounts() -> Result<(), String> {
         "a pocket refused a zero debit when spent was already above the limit".to_owned()
     })?;
 
-    let mut rich = AccountState::new(Amount::from_bits(u64::MAX), Amount::ZERO);
+    let mut rich = AccountState::new(Amount::MAX, Amount::ZERO);
     let before = rich.clone();
     if rich.credit(Amount::from_bits(1)) != Err(AccountError::AmountOverflow) {
         return fail("a pocket accepted a credit that overflows");
@@ -597,7 +628,7 @@ fn accounts() -> Result<(), String> {
         return fail("a rescue accepted a zero amount");
     }
     account_same(&before, &rescue, "a zero rescue changed the pocket")?;
-    if rescue.rescue_to_own_vault(Amount::from_bits(u64::MAX), Amount::from_bits(1), 0)
+    if rescue.rescue_to_own_vault(Amount::MAX, Amount::from_bits(1), 0)
         != Err(AccountError::AmountOverflow)
     {
         return fail("a rescue accepted an amount that overflows the fee");
@@ -679,7 +710,8 @@ fn vaults() -> Result<(), String> {
     let root = Hash32::from_bytes([9; 32]);
     let dest = Address::from_bytes([4; 32]);
     let vault = VaultState::new(Amount::from_bits(10), 10, 2, root);
-    if vault.balance != Amount::from_bits(10)
+    if vault.version != VAULT_STATE_VERSION_V1
+        || vault.balance != Amount::from_bits(10)
         || vault.timelock_ms != 10
         || vault.guardian_threshold != 2
         || vault.pq_guardian_root != root
@@ -798,7 +830,7 @@ fn vaults() -> Result<(), String> {
     let id = vault
         .queue_withdrawal(dest, Amount::from_bits(4), 0)
         .map_err(|_| "queueing the whole balance was refused".to_owned())?;
-    vault.balance = Amount::from_bits(u64::MAX);
+    vault.balance = Amount::MAX;
     let before_balance = vault.balance;
     let before_pending = vault.pending.clone();
     if vault.emergency_cancel(id) != Err(AccountError::AmountOverflow)
@@ -809,7 +841,7 @@ fn vaults() -> Result<(), String> {
     }
 
     let mut vault = VaultState::new(
-        Amount::from_bits(MAX_PENDING_VAULT_WITHDRAWALS as u64 + 1),
+        Amount::from_bits(MAX_PENDING_VAULT_WITHDRAWALS as u128 + 1),
         1,
         1,
         root,
@@ -842,6 +874,7 @@ fn allocation(byte: u8, bps: u16, kem: usize) -> LegacyAllocation {
     LegacyAllocation {
         destination: Address::from_bytes([byte; 32]),
         share_bps: bps,
+        kem_alg: KEM_ALG_ML_KEM_768,
         ephemeral_pub: [0; 32],
         view_tag: 0,
         kem_ciphertext: vec![0; kem],
@@ -856,6 +889,7 @@ fn policy(
     grace: u64,
 ) -> LegacySplitPolicy {
     LegacySplitPolicy {
+        version: LEGACY_POLICY_VERSION_V1,
         owner: Address::from_bytes([1; 32]),
         allocations,
         inactivity_epochs: inactivity,
@@ -873,12 +907,8 @@ fn legacy_text(err: LegacyPolicyError, word: &str) -> Result<(), String> {
     }
 }
 
-fn conserved(parts: &[(Address, Amount)], total: u64) -> bool {
-    parts
-        .iter()
-        .map(|(_, amount)| amount.bits() as u128)
-        .sum::<u128>()
-        == u128::from(total)
+fn conserved(parts: &[(Address, Amount)], total: u128) -> bool {
+    parts.iter().map(|(_, amount)| amount.bits()).sum::<u128>() == total
 }
 
 fn legacy() -> Result<(), String> {
@@ -955,7 +985,7 @@ fn legacy() -> Result<(), String> {
     if one.validate(1, 1, 0, 0).is_err() || one.validate(0, u64::MAX, 0, u64::MAX).is_err() {
         return fail("a legacy policy inside an inclusive window was refused");
     }
-    for bits in [0u64, 1, u64::MAX] {
+    for bits in [0u128, 1, u64::MAX as u128, u128::MAX] {
         let parts = one
             .split_amount(Amount::from_bits(bits))
             .ok_or_else(|| "a one-recipient split was refused".to_owned())?;
@@ -991,7 +1021,7 @@ fn legacy() -> Result<(), String> {
     {
         return fail("split_bits_by_bps accepted an empty, oversized, zero, or uneven list");
     }
-    for bits in [0u64, 1, 2, u64::MAX] {
+    for bits in [0u128, 1, 2, u64::MAX as u128, u128::MAX] {
         let parts = split_bits_by_bps(bits, &[10_000])
             .ok_or_else(|| "a whole-share split was refused".to_owned())?;
         if parts != [bits] {
@@ -999,7 +1029,7 @@ fn legacy() -> Result<(), String> {
         }
         let parts = split_bits_by_bps(bits, &[5_000, 5_000])
             .ok_or_else(|| "an even split was refused".to_owned())?;
-        if parts.iter().map(|p| *p as u128).sum::<u128>() != u128::from(bits) {
+        if parts.iter().copied().sum::<u128>() != bits {
             return fail("an even split did not conserve the amount");
         }
     }
@@ -1054,16 +1084,18 @@ fn identity() -> Result<(), String> {
         return fail("the default address was not zero");
     }
     let address = Address::from_bytes(bytes);
+    let expected_short = "ab".repeat(16);
     if address.as_bytes() != &bytes
-        || address.short_hex() != "abababababab"
-        || address.short_hex().len() != 12
+        || address.short_hex() != expected_short
+        || address.short_id_128_hex() != expected_short
+        || address.short_hex().len() != 32
         || address.to_hex() != hex_encode(&bytes)
         || address.to_string() != address.to_hex()
-        || format!("{address:?}") != "Address(abababababab)"
+        || format!("{address:?}") != format!("Address({expected_short})")
     {
         return fail("an address hex form did not match its first or its full bytes");
     }
-    if Address::from_bytes([0; 32]).short_hex() != "0".repeat(12) {
+    if Address::from_bytes([0; 32]).short_hex() != "0".repeat(32) {
         return fail("the zero address did not shorten to zeros");
     }
 
@@ -1163,9 +1195,9 @@ fn identity() -> Result<(), String> {
         return fail("four credchip flags did not count as four dots");
     }
 
-    let fast = Transaction {
-        id: Hash32::from_bytes([2; 32]),
-        kind: TransactionKind::FastTransfer {
+    let fast = Transaction::new(
+        Hash32::from_bytes([2; 32]),
+        TransactionKind::FastTransfer {
             from: Address::from_bytes([3; 32]),
             to_stealth: Address::from_bytes([4; 32]),
             stealth_view_tag: 1,
@@ -1175,8 +1207,8 @@ fn identity() -> Result<(), String> {
             commitment: Hash32::ZERO,
             innocence_nullifier: None,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     if !fast.is_single_owner_fast_path() || fast.fee() != Amount::from_bits(10) {
         return fail("a fast transfer was not a fast path or hid its fee");
     }
@@ -1193,27 +1225,27 @@ fn identity() -> Result<(), String> {
     if !with_null.is_single_owner_fast_path() || !with_null.fee().is_zero() {
         return fail("a fast transfer with a nullifier changed path");
     }
-    let queued = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::VaultQueueWithdrawal {
+    let queued = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::VaultQueueWithdrawal {
             vault_owner: Address::from_bytes([6; 32]),
             destination: Address::from_bytes([7; 32]),
             amount: Amount::from_bits(1),
             fee: Amount::from_bits(1),
             nonce: 0,
         },
-        signature_bytes: vec![1],
-    };
-    let cancelled = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::VaultEmergencyCancel {
+        vec![1],
+    );
+    let cancelled = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::VaultEmergencyCancel {
             vault_owner: Address::from_bytes([6; 32]),
             withdrawal_id: 1,
             fee: Amount::ZERO,
             nonce: 1,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     if queued.is_single_owner_fast_path()
         || cancelled.is_single_owner_fast_path()
         || queued.fee() != Amount::from_bits(1)

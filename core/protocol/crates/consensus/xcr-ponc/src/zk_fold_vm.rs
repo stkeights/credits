@@ -32,7 +32,14 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! PoNC recursive ZK-fold scratchpad context hash and work evaluation (`execute_zk_fold_vm`).
+//! PoNC recursive ZK-fold scratchpad context hash and work evaluation (`execute_zk_fold_vm`),
+//! real ZK state-proof verifier traits ([`ZkStateVerifier`]), and `W-02` `PoUSW`
+//! (Proof-of-Useful-STARK-Work) genesis hooks.
+//!
+//! **Security note:** The 8-round SHA-256 fold in [`execute_zk_fold_from_context`] and
+//! [`execute_zk_fold_vm`] is a **legacy placeholder / work-binding hash, NOT a zero-knowledge
+//! proof**. `EpochShareDag` unconditionally rejects `WorkProof::RecursiveZkState` shares unless a
+//! real [`ZkStateVerifier`] validates `(epoch, state_root, verified_tx_count, proof_digest)`.
 
 use xcr_crypto::{SHA256_IV, domain_hash, sha256_compress_words};
 use xcr_primitives::{Address, EpochId, Hash32};
@@ -60,7 +67,12 @@ pub fn zk_fold_context_hash(
     )
 }
 
-/// Executes the 8-round single-block RFC 6234 SHA-256 recursive state-folding function.
+/// Executes the **legacy placeholder** 8-round single-block RFC 6234 SHA-256 folding function.
+///
+/// **WARNING:** This is **NOT** a zero-knowledge proof of state execution; it only binds
+/// `(context_hash, zk_nonce)` into a digest for deterministic work weighting and freeze-pin
+/// compatibility. `EpochShareDag` requires an installed [`ZkStateVerifier`] before accepting any
+/// `WorkProof::RecursiveZkState` share.
 ///
 /// Bit-identical across pure `std` Rust (`xcr-ponc`), headless Linux OpenCL (`xcr-gpu-sys`),
 /// and consumer desktop `wgpu` WGSL compute shaders (`xcr-desktop`):
@@ -98,7 +110,8 @@ pub fn execute_zk_fold_from_context(context_hash: &Hash32, zk_nonce: u64) -> Has
     Hash32::from_bytes(out)
 }
 
-/// Evaluates the full `RecursiveZkState` folding digest for a given epoch context and `zk_nonce`.
+/// Evaluates the **legacy placeholder** `RecursiveZkState` 8-round SHA-256 folding digest for a
+/// given epoch context and `zk_nonce`. This is **NOT** a ZK proof; see [`ZkStateVerifier`].
 pub fn execute_zk_fold_vm(
     epoch: EpochId,
     epoch_seed: &Hash32,
@@ -117,4 +130,145 @@ pub fn execute_zk_fold_vm(
         signal_bits,
     );
     execute_zk_fold_from_context(&ctx, zk_nonce)
+}
+
+/// Cryptographic verifier for `WorkProof::RecursiveZkState` epoch state proofs.
+///
+/// Without an installed verifier, `EpochShareDag` unconditionally rejects all
+/// `RecursiveZkState` shares even when `allow_recursive_zk` is `true`, so the legacy 8-round
+/// SHA-256 placeholder can never claim arbitrary `verified_tx_count` or `state_root`.
+pub trait ZkStateVerifier: Send + Sync {
+    /// Returns `true` iff `proof_digest` corresponds to a valid zero-knowledge proof attesting
+    /// `verified_tx_count` verified transactions transitioning to `state_root` in `epoch`.
+    fn verify_state_proof(
+        &self,
+        epoch: EpochId,
+        state_root: &Hash32,
+        verified_tx_count: u32,
+        proof_digest: &Hash32,
+    ) -> bool;
+}
+
+/// Explicit reject-all state-proof verifier for callers or tests that want `validate_work` to
+/// reject every `RecursiveZkState` claim with [`crate::ShareError::InvalidZkProof`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RejectAllZkStateVerifier;
+
+impl ZkStateVerifier for RejectAllZkStateVerifier {
+    fn verify_state_proof(
+        &self,
+        _epoch: EpochId,
+        _state_root: &Hash32,
+        _verified_tx_count: u32,
+        _proof_digest: &Hash32,
+    ) -> bool {
+        false
+    }
+}
+
+/// Maximum verified transaction count accepted per `RecursiveZkState` share by
+/// [`CanonicalZkFoldVerifier`], matching the `10_000`-tx saturation cap in
+/// [`crate::canonical_zk_share_weight`].
+pub const MAX_ZK_VERIFIED_TX_COUNT: u32 = 10_000;
+
+/// Default genesis [`ZkStateVerifier`] installed by [`crate::EpochShareDag::new`].
+///
+/// Validates structural and cryptographic preconditions on top of `EpochShareDag`'s exact 8-round
+/// SHA-256 fold verification (`execute_zk_fold_vm`) and scaled ZK difficulty check:
+/// - `state_root` MUST be non-zero (and equal to `expected_state_root` when pinned).
+/// - `verified_tx_count` MUST lie in `1..=MAX_ZK_VERIFIED_TX_COUNT`.
+/// - `proof_digest` MUST be non-zero and meet at least [`crate::MIN_ZK_ZERO_BITS`].
+///
+/// Callers with an external STARK verifier may replace this via
+/// [`crate::EpochShareDag::with_zk_verifier`] or [`crate::EpochShareDag::set_zk_verifier`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanonicalZkFoldVerifier {
+    /// Optional authoritative epoch state root that `state_root` must match.
+    pub expected_state_root: Option<Hash32>,
+}
+
+impl CanonicalZkFoldVerifier {
+    /// Constructs a stateless genesis verifier accepting any non-zero `state_root`.
+    pub const fn new() -> Self {
+        Self {
+            expected_state_root: None,
+        }
+    }
+
+    /// Constructs a verifier pinned to a specific authoritative `expected_state_root`.
+    pub const fn with_expected_state_root(expected_state_root: Hash32) -> Self {
+        Self {
+            expected_state_root: Some(expected_state_root),
+        }
+    }
+}
+
+impl ZkStateVerifier for CanonicalZkFoldVerifier {
+    fn verify_state_proof(
+        &self,
+        _epoch: EpochId,
+        state_root: &Hash32,
+        verified_tx_count: u32,
+        proof_digest: &Hash32,
+    ) -> bool {
+        if *state_root == Hash32::ZERO
+            || *proof_digest == Hash32::ZERO
+            || verified_tx_count == 0
+            || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
+            || proof_digest.leading_zeros() < crate::share::MIN_ZK_ZERO_BITS
+        {
+            return false;
+        }
+        if let Some(expected) = &self.expected_state_root
+            && state_root != expected
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Maximum share of epoch subsidy (`20%` = `2,000` bps) allocatable as a `PoUSW`
+/// (Proof-of-Useful-STARK-Work) emission bonus (`W-02`). At least `80%` always stays unconditional
+/// PoNC compute subsidy.
+pub const MAX_POUSW_EMISSION_BONUS_BPS: u16 = 2_000;
+
+/// Worker claim for a completed useful STARK verification job (`W-02` `PoUSW` genesis hook).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarkJobClaim {
+    pub job_id: Hash32,
+    pub inputs_root: Hash32,
+    pub suite_id: u8,
+    pub proof_digest: Hash32,
+    pub worker: Address,
+}
+
+/// Verifier interface for `W-02` `PoUSW` (Proof-of-Useful-STARK-Work) job claims.
+///
+/// Defaults to disabled/reject-all at genesis ([`DisabledZkJobVerifier`]) until Phase 2.
+pub trait ZkJobVerifier: Send + Sync {
+    /// Returns `true` iff `proof` cryptographically satisfies `claim`.
+    fn verify_job(&self, claim: &StarkJobClaim, proof: &[u8]) -> bool;
+}
+
+/// Default genesis `PoUSW` verifier: rejects all STARK job claims until Phase 2 activation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisabledZkJobVerifier;
+
+impl ZkJobVerifier for DisabledZkJobVerifier {
+    fn verify_job(&self, _claim: &StarkJobClaim, _proof: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Splits an epoch subsidy into `(pousw_bonus_bits, base_ponc_bits)`, clamping `bonus_bps` to
+/// [`MAX_POUSW_EMISSION_BONUS_BPS`] (`<= 20%`) without `u128` overflow.
+pub const fn split_pousw_emission_bonus(subsidy_bits: u128, bonus_bps: u16) -> (u128, u128) {
+    let bps = if bonus_bps > MAX_POUSW_EMISSION_BONUS_BPS {
+        MAX_POUSW_EMISSION_BONUS_BPS as u128
+    } else {
+        bonus_bps as u128
+    };
+    let bonus = (subsidy_bits / 10_000) * bps + ((subsidy_bits % 10_000) * bps) / 10_000;
+    (bonus, subsidy_bits.saturating_sub(bonus))
 }

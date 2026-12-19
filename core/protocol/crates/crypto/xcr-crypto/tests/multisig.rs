@@ -298,3 +298,32 @@ fn a_share_with_one_broken_half_is_refused() {
         assert!(p.combine(&broken, MSG).is_none());
     }
 }
+
+#[test]
+fn multisig_enforces_exact_threshold_and_canonical_decode() {
+    let mut kps = members(&[51, 52, 53]);
+    let p = policy_of(2, &kps);
+    let account = p.account_public_key();
+    let all = shares(&p, &mut kps, MSG);
+    assert_eq!(all.len(), 3);
+
+    // Extra share (3 shares for a 2-of-3 policy) MUST be rejected to prevent malleability.
+    let over = p.combine_at(&all, MSG, 3).unwrap();
+    assert!(!account.verify(MSG, &over));
+
+    // Under-threshold (1 share for a 2-of-3 policy) MUST fail wire decode as well as verify.
+    let good = p.combine(&all, MSG).unwrap();
+    let (policy, good_shares) = multisig_parts(&good);
+    let under = Signature::Multisig {
+        policy: policy.clone(),
+        shares: good_shares[..1].to_vec(),
+    };
+    assert!(Signature::from_bytes(&under.to_bytes()).is_none());
+
+    // Unsorted share indices MUST fail wire decode.
+    let unsorted = Signature::Multisig {
+        policy,
+        shares: vec![good_shares[1].clone(), good_shares[0].clone()],
+    };
+    assert!(Signature::from_bytes(&unsorted.to_bytes()).is_none());
+}

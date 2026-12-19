@@ -63,8 +63,9 @@
 //! `1 + GENESIS_CROSSING_CONFIRMATIONS` blocks at Bitcoin's real difficulty. A longer proof, or
 //! one with a different tip, gives the same crossing block and the same seed.
 
+use alloc::vec::Vec;
 use xcr_crypto::sha256;
-use xcr_primitives::Hash32;
+use xcr_primitives::{EpochId, Hash32};
 
 /// Size of a serialized Bitcoin block header.
 pub const BITCOIN_HEADER_BYTES: usize = 80;
@@ -103,6 +104,9 @@ pub const GENESIS_CHECKPOINT_MIN_LEAD_SECS: u64 = BITCOIN_MAX_FUTURE_BLOCK_TIME_
 /// pinned from the wrong network.
 pub const MAINNET_BTC_HEADER_MIN_ZERO_BITS: u32 = 68;
 
+/// Maximum Bitcoin Merkle branch depth supported by [`verify_btc_merkle_inclusion`] (`2^32` txs).
+pub const MAX_BTC_MERKLE_DEPTH: usize = 32;
+
 /// The limits headers are checked against. Mainnet always uses
 /// [`BITCOIN_MAINNET_HEADER_RULES`]; tests pass an easy limit so synthetic chains mine quickly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,9 +125,10 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 
 /// The Bitcoin block every Mainnet genesis proof must start from.
 ///
-/// Freeze-pinned for Mainnet unlock (Wave D): Bitcoin height `979_261`, dated 36 hours before
-/// [`crate::MAINNET_GENESIS_UNIX`], confirmed against blockstream.info and blockchain.info
-/// (2026-12-09). There is no flag, file or environment variable that replaces this value.
+/// Left `None` until 12–72 hours before [`crate::MAINNET_GENESIS_UNIX`] (`2027-01-01T00:00:00Z`),
+/// when a real deeply buried Bitcoin block mined between `2026-12-29T00:00:00Z` and
+/// `2026-12-31T12:00:00Z` is pinned here before cutting the final Mainnet release. There is no
+/// flag, file or environment variable that replaces this value.
 ///
 /// ```text
 /// Some(BitcoinCheckpoint::from_header_hex(
@@ -132,13 +137,7 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 ///     PERIOD_START_TIME,   // "time" of the block at height HEIGHT - HEIGHT % 2016
 /// ))
 /// ```
-pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = Some(
-    BitcoinCheckpoint::from_header_hex(
-        979_261,
-        "00c00f202b4a50b26aaeb78f26dbb8151f071eb5b429afc1a4b300000000000000000000a3928055831d30db924b54517fbec7415393b0dedb704da8fb65b1c541f6f9080ac5176ba3f00117f9d5f58c",
-        1_795_756_640,
-    ),
-);
+pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = None;
 
 /// The Bitcoin block Mainnet's `Epoch 0` was seeded from, for releases cut **after** launch.
 ///
@@ -172,7 +171,7 @@ pub fn verify_mainnet_genesis_chain(
         );
     };
     if now_unix < crate::MAINNET_GENESIS_UNIX {
-        return Err("Mainnet Genesis window (2026-12-09T20:51:22Z) has not opened yet");
+        return Err("Mainnet Genesis window (2027-01-01T00:00:00Z) has not opened yet");
     }
     let crossing = proof.verify_from_checkpoint(
         &checkpoint,
@@ -420,6 +419,33 @@ impl BitcoinCheckpoint {
         bitcoin_header_bits(&self.header)
     }
 
+    /// Checks the checkpoint against `rules` without a genesis timestamp lead requirement: valid
+    /// header PoW at a permitted target and a retarget-period start time that can belong to it.
+    pub fn check_rules(&self, rules: &BitcoinHeaderRules) -> Result<(), &'static str> {
+        let limit = expand_bitcoin_compact_target(rules.pow_limit_bits)
+            .ok_or("invalid Bitcoin proof-of-work limit")?;
+        let target = expand_bitcoin_compact_target(self.bits())
+            .ok_or("Bitcoin checkpoint header has an invalid nBits target")?;
+        if target > limit {
+            return Err("Bitcoin checkpoint target is easier than the proof-of-work limit");
+        }
+        verify_bitcoin_header_pow(&self.header, rules.min_zero_bits)
+            .map_err(|_| "Bitcoin checkpoint header fails its own proof of work")?;
+        let into_period = i64::from(self.time()) - i64::from(self.period_start_time);
+        if self.height.is_multiple_of(BITCOIN_RETARGET_INTERVAL) {
+            if into_period != 0 {
+                return Err(
+                    "Bitcoin checkpoint opens a retarget period, so its period start time must be its own time",
+                );
+            }
+        } else if into_period < -(BITCOIN_MAX_FUTURE_BLOCK_TIME_SECS as i64)
+            || into_period > BITCOIN_TARGET_TIMESPAN_SECS * 4
+        {
+            return Err("Bitcoin checkpoint period start time cannot belong to its period");
+        }
+        Ok(())
+    }
+
     /// Checks the checkpoint against itself: a valid header at a permitted target, dated early
     /// enough before `target_unix`, with a period start that can belong to it. Run before every
     /// proof, so a bad pin refuses every proof instead of accepting a wrong one.
@@ -469,19 +495,19 @@ impl BitcoinCheckpoint {
     }
 }
 
-/// Test helper: mines one header on top of `prev_internal` at exactly `bits`. Only practical for
-/// easy targets (a few leading zero bits).
-pub fn mine_bitcoin_header_for_test(
+/// Test helper: mines one header on top of `prev_internal` with an explicit 32-byte
+/// `merkle_root` at `header[36..68]` at exactly `bits`. Only practical for easy targets.
+pub fn mine_bitcoin_header_with_merkle_for_test(
     prev_internal: [u8; 32],
+    merkle_root: [u8; 32],
     time: u32,
     bits: u32,
     min_zero_bits: u32,
-    tag: u8,
 ) -> [u8; 80] {
     let mut hdr = [0u8; 80];
     hdr[..4].copy_from_slice(&0x2000_0000u32.to_le_bytes());
     hdr[4..36].copy_from_slice(&prev_internal);
-    hdr[36..68].copy_from_slice(&[tag; 32]);
+    hdr[36..68].copy_from_slice(&merkle_root);
     hdr[68..72].copy_from_slice(&time.to_le_bytes());
     hdr[72..76].copy_from_slice(&bits.to_le_bytes());
     for nonce in 0..=u32::MAX {
@@ -491,6 +517,18 @@ pub fn mine_bitcoin_header_for_test(
         }
     }
     unreachable!("test Bitcoin header PoW always converges for easy targets")
+}
+
+/// Test helper: mines one header on top of `prev_internal` at exactly `bits`. Only practical for
+/// easy targets (a few leading zero bits).
+pub fn mine_bitcoin_header_for_test(
+    prev_internal: [u8; 32],
+    time: u32,
+    bits: u32,
+    min_zero_bits: u32,
+    tag: u8,
+) -> [u8; 80] {
+    mine_bitcoin_header_with_merkle_for_test(prev_internal, [tag; 32], time, bits, min_zero_bits)
 }
 
 /// Where a header chain stands after some headers: what the next header must link to and which
@@ -548,6 +586,160 @@ impl ChainCursor {
         }
         Ok(())
     }
+}
+
+/// Periodic Bitcoin anchoring proof binding an XCR epoch seal root to a Bitcoin block (`C-04`).
+///
+/// Anchoring checkpoint seal roots into Bitcoin's proof-of-work ledger prevents long-range
+/// history rewrites even if a historical committee's keys are compromised decades later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtcAnchorProof {
+    pub seal_epoch: EpochId,
+    pub seal_root: Hash32,
+    pub btc_height: u64,
+    pub btc_header: [u8; 80],
+    pub merkle_branch: Vec<Hash32>,
+    pub tx_index: u32,
+}
+
+/// Bitcoin SPV transaction Merkle inclusion proof (`#6a`).
+///
+/// `txid_le` and every element of `merkle_branch` are in Bitcoin's internal little-endian
+/// `SHA-256d` byte order (matching `header[36..68]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtcMerkleProof {
+    pub txid_le: [u8; 32],
+    pub merkle_branch: Vec<[u8; 32]>,
+    pub tx_index: u32,
+}
+
+#[inline]
+fn bitcoin_sha256d_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut pair = [0u8; 64];
+    pair[..32].copy_from_slice(left);
+    pair[32..].copy_from_slice(right);
+    let first = sha256(&pair);
+    sha256(&first)
+}
+
+/// Verifies a Bitcoin double-SHA256 Merkle inclusion proof (`#6a`), rejecting CVE-2012-2459
+/// odd-leaf and duplicate-subtree malleability:
+/// - Rejects branches deeper than [`MAX_BTC_MERKLE_DEPTH`] or `tx_index >= 2^(branch.len())`.
+/// - Rejects any right-hand child whose left sibling equals itself (`is_right && sibling == current`),
+///   which blocks phantom odd-leaf copies (`tx_index = 2k + 1` duplicating trailing `2k`).
+/// - Rejects identical left/right subtrees at the top level (impossible in any valid Bitcoin
+///   Merkle tree without duplicate half-blocks).
+/// - Once an even trailing node is odd-duplicated (`!is_right && sibling == current`), enforces
+///   that every higher level remains on the rightmost edge of the tree (blocking duplicate pairs
+///   forged in the interior of a block).
+pub fn verify_btc_merkle_inclusion(
+    txid_le: &[u8; 32],
+    branch: &[[u8; 32]],
+    tx_index: u32,
+    expected_merkle_root: &[u8; 32],
+) -> bool {
+    if branch.len() > MAX_BTC_MERKLE_DEPTH {
+        return false;
+    }
+    if branch.len() < 32 && (tx_index >> branch.len()) != 0 {
+        return false;
+    }
+    let mut current = *txid_le;
+    let mut idx = tx_index;
+    let mut must_be_rightmost = false;
+    for (level, sibling) in branch.iter().enumerate() {
+        let is_right = (idx & 1) == 1;
+        let is_top = level + 1 == branch.len();
+        if *sibling == current {
+            if is_right || is_top {
+                return false;
+            }
+            must_be_rightmost = true;
+        } else if must_be_rightmost && !is_right {
+            return false;
+        }
+        current = if is_right {
+            bitcoin_sha256d_pair(sibling, &current)
+        } else {
+            bitcoin_sha256d_pair(&current, sibling)
+        };
+        idx >>= 1;
+    }
+    current == *expected_merkle_root
+}
+
+/// Verifies a generalized Bitcoin SPV transaction inclusion proof (`#6a`) combining:
+/// 1. Full checkpoint and Bitcoin PoW header-chain verification from `checkpoint` across every
+///    header in `headers` (parent linkage, Bitcoin `nBits` & 2,016-block retarget rules,
+///    `SHA-256d <= target`, `rules.min_zero_bits`, and MTP-11 timestamp monotonicity).
+/// 2. Confirmation depth enforcement: at least `min_confirmations` valid headers must bury
+///    `headers[target_header_idx]`.
+/// 3. Bitcoin double-SHA256 Merkle verification ([`verify_btc_merkle_inclusion`]) against the
+///    target header's `merkle_root` (`headers[target_header_idx][36..68]`).
+///
+/// On success, returns the verified target header's internal `SHA-256d` block hash (`[u8; 32]`).
+pub fn verify_btc_tx_inclusion(
+    checkpoint: &BitcoinCheckpoint,
+    headers: &[[u8; 80]],
+    target_header_idx: usize,
+    tx_proof: &BtcMerkleProof,
+    min_confirmations: usize,
+    rules: &BitcoinHeaderRules,
+) -> Result<[u8; 32], &'static str> {
+    if headers.is_empty() {
+        return Err("Bitcoin SPV proof requires at least one header");
+    }
+    if target_header_idx >= headers.len() {
+        return Err("target header index is out of range for the supplied Bitcoin headers");
+    }
+    if headers.len() - 1 - target_header_idx < min_confirmations {
+        return Err("Bitcoin target header does not have enough confirmation headers");
+    }
+    checkpoint.check_rules(rules)?;
+    let mut cursor = ChainCursor::at(checkpoint);
+    let mut recent_times = [0u32; 11];
+    recent_times[0] = checkpoint.time();
+    let mut target_block_hash = [0u8; 32];
+    for (recent_count, (index, hdr)) in (1usize..).zip(headers.iter().enumerate()) {
+        if hdr[4..36] != cursor.internal_hash {
+            return Err(if index == 0 {
+                "Bitcoin header chain does not start at the pinned checkpoint"
+            } else {
+                "Bitcoin header prev_block_hash does not match the header before it"
+            });
+        }
+        if bitcoin_header_bits(hdr) != cursor.next_bits(rules)? {
+            return Err("Bitcoin header nBits is not the target Bitcoin requires at its height");
+        }
+        let (internal, _block_hash) = verify_bitcoin_header_pow(hdr, rules.min_zero_bits)?;
+        let time = bitcoin_header_time(hdr);
+        if recent_count >= 11 {
+            let mut window = recent_times;
+            window.sort_unstable();
+            let mtp11 = window[5];
+            if time <= mtp11 {
+                return Err(
+                    "Bitcoin header timestamp is not strictly greater than MTP-11 of the previous 11 blocks",
+                );
+            }
+        }
+        recent_times[recent_count % 11] = time;
+        cursor.advance(hdr, internal)?;
+        if index == target_header_idx {
+            target_block_hash = internal;
+        }
+    }
+    let mut merkle_root = [0u8; 32];
+    merkle_root.copy_from_slice(&headers[target_header_idx][36..68]);
+    if !verify_btc_merkle_inclusion(
+        &tx_proof.txid_le,
+        &tx_proof.merkle_branch,
+        tx_proof.tx_index,
+        &merkle_root,
+    ) {
+        return Err("Bitcoin transaction Merkle inclusion proof failed");
+    }
+    Ok(target_block_hash)
 }
 
 /// The block a verified proof selects: the lowest-height block above the checkpoint dated at or
@@ -614,14 +806,17 @@ impl BitcoinGenesisChainProof {
     /// `target_unix`.
     ///
     /// Every header must link to the one before it (the first to the checkpoint), carry exactly
-    /// the `nBits` Bitcoin requires at its height, meet that target, and not be dated more than
-    /// two hours after `now_unix`. The crossing block is the first header dated at or after
-    /// `target_unix`, and at least [`GENESIS_CROSSING_CONFIRMATIONS`] headers must follow it.
-    /// Headers past that depth are checked the same way and change nothing about the result.
+    /// the `nBits` Bitcoin requires at its height, meet that target, satisfy Bitcoin's MTP-11
+    /// rule (strictly greater than the median timestamp of the preceding 11 headers once 11
+    /// preceding headers are present), and not be dated more than two hours after `now_unix`.
+    /// The crossing block is the first header dated at or after `target_unix`, and at least
+    /// [`GENESIS_CROSSING_CONFIRMATIONS`] headers must follow it. Headers past that depth are
+    /// checked the same way and change nothing about the result.
     ///
-    /// Block times are otherwise taken as they are. Bitcoin's median-time rule holds on the real
-    /// chain by itself, and enforcing it here would not make a forged branch any more expensive:
-    /// the cost of a forgery is the proof of work, which is checked in full.
+    /// Note on [`xcr_primitives::ChainDomain`] binding: pre-launch nodes derive their
+    /// `ChainDomain` from the pinned [`MAINNET_BTC_GENESIS_CHECKPOINT`]; once Mainnet starts and
+    /// [`MAINNET_BTC_GENESIS_CROSSING`] is recorded, nodes bind genesis verification strictly to
+    /// that exact crossing block hash.
     pub fn verify_from_checkpoint(
         &self,
         checkpoint: &BitcoinCheckpoint,
@@ -634,7 +829,9 @@ impl BitcoinGenesisChainProof {
         let latest_time = now_unix.saturating_add(BITCOIN_MAX_FUTURE_BLOCK_TIME_SECS);
         let mut cursor = ChainCursor::at(checkpoint);
         let mut crossing: Option<GenesisCrossing> = None;
-        for (index, hdr) in self.headers.iter().enumerate() {
+        let mut recent_times = [0u32; 11];
+        recent_times[0] = checkpoint.time();
+        for (recent_count, (index, hdr)) in (1usize..).zip(self.headers.iter().enumerate()) {
             if hdr[4..36] != cursor.internal_hash {
                 return Err(if index == 0 {
                     "Bitcoin header chain does not start at the pinned checkpoint"
@@ -652,6 +849,17 @@ impl BitcoinGenesisChainProof {
             if u64::from(time) > latest_time {
                 return Err("Bitcoin header is dated more than 2 hours ahead of this node's clock");
             }
+            if recent_count >= 11 {
+                let mut window = recent_times;
+                window.sort_unstable();
+                let mtp11 = window[5];
+                if time <= mtp11 {
+                    return Err(
+                        "Bitcoin header timestamp is not strictly greater than MTP-11 of the previous 11 blocks",
+                    );
+                }
+            }
+            recent_times[recent_count % 11] = time;
             cursor.advance(hdr, internal)?;
             if crossing.is_none() && u64::from(time) >= target_unix {
                 crossing = Some(GenesisCrossing {
@@ -1608,6 +1816,223 @@ mod tests {
         assert_eq!(
             at_limit.verify_from_checkpoint(&cp, &TEST_RULES, G, NOW - 1),
             Err("Bitcoin header is dated more than 2 hours ahead of this node's clock")
+        );
+    }
+
+    /// Builds a Bitcoin Merkle root and inclusion proof for `tx_index` over `txids`.
+    fn build_btc_merkle_proof(txids: &[[u8; 32]], tx_index: usize) -> ([u8; 32], BtcMerkleProof) {
+        let mut level = txids.to_vec();
+        let mut idx = tx_index;
+        let mut branch = Vec::new();
+        while level.len() > 1 {
+            if !level.len().is_multiple_of(2) {
+                let last = *level.last().unwrap();
+                level.push(last);
+            }
+            branch.push(level[idx ^ 1]);
+            let mut next = Vec::with_capacity(level.len() / 2);
+            for pair in level.as_chunks::<2>().0 {
+                next.push(bitcoin_sha256d_pair(&pair[0], &pair[1]));
+            }
+            level = next;
+            idx /= 2;
+        }
+        (
+            level[0],
+            BtcMerkleProof {
+                txid_le: txids[tx_index],
+                merkle_branch: branch,
+                tx_index: tx_index as u32,
+            },
+        )
+    }
+
+    #[test]
+    fn btc_merkle_inclusion_verifies_valid_trees_and_rejects_cve_2012_2459() {
+        // 1-tx, 2-tx, 3-tx (odd trailing leaf), 5-tx, and 6-tx valid Bitcoin blocks all verify.
+        for count in [1usize, 2, 3, 5, 6] {
+            let txids: Vec<[u8; 32]> = (0..count).map(|i| sha256(&[i as u8; 4])).collect();
+            for tx_idx in 0..count {
+                let (root, proof) = build_btc_merkle_proof(&txids, tx_idx);
+                assert!(
+                    verify_btc_merkle_inclusion(
+                        &proof.txid_le,
+                        &proof.merkle_branch,
+                        proof.tx_index,
+                        &root
+                    ),
+                    "valid proof for count={count}, tx_idx={tx_idx}"
+                );
+            }
+        }
+
+        // CVE-2012-2459 #1: phantom duplicate at odd index `tx_index = 3` in a 3-tx block.
+        let tx3: Vec<[u8; 32]> = (0..3).map(|i| sha256(&[10 + i as u8])).collect();
+        let (root3, proof_t2) = build_btc_merkle_proof(&tx3, 2);
+        assert!(verify_btc_merkle_inclusion(
+            &proof_t2.txid_le,
+            &proof_t2.merkle_branch,
+            2,
+            &root3
+        ));
+        assert!(
+            !verify_btc_merkle_inclusion(&proof_t2.txid_le, &proof_t2.merkle_branch, 3, &root3),
+            "phantom odd-leaf duplicate at tx_index=3 must be rejected"
+        );
+
+        // CVE-2012-2459 #2: phantom duplicates at indices 5, 6, 7 in a 5-tx block.
+        let tx5: Vec<[u8; 32]> = (0..5).map(|i| sha256(&[20 + i as u8])).collect();
+        let (root5, proof_t4) = build_btc_merkle_proof(&tx5, 4);
+        assert!(verify_btc_merkle_inclusion(
+            &proof_t4.txid_le,
+            &proof_t4.merkle_branch,
+            4,
+            &root5
+        ));
+        for phantom_idx in [5u32, 6, 7] {
+            assert!(
+                !verify_btc_merkle_inclusion(
+                    &proof_t4.txid_le,
+                    &proof_t4.merkle_branch,
+                    phantom_idx,
+                    &root5
+                ),
+                "phantom index {phantom_idx} in 5-tx block must be rejected"
+            );
+        }
+
+        // CVE-2012-2459 #3: identical top-level subtrees [A, A] and [A, B, A, B].
+        let a = sha256(b"tx-a");
+        let b = sha256(b"tx-b");
+        let dup_top_root = bitcoin_sha256d_pair(&a, &a);
+        assert!(!verify_btc_merkle_inclusion(&a, &[a], 0, &dup_top_root));
+        assert!(!verify_btc_merkle_inclusion(&a, &[a], 1, &dup_top_root));
+
+        let hab = bitcoin_sha256d_pair(&a, &b);
+        let dup_half_root = bitcoin_sha256d_pair(&hab, &hab);
+        assert!(!verify_btc_merkle_inclusion(
+            &a,
+            &[b, hab],
+            0,
+            &dup_half_root
+        ));
+
+        // CVE-2012-2459 #4: duplicate pair in the interior [A, A, C, D] (not rightmost).
+        let c = sha256(b"tx-c");
+        let d = sha256(b"tx-d");
+        let haa = bitcoin_sha256d_pair(&a, &a);
+        let hcd = bitcoin_sha256d_pair(&c, &d);
+        let interior_dup_root = bitcoin_sha256d_pair(&haa, &hcd);
+        assert!(!verify_btc_merkle_inclusion(
+            &a,
+            &[a, hcd],
+            0,
+            &interior_dup_root
+        ));
+
+        // Out-of-range tx_index and oversized depth are rejected.
+        assert!(!verify_btc_merkle_inclusion(&a, &[], 1, &a));
+        assert!(!verify_btc_merkle_inclusion(
+            &a,
+            &vec![[0x11; 32]; MAX_BTC_MERKLE_DEPTH + 1],
+            0,
+            &a
+        ));
+    }
+
+    #[test]
+    fn verify_btc_tx_inclusion_validates_buried_tx_and_rejects_forgeries() {
+        let cp = test_checkpoint(1);
+        let txids: Vec<[u8; 32]> = (0..5).map(|i| sha256(&[0x40 + i])).collect();
+        let (merkle_root, proof) = build_btc_merkle_proof(&txids, 2);
+
+        // Mine 1 pre-header, 1 target header carrying `merkle_root`, and 6 confirmation headers.
+        let mut cursor = ChainCursor::at(&cp);
+        let mut headers = Vec::new();
+        let pre_time = t(-1_200);
+        let pre_bits = cursor.next_bits(&TEST_RULES).unwrap();
+        let h0 = mine_bitcoin_header_for_test(cursor.internal_hash, pre_time, pre_bits, 0, 2);
+        cursor.advance(&h0, bitcoin_sha256d(&h0)).unwrap();
+        headers.push(h0);
+
+        let target_bits = cursor.next_bits(&TEST_RULES).unwrap();
+        let target_hdr = mine_bitcoin_header_with_merkle_for_test(
+            cursor.internal_hash,
+            merkle_root,
+            t(-600),
+            target_bits,
+            0,
+        );
+        let expected_target_hash = bitcoin_sha256d(&target_hdr);
+        cursor.advance(&target_hdr, expected_target_hash).unwrap();
+        headers.push(target_hdr);
+
+        for (i, conf_time) in confirmations(0).into_iter().enumerate() {
+            let bits = cursor.next_bits(&TEST_RULES).unwrap();
+            let conf = mine_bitcoin_header_for_test(
+                cursor.internal_hash,
+                conf_time,
+                bits,
+                0,
+                10 + i as u8,
+            );
+            cursor.advance(&conf, bitcoin_sha256d(&conf)).unwrap();
+            headers.push(conf);
+        }
+
+        // Valid 6-confirmation buried BTC tx passes and returns the target block's internal hash.
+        let verified_block =
+            verify_btc_tx_inclusion(&cp, &headers, 1, &proof, 6, &TEST_RULES).unwrap();
+        assert_eq!(verified_block, expected_target_hash);
+
+        // Forged txid fails Merkle verification.
+        let mut forged = proof.clone();
+        forged.txid_le[0] ^= 0xff;
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp, &headers, 1, &forged, 6, &TEST_RULES),
+            Err("Bitcoin transaction Merkle inclusion proof failed")
+        );
+
+        // Insufficient confirmations (requiring 7 when only 6 bury target) fails.
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp, &headers, 1, &proof, 7, &TEST_RULES),
+            Err("Bitcoin target header does not have enough confirmation headers")
+        );
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp, &headers[..7], 1, &proof, 6, &TEST_RULES),
+            Err("Bitcoin target header does not have enough confirmation headers")
+        );
+
+        // Bad PoW on the tip header fails.
+        let mut bad_pow = headers.clone();
+        let last = bad_pow.len() - 1;
+        let target = expand_bitcoin_compact_target(TEST_BITS).unwrap();
+        for nonce in 0..=u32::MAX {
+            bad_pow[last][76..80].copy_from_slice(&nonce.to_le_bytes());
+            let mut hash_be = bitcoin_sha256d(&bad_pow[last]);
+            hash_be.reverse();
+            if hash_be > target {
+                break;
+            }
+        }
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp, &bad_pow, 1, &proof, 6, &TEST_RULES),
+            Err("Bitcoin header SHA-256d exceeds its nBits PoW target")
+        );
+
+        // Bad nBits target (easier than required) fails.
+        let mut bad_bits = headers.clone();
+        let prev_before_tip = bitcoin_sha256d(&bad_bits[last - 1]);
+        bad_bits[last] = mine_bitcoin_header_for_test(
+            prev_before_tip,
+            bitcoin_header_time(&headers[last]),
+            TEST_RULES.pow_limit_bits,
+            0,
+            99,
+        );
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp, &bad_bits, 1, &proof, 6, &TEST_RULES),
+            Err("Bitcoin header nBits is not the target Bitcoin requires at its height")
         );
     }
 }

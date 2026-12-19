@@ -46,6 +46,8 @@
 //! leaf is in the state root; compaction and catch-up sync carry it. A pledge that has ended
 //! and owes nothing holds no money and has no leaf, and is cleared away a month later.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::milestone_pledges::{
     MAX_PLEDGE_BACKERS, MAX_TRANCHES, Tranche, released_amount, total_pledged,
@@ -103,7 +105,7 @@ pub struct StoredMilestonePledge {
 impl StoredMilestonePledge {
     /// Everything pledged. This is the pot once the pledge is funded.
     pub fn total_pledged(&self) -> Amount {
-        total_pledged(&self.pledges).unwrap_or(Amount::from_bits(u64::MAX))
+        total_pledged(&self.pledges).unwrap_or(Amount::MAX)
     }
 
     /// What has been released to the beneficiary so far.
@@ -120,15 +122,12 @@ impl StoredMilestonePledge {
     /// was refunded or vetoed.
     pub fn held_bits(&self) -> u128 {
         match self.status {
-            MILESTONE_OPEN => u128::from(self.total_pledged().bits()),
-            MILESTONE_FUNDED => u128::from(
-                self.total_pledged()
-                    .bits()
-                    .saturating_sub(self.released_amount().bits()),
-            ),
-            MILESTONE_REFUNDED | MILESTONE_VETOED => {
-                self.owed.iter().map(|(_, a)| u128::from(a.bits())).sum()
-            }
+            MILESTONE_OPEN => self.total_pledged().bits(),
+            MILESTONE_FUNDED => self
+                .total_pledged()
+                .bits()
+                .saturating_sub(self.released_amount().bits()),
+            MILESTONE_REFUNDED | MILESTONE_VETOED => self.owed.iter().map(|(_, a)| a.bits()).sum(),
             _ => 0,
         }
     }

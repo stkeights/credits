@@ -34,6 +34,10 @@
 
 //! **Protocol rules by epoch (`RuleSchedule`)**.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Unilateral edits or mutating historical `RuleEntry` rows fork mainnet;
+//!   protocol rule changes are safe ONLY by appending a governed `RuleEntry` with future `Activation`.
+//!
 //! Every consensus check that a future upgrade might change asks for the rules in force at an
 //! epoch ([`RuleSchedule::rules_at`]) instead of reading a constant. An upgrade adds a new
 //! [`RuleEntry`] to a network's table with its [`Activation`], and nodes running that release
@@ -46,10 +50,29 @@
 //! that no upgrade has needed yet stay where they are, and move into [`ProtocolRules`] in the
 //! release that first changes them.
 
+use alloc::vec::Vec;
 use xcr_ponc::PoncVmConfig;
 use xcr_primitives::{BITS_PER_CREDIT, DigestWidth, EpochId, MIN_BASE_FEE_BITS};
 
-use crate::{MAX_COMMITTEE_MEMBERS, NetworkProfile};
+use crate::{DEFAULT_COMMITTEE_MEMBERS, MAX_COMMITTEE_MEMBERS, NetworkProfile};
+
+/// Maximum protocol version representable in the top byte of `signal_bits` (`255`).
+/// Used to clamp `active_version` when computing zombie-lag decay so miners signalling `255`
+/// never suffer a wrap/cliff once the network reaches version `256+`.
+pub const SIGNAL_VERSION_MAX: u16 = 255;
+
+/// Bootstrap circuit-breaker sunset horizon (`788,400` epochs = 18 months at 60 s/epoch).
+/// [`Activation::PauseModule`] entries are strictly forbidden after this epoch.
+pub const BOOTSTRAP_SUNSET_EPOCHS: u64 = 788_400;
+
+/// Hard upper ceiling on any bootstrap sunset extension (`1,051,200` epochs = 24 months at 60 s/epoch).
+pub const MAX_BOOTSTRAP_SUNSET_EPOCHS: u64 = 1_051_200;
+
+/// Reserved core module IDs (`0..16`: base transfers, emission, quorum) that
+/// [`Activation::PauseModule`] is strictly forbidden from ever pausing.
+pub const fn is_core_module(module_id: u16) -> bool {
+    module_id < 16
+}
 
 /// Signal bits at or above this one are not deployment bits: the top byte of a share's
 /// `signal_bits` carries the highest protocol version its miner's release knows
@@ -66,7 +89,7 @@ pub const fn signalled_protocol_version(signal_bits: u32) -> u16 {
 /// Upper bound for decoding committee and validator-bundle lists from peers and disk. Every
 /// rule table keeps `max_committee_members` at or below it ([`RuleSchedule::check`]), so raising
 /// the committee cap past this also means raising this bound in the same release.
-pub const COMMITTEE_DECODE_BOUND: usize = 64;
+pub const COMMITTEE_DECODE_BOUND: usize = 1_024;
 
 /// Number of initial 60-second epochs (`0..60`, the first hour from Mainnet genesis) during which
 /// every PoNC-verified candidate enters committee selection and voting with equal `1`-seat weight
@@ -89,7 +112,7 @@ pub struct ProtocolRules {
     /// instant/committee premium and stays signalable. Elastic rooms may fall to `1 bit` in quiet
     /// eras (`elastic_fee_rooms`); that dust floor is not a bug and must not be “harmonised” up
     /// to 10 (freeze SHOULD S2 / issuance S2).
-    pub min_base_fee_bits: u64,
+    pub min_base_fee_bits: u128,
     /// Largest committee that votes on finality in one epoch.
     pub max_committee_members: usize,
     /// Leading zero bits a `CpuVm` PoNC share digest needs.
@@ -104,7 +127,7 @@ pub struct ProtocolRules {
     /// Largest offline allowance, in bits: money an account locks so that only payments signed
     /// offline can spend it (`docs/OFFLINE.md`). `0` turns offline allowances off. It caps what
     /// anyone can lose by accepting one offline payment.
-    pub max_offline_allowance_bits: u64,
+    pub max_offline_allowance_bits: u128,
     /// Limits on the cancel window a sender may put on a cancellable send.
     pub cancel_window: CancelWindowRules,
     /// A share's rewards go only where its miner chose. A share whose work commits to a reward
@@ -117,7 +140,10 @@ pub struct ProtocolRules {
     /// Whether P2P fiat escrows may use the legacy dev/testnet hardcoded demo mediator key.
     /// Always `false` on Mainnet so no public constant can ever co-sign an escrow.
     pub demo_fiat_mediator_enabled: bool,
-    /// Whether 8-round SHA-256 `WorkProof::RecursiveZkState` shares are accepted into the Epoch Share-DAG.
+    /// Whether `WorkProof::RecursiveZkState` shares are accepted into the Epoch Share-DAG.
+    /// `true` at genesis on Mainnet (capped at `max_zk_work_share_bps: 3_000` = 30% with epoch-scaled
+    /// minimum difficulty and `CanonicalZkFoldVerifier` installed by default); `false` at genesis
+    /// on TestnetBeta and LocalDevnet.
     pub recursive_zk_fold_enabled: bool,
     /// Whether autonomous per-epoch `Q8.8` Share-DAG difficulty scaling & Dead-Man silence decay
     /// (`xcr_ponc::DynamicDifficultyController`) are active (`docs/LONG_TERM_SUSTAINABILITY.md` §3).
@@ -149,15 +175,15 @@ pub struct ProtocolRules {
     /// seal's time only may not go back, and a quorum with spoofed clocks can move it any distance.
     pub seal_time_cap: bool,
     /// Shielded-pool deposits are accepted: a pool transaction that moves XCR in from an Account
-    /// (`docs/ZK_COMPLIANCE.md` §3). Off on Mainnet at genesis. Deposits open there only through
-    /// a later signalled entry (`docs/UPGRADES.md` §3), once an external audit of `xcr-stark`
-    /// has signed off. Spends inside the pool and withdrawals from it are never gated by this:
-    /// a note that exists can always be spent.
+    /// (`docs/ZK_COMPLIANCE.md` §3). `true` at genesis on Mainnet (`MAINNET_TABLE`), TestnetBeta,
+    /// and LocalDevnet, and toggleable by later signalled rule entries. Spends inside the pool and
+    /// withdrawals from it are never gated by this: a note that exists can always be spent.
     pub shielded_pool_deposits: bool,
     /// Whether an account may change its key in place, and the limits on a change
-    /// (`docs/KEY_ROTATION_PLAN.md`, `docs/FORMAL_SPECIFICATION.md` §8.5). Every network
-    /// launches with [`KeyRotationRules::OFF`]; it switches on only through a signalled upgrade
-    /// that adds a rule entry with [`KeyRotationRules::DEPLOYMENT`] (`docs/UPGRADES.md` §3).
+    /// (`docs/KEY_ROTATION_PLAN.md`, `docs/FORMAL_SPECIFICATION.md` §8.5). Mainnet launches with
+    /// [`KeyRotationRules::DEPLOYMENT`] at genesis (`MAINNET_TABLE`); TestnetBeta and LocalDevnet
+    /// launch with [`KeyRotationRules::OFF`] and can activate it via a signalled upgrade
+    /// (`docs/UPGRADES.md` §3).
     pub key_rotation: KeyRotationRules,
     /// Each seal records its compute and fees in the ledger, and the ledger records the epoch
     /// the release keys retire at once the Phase 2 thresholds are met
@@ -199,8 +225,9 @@ pub struct ProtocolRules {
     /// early-cancellation bond retention rules (`docs/SELF_REGULATION.md` `SR-09`..`SR-15`, `SR-19`).
     pub state_hygiene: StateHygieneRules,
     /// Whether verified `EdgeRelay` forwarding shares and receipt-backed forwarding-pool splits
-    /// (`ForwardingPhi`) are active (`CLAIM-MINE-02`). `false` at genesis on every network
-    /// (`CLAIM-GEN-01`); activated later via a signalled rule entry.
+    /// (`ForwardingPhi`) are active (`CLAIM-MINE-02`). `true` at genesis on Mainnet
+    /// (`MAINNET_TABLE`), `false` at genesis on TestnetBeta and LocalDevnet where it can be
+    /// activated via a signalled rule entry.
     pub edge_relay_rewards: bool,
     /// Whether quorum-certified 3-round BFT DAG wave ordering (`DagOrderCertificate`) is active
     /// for shared contract operations (`CLAIM-CONS-01`).
@@ -224,6 +251,25 @@ impl ProtocolRules {
     pub const fn seals_take_burn(&self) -> bool {
         self.supply_line
     }
+
+    /// Effective minimum fee floor (in bits) applied to sealed operations: `1` bit when
+    /// [`Self::elastic_fee_rooms`] is enabled, otherwise [`Self::min_base_fee_bits`].
+    #[inline]
+    pub const fn effective_sealed_min_fee_bits(&self) -> u128 {
+        if self.elastic_fee_rooms {
+            1
+        } else {
+            self.min_base_fee_bits
+        }
+    }
+
+    /// Effective floor discriminator passed to `xcr_state_transition::charge_split`: `1` when
+    /// [`Self::supply_line`] defers fee burns to the epoch seal, and `0` when fees burn `15%`
+    /// immediately at charge time.
+    #[inline]
+    pub const fn effective_legacy_floor_bps(&self) -> u16 {
+        if self.supply_line { 1 } else { 0 }
+    }
 }
 
 /// Long-horizon state, DEX, namespace, and archival rules (`docs/SELF_REGULATION.md` §5).
@@ -231,9 +277,9 @@ impl ProtocolRules {
 pub struct StateHygieneRules {
     /// Refundable XCR bond (in bits) locked inside each resting limit order, refunded in full on
     /// complete fill and subject to `early_cancel_retention_bps` on early cancellation (`0` disables order bonds).
-    pub order_storage_bond_bits: u64,
+    pub order_storage_bond_bits: u128,
     /// Minimum fee / state bond (in bits) required to create a new permanent token entry.
-    pub token_issue_bond_bits: u64,
+    pub token_issue_bond_bits: u128,
     /// LP shares permanently locked to `Address::ZERO` on initial liquidity pool creation to
     /// prevent first-depositor share-inflation attacks (`0` disables).
     pub minimum_lp_liquidity: u64,
@@ -268,15 +314,15 @@ impl StateHygieneRules {
         empty_account_archival_epochs: 0,
     };
 
-    /// Mainnet and v2 practice network century state-hygiene parameters.
+    /// Mainnet and v2 practice network century state-hygiene parameters (12-decimal `Amount` bits).
     pub const MAINNET: Self = Self {
-        order_storage_bond_bits: 10_000, // 0.01 XCR refundable resting-order bond
-        token_issue_bond_bits: BITS_PER_CREDIT, // 1.00 XCR permanent token creation floor
-        minimum_lp_liquidity: 1_000,     // 1,000 LP shares locked to Address::ZERO
+        order_storage_bond_bits: BITS_PER_CREDIT / 100, // 0.01 XCR refundable resting-order bond
+        token_issue_bond_bits: BITS_PER_CREDIT,         // 1.00 XCR permanent token creation floor
+        minimum_lp_liquidity: 1_000,                    // 1,000 LP shares locked to Address::ZERO
         launch_handle_dutch_epochs: 43_200, // 30-day 50x -> 1x scarce handle Dutch decay
         dust_handle_max_dormancy_epochs: 13_140_000, // 25-year dust handle expiry
         account_archive_dormancy_epochs: 13_140_000, // 25-year daily checkpoint archival
-        early_cancel_retention_bps: 100, // 1% early-cancellation bond retention
+        early_cancel_retention_bps: 100,    // 1% early-cancellation bond retention
         empty_account_archival_epochs: 43_200, // 30-day empty-account archival
     };
 
@@ -468,10 +514,18 @@ impl CancelWindowRules {
 pub enum Activation {
     /// The network's first entry, in force from epoch 0.
     Genesis,
-    /// In force from `epoch`. Allowed only to fix a consensus bug (`docs/UPGRADES.md`), and for
-    /// local test schedules.
+    /// In force from `epoch`. Forbidden on Mainnet (use [`Self::Signalled`] or pre-sunset
+    /// [`Self::PauseModule`]); allowed only on `TestnetBeta` and `LocalDevnet`.
     Fixed {
         epoch: EpochId,
+        reason: &'static str,
+    },
+    /// Pre-sunset pause-only circuit breaker: may disable a single peripheral module
+    /// (`!is_core_module(module_id)`) and is valid ONLY when `epoch.0 <= BOOTSTRAP_SUNSET_EPOCHS`.
+    /// Never allowed to alter base transfers, emission, quorum fraction, or committee cap.
+    PauseModule {
+        epoch: EpochId,
+        module_id: u16,
         reason: &'static str,
     },
     /// Activates through miner signalling on `bit`: `>= 85%` of compute over `window_epochs`
@@ -528,7 +582,7 @@ pub struct RuleEntry {
 const V1_BASE: ProtocolRules = ProtocolRules {
     version: 1,
     min_base_fee_bits: MIN_BASE_FEE_BITS,
-    max_committee_members: MAX_COMMITTEE_MEMBERS,
+    max_committee_members: DEFAULT_COMMITTEE_MEMBERS,
     min_cpu_zero_bits: 3,
     ponc_vm: PoncVmConfig::devnet_profile(),
     hybrid_accounts_only: false,
@@ -581,8 +635,8 @@ pub const DEFAULT_FAST_PATH_LANE_CAPACITY: u32 = 8_672;
 /// (`fast_pool_spends`). Every practice node must run a release that knows it by then.
 pub const PRACTICE_RULES_V2_EPOCH: EpochId = EpochId(1_000_000);
 
-/// The offline allowance cap every network launches with: 100 XCR.
-pub const MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS: u64 = 100 * BITS_PER_CREDIT;
+/// The offline allowance cap every network launches with: 100 XCR (at 12 decimal places).
+pub const MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS: u128 = 100 * BITS_PER_CREDIT;
 
 static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
     activation: Activation::Genesis,
@@ -683,9 +737,9 @@ pub struct RuleSchedule {
     entries: Vec<RuleEntry>,
     /// Per-entry tally `(yes_weight, total_weight, locked_in_activates_at, closed_failed_bps)`
     /// indexed by rule `version`.
-    tallies: std::collections::BTreeMap<u16, (u128, u128, Option<EpochId>, Option<u64>)>,
+    tallies: alloc::collections::BTreeMap<u16, (u128, u128, Option<EpochId>, Option<u64>)>,
     /// Per-entry holder consent tallies `(HolderTally, pool_value_at_snapshot)` indexed by `version` (`CONS-13`).
-    holder_tallies: std::collections::BTreeMap<u16, (crate::holder_consent::HolderTally, u128)>,
+    holder_tallies: alloc::collections::BTreeMap<u16, (crate::holder_consent::HolderTally, u128)>,
     /// Highest epoch already tallied into `tallies`, preventing double-counting on duplicate seals.
     last_tallied_epoch: Option<EpochId>,
 }
@@ -711,8 +765,8 @@ impl RuleSchedule {
         let schedule = Self {
             network,
             entries: table.to_vec(),
-            tallies: std::collections::BTreeMap::new(),
-            holder_tallies: std::collections::BTreeMap::new(),
+            tallies: alloc::collections::BTreeMap::new(),
+            holder_tallies: alloc::collections::BTreeMap::new(),
             last_tallied_epoch: None,
         };
         debug_assert!(schedule.check().is_ok(), "{:?}", schedule.check());
@@ -826,7 +880,7 @@ impl RuleSchedule {
     /// ([`Self::max_known_version`], at most 255) in the top byte, so the tally can tell a miner
     /// left on an old release (`docs/LONG_TERM_SUSTAINABILITY.md` #11).
     pub fn share_signal_bits_at(&self, epoch: EpochId) -> u32 {
-        let version = u32::from(self.max_known_version().min(255));
+        let version = u32::from(self.max_known_version().min(SIGNAL_VERSION_MAX));
         self.active_signal_bits_at(epoch) | (version << SIGNAL_VERSION_SHIFT)
     }
 
@@ -898,41 +952,54 @@ impl RuleSchedule {
     }
 
     /// Records a verified private coin-holder consent signal (`docs/UPGRADES.md` §12 item 3) for
-    /// signalled deployment `version` against `pool_value_at_snapshot` (`CONS-13`, `M-2`).
-    /// Rejects an empty snapshot pool (`0`) and freezes `pool_value_at_snapshot` once initialized
-    /// so later signals cannot mutate the refusal bar.
+    /// signalled deployment `version` against the **authoritative** `authoritative_pool_value`
+    /// supplied by `LedgerState` (`CONS-13`). Rejects mismatches and `value > authoritative_pool_value`.
     pub fn record_holder_signal(
         &mut self,
         version: u16,
         nullifier: [u8; 32],
-        value: u64,
+        value: u128,
         yes: bool,
         pool_value_at_snapshot: u128,
+        authoritative_pool_value: u128,
     ) -> bool {
-        if pool_value_at_snapshot == 0 {
+        if authoritative_pool_value == 0 || pool_value_at_snapshot != authoritative_pool_value {
             return false;
         }
         if let Some((tally, frozen_pool)) = self.holder_tallies.get_mut(&version) {
-            if *frozen_pool != pool_value_at_snapshot {
+            if *frozen_pool != authoritative_pool_value {
                 return false;
             }
-            return tally.count_with_snapshot(nullifier, value, yes, pool_value_at_snapshot);
+            return tally.count_with_snapshot(
+                nullifier,
+                value,
+                yes,
+                pool_value_at_snapshot,
+                authoritative_pool_value,
+            );
         }
         let mut tally = crate::holder_consent::HolderTally::default();
-        if tally.count_with_snapshot(nullifier, value, yes, pool_value_at_snapshot) {
+        if tally.count_with_snapshot(
+            nullifier,
+            value,
+            yes,
+            pool_value_at_snapshot,
+            authoritative_pool_value,
+        ) {
             self.holder_tallies
-                .insert(version, (tally, pool_value_at_snapshot));
+                .insert(version, (tally, authoritative_pool_value));
             true
         } else {
             false
         }
     }
 
-    /// Records a sealed holder signal whose STARK was already verified (or skipped while the
-    /// pool is closed and no op can be produced).
+    /// Records a sealed holder signal whose STARK was already verified against the authoritative
+    /// `authoritative_pool_value` from `LedgerState`.
     pub fn record_sealed_holder_signal(
         &mut self,
         signal: &crate::holder_consent::SealedHolderSignal,
+        authoritative_pool_value: u128,
     ) -> bool {
         self.record_holder_signal(
             signal.version,
@@ -940,6 +1007,7 @@ impl RuleSchedule {
             signal.value,
             signal.choice.is_yes(),
             signal.pool_value_at_snapshot,
+            authoritative_pool_value,
         )
     }
 
@@ -961,7 +1029,7 @@ impl RuleSchedule {
         self.record_epoch_share_signals_with_holders(
             epoch,
             share_weights_and_bits,
-            &std::collections::BTreeMap::new(),
+            &alloc::collections::BTreeMap::new(),
         );
     }
 
@@ -971,7 +1039,7 @@ impl RuleSchedule {
         &mut self,
         epoch: EpochId,
         share_weights_and_bits: &[(u64, u32)],
-        external_holders: &std::collections::BTreeMap<
+        external_holders: &alloc::collections::BTreeMap<
             u16,
             (&crate::holder_consent::HolderTally, u128),
         >,
@@ -980,7 +1048,21 @@ impl RuleSchedule {
             return;
         }
         self.last_tallied_epoch = Some(epoch);
-        let active_version = self.rules_at(epoch).version;
+        // Fast path: skip allocating/cloning `share_weights_and_bits` when no signalled deployment
+        // is active or awaiting close at `epoch`.
+        let has_active_signalled = self.entries[1..].iter().any(|entry| {
+            matches!(
+                entry.activation,
+                Activation::Signalled { bit, start_epoch, .. }
+                    if u32::from(bit) < SIGNAL_VERSION_SHIFT && epoch >= start_epoch
+            )
+        });
+        if !has_active_signalled {
+            return;
+        }
+        // Clamp active_version to `SIGNAL_VERSION_MAX` (255) to avoid a zombie-lag decay cliff
+        // once protocol versions exceed the 8-bit top-byte wire width of `signal_bits`.
+        let active_version = self.rules_at(epoch).version.min(SIGNAL_VERSION_MAX);
         let share_weights_and_bits: Vec<(u64, u32)> = share_weights_and_bits
             .iter()
             .map(|&(weight, bits)| {
@@ -1038,7 +1120,7 @@ impl RuleSchedule {
                 slot.1 = slot.1.saturating_add(total_epoch_weight);
             }
             if epoch.0.saturating_add(1) >= end_epoch && epoch >= start_epoch {
-                let bps = (slot.0 * 10_000).checked_div(slot.1).unwrap_or(0) as u64;
+                let bps = compute_bps_u128(slot.0, slot.1);
                 let holder_veto = self
                     .holder_tallies
                     .get(&entry.rules.version)
@@ -1076,7 +1158,11 @@ impl RuleSchedule {
                 .copied()
                 .unwrap_or((0, 0, None, None));
             if let Some(activates_at) = locked {
-                let achieved_bps = (yes * 10_000).checked_div(total).unwrap_or(10_000) as u64;
+                let achieved_bps = if total == 0 {
+                    10_000
+                } else {
+                    compute_bps_u128(yes, total)
+                };
                 out.push(SignalledDeploymentStatus::LockedIn {
                     bit,
                     version: entry.rules.version,
@@ -1115,7 +1201,11 @@ impl RuleSchedule {
         let mut current = &self.entries[0].rules;
         for entry in &self.entries[1..] {
             match entry.activation {
-                Activation::Fixed { epoch: at, .. } if epoch >= at => current = &entry.rules,
+                Activation::Fixed { epoch: at, .. } | Activation::PauseModule { epoch: at, .. }
+                    if epoch >= at =>
+                {
+                    current = &entry.rules
+                }
                 Activation::Signalled { .. } => {
                     if let Some((_, _, Some(at), _)) = self.tallies.get(&entry.rules.version)
                         && epoch >= *at
@@ -1134,7 +1224,11 @@ impl RuleSchedule {
         self.entries
             .iter()
             .filter_map(|e| match e.activation {
-                Activation::Fixed { epoch: at, .. } if at > epoch => Some((e.rules.version, at)),
+                Activation::Fixed { epoch: at, .. } | Activation::PauseModule { epoch: at, .. }
+                    if at > epoch =>
+                {
+                    Some((e.rules.version, at))
+                }
                 Activation::Signalled { .. } => {
                     let (_, _, Some(at), _) = self.tallies.get(&e.rules.version).copied()? else {
                         return None;
@@ -1219,6 +1313,14 @@ impl RuleSchedule {
         }) {
             return Err("legacy windows need 0 < min <= max for both inactivity and grace");
         }
+        if self.network == NetworkProfile::Mainnet
+            && self.entries.iter().any(|e| {
+                e.rules.max_zk_work_share_bps
+                    > crate::upgrade_weight_freeze::MAINNET_MAX_ZK_WORK_SHARE_BPS
+            })
+        {
+            return Err("max_zk_work_share_bps must be at most 3_000 (30%) on Mainnet");
+        }
         if self
             .entries
             .iter()
@@ -1248,8 +1350,41 @@ impl RuleSchedule {
             match entry.activation {
                 Activation::Genesis => return Err("only the first entry may be genesis"),
                 Activation::Fixed { epoch, .. } => {
+                    if self.network == NetworkProfile::Mainnet {
+                        return Err(
+                            "Activation::Fixed is forbidden on Mainnet; use Signalled or pre-sunset PauseModule",
+                        );
+                    }
                     if prev_fixed.is_some_and(|p| epoch <= p) {
                         return Err("fixed activation epochs must strictly increase");
+                    }
+                    prev_fixed = Some(epoch);
+                }
+                Activation::PauseModule {
+                    epoch, module_id, ..
+                } => {
+                    if epoch.0 > BOOTSTRAP_SUNSET_EPOCHS {
+                        return Err(
+                            "PauseModule is only valid at or before BOOTSTRAP_SUNSET_EPOCHS",
+                        );
+                    }
+                    if is_core_module(module_id) {
+                        return Err(
+                            "PauseModule cannot target core transfer/emission/quorum modules",
+                        );
+                    }
+                    let prev_rules = &self.entries[i - 1].rules;
+                    if entry.rules.min_base_fee_bits != prev_rules.min_base_fee_bits
+                        || entry.rules.max_committee_members != prev_rules.max_committee_members
+                        || entry.rules.max_zk_work_share_bps != prev_rules.max_zk_work_share_bps
+                        || entry.rules.supply_line != prev_rules.supply_line
+                    {
+                        return Err(
+                            "PauseModule may only disable a peripheral module and cannot alter core parameters",
+                        );
+                    }
+                    if prev_fixed.is_some_and(|p| epoch <= p) {
+                        return Err("fixed/pause activation epochs must strictly increase");
                     }
                     prev_fixed = Some(epoch);
                 }
@@ -1282,9 +1417,14 @@ impl RuleSchedule {
     }
 }
 
+/// Overflow-safe `floor(yes * 10_000 / total)` in basis points (`0..=10_000`).
+fn compute_bps_u128(yes: u128, total: u128) -> u64 {
+    crate::governance::compute_bps_u128(yes, total)
+}
+
 fn last_fixed_epoch(entries: &[RuleEntry]) -> Option<EpochId> {
     entries.iter().rev().find_map(|e| match e.activation {
-        Activation::Fixed { epoch, .. } => Some(epoch),
+        Activation::Fixed { epoch, .. } | Activation::PauseModule { epoch, .. } => Some(epoch),
         _ => None,
     })
 }
@@ -1324,14 +1464,14 @@ mod tests {
             main,
             ProtocolRules {
                 version: 1,
-                min_base_fee_bits: 10,
-                max_committee_members: 21,
+                min_base_fee_bits: MIN_BASE_FEE_BITS,
+                max_committee_members: DEFAULT_COMMITTEE_MEMBERS,
                 min_cpu_zero_bits: MAINNET_GENESIS_CPU_ZERO_BITS,
                 ponc_vm: PoncVmConfig::laptop_l3_profile(),
                 hybrid_accounts_only: true,
                 polls_enabled: false,
                 // Added before genesis with offline allowances (`docs/OFFLINE.md`): 100 XCR.
-                max_offline_allowance_bits: 100_000_000,
+                max_offline_allowance_bits: 100 * BITS_PER_CREDIT,
                 cancel_window: CancelWindowRules {
                     min_secs: 600,
                     max_secs: 86_400,
@@ -1598,7 +1738,7 @@ mod tests {
             .with_local_test_activation(EpochId(200), |r| r.max_committee_members = 15)
             .unwrap();
         assert_eq!(s.rules_at(EpochId(0)).version, 1);
-        assert_eq!(s.rules_at(EpochId(99)).min_base_fee_bits, 10);
+        assert_eq!(s.rules_at(EpochId(99)).min_base_fee_bits, MIN_BASE_FEE_BITS);
         let at100 = s.rules_at(EpochId(100));
         assert_eq!((at100.version, at100.min_base_fee_bits), (2, 500));
         assert_eq!(s.rules_at(EpochId(199)).max_committee_members, 21);
@@ -1815,5 +1955,46 @@ mod tests {
             rules,
         });
         assert!(g.check().is_err());
+    }
+
+    #[test]
+    fn protocol_rules_effective_sealed_min_fee_and_legacy_floor_match_schedule() {
+        let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let m0 = mainnet.rules_at(EpochId(0));
+        assert!(m0.elastic_fee_rooms);
+        assert!(m0.supply_line);
+        assert_eq!(m0.effective_sealed_min_fee_bits(), 1);
+        assert_eq!(m0.effective_legacy_floor_bps(), 1);
+
+        let testnet = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+        let t0 = testnet.rules_at(EpochId(0));
+        assert!(!t0.elastic_fee_rooms);
+        assert!(!t0.supply_line);
+        assert_eq!(t0.effective_sealed_min_fee_bits(), t0.min_base_fee_bits);
+        assert_eq!(t0.effective_sealed_min_fee_bits(), MIN_BASE_FEE_BITS);
+        assert_eq!(t0.effective_legacy_floor_bps(), 0);
+
+        let t2 = testnet.rules_at(PRACTICE_RULES_V2_EPOCH);
+        assert!(t2.elastic_fee_rooms);
+        assert!(t2.supply_line);
+        assert_eq!(t2.effective_sealed_min_fee_bits(), 1);
+        assert_eq!(t2.effective_legacy_floor_bps(), 1);
+
+        let devnet = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let d0 = devnet.rules_at(EpochId(0));
+        assert!(!d0.elastic_fee_rooms);
+        assert!(!d0.supply_line);
+        assert_eq!(d0.effective_sealed_min_fee_bits(), d0.min_base_fee_bits);
+        assert_eq!(d0.effective_legacy_floor_bps(), 0);
+
+        // Custom `min_base_fee_bits` is preserved when `elastic_fee_rooms` is false and
+        // overridden to `1` when `elastic_fee_rooms` is true.
+        let mut custom = *d0;
+        custom.min_base_fee_bits = 42_000;
+        assert_eq!(custom.effective_sealed_min_fee_bits(), 42_000);
+        custom.elastic_fee_rooms = true;
+        assert_eq!(custom.effective_sealed_min_fee_bits(), 1);
+        custom.supply_line = true;
+        assert_eq!(custom.effective_legacy_floor_bps(), 1);
     }
 }

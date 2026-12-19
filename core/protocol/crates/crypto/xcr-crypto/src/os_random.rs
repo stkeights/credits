@@ -34,6 +34,10 @@
 
 //! Randomness from the operating system: the only source of secrets in the workspace.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local OS entropy wrapper used off-chain for keys, nonces, and blinding;
+//!   safe to refine locally while preserving the no-weaker-fallback OS RNG security contract.
+//!
 //! Freeze-adjacent contract (SHOULD S-C7): every secret draw goes through [`xcr_csprng`]
 //! ([`xcr_csprng::OS_RNG_CONTRACT`]); there is no clock / PID / path / `getrandom`-crate fallback.
 

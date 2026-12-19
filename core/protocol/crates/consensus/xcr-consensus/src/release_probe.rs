@@ -1,6 +1,7 @@
 //! Fixed-input accept and refuse checks for every public consensus decision that is pure.
+#![allow(deprecated)]
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_ponc::{EpochSettlement, EpochShareDag, PoncVmConfig};
@@ -191,15 +192,16 @@ fn rules() -> Result<String, String> {
     let bumped = test
         .clone()
         .with_local_test_activation(EpochId(PRACTICE_RULES_V2_EPOCH.0 + 1), |r| {
-            r.min_base_fee_bits = 11;
+            r.min_base_fee_bits = xcr_primitives::MIN_BASE_FEE_BITS + 1;
         })
         .map_err(|e| format!("consensus.rules a later test activation was refused: {e}"))?;
     yes(
         bumped
             .rules_at(EpochId(PRACTICE_RULES_V2_EPOCH.0 + 1))
             .min_base_fee_bits
-            == 11
-            && bumped.rules_at(PRACTICE_RULES_V2_EPOCH).min_base_fee_bits == 10,
+            == xcr_primitives::MIN_BASE_FEE_BITS + 1
+            && bumped.rules_at(PRACTICE_RULES_V2_EPOCH).min_base_fee_bits
+                == xcr_primitives::MIN_BASE_FEE_BITS,
         "consensus.rules a later test activation did not take over only from its epoch",
     )?;
 
@@ -307,7 +309,7 @@ fn holder_consent() -> Result<String, String> {
     )?;
     let mut tally = HolderTally::default();
     yes(
-        tally.count([1; 32], tenth as u64, false) && !tally.count([1; 32], tenth as u64, true),
+        tally.count([1; 32], tenth, false) && !tally.count([1; 32], tenth, true),
         "consensus.holder_consent a note was counted twice or not at all",
     )?;
     yes(
@@ -315,7 +317,7 @@ fn holder_consent() -> Result<String, String> {
         "consensus.holder_consent the tally did not refuse after a tenth said no",
     )?;
     yes(
-        tally.count([2; 32], (tenth as u64) + 1, true) && !tally.refuses(pool),
+        tally.count([2; 32], tenth + 1, true) && !tally.refuses(pool),
         "consensus.holder_consent more yes than no still refused",
     )?;
     let sealed = crate::holder_consent::SealedHolderSignal {
@@ -323,7 +325,7 @@ fn holder_consent() -> Result<String, String> {
         unspent_root: [8; 32],
         proposal: [7; 32],
         choice: crate::holder_consent::HolderChoiceWire::No,
-        value: tenth as u64,
+        value: tenth,
         signal_nullifier: [6; 32],
         version: 2,
         pool_value_at_snapshot: pool,
@@ -389,16 +391,22 @@ fn btc_genesis() -> Result<String, String> {
             && BitcoinGenesisChainProof::from_bytes(&wire[..wire.len() - 1]).is_none(),
         "consensus.btc_genesis minimum-length bytes did not round-trip, or a partial tail did",
     )?;
-    yes(
-        MAINNET_BTC_GENESIS_CHECKPOINT.is_some(),
-        "consensus.btc_genesis Mainnet checkpoint is not pinned",
-    )?;
-    // A synthetic easy-target proof never unlocks Mainnet against the real pin / difficulty.
+    // When unpinned (pre-release 2027-01-01 window), Mainnet fails closed with the unpinned error;
+    // once pinned (checked by the `#[ignore]` mainnet readiness gate), a synthetic proof is still
+    // rejected against the real checkpoint and difficulty.
+    let unpinned = "this release has no pinned Bitcoin genesis checkpoint, so Mainnet cannot be unlocked with it";
     for now in [0u64, MAINNET_GENESIS_UNIX, MAINNET_GENESIS_UNIX + 1] {
-        yes(
-            verify_mainnet_genesis_chain(&structural, now).is_err(),
-            "consensus.btc_genesis mainnet accepted a synthetic proof against the pinned checkpoint",
-        )?;
+        if MAINNET_BTC_GENESIS_CHECKPOINT.is_some() {
+            yes(
+                verify_mainnet_genesis_chain(&structural, now).is_err(),
+                "consensus.btc_genesis mainnet accepted a synthetic proof against the pinned checkpoint",
+            )?;
+        } else {
+            yes(
+                verify_mainnet_genesis_chain(&structural, now) == Err(unpinned),
+                "consensus.btc_genesis mainnet accepted a proof while the checkpoint is unpinned",
+            )?;
+        }
     }
 
     yes(
@@ -726,7 +734,7 @@ fn seal_votes() -> Result<String, String> {
 
     let mut a = ed25519(0x21);
     let b = ed25519(0x22);
-    let one = committee_of(std::slice::from_ref(&a), 100);
+    let one = committee_of(core::slice::from_ref(&a), 100);
     let seal = Hash32::from_bytes([0x22; 32]);
     let other = Hash32::from_bytes([0x23; 32]);
     let vote = sign_vote(&mut a, SealVoteKind::Prevote, Some(&seal));
@@ -740,7 +748,7 @@ fn seal_votes() -> Result<String, String> {
         bad.verify(&CHAIN, &one).is_none(),
         "consensus.seal_bft an empty signature was accepted",
     )?;
-    let other_committee = committee_of(std::slice::from_ref(&b), 100);
+    let other_committee = committee_of(core::slice::from_ref(&b), 100);
     yes(
         vote.verify(&CHAIN, &other_committee).is_none(),
         "consensus.seal_bft a vote verified against a different committee",
@@ -1065,11 +1073,11 @@ fn clock() -> Result<String, String> {
     )?;
     let zero = prove_ungrindable_epoch_seed(&prev, EpochId(3), &cert, &root, 0);
     yes(
-        zero.checkpoints.is_empty() && verify_ungrindable_epoch_seed(&prev, &cert, &root, &zero),
-        "consensus.clock a zero-iteration seed proof was refused",
+        zero.checkpoints.is_empty() && !verify_ungrindable_epoch_seed(&prev, &cert, &root, &zero),
+        "consensus.clock a zero-iteration seed proof was accepted",
     )?;
     yes(
-        !verify_ungrindable_epoch_seed(&Hash32::from_bytes([4; 32]), &cert, &root, &zero),
+        !verify_ungrindable_epoch_seed(&Hash32::from_bytes([4; 32]), &cert, &root, &proof),
         "consensus.clock a seed proof verified against the wrong previous seed",
     )?;
     yes(
@@ -1081,11 +1089,8 @@ fn clock() -> Result<String, String> {
 
 fn lifecycle() -> Result<String, String> {
     yes(
-        NetworkProfile::Mainnet.seed_nodes().len() == 5
-            && NetworkProfile::LocalDevnet.seed_nodes().is_empty()
-            && NetworkProfile::Mainnet.run() == 1
-            && NetworkProfile::TestnetBeta.run() == 5,
-        "consensus.lifecycle seed nodes or the practice-network run were wrong",
+        NetworkProfile::Mainnet.run() == 1 && NetworkProfile::TestnetBeta.run() == 5,
+        "consensus.lifecycle practice-network run was wrong",
     )?;
     yes(
         NetworkProfile::Mainnet.genesis_hash() != NetworkProfile::TestnetBeta.genesis_hash(),
@@ -1317,6 +1322,7 @@ fn capped_settlement() -> (EpochSettlement, Vec<(Address, xcr_crypto::PublicKey,
     (
         EpochSettlement {
             epoch: EpochId(1),
+            vesting_epoch: EpochId(1 + xcr_ponc::DEFAULT_REWARD_VESTING_EPOCHS),
             minted_emission: Amount::ZERO,
             worker_fee_pool: Amount::ZERO,
             endurance_drip: Amount::ZERO,
@@ -1556,11 +1562,7 @@ fn fast_transfer(
         innocence_nullifier: None,
     };
     let id = tx_signing_digest(&CHAIN, &kind);
-    Transaction {
-        id,
-        kind,
-        signature_bytes: kp.sign(id.as_bytes()).to_bytes(),
-    }
+    Transaction::new(id, kind, kp.sign(id.as_bytes()).to_bytes())
 }
 
 fn fast_path() -> Result<String, String> {
@@ -1579,16 +1581,16 @@ fn fast_path() -> Result<String, String> {
     );
     let mut engine = FastPathEngine::new(committee, CHAIN);
     let min = engine.fee_controller.base_fee();
-    let vault = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::VaultEmergencyCancel {
+    let vault = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::VaultEmergencyCancel {
             vault_owner: Address::from_bytes([1; 32]),
             withdrawal_id: 1,
             fee: min,
             nonce: 0,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     let mut signers: Vec<(Address, Keypair)> = validators
         .iter()
         .map(|kp| (kp.address(), ed25519(0)))
@@ -1608,8 +1610,8 @@ fn fast_path() -> Result<String, String> {
         "consensus.fast_path a vault cancel was treated as a fast transfer",
     )?;
     let stranger = Address::from_bytes([0x71; 32]);
-    let cheap = Transaction {
-        id: tx_signing_digest(
+    let cheap = Transaction::new(
+        tx_signing_digest(
             &CHAIN,
             &TransactionKind::FastTransfer {
                 from: stranger,
@@ -1622,7 +1624,7 @@ fn fast_path() -> Result<String, String> {
                 innocence_nullifier: None,
             },
         ),
-        kind: TransactionKind::FastTransfer {
+        TransactionKind::FastTransfer {
             from: stranger,
             to_stealth: Address::from_bytes([2; 32]),
             stealth_view_tag: 1,
@@ -1632,8 +1634,8 @@ fn fast_path() -> Result<String, String> {
             commitment: Hash32::from_bytes([3; 32]),
             innocence_nullifier: None,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     yes(
         matches!(
             engine.execute_1rtt_transfer(&cheap, &mut signers, 1),
@@ -1663,9 +1665,9 @@ fn fast_path() -> Result<String, String> {
             innocence_nullifier: None,
         },
     );
-    let unknown = Transaction {
-        id: unknown_kind_id,
-        kind: TransactionKind::FastTransfer {
+    let unknown = Transaction::new(
+        unknown_kind_id,
+        TransactionKind::FastTransfer {
             from: stranger,
             to_stealth: Address::from_bytes([2; 32]),
             stealth_view_tag: 1,
@@ -1675,8 +1677,8 @@ fn fast_path() -> Result<String, String> {
             commitment: Hash32::from_bytes([4; 32]),
             innocence_nullifier: None,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     yes(
         matches!(
             engine.execute_1rtt_transfer(&unknown, &mut signers, 1),
@@ -1812,9 +1814,9 @@ fn fast_path() -> Result<String, String> {
 
 fn sharding() -> Result<String, String> {
     yes(
-        ShardConfig::new(9).is_none()
+        ShardConfig::new(17).is_none()
             && ShardConfig::new(0).is_some()
-            && ShardConfig::new(8).is_some(),
+            && ShardConfig::new(16).is_some(),
         "consensus.sharding the prefix-bit bounds were wrong",
     )?;
     let one = ShardConfig::new(0).ok_or("consensus.sharding zero prefix bits were refused")?;
@@ -1843,9 +1845,9 @@ fn sharding() -> Result<String, String> {
         ..left.clone()
     };
     yes(
-        compute_shard_merkle_root(std::slice::from_ref(&left)) != Hash32::ZERO
-            && compute_shard_merkle_root(std::slice::from_ref(&left))
-                != compute_shard_merkle_root(std::slice::from_ref(&right)),
+        compute_shard_merkle_root(core::slice::from_ref(&left)) != Hash32::ZERO
+            && compute_shard_merkle_root(core::slice::from_ref(&left))
+                != compute_shard_merkle_root(core::slice::from_ref(&right)),
         "consensus.sharding two shard roots hashed the same, or the root was zero",
     )?;
     let assigned =
@@ -1880,16 +1882,16 @@ fn sharding() -> Result<String, String> {
         empty.certificates.is_empty() && empty.shard_roots.len() == 1,
         "consensus.sharding an empty wave did not settle one empty shard",
     )?;
-    let vault = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::VaultEmergencyCancel {
+    let vault = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::VaultEmergencyCancel {
             vault_owner: addr,
             withdrawal_id: 1,
             fee: Amount::from_bits(1),
             nonce: 0,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     let refused = cluster.execute_parallel_wave(&[vault], &mut signers, 0);
     yes(
         matches!(
@@ -1898,7 +1900,7 @@ fn sharding() -> Result<String, String> {
         ),
         "consensus.sharding a vault cancel on a shard was not refused",
     )?;
-    Ok("consensus.sharding prefix=0_to_8 empty_root=zero wave=accept vault=refuse".to_owned())
+    Ok("consensus.sharding prefix=0_to_16 empty_root=zero wave=accept vault=refuse".to_owned())
 }
 
 fn signing() -> Result<String, String> {

@@ -41,6 +41,7 @@
 //! Changing the account's key stays in `key_rotation`.
 
 use super::{KeyRecord, authorised_spend_key};
+use alloc::vec::Vec;
 use xcr_crypto::{
     FORS_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature,
     PublicKey, Signature, chain_domain_hash, domain_hash,
@@ -55,6 +56,21 @@ pub const ESCAPE_KEY_TAG: &str = "XCR.WALLET.ESCAPE_KEY.V1";
 /// being stolen. Building it hashes 8,192 leaves.
 pub fn escape_keypair(master_seed: &[u8; 32]) -> ForsFewTimeKeypair {
     ForsFewTimeKeypair::from_seed(domain_hash(ESCAPE_KEY_TAG, &[master_seed]).0)
+}
+
+/// Proof-of-possession digest signed by the FORS escape key when registering `escape_root` for
+/// `account` on `chain`, preventing an attacker from front-running `register_escape_key` with
+/// someone else's root or replaying a PoP across chains.
+pub fn escape_root_pop_digest(
+    chain: &ChainDomain,
+    account: &Address,
+    escape_root: &Hash32,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.ACCOUNT.ESCAPE_ROOT_POP.V1",
+        chain,
+        &[account.as_bytes(), escape_root.as_bytes()],
+    )
 }
 
 /// What the account's active key signs to register its escape root. Also the operation's id.
@@ -254,7 +270,7 @@ pub fn sign_escape_root_replace(
     escape_sig_slot: u8,
 ) -> (Address, ForsFewTimePublicKey, Hash32, Hash32, Vec<u8>) {
     let account = crate::keys::account_keypair(master_seed).address();
-    let old = escape_keypair(master_seed);
+    let mut old = escape_keypair(master_seed);
     let old_pk = old.public_key();
     let tx_id = escape_root_replace_digest(
         chain,
@@ -264,7 +280,9 @@ pub fn sign_escape_root_replace(
         fee,
         escape_sig_slot,
     );
-    let sig = old.sign(tx_id.as_bytes());
+    let sig = old
+        .sign(tx_id.as_bytes())
+        .expect("fresh escape keypair has remaining FORS budget");
     (account, old_pk, new_escape.root, tx_id, sig.to_bytes())
 }
 

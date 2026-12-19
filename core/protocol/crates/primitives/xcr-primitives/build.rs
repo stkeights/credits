@@ -84,9 +84,8 @@ fn resolve_short_git_sha(repo_root: &Path) -> String {
         println!("cargo:rerun-if-changed={}", head_path.display());
 
         let packed_path = git_dir.join("packed-refs");
-        if packed_path.exists() {
-            println!("cargo:rerun-if-changed={}", packed_path.display());
-        }
+        // Always watch `packed-refs` even before it exists so Cargo re-runs when `git gc` creates it.
+        println!("cargo:rerun-if-changed={}", packed_path.display());
 
         if let Ok(head_raw) = fs::read_to_string(&head_path) {
             let head = head_raw.trim();
@@ -143,6 +142,7 @@ fn resolve_build_number(repo_root: &Path) -> u64 {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=XCR_CORE_ROOT");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // A node built from xcr-core sets XCR_CORE_ROOT, so the build number stays that
     // repository's. Built on its own, this crate uses the repository it lives in.
@@ -163,11 +163,11 @@ fn main() {
 
     let build_num = resolve_build_number(&repo_root);
     let short_sha = resolve_short_git_sha(&repo_root);
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.4.0"));
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.5.7"));
     let core_ver = pkg_ver.split(['+', '-']).next().unwrap_or(&pkg_ver);
     let mut parts = core_ver.split('.');
     let major = parts.next().unwrap_or("0");
-    let minor = parts.next().unwrap_or("4");
+    let minor = parts.next().unwrap_or("5");
     let series_semver = format!("{major}.{minor}");
     let full_version = format!("{series_semver}.{build_num}.{short_sha}");
 

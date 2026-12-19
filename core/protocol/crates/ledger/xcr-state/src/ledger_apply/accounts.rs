@@ -34,7 +34,7 @@
 
 //! UpsertAccount, PublishKeyBundle, KeepStealthRemainder, ClaimStealthUtxo, and auto-onboard accounts.
 
-use std::collections::btree_map::Entry;
+use alloc::collections::btree_map::Entry;
 
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_primitives::{AccountState, Address, Amount, Hash32};
@@ -52,10 +52,12 @@ impl LedgerState {
         update_acc: bool,
     ) -> Option<StoredAccount> {
         let old = self.accounts.remove(address)?;
-        self.accounts_total_bits -= old.state.balance.bits() as u128;
+        self.accounts_total_bits = self
+            .accounts_total_bits
+            .saturating_sub(old.state.balance.bits());
         if update_acc {
             self.state_tree
-                .remove(&account_leaf_hash(address, &old.state));
+                .remove(&account_leaf_hash(address, &old.public_key, &old.state));
         }
         Some(old)
     }
@@ -70,10 +72,9 @@ impl LedgerState {
         mut stored: StoredAccount,
         update_acc: bool,
     ) {
-        if let Some(stub) = self.archived_stubs.get(&address)
-            && stored.state.nonce < stub.nonce_floor
-        {
-            stored.state.nonce = stub.nonce_floor;
+        let floor = self.archived_nonce_floor(&address);
+        if stored.state.nonce < floor {
+            stored.state.nonce = floor;
         }
         // An address with a key record answers to the record's key, whatever wrote its Account:
         // an Account created again by a reward, a claim or a revival never comes back under the
@@ -83,18 +84,26 @@ impl LedgerState {
             stored.state.aux_commitment =
                 xcr_contracts::key_rotation::key_record_commitment(&address, Some(record));
         }
+        if let Some(clock) = self.seal_clock {
+            stored.state.touch(clock.epoch);
+        }
         let new_bal = stored.state.balance;
-        let new_h = update_acc.then(|| account_leaf_hash(&address, &stored.state));
+        let new_h =
+            update_acc.then(|| account_leaf_hash(&address, &stored.public_key, &stored.state));
         let old = self.accounts.insert(address, stored);
         if let Some(ref old) = old {
-            self.accounts_total_bits = self.accounts_total_bits
-                - (old.state.balance.bits() as u128)
-                + (new_bal.bits() as u128);
+            self.accounts_total_bits = self
+                .accounts_total_bits
+                .saturating_sub(old.state.balance.bits())
+                .saturating_add(new_bal.bits());
         } else {
-            self.accounts_total_bits += new_bal.bits() as u128;
+            self.accounts_total_bits = self.accounts_total_bits.saturating_add(new_bal.bits());
+            let _ = self.account_index.get_or_assign(address);
         }
         if let Some(new_h) = new_h {
-            let old_h = old.as_ref().map(|o| account_leaf_hash(&address, &o.state));
+            let old_h = old
+                .as_ref()
+                .map(|o| account_leaf_hash(&address, &o.public_key, &o.state));
             self.state_tree.replace(old_h.as_ref(), Some(new_h));
         }
     }
@@ -110,9 +119,8 @@ impl LedgerState {
                     return;
                 };
                 *occ.get_mut() = new_amt;
-                self.stealth_utxos_total_bits = self.stealth_utxos_total_bits
-                    - (old_amt.bits() as u128)
-                    + (new_amt.bits() as u128);
+                self.stealth_utxos_total_bits =
+                    self.stealth_utxos_total_bits - old_amt.bits() + new_amt.bits();
                 if update_acc {
                     let old_h = (!old_amt.is_zero()).then(|| utxo_leaf_hash(&addr, old_amt));
                     let new_h = (!new_amt.is_zero()).then(|| utxo_leaf_hash(&addr, new_amt));
@@ -121,7 +129,7 @@ impl LedgerState {
             }
             Entry::Vacant(vac) => {
                 vac.insert(delta);
-                self.stealth_utxos_total_bits += delta.bits() as u128;
+                self.stealth_utxos_total_bits += delta.bits();
                 if update_acc {
                     self.state_tree.insert(utxo_leaf_hash(&addr, delta));
                 }
@@ -131,7 +139,7 @@ impl LedgerState {
 
     pub fn remove_stealth_utxo_mem(&mut self, addr: &Address, update_acc: bool) {
         if let Some(old_amt) = self.stealth_utxos.remove(addr) {
-            self.stealth_utxos_total_bits -= old_amt.bits() as u128;
+            self.stealth_utxos_total_bits -= old_amt.bits();
             if update_acc && !old_amt.is_zero() {
                 self.state_tree.remove(&utxo_leaf_hash(addr, old_amt));
             }
@@ -150,7 +158,7 @@ impl LedgerState {
 
     pub(super) fn apply_publish_key_bundle(&mut self, address: Address, bundle: HybridKeyBundle) {
         if self.key_bundle_fits(&address, &bundle) {
-            self.key_bundles.entry(address).or_insert(bundle);
+            self.cache_key_bundle(address, bundle);
         }
     }
 
@@ -175,28 +183,28 @@ impl LedgerState {
         update_acc: bool,
     ) {
         self.remove_stealth_utxo_mem(&one_time_address, update_acc);
+        let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
         if let Some(sp) = self.accounts.get_mut(&claimant_account) {
             let old_bal = sp.state.balance;
-            let old_h = account_leaf_hash(&claimant_account, &sp.state);
+            let old_h = account_leaf_hash(&claimant_account, &sp.public_key, &sp.state);
             sp.state.balance = new_account_balance;
-            self.accounts_total_bits = self.accounts_total_bits - (old_bal.bits() as u128)
-                + (new_account_balance.bits() as u128);
+            sp.state.touch(active_epoch);
+            self.accounts_total_bits =
+                self.accounts_total_bits - old_bal.bits() + new_account_balance.bits();
             if update_acc {
-                let new_h = account_leaf_hash(&claimant_account, &sp.state);
+                let new_h = account_leaf_hash(&claimant_account, &sp.public_key, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
             }
         }
-        self.circulating_supply = self
-            .circulating_supply
-            .checked_sub(fee_burned)
-            .unwrap_or(Amount::ZERO);
-        self.total_burned = self.total_burned.saturating_add(fee_burned);
+        if !fee_burned.is_zero() {
+            let _ = self.apply_burn(active_epoch, fee_burned);
+        }
         self.insert_nullifier_mem(claim_nullifier, update_acc);
         // A claim runs only at a seal, so it shows its claimant alive at the seal's epoch.
         if let Some(clock) = self.seal_clock {
             self.touch_legacy_activity_mem(&claimant_account, clock.epoch.0, update_acc);
         }
-        self.finalized_txs.insert(tx_id);
+        self.record_finalized_tx(tx_id);
     }
 
     pub(super) fn apply_auto_onboard_account(

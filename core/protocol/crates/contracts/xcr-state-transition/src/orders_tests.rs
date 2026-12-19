@@ -58,7 +58,7 @@ fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
 }
 
 /// One hundredth of a credit, in bits.
-fn price() -> u64 {
+fn price() -> u128 {
     Amount::from_credits(1).unwrap().bits() / 100
 }
 
@@ -162,7 +162,7 @@ fn orders_match_in_one_record_and_split_their_fee() {
     let buyer = account_keypair(&BUYER).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let mut state = market();
 
         let ask = order(&SELLER, true, 100, fee, 1);
@@ -222,7 +222,7 @@ fn token_fee_transfer_charges_the_minimum_fee() {
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let mut state = market();
-        let bid = order(&BUYER, false, 10, ctx.min_fee, 3);
+        let bid = order(&BUYER, false, 10, crate::test_fee(&ctx), 3);
         let change = write(crate::execute(&chain, &bid, &state, &ctx));
         apply(&mut state, change);
 
@@ -240,8 +240,9 @@ fn token_fee_transfer_charges_the_minimum_fee() {
             signature_bytes,
         };
         let change = write(crate::execute(&chain, &req, &state, &ctx));
-        assert_eq!(change.fees, vec![crate::charge_split(floor, ctx.min_fee)]);
-        let surplus = Amount::from_bits(price() - ctx.min_fee.bits());
+        let min_xfer_fee = crate::weight_min_fee(&req, &ctx);
+        assert_eq!(change.fees, vec![crate::charge_split(floor, min_xfer_fee)]);
+        let surplus = Amount::from_bits(price() - min_xfer_fee.bits());
         assert_eq!(receipt(&change).0, surplus);
         apply(&mut state, change);
         // The buyer's resting bid took 1 unit, the transfer delivered 5.

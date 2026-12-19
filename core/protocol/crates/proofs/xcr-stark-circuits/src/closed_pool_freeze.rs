@@ -41,6 +41,8 @@ use crate::pool::{
     AK_DOMAIN, CM_DOMAIN, LK_DOMAIN, MAX_NOTE_ERA, NF_DOMAIN, NKC_DOMAIN, OWNER_DOMAIN, TREE_DEPTH,
     global_position, nullifier_domain,
 };
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Spend AIR identity (`SpendAir::id`).
 pub const POOL_SPEND_AIR_ID: &str = "xcr-pool-spend-v1";
@@ -60,7 +62,7 @@ pub const NOTE_FORMAT_DOMAINS: &[&str] = &[
     "XCR.POOL.NOTE.ENC.V1",
     "XCR.POOL.NOTE.MAC.V1",
     "XCR.POOL.NOTE.VIEWTAG.V1",
-    // Reserved successor for a cheap (non-ML-KEM) scan KEX that fills `EncryptedNote::view_tag`.
+    // Active V2 ephemeral X25519 cheap-KEX scan domain for `EncryptedNote::view_tag`.
     "XCR.POOL.NOTE.CHEAPKEX.V1",
     "XCR.POOL.TX.ID.V2",
     "XCR.POOL.TX.BINDING.V2",

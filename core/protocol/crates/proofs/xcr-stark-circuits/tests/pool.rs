@@ -52,7 +52,7 @@ fn spend_input(w: &Wallet, tree: &NoteTree, idx: usize) -> SpendInput {
     SpendInput {
         note,
         position,
-        path: tree.path(position).unwrap(),
+        path: tree.path(u64::from(position)).unwrap(),
         ask: w.key.ask,
         nk: w.key.nk,
     }
@@ -81,7 +81,7 @@ fn send_spend_and_audit() {
     .enumerate()
     {
         let (_, enc) = create_note(&to, value, b"payment", &[i as u8 + 1; 32]).unwrap();
-        tree.append(enc.cm);
+        tree.append(enc.cm).unwrap();
         chain.push(enc);
     }
 
@@ -122,7 +122,7 @@ fn send_spend_and_audit() {
 
     // The ledger appends the outputs; Bob finds and can later spend his.
     for enc in [enc_bob.clone(), enc_change.clone()] {
-        tree.append(enc.cm);
+        tree.append(enc.cm).unwrap();
         chain.push(enc);
     }
     bob.notes = scan(&bob.key.incoming_viewing_key(), &chain);
@@ -188,11 +188,11 @@ fn every_public_field_is_bound_to_the_proof() {
     let alice = SpendingKey::from_seed(&[0x51; 32]);
     let mut tree = NoteTree::new();
     let (n, enc) = create_note(&alice.address(), 40, b"", &[1; 32]).unwrap();
-    let position = tree.append(enc.cm);
+    let position = tree.append(enc.cm).unwrap() as u32;
     let input = SpendInput {
         note: n,
         position,
-        path: tree.path(position).unwrap(),
+        path: tree.path(u64::from(position)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };
@@ -244,7 +244,7 @@ fn every_public_field_is_bound_to_the_proof() {
     let stolen = SpendInput {
         note: create_note(&alice.address(), 40, b"", &[1; 32]).unwrap().0,
         position,
-        path: tree.path(position).unwrap(),
+        path: tree.path(u64::from(position)).unwrap(),
         ask: bob.ask,
         nk: bob.nk,
     };

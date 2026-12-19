@@ -33,6 +33,11 @@
 // ============================================================================================== //
 
 //! Read-only questions about ledger state: supply, counts and admission checks.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Read-only telemetry, counts, and supply reports.
+//! - `[CONSENSUS-FROZEN]`: `check_deposit_filter_allowed` is consensus-enforced during transaction
+//!   validation; changing its rules forks mainnet.
 
 use xcr_crypto::{HybridKeyBundle, PublicKey, SignatureScheme};
 use xcr_primitives::{Address, Amount};
@@ -72,35 +77,83 @@ impl LedgerState {
         Ok(())
     }
 
-    /// Computes exact 128-bit sum of all live user-held and contract-locked `XCR` bits for
-    /// Delta-conservation check across every transaction (`O(1)`).
+    /// Computes exact 128-bit sum of all live user-held, archived, swept, and contract-locked
+    /// `XCR` bits for Delta-conservation check across every transaction (`O(1)`).
+    ///
+    /// Note: `miner_balances` is a cumulative lifetime reward ledger (never decremented on spend;
+    /// spendable payouts are credited to `accounts`), so it is intentionally excluded to prevent
+    /// double-counting epoch payouts.
     #[inline]
     pub const fn total_live_accounted_bits(&self) -> u128 {
         self.accounts_total_bits
-            + self.stealth_utxos_total_bits
-            + self.locked_contracts_total_bits
-            + self.archived_total_bits
+            .saturating_add(self.stealth_utxos_total_bits)
+            .saturating_add(self.locked_contracts_total_bits)
+            .saturating_add(self.archived_total_bits)
+            .saturating_add(self.dust_swept_bits)
+    }
+
+    /// Computes the exact checked 128-bit sum of all conserved supply accounted for on-chain:
+    /// live accounts, stealth outputs, locked contracts, archived accounts, swept dust, and
+    /// cumulative burned bits (`O(1)`).
+    ///
+    /// Uses checked `u128` arithmetic throughout (zero narrowing casts) so release builds can
+    /// verify monetary conservation without overflow or silent saturation (`Boundary Audit P2.6`).
+    /// Returns `None` if the sum would overflow `u128::MAX`.
+    #[inline]
+    pub const fn conserved_supply_bits(&self) -> Option<u128> {
+        let Some(sum) = self
+            .accounts_total_bits
+            .checked_add(self.stealth_utxos_total_bits)
+        else {
+            return None;
+        };
+        let Some(sum) = sum.checked_add(self.locked_contracts_total_bits) else {
+            return None;
+        };
+        let Some(sum) = sum.checked_add(self.archived_total_bits) else {
+            return None;
+        };
+        let Some(sum) = sum.checked_add(self.dust_swept_bits) else {
+            return None;
+        };
+        sum.checked_add(self.total_burned.bits())
+    }
+
+    /// Computes [`Self::conserved_supply_bits`] adjusted by signed `unsettled_fee_bits` awaiting
+    /// epoch-seal settlement, using checked `u128`/`i128` arithmetic with zero narrowing casts.
+    /// Returns `None` on overflow above `u128::MAX` or underflow below `0`.
+    #[inline]
+    pub const fn conserved_supply_bits_with_unsettled(
+        &self,
+        unsettled_fee_bits: i128,
+    ) -> Option<u128> {
+        let Some(base) = self.conserved_supply_bits() else {
+            return None;
+        };
+        let mag = unsettled_fee_bits.unsigned_abs();
+        if unsettled_fee_bits >= 0 {
+            base.checked_add(mag)
+        } else {
+            base.checked_sub(mag)
+        }
     }
 
     /// Produces a live supply check: supply and contract conservation breakdown (`O(1)`).
     #[inline]
     pub fn supply_check_report(&self) -> SupplyCheckReport {
-        let max_u64 = u128::from(u64::MAX);
-        let fits_u64 = self.accounts_total_bits <= max_u64
-            && self.stealth_utxos_total_bits <= max_u64
-            && self.locked_contracts_total_bits <= max_u64
-            && self.archived_total_bits <= max_u64;
-        let delta_conservation_verified = fits_u64
-            && self.total_live_accounted_bits() <= u128::from(self.circulating_supply.bits());
+        let checked_total = self
+            .accounts_total_bits
+            .checked_add(self.stealth_utxos_total_bits)
+            .and_then(|s| s.checked_add(self.locked_contracts_total_bits))
+            .and_then(|s| s.checked_add(self.archived_total_bits))
+            .and_then(|s| s.checked_add(self.dust_swept_bits));
+        let delta_conservation_verified =
+            checked_total.is_some_and(|total| total <= self.circulating_supply.bits());
         SupplyCheckReport {
-            accounts_total: Amount::from_bits(self.accounts_total_bits.min(max_u64) as u64),
-            stealth_utxos_total: Amount::from_bits(
-                self.stealth_utxos_total_bits.min(max_u64) as u64
-            ),
-            locked_contracts_total: Amount::from_bits(
-                self.locked_contracts_total_bits.min(max_u64) as u64,
-            ),
-            archived_accounts_total: Amount::from_bits(self.archived_total_bits.min(max_u64) as u64),
+            accounts_total: Amount::from_bits(self.accounts_total_bits),
+            stealth_utxos_total: Amount::from_bits(self.stealth_utxos_total_bits),
+            locked_contracts_total: Amount::from_bits(self.locked_contracts_total_bits),
+            archived_accounts_total: Amount::from_bits(self.archived_total_bits),
             circulating_supply: self.circulating_supply,
             total_burned: self.total_burned,
             delta_conservation_verified,
@@ -173,5 +226,62 @@ mod supply_check_tests {
             true,
         );
         assert!(!state.supply_check_report().delta_conservation_verified);
+    }
+
+    #[test]
+    fn conserved_supply_bits_uses_checked_u128_i128_without_truncation() {
+        let mut state = LedgerState::new();
+        assert_eq!(state.conserved_supply_bits(), Some(0));
+        assert_eq!(state.conserved_supply_bits_with_unsettled(0), Some(0));
+        assert_eq!(state.conserved_supply_bits_with_unsettled(-1), None);
+
+        // Values strictly exceeding `i64::MAX` must not truncate or wrap.
+        let big = u128::from(u64::MAX) + 123_456_789;
+        state.accounts_total_bits = big;
+        state.stealth_utxos_total_bits = 1_000;
+        state.locked_contracts_total_bits = 2_000;
+        state.archived_total_bits = 3_000;
+        state.dust_swept_bits = 4_000;
+        state.total_burned = Amount::from_bits(5_000);
+
+        let expected = big + 15_000;
+        assert_eq!(state.conserved_supply_bits(), Some(expected));
+
+        // Positive and negative unsettled fees above i64::MAX remain exact.
+        let large_unsettled = i128::from(i64::MAX) + 999;
+        assert_eq!(
+            state.conserved_supply_bits_with_unsettled(large_unsettled),
+            Some(expected + large_unsettled.unsigned_abs())
+        );
+        assert_eq!(
+            state.conserved_supply_bits_with_unsettled(-5_000),
+            Some(expected - 5_000)
+        );
+        // Crossing zero with a fee charge preserves total conserved bits.
+        let before = state.conserved_supply_bits_with_unsettled(-5_000).unwrap();
+        state.accounts_total_bits -= 8_000;
+        state.total_burned = Amount::from_bits(state.total_burned.bits() + 2_000);
+        let after = state
+            .conserved_supply_bits_with_unsettled(-5_000 + 6_000)
+            .unwrap();
+        assert_eq!(after, before);
+
+        // Overflow must return `None` rather than silently saturating.
+        state.accounts_total_bits = u128::MAX;
+        assert_eq!(state.conserved_supply_bits(), None);
+        assert_eq!(state.conserved_supply_bits_with_unsettled(0), None);
+
+        state.accounts_total_bits = u128::MAX - 10;
+        state.stealth_utxos_total_bits = 0;
+        state.locked_contracts_total_bits = 0;
+        state.archived_total_bits = 0;
+        state.dust_swept_bits = 0;
+        state.total_burned = Amount::ZERO;
+        assert_eq!(state.conserved_supply_bits(), Some(u128::MAX - 10));
+        assert_eq!(
+            state.conserved_supply_bits_with_unsettled(10),
+            Some(u128::MAX)
+        );
+        assert_eq!(state.conserved_supply_bits_with_unsettled(11), None);
     }
 }

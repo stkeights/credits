@@ -48,28 +48,51 @@
 //! earlier run of it, never verifies on another. A deposit is also signed by the depositing
 //! Account's hybrid key over [`PoolTx::tx_id`], which commits to the network too.
 
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
-use xcr_primitives::{Address, ChainDomain, Hash32};
+use xcr_primitives::{Address, ChainDomain, Hash32, ShardId};
 
 use crate::pool::{
-    EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_ERA, Note, compute_legacy_pool_commitment,
-    digest_bytes, digest_from_bytes,
+    DIVERSIFIER_BYTES, EncryptedNote, MAX_NOTE_ERA, MAX_OUT_CIPHERTEXT_BYTES, NATIVE_ASSET_ID,
+    NOTE_PLAINTEXT_BYTES, Note, compute_legacy_pool_commitment, digest_bytes, digest_from_bytes,
 };
 use crate::pool_air::{
     LegacySweepInput, LegacySweepStatement, SpendInput, SpendStatement, prove_legacy_sweep_in_era,
-    prove_spend_in_era, verify_legacy_sweep, verify_spend,
+    prove_legacy_sweep_pq128_in_era, prove_spend_in_era, prove_spend_pq128_asset_in_era,
+    verify_legacy_sweep, verify_legacy_sweep_pq128, verify_spend, verify_spend_envelope,
+    verify_spend_pq128,
 };
-use xcr_stark::proof::StarkProof;
+use xcr_stark::proof::{Opening, StarkProof, StarkProof384};
 use xcr_stark::rpo::Digest;
-use xcr_stark::{StarkError, VerifyError};
+use xcr_stark::{
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope,
+    StarkError, VerifyError,
+};
 
 /// ML-KEM-768 ciphertext size.
 pub const NOTE_KEM_CT_BYTES: usize = 1088;
 /// High bit of the 16-bit note `payload_len` field indicating a 32-byte ephemeral X25519
-/// public key precedes `payload` (V2 cheap-KEX view-tag note encoding).
+/// public key precedes `payload` (V2/V3 view-tag note encoding).
 pub const NOTE_FLAG_X25519_VIEW_TAG: u16 = 0x8000;
-/// Largest encoded transaction a node accepts.
+/// Second-highest bit of the 16-bit note `payload_len` field indicating a V3 extension trailer
+/// (`flags (1) || scan_hint (4) || out_ct_len (2 LE) || out_ciphertext`) follows `mac`.
+pub const NOTE_FLAG_EXTENDED_V3: u16 = 0x4000;
+/// Mask for all flag bits carried in the 16-bit `payload_len` word.
+const NOTE_FLAGS_MASK: u16 = NOTE_FLAG_X25519_VIEW_TAG | NOTE_FLAG_EXTENDED_V3;
+/// Trailer marker distinguishing the extended V3 `PoolTx` footer (`era || 0x03 || shard || suite`).
+const POOL_TX_TRAILER_V3: u8 = 0x03;
+/// Trailer marker distinguishing the PQ-MASP V4 `PoolTx` footer
+/// (`era || 0x04 || shard || suite || asset_id`).
+const POOL_TX_TRAILER_V4_ASSET: u8 = 0x04;
+/// Allowed uniform action counts for `P-01` [`PoolTxEnvelope`] (powers of two: `2, 4, 8, 16`).
+pub const VALID_ACTION_COUNTS: [usize; 4] = [2, 4, 8, 16];
+/// Largest encoded suite `0x01` (SHA-256) transaction a node accepts.
 pub const MAX_POOL_TX_BYTES: usize = 100 * 1024;
+/// Largest encoded suite `0x02` (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`, `StarkParams::PQ_128`)
+/// transaction a node accepts (48 queries and 48-byte SHA3-384 Merkle nodes).
+pub const MAX_POOL_TX_BYTES_PQ128: usize = 256 * 1024;
 
 /// Value entering the pool from a public Account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,13 +135,103 @@ pub struct PoolTx {
     /// transactions are byte-identical to those from before eras existed; a later era is a
     /// 4-byte trailer after the proof.
     pub era: u32,
+    /// Execution shard identifier (`0` by default; `P-04` sharding hook).
+    pub pool_shard_id: ShardId,
+    /// Proof suite identifier (`PROOF_SUITE_GOLDILOCKS_SHA256_V1 = 0x01` or
+    /// `PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 = 0x02` for 128-bit PQ soundness; `P-02`).
+    pub proof_suite_id: u8,
+    /// Native L1 asset identifier (`Hash32::ZERO` / `NATIVE_ASSET_ID` = native `XCR`). Non-zero
+    /// values identify PQ-MASP shielded L1 token transactions.
+    pub asset_id: Hash32,
     pub nullifiers: Vec<Digest>,
     pub outputs: Vec<EncryptedNote>,
     pub fee: u64,
     pub deposit: Option<Deposit>,
     pub withdrawal: Option<Withdrawal>,
     pub legacy_sweep: Option<LegacyPoolSweep>,
+    /// Suite `0x01` (SHA-256, `StarkParams::DEFAULT`) STARK proof (empty placeholder for suite `0x02`).
     pub proof: StarkProof,
+    /// Suite `0x02` (SHA3-384, `StarkParams::PQ_128`) STARK proof when `proof_suite_id == 0x02`.
+    pub proof_384: Option<StarkProof384>,
+}
+
+/// Uniform shielded action (`P-01` Phase-2 hook pairing one spend + one output with `P-04`
+/// `asset_id` and `script_root` fields so transaction arity/shape leaks are hidden behind
+/// power-of-two action batches).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolAction {
+    pub nullifier: Digest,
+    pub commitment: Digest,
+    pub encrypted_note: EncryptedNote,
+    pub asset_id: [u8; 32],
+    pub script_root: [u8; 32],
+}
+
+/// Uniform power-of-two action-count transaction envelope (`P-01` + `P-02` Phase-2 hook).
+///
+/// Coexists cleanly alongside [`PoolTx`] so existing `xcr-state-transition` flows keep working
+/// until Phase-2 uniform-action verification activates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolTxEnvelope {
+    pub version: u8,
+    pub pool_shard_id: ShardId,
+    pub anchor: Digest,
+    pub era: u32,
+    pub actions: Vec<PoolAction>,
+    pub value_balance: i128,
+    pub fee: u64,
+    pub proof: ProofEnvelope,
+}
+
+impl PoolTxEnvelope {
+    /// `true` iff `count` is an allowed power-of-two uniform action count (`2, 4, 8, 16`).
+    #[inline]
+    pub fn is_valid_action_count(count: usize) -> bool {
+        VALID_ACTION_COUNTS.contains(&count)
+    }
+
+    /// `true` iff `suite_id` is an active shielded-pool proof suite (`0x01` or `0x02`).
+    #[inline]
+    pub const fn is_supported_proof_suite(suite_id: u8) -> bool {
+        matches!(
+            suite_id,
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1 | PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        )
+    }
+
+    /// Structural shape check (action count in `{2, 4, 8, 16}`, supported proof suite, and
+    /// `era <= MAX_NOTE_ERA`).
+    pub fn validate_shape(&self) -> bool {
+        Self::is_valid_action_count(self.actions.len())
+            && Self::is_supported_proof_suite(self.proof.suite_id)
+            && self.era <= MAX_NOTE_ERA
+            && self
+                .actions
+                .iter()
+                .all(|a| a.encrypted_note.payload.len() == NOTE_PLAINTEXT_BYTES)
+    }
+
+    /// Verifies this envelope's proof against `statement`, supporting suite `0x01`
+    /// (`StarkParams::DEFAULT`, SHA-256) and suite `0x02` (`StarkParams::PQ_128`, SHA3-384).
+    pub fn verify_spend_proof(&self, statement: &SpendStatement) -> Result<(), VerifyError> {
+        verify_spend_envelope(statement, &self.proof)
+    }
+}
+
+fn empty_stark_proof() -> StarkProof {
+    StarkProof {
+        trace_root: Hash32::ZERO,
+        composition_root: Hash32::ZERO,
+        ood_trace: Vec::new(),
+        ood_trace_next: Vec::new(),
+        ood_composition: Vec::new(),
+        fri_roots: Vec::new(),
+        fri_remainder: Vec::new(),
+        pow_nonce: 0,
+        trace: Opening::default(),
+        composition: Opening::default(),
+        fri: Vec::new(),
+    }
 }
 
 /// V1 (`ephemeral_x25519: None`):
@@ -130,18 +243,27 @@ fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
     out.extend_from_slice(&digest_bytes(&n.cm));
     out.push(n.view_tag);
     out.extend_from_slice(&n.kem_ciphertext);
-    let base_len = n.payload.len() as u16;
-    match &n.ephemeral_x25519 {
-        Some(eph_pub) => {
-            out.extend_from_slice(&(base_len | NOTE_FLAG_X25519_VIEW_TAG).to_le_bytes());
-            out.extend_from_slice(eph_pub);
-        }
-        None => {
-            out.extend_from_slice(&base_len.to_le_bytes());
-        }
+    let mut raw_len = n.payload.len() as u16;
+    if n.ephemeral_x25519.is_some() {
+        raw_len |= NOTE_FLAG_X25519_VIEW_TAG;
+    }
+    let has_v3 = n.has_v3_extensions();
+    if has_v3 {
+        raw_len |= NOTE_FLAG_EXTENDED_V3;
+    }
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    if let Some(eph_pub) = &n.ephemeral_x25519 {
+        out.extend_from_slice(eph_pub);
     }
     out.extend_from_slice(&n.payload);
     out.extend_from_slice(&n.mac);
+    if has_v3 {
+        out.push(u8::from(n.pq_view_tag));
+        out.extend_from_slice(&n.scan_hint);
+        let out_len = n.out_ciphertext.len() as u16;
+        out.extend_from_slice(&out_len.to_le_bytes());
+        out.extend_from_slice(&n.out_ciphertext);
+    }
 }
 
 /// One encrypted note's bytes (as nodes store and serve them).
@@ -155,8 +277,8 @@ pub fn note_bytes(n: &EncryptedNote) -> Vec<u8> {
 
 struct Reader<'a>(&'a [u8], usize);
 
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let s = self.0.get(self.1..self.1.checked_add(n)?)?;
         self.1 += n;
         Some(s)
@@ -185,8 +307,9 @@ impl Reader<'_> {
         let kem_ciphertext = self.take(NOTE_KEM_CT_BYTES)?.to_vec();
         let raw_len = self.u16_raw()?;
         let has_eph = (raw_len & NOTE_FLAG_X25519_VIEW_TAG) != 0;
-        let len = (raw_len & !NOTE_FLAG_X25519_VIEW_TAG) as usize;
-        if !(32..=32 + MAX_MEMO_BYTES).contains(&len) {
+        let has_v3 = (raw_len & NOTE_FLAG_EXTENDED_V3) != 0;
+        let len = (raw_len & !NOTE_FLAGS_MASK) as usize;
+        if len != NOTE_PLAINTEXT_BYTES {
             return None;
         }
         let ephemeral_x25519 = if has_eph {
@@ -200,6 +323,25 @@ impl Reader<'_> {
         };
         let payload = self.take(len)?.to_vec();
         let mac = self.take(32)?.try_into().ok()?;
+        let (pq_view_tag, scan_hint, out_ciphertext) = if has_v3 {
+            let flags = self.u8()?;
+            if flags > 1 {
+                return None;
+            }
+            let scan_hint: [u8; 4] = self.take(4)?.try_into().ok()?;
+            let out_len = self.u16_raw()? as usize;
+            if out_len > MAX_OUT_CIPHERTEXT_BYTES {
+                return None;
+            }
+            let out_ct = self.take(out_len)?.to_vec();
+            let pq = flags == 1;
+            if !pq && scan_hint == [0u8; 4] && out_ct.is_empty() {
+                return None;
+            }
+            (pq, scan_hint, out_ct)
+        } else {
+            (false, [0u8; 4], Vec::new())
+        };
         Some(EncryptedNote {
             cm,
             view_tag,
@@ -207,6 +349,9 @@ impl Reader<'_> {
             kem_ciphertext,
             payload,
             mac,
+            pq_view_tag,
+            scan_hint,
+            out_ciphertext,
         })
     }
 }
@@ -242,6 +387,9 @@ impl PoolTx {
             self.deposit.as_ref(),
             self.withdrawal.as_ref(),
             self.legacy_sweep.as_ref(),
+            self.pool_shard_id,
+            self.proof_suite_id,
+            self.asset_id,
         )
     }
 
@@ -252,6 +400,7 @@ impl PoolTx {
         Some(SpendStatement {
             root: self.root,
             era: self.era,
+            asset_id: self.asset_id,
             nullifiers: self.nullifiers.clone(),
             commitments: self.outputs.iter().map(|o| o.cm).collect(),
             value_balance: self.value_balance()?,
@@ -261,7 +410,8 @@ impl PoolTx {
 
     pub fn legacy_statement(&self, chain: &ChainDomain) -> Option<LegacySweepStatement> {
         let ls = self.legacy_sweep?;
-        if self.deposit.is_some()
+        if self.asset_id.0 != NATIVE_ASSET_ID
+            || self.deposit.is_some()
             || self.withdrawal.is_some()
             || ls.amount == 0
             || self.outputs.len() != 1
@@ -295,20 +445,80 @@ impl PoolTx {
         if self.era != 0 {
             b.extend_from_slice(&self.era.to_le_bytes());
         }
-        chain_domain_hash("XCR.POOL.TX.ID.V2", chain, &[&b, &self.binding(chain)])
+        let binding = self.binding(chain);
+        if self.asset_id.0 != NATIVE_ASSET_ID {
+            let shard_bytes = self.pool_shard_id.to_le_bytes();
+            let suite_byte = [self.proof_suite_id];
+            chain_domain_hash(
+                "XCR.POOL.TX.ID.V2",
+                chain,
+                &[
+                    &b,
+                    &binding,
+                    &shard_bytes,
+                    &suite_byte,
+                    self.asset_id.as_bytes(),
+                ],
+            )
+        } else if self.pool_shard_id != 0 || self.proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        {
+            let shard_bytes = self.pool_shard_id.to_le_bytes();
+            let suite_byte = [self.proof_suite_id];
+            chain_domain_hash(
+                "XCR.POOL.TX.ID.V2",
+                chain,
+                &[&b, &binding, &shard_bytes, &suite_byte],
+            )
+        } else {
+            chain_domain_hash("XCR.POOL.TX.ID.V2", chain, &[&b, &binding])
+        }
+    }
+
+    /// Returns the transaction's proof wrapped in a versioned [`ProofEnvelope`] (`P-02`).
+    pub fn proof_envelope(&self) -> ProofEnvelope {
+        match (self.proof_suite_id, &self.proof_384) {
+            (PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, Some(p384)) => {
+                ProofEnvelope::from_stark_proof_384(p384)
+            }
+            _ => ProofEnvelope::new(self.proof_suite_id, self.proof.to_bytes()),
+        }
     }
 
     /// Checks the proof against the statement on the network `chain` (not ledger state: roots,
     /// nullifiers, balances and the deposit signature are the node's job).
+    ///
+    /// Supports both suite `0x01` ([`PROOF_SUITE_GOLDILOCKS_SHA256_V1`], `StarkParams::DEFAULT`)
+    /// and suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`], `StarkParams::PQ_128`, 128-bit
+    /// quantum BHT collision resistance).
     pub fn verify_proof(&self, chain: &ChainDomain) -> Result<(), VerifyError> {
-        if self.legacy_sweep.is_some() {
-            let st = self
-                .legacy_statement(chain)
-                .ok_or(VerifyError::BadStatement)?;
-            verify_legacy_sweep(&st, &self.proof)
-        } else {
-            let st = self.statement(chain).ok_or(VerifyError::BadStatement)?;
-            verify_spend(&st, &self.proof)
+        match self.proof_suite_id {
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
+                if self.proof_384.is_some() {
+                    return Err(VerifyError::BadStatement);
+                }
+                if self.legacy_sweep.is_some() {
+                    let st = self
+                        .legacy_statement(chain)
+                        .ok_or(VerifyError::BadStatement)?;
+                    verify_legacy_sweep(&st, &self.proof)
+                } else {
+                    let st = self.statement(chain).ok_or(VerifyError::BadStatement)?;
+                    verify_spend(&st, &self.proof)
+                }
+            }
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+                let proof = self.proof_384.as_ref().ok_or(VerifyError::BadStatement)?;
+                if self.legacy_sweep.is_some() {
+                    let st = self
+                        .legacy_statement(chain)
+                        .ok_or(VerifyError::BadStatement)?;
+                    verify_legacy_sweep_pq128(&st, proof)
+                } else {
+                    let st = self.statement(chain).ok_or(VerifyError::BadStatement)?;
+                    verify_spend_pq128(&st, proof)
+                }
+            }
+            _ => Err(VerifyError::BadStatement),
         }
     }
 
@@ -361,17 +571,32 @@ impl PoolTx {
                 panic!("PoolTx cannot encode both withdrawal and legacy_sweep simultaneously");
             }
         }
-        let proof = self.proof.to_bytes();
+        let proof = match (self.proof_suite_id, &self.proof_384) {
+            (PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, Some(p384)) => p384.to_bytes(),
+            _ => self.proof.to_bytes(),
+        };
         out.extend_from_slice(&(proof.len() as u32).to_le_bytes());
         out.extend_from_slice(&proof);
-        if self.era != 0 {
+        if self.asset_id.0 != NATIVE_ASSET_ID {
+            out.extend_from_slice(&self.era.to_le_bytes());
+            out.push(POOL_TX_TRAILER_V4_ASSET);
+            out.extend_from_slice(&self.pool_shard_id.to_le_bytes());
+            out.push(self.proof_suite_id);
+            out.extend_from_slice(self.asset_id.as_bytes());
+        } else if self.pool_shard_id != 0 || self.proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        {
+            out.extend_from_slice(&self.era.to_le_bytes());
+            out.push(POOL_TX_TRAILER_V3);
+            out.extend_from_slice(&self.pool_shard_id.to_le_bytes());
+            out.push(self.proof_suite_id);
+        } else if self.era != 0 {
             out.extend_from_slice(&self.era.to_le_bytes());
         }
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > MAX_POOL_TX_BYTES {
+        if bytes.len() > MAX_POOL_TX_BYTES_PQ128 {
             return None;
         }
         let mut r = Reader(bytes, 0);
@@ -440,20 +665,66 @@ impl PoolTx {
             _ => return None,
         };
         let plen = r.u32()?;
-        let proof = StarkProof::from_bytes(r.take(plen)?)?;
-        // The era trailer: absent for era 0, and never an encoded 0 or > MAX_NOTE_ERA.
-        let era = if r.1 == bytes.len() {
-            0
-        } else {
-            let e = u32::try_from(r.u32()?).ok()?;
-            if e == 0 || e > MAX_NOTE_ERA {
-                return None;
+        let proof_slice = r.take(plen)?;
+        // Trailer:
+        // - 0 bytes: era = 0, shard = 0, suite = PROOF_SUITE_GOLDILOCKS_SHA256_V1, asset_id = ZERO
+        // - 4 bytes: era (1..=MAX_NOTE_ERA), shard = 0, suite = 0x01, asset_id = ZERO
+        // - 8 bytes: era (0..=MAX_NOTE_ERA) || 0x03 || pool_shard_id (u16 LE) || proof_suite_id (u8), asset_id = ZERO
+        // - 40 bytes: era (0..=MAX_NOTE_ERA) || 0x04 || pool_shard_id (u16 LE) || proof_suite_id (u8) || asset_id (32 != ZERO)
+        let rem = bytes.len() - r.1;
+        let (era, pool_shard_id, proof_suite_id, asset_id) = match rem {
+            0 => (0, 0, PROOF_SUITE_GOLDILOCKS_SHA256_V1, Hash32::ZERO),
+            4 => {
+                let e = u32::try_from(r.u32()?).ok()?;
+                if e == 0 || e > MAX_NOTE_ERA {
+                    return None;
+                }
+                (e, 0, PROOF_SUITE_GOLDILOCKS_SHA256_V1, Hash32::ZERO)
             }
-            e
+            8 => {
+                let e = u32::try_from(r.u32()?).ok()?;
+                if e > MAX_NOTE_ERA || r.u8()? != POOL_TX_TRAILER_V3 {
+                    return None;
+                }
+                let shard = r.u16_raw()?;
+                let suite = r.u8()?;
+                if shard == 0 && suite == PROOF_SUITE_GOLDILOCKS_SHA256_V1 {
+                    return None;
+                }
+                (e, shard, suite, Hash32::ZERO)
+            }
+            40 => {
+                let e = u32::try_from(r.u32()?).ok()?;
+                if e > MAX_NOTE_ERA || r.u8()? != POOL_TX_TRAILER_V4_ASSET {
+                    return None;
+                }
+                let shard = r.u16_raw()?;
+                let suite = r.u8()?;
+                let asset = Hash32(r.take(32)?.try_into().ok()?);
+                if asset.0 == NATIVE_ASSET_ID {
+                    return None;
+                }
+                (e, shard, suite, asset)
+            }
+            _ => return None,
+        };
+        if proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 && bytes.len() > MAX_POOL_TX_BYTES {
+            return None;
+        }
+        let (proof, proof_384) = if proof_suite_id == PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+            (
+                empty_stark_proof(),
+                Some(StarkProof384::from_bytes(proof_slice)?),
+            )
+        } else {
+            (StarkProof::from_bytes(proof_slice)?, None)
         };
         (r.1 == bytes.len()).then_some(Self {
             root,
             era,
+            pool_shard_id,
+            proof_suite_id,
+            asset_id,
             nullifiers,
             outputs,
             fee,
@@ -461,6 +732,7 @@ impl PoolTx {
             withdrawal,
             legacy_sweep,
             proof,
+            proof_384,
         })
     }
 
@@ -470,6 +742,7 @@ impl PoolTx {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn binding_of(
     chain: &ChainDomain,
     outputs: &[EncryptedNote],
@@ -477,6 +750,9 @@ fn binding_of(
     deposit: Option<&Deposit>,
     withdrawal: Option<&Withdrawal>,
     legacy_sweep: Option<&LegacyPoolSweep>,
+    pool_shard_id: ShardId,
+    proof_suite_id: u8,
+    asset_id: Hash32,
 ) -> [u8; 32] {
     let mut b = Vec::new();
     outputs.iter().for_each(|n| encode_note(n, &mut b));
@@ -503,7 +779,27 @@ fn binding_of(
     } else {
         b.push(0);
     }
-    chain_domain_hash("XCR.POOL.TX.BINDING.V2", chain, &[&b]).0
+    if asset_id.0 != NATIVE_ASSET_ID {
+        let shard_bytes = pool_shard_id.to_le_bytes();
+        let suite_byte = [proof_suite_id];
+        chain_domain_hash(
+            "XCR.POOL.TX.BINDING.V2",
+            chain,
+            &[&b, &shard_bytes, &suite_byte, asset_id.as_bytes()],
+        )
+        .0
+    } else if pool_shard_id != 0 || proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA256_V1 {
+        let shard_bytes = pool_shard_id.to_le_bytes();
+        let suite_byte = [proof_suite_id];
+        chain_domain_hash(
+            "XCR.POOL.TX.BINDING.V2",
+            chain,
+            &[&b, &shard_bytes, &suite_byte],
+        )
+        .0
+    } else {
+        chain_domain_hash("XCR.POOL.TX.BINDING.V2", chain, &[&b]).0
+    }
 }
 
 /// Builds and proves a transaction for the network `chain`. For a deposit, sign
@@ -547,11 +843,17 @@ pub fn build_pool_tx_in_era(
         deposit.as_ref(),
         withdrawal.as_ref(),
         None,
+        0,
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        Hash32(NATIVE_ASSET_ID),
     );
     let (statement, proof) = prove_spend_in_era(era, root, inputs, &notes, binding, seed)?;
     let tx = PoolTx {
         root,
         era,
+        pool_shard_id: 0,
+        proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        asset_id: Hash32(NATIVE_ASSET_ID),
         nullifiers: statement.nullifiers.clone(),
         outputs: enc,
         fee,
@@ -559,8 +861,126 @@ pub fn build_pool_tx_in_era(
         withdrawal,
         legacy_sweep: None,
         proof,
+        proof_384: None,
     };
     // The proven balance must be the one the public amounts describe.
+    if tx.value_balance() != Some(statement.value_balance) {
+        return Err(StarkError::InvalidTrace(
+            "inputs - outputs must equal withdrawal + fee - deposit",
+        ));
+    }
+    Ok(tx)
+}
+
+/// Builds and proves a **128-bit PQ-hardened** shielded pool transaction using suite `0x02`
+/// ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) and [`xcr_stark::StarkParams::PQ_128`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_pq128(
+    chain: &ChainDomain,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    build_pool_tx_pq128_in_era(
+        chain, 0, root, inputs, outputs, fee, deposit, withdrawal, seed,
+    )
+}
+
+/// [`build_pool_tx_pq128`] spending native `XCR` notes of note-tree era `era`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_pq128_in_era(
+    chain: &ChainDomain,
+    era: u32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    build_pool_tx_pq128_asset_in_era(
+        chain,
+        era,
+        Hash32(NATIVE_ASSET_ID),
+        root,
+        inputs,
+        outputs,
+        fee,
+        deposit,
+        withdrawal,
+        seed,
+    )
+}
+
+/// Builds and proves a **128-bit PQ-hardened multi-asset (PQ-MASP)** shielded pool transaction
+/// for `asset_id` (`Hash32::ZERO` = native `XCR`) using suite `0x02`
+/// ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) and [`xcr_stark::StarkParams::PQ_128`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_pq128_asset(
+    chain: &ChainDomain,
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    build_pool_tx_pq128_asset_in_era(
+        chain, 0, asset_id, root, inputs, outputs, fee, deposit, withdrawal, seed,
+    )
+}
+
+/// [`build_pool_tx_pq128_asset`] spending notes of note-tree era `era`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_pq128_asset_in_era(
+    chain: &ChainDomain,
+    era: u32,
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    let enc: Vec<EncryptedNote> = outputs.iter().map(|(_, e)| e.clone()).collect();
+    let notes: Vec<Note> = outputs.iter().map(|(n, _)| n.clone()).collect();
+    let binding = binding_of(
+        chain,
+        &enc,
+        fee,
+        deposit.as_ref(),
+        withdrawal.as_ref(),
+        None,
+        0,
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        asset_id,
+    );
+    let (statement, proof384) =
+        prove_spend_pq128_asset_in_era(era, asset_id, root, inputs, &notes, binding, seed)?;
+    let tx = PoolTx {
+        root,
+        era,
+        pool_shard_id: 0,
+        proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        asset_id,
+        nullifiers: statement.nullifiers.clone(),
+        outputs: enc,
+        fee,
+        deposit,
+        withdrawal,
+        legacy_sweep: None,
+        proof: empty_stark_proof(),
+        proof_384: Some(proof384),
+    };
     if tx.value_balance() != Some(statement.value_balance) {
         return Err(StarkError::InvalidTrace(
             "inputs - outputs must equal withdrawal + fee - deposit",
@@ -620,12 +1040,25 @@ pub fn build_legacy_sweep_pool_tx_in_era(
         amount,
     };
     let enc = vec![dummy_output.1];
-    let binding = binding_of(chain, &enc, fee, None, None, Some(&ls));
+    let binding = binding_of(
+        chain,
+        &enc,
+        fee,
+        None,
+        None,
+        Some(&ls),
+        0,
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        Hash32(NATIVE_ASSET_ID),
+    );
     let (statement, proof) =
         prove_legacy_sweep_in_era(era, root, inputs, &dummy_output.0, binding, seed)?;
     let tx = PoolTx {
         root,
         era,
+        pool_shard_id: 0,
+        proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        asset_id: Hash32(NATIVE_ASSET_ID),
         nullifiers: statement.nullifiers.clone(),
         outputs: enc,
         fee,
@@ -633,6 +1066,100 @@ pub fn build_legacy_sweep_pool_tx_in_era(
         withdrawal: None,
         legacy_sweep: Some(ls),
         proof,
+        proof_384: None,
+    };
+    if tx.value_balance() != Some(statement.value_balance) {
+        return Err(StarkError::InvalidTrace("legacy sweep balance mismatch"));
+    }
+    Ok(tx)
+}
+
+/// Builds and proves a **128-bit PQ-hardened** Branch-B Estate / Legacy Sweep transaction using
+/// suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) and [`xcr_stark::StarkParams::PQ_128`].
+pub fn build_legacy_sweep_pool_tx_pq128(
+    chain: &ChainDomain,
+    root: Digest,
+    account: Address,
+    inputs: &[LegacySweepInput],
+    dummy_output: (Note, EncryptedNote),
+    fee: u64,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    build_legacy_sweep_pool_tx_pq128_in_era(
+        chain,
+        0,
+        root,
+        account,
+        inputs,
+        dummy_output,
+        fee,
+        seed,
+    )
+}
+
+/// [`build_legacy_sweep_pool_tx_pq128`] sweeping notes of note-tree era `era`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_legacy_sweep_pool_tx_pq128_in_era(
+    chain: &ChainDomain,
+    era: u32,
+    root: Digest,
+    account: Address,
+    inputs: &[LegacySweepInput],
+    dummy_output: (Note, EncryptedNote),
+    fee: u64,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    if inputs.is_empty() || dummy_output.0.value != 0 {
+        return Err(StarkError::InvalidTrace(
+            "legacy sweep requires 1-2 inputs and a 0-value dummy output",
+        ));
+    }
+    let total_in: u64 = inputs
+        .iter()
+        .try_fold(0u64, |s, i| s.checked_add(i.note.value))
+        .ok_or(StarkError::InvalidTrace("legacy sweep input sum overflow"))?;
+    let amount = total_in
+        .checked_sub(fee)
+        .filter(|&a| a > 0)
+        .ok_or(StarkError::InvalidTrace(
+            "legacy sweep input total must exceed fee",
+        ))?;
+    let owner = inputs[0].note.owner;
+    let lk = crate::pool::legacy_auth_key(&inputs[0].lsk);
+    let ls = LegacyPoolSweep {
+        account,
+        owner,
+        lk,
+        amount,
+    };
+    let enc = vec![dummy_output.1];
+    let binding = binding_of(
+        chain,
+        &enc,
+        fee,
+        None,
+        None,
+        Some(&ls),
+        0,
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        Hash32(NATIVE_ASSET_ID),
+    );
+    let (statement, proof384) =
+        prove_legacy_sweep_pq128_in_era(era, root, inputs, &dummy_output.0, binding, seed)?;
+    let tx = PoolTx {
+        root,
+        era,
+        pool_shard_id: 0,
+        proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        asset_id: Hash32(NATIVE_ASSET_ID),
+        nullifiers: statement.nullifiers.clone(),
+        outputs: enc,
+        fee,
+        deposit: None,
+        withdrawal: None,
+        legacy_sweep: Some(ls),
+        proof: empty_stark_proof(),
+        proof_384: Some(proof384),
     };
     if tx.value_balance() != Some(statement.value_balance) {
         return Err(StarkError::InvalidTrace("legacy sweep balance mismatch"));
@@ -646,11 +1173,16 @@ pub const SHIELDED_ADDRESS_PREFIX: &str = "address/shielded:";
 pub fn address_to_uri(a: &crate::pool::ShieldedAddress) -> String {
     let owner_bytes = digest_bytes(&a.owner);
     let scan_len = if a.scan_pub.is_some() { 32 } else { 0 };
-    let mut raw = Vec::with_capacity(owner_bytes.len() + a.kem_ek.len() + scan_len);
+    let has_div = a.diversifier != [0u8; DIVERSIFIER_BYTES];
+    let div_len = if has_div { DIVERSIFIER_BYTES } else { 0 };
+    let mut raw = Vec::with_capacity(owner_bytes.len() + a.kem_ek.len() + scan_len + div_len);
     raw.extend_from_slice(&owner_bytes);
     raw.extend_from_slice(&a.kem_ek);
     if let Some(scan_pub) = &a.scan_pub {
         raw.extend_from_slice(scan_pub);
+    }
+    if has_div {
+        raw.extend_from_slice(&a.diversifier);
     }
     xcr_crypto::format_shielded_address(&raw)
 }
@@ -658,8 +1190,10 @@ pub fn address_to_uri(a: &crate::pool::ShieldedAddress) -> String {
 pub fn address_from_uri(uri: &str) -> Option<crate::pool::ShieldedAddress> {
     let raw = xcr_crypto::parse_address_text(xcr_crypto::WORD_SHIELDED, uri)?;
     let v1_len = 32 + xcr_crypto::ML_KEM_768.encapsulation_key_bytes;
+    let v1_div_len = v1_len + DIVERSIFIER_BYTES;
     let v2_len = v1_len + 32;
-    if raw.len() != v1_len && raw.len() != v2_len {
+    let v3_len = v2_len + DIVERSIFIER_BYTES;
+    if ![v1_len, v1_div_len, v2_len, v3_len].contains(&raw.len()) {
         return None;
     }
     let owner = digest_from_bytes(&raw[..32])?;
@@ -667,19 +1201,36 @@ pub fn address_from_uri(uri: &str) -> Option<crate::pool::ShieldedAddress> {
     if !xcr_crypto::ML_KEM_768.check_encapsulation_key(&kem_ek) {
         return None;
     }
-    let scan_pub = if raw.len() == v2_len {
-        let pk: [u8; 32] = raw[v1_len..].try_into().ok()?;
-        if pk == [0u8; 32] {
-            return None;
+    let (scan_pub, diversifier) = match raw.len() {
+        l if l == v1_len => (None, [0u8; DIVERSIFIER_BYTES]),
+        l if l == v1_div_len => {
+            let div: [u8; DIVERSIFIER_BYTES] = raw[v1_len..].try_into().ok()?;
+            if div == [0u8; DIVERSIFIER_BYTES] {
+                return None;
+            }
+            (None, div)
         }
-        Some(pk)
-    } else {
-        None
+        l if l == v2_len => {
+            let pk: [u8; 32] = raw[v1_len..].try_into().ok()?;
+            if pk == [0u8; 32] {
+                return None;
+            }
+            (Some(pk), [0u8; DIVERSIFIER_BYTES])
+        }
+        _ => {
+            let pk: [u8; 32] = raw[v1_len..v2_len].try_into().ok()?;
+            let div: [u8; DIVERSIFIER_BYTES] = raw[v2_len..].try_into().ok()?;
+            if pk == [0u8; 32] || div == [0u8; DIVERSIFIER_BYTES] {
+                return None;
+            }
+            (Some(pk), div)
+        }
     };
     Some(crate::pool::ShieldedAddress {
         owner,
         kem_ek,
         scan_pub,
+        diversifier,
     })
 }
 
@@ -688,7 +1239,6 @@ mod tests {
     use super::*;
     use crate::pool::{SpendingKey, create_note};
     use xcr_stark::field::Fp;
-    use xcr_stark::proof::Opening;
 
     fn sample_tx() -> PoolTx {
         let bob = SpendingKey::from_seed(&[0x21; 32]);
@@ -696,25 +1246,17 @@ mod tests {
         PoolTx {
             root: [Fp::ZERO; 4],
             era: 0,
+            pool_shard_id: 0,
+            proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            asset_id: Hash32::ZERO,
             nullifiers: Vec::new(),
             outputs: vec![enc],
             fee: 1,
             deposit: None,
             withdrawal: None,
             legacy_sweep: None,
-            proof: StarkProof {
-                trace_root: Hash32::ZERO,
-                composition_root: Hash32::ZERO,
-                ood_trace: Vec::new(),
-                ood_trace_next: Vec::new(),
-                ood_composition: Vec::new(),
-                fri_roots: Vec::new(),
-                fri_remainder: Vec::new(),
-                pow_nonce: 0,
-                trace: Opening::default(),
-                composition: Opening::default(),
-                fri: Vec::new(),
-            },
+            proof: empty_stark_proof(),
+            proof_384: None,
         }
     }
 
@@ -761,5 +1303,164 @@ mod tests {
             amount: 5,
         });
         let _ = tx.to_bytes();
+    }
+
+    #[test]
+    fn v3_trailer_shard_and_suite_mutation_invalidates_tx_id_and_verify_proof() {
+        let chain = ChainDomain::new("xcr-pool-tx-test", Hash32([0x44; 32]));
+        let alice = SpendingKey::from_seed(&[0x31; 32]);
+        let (note, enc) = create_note(&alice.address(), 100, b"", &[0x32; 32]).unwrap();
+        let dep = Deposit {
+            from: Address::from_bytes([0x55; 32]),
+            amount: 101,
+            public_key: PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0x66; 32]),
+            },
+            signature: Vec::new(),
+        };
+        let tx = build_pool_tx(
+            &chain,
+            crate::pool::NoteTree::new().root(),
+            &[],
+            &[(note, enc)],
+            1,
+            Some(dep),
+            None,
+            [0x77; 32],
+        )
+        .unwrap();
+        assert_eq!(tx.verify_proof(&chain), Ok(()));
+        let orig_id = tx.tx_id(&chain);
+        let orig_binding = tx.binding(&chain);
+
+        // Append a forged V3 trailer changing `pool_shard_id` from 0 to 7:
+        let mut forged_bytes = tx.to_bytes();
+        forged_bytes.extend_from_slice(&0u32.to_le_bytes()); // era
+        forged_bytes.push(POOL_TX_TRAILER_V3);
+        forged_bytes.extend_from_slice(&7u16.to_le_bytes()); // mutated shard
+        forged_bytes.push(PROOF_SUITE_GOLDILOCKS_SHA256_V1);
+
+        let mutated = PoolTx::from_bytes(&forged_bytes).expect("valid V3 framing");
+        assert_eq!(mutated.pool_shard_id, 7);
+        assert_ne!(mutated.binding(&chain), orig_binding);
+        assert_ne!(mutated.tx_id(&chain), orig_id);
+        assert!(mutated.verify_proof(&chain).is_err());
+
+        // Mutating `proof_suite_id` to 0x02 on a 0x01 proof fails decoding (proof payload is
+        // 32-byte SHA-256, not 48-byte SHA3-384), and an unknown suite (0x03) changes `tx_id`
+        // and fails `verify_proof`:
+        let mut cross_suite_bytes = tx.to_bytes();
+        cross_suite_bytes.extend_from_slice(&0u32.to_le_bytes());
+        cross_suite_bytes.push(POOL_TX_TRAILER_V3);
+        cross_suite_bytes.extend_from_slice(&0u16.to_le_bytes());
+        cross_suite_bytes.push(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        assert!(PoolTx::from_bytes(&cross_suite_bytes).is_none());
+
+        let mut bad_suite_bytes = tx.to_bytes();
+        bad_suite_bytes.extend_from_slice(&0u32.to_le_bytes());
+        bad_suite_bytes.push(POOL_TX_TRAILER_V3);
+        bad_suite_bytes.extend_from_slice(&0u16.to_le_bytes());
+        bad_suite_bytes.push(0x03);
+        let bad_suite = PoolTx::from_bytes(&bad_suite_bytes).expect("valid V3 framing");
+        assert_ne!(bad_suite.tx_id(&chain), orig_id);
+        assert_eq!(
+            bad_suite.verify_proof(&chain),
+            Err(VerifyError::BadStatement)
+        );
+    }
+
+    #[test]
+    fn pq128_suite_0x02_pool_tx_and_envelope_verify_roundtrip_and_reject_tampering() {
+        let chain = ChainDomain::new("xcr-pool-tx-pq128-test", Hash32([0x88; 32]));
+        let alice = SpendingKey::from_seed(&[0x41; 32]);
+        let (note, enc) = crate::pool::create_note_v3(
+            &alice.tagged_address(),
+            500,
+            b"pq128-shielded",
+            &[0x42; 32],
+            [0x11, 0x22, 0x33, 0x44],
+            vec![0xAA],
+        )
+        .unwrap();
+        let dep = Deposit {
+            from: Address::from_bytes([0x55; 32]),
+            amount: 510,
+            public_key: PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0x66; 32]),
+            },
+            signature: Vec::new(),
+        };
+        let tx = build_pool_tx_pq128(
+            &chain,
+            crate::pool::NoteTree::new().root(),
+            &[],
+            &[(note.clone(), enc)],
+            10,
+            Some(dep),
+            None,
+            [0x99; 32],
+        )
+        .unwrap();
+        assert_eq!(tx.proof_suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        assert!(tx.proof_384.is_some());
+        assert_eq!(tx.verify_proof(&chain), Ok(()));
+
+        // Wire round-trip via V3 trailer with suite 0x02:
+        let wire = tx.to_bytes();
+        let decoded = PoolTx::from_bytes(&wire).expect("suite 0x02 PoolTx decodes");
+        assert_eq!(decoded, tx);
+        assert_eq!(decoded.verify_proof(&chain), Ok(()));
+
+        // ProofEnvelope + PoolTxEnvelope dispatch for suite 0x02:
+        let env = decoded.proof_envelope();
+        assert_eq!(env.suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        let stmt = decoded.statement(&chain).unwrap();
+        assert_eq!(verify_spend_envelope(&stmt, &env), Ok(()));
+
+        let tx_env = PoolTxEnvelope {
+            version: 2,
+            pool_shard_id: 0,
+            anchor: decoded.root,
+            era: decoded.era,
+            actions: vec![
+                PoolAction {
+                    nullifier: [Fp::ZERO; 4],
+                    commitment: decoded.outputs[0].cm,
+                    encrypted_note: decoded.outputs[0].clone(),
+                    asset_id: crate::pool::NATIVE_ASSET_ID,
+                    script_root: crate::pool::DEFAULT_SCRIPT_ROOT,
+                },
+                PoolAction {
+                    nullifier: [Fp::ONE; 4],
+                    commitment: decoded.outputs[0].cm,
+                    encrypted_note: decoded.outputs[0].clone(),
+                    asset_id: crate::pool::NATIVE_ASSET_ID,
+                    script_root: crate::pool::DEFAULT_SCRIPT_ROOT,
+                },
+            ],
+            value_balance: i128::from(decoded.value_balance().unwrap()),
+            fee: decoded.fee,
+            proof: env.clone(),
+        };
+        assert!(tx_env.validate_shape());
+        assert_eq!(tx_env.verify_spend_proof(&stmt), Ok(()));
+
+        // Tampering with fee, suite tag, or proof root fails verification:
+        let mut tampered_fee = decoded.clone();
+        tampered_fee.fee += 1;
+        assert!(tampered_fee.verify_proof(&chain).is_err());
+
+        let mut tampered_root = decoded.clone();
+        tampered_root.proof_384.as_mut().unwrap().trace_root[47] ^= 1;
+        assert!(tampered_root.verify_proof(&chain).is_err());
+
+        let mut downgrade_suite = decoded;
+        downgrade_suite.proof_suite_id = PROOF_SUITE_GOLDILOCKS_SHA256_V1;
+        assert_eq!(
+            downgrade_suite.verify_proof(&chain),
+            Err(VerifyError::BadStatement)
+        );
     }
 }

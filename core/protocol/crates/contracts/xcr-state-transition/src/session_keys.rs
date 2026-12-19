@@ -34,7 +34,11 @@
 
 //! Limited keys: spending within an owner's grant, revoking it, and reading its state.
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::fee_sponsorship::covered_fee_digest;
 use xcr_contracts::key_rotation::may_act;
@@ -43,10 +47,16 @@ use xcr_contracts::session_keys::{
 };
 use xcr_crypto::Signature;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
-use xcr_state::{LedgerState, StoredLimitedKeySpend, StoredSessionState, WalRecord};
+use xcr_state::{
+    ArchivedAccountStub, LedgerState, StoredLimitedKeySpend, StoredSessionState, WalRecord,
+};
 use xcr_wire_protocol::rpc::{MAX_LIMITED_KEY_QUERY, NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged, weight_min_fee,
+};
 
 /// Most an uncovered limited-key spend may pay in fees, as a multiple of the minimum fee.
 pub const LIMITED_KEY_MAX_FEE_MULTIPLE: u64 = 4;
@@ -99,6 +109,17 @@ pub fn execute(
     else {
         unreachable!("dispatched by request type")
     };
+    // Check replay nullifier BEFORE verifying `LimitedKeyGrant`'s owner signature.
+    if !*is_revoke && state.spent_nullifiers.contains(spend_id) {
+        // Not accepted, and not prefixed "rejected:" either.
+        return Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            contract_id: *spend_id,
+            amount: *amount,
+            new_state_root: state.state_merkle_root(),
+            message: "session spend already finalized".to_owned(),
+        });
+    }
     let Some(grant) = LimitedKeyGrant::from_bytes_in(state, chain, grant_bytes) else {
         return reject(state, *session_id, "invalid LimitedKeyGrant");
     };
@@ -139,12 +160,22 @@ pub fn execute(
                 "only Pocket owner can revoke limited key",
             );
         }
-        if !state.wallet_holds_xcr(&grant.owner) && !state.session_states.contains_key(session_id) {
-            return reject(
-                state,
-                *session_id,
-                "revoking an unused limited key requires a funded owner wallet",
-            );
+        let mut account_updates = Vec::new();
+        let mut fs_opt = None;
+        if !state.session_states.contains_key(session_id) {
+            if *fee < ctx.min_fee {
+                return reject(
+                    state,
+                    *session_id,
+                    "revoking an unused limited key requires fee >= min_fee",
+                );
+            }
+            let new_owner_bal = match debit_balance_checked(state, &grant.owner, *fee) {
+                Ok(b) => b,
+                Err(err) => return reject(state, *session_id, err),
+            };
+            account_updates.push((grant.owner, new_owner_bal));
+            fs_opt = Some(charge_split(ctx.legacy_supply_floor_bps, *fee));
         }
         let mut rev = cur_state;
         rev.revoked = true;
@@ -153,26 +184,16 @@ pub fn execute(
             vec![WalRecord::UpsertSessionState {
                 tx_id: rev_tx,
                 state: rev,
-                account_updates: Vec::new(),
-                fee_burned: Amount::ZERO,
+                account_updates,
+                fee_burned: fs_opt.map_or(Amount::ZERO, |s| s.burned),
             }],
-            None,
+            fs_opt,
             *session_id,
             Amount::ZERO,
             "limited key revoked in 1-RTT",
         );
     }
 
-    if state.spent_nullifiers.contains(spend_id) {
-        // Not accepted, and not prefixed "rejected:" either.
-        return Outcome::Answer(NodeRpcResponse::ContractReceipt {
-            accepted: false,
-            contract_id: *spend_id,
-            amount: *amount,
-            new_state_root: state.state_merkle_root(),
-            message: "session spend already finalized".to_owned(),
-        });
-    }
     // The owner may have changed the cap and end date since issuing the key.
     let (max_spend, expiry_unix) = effective_limits(state, &grant);
     if cur_state.revoked || ctx.now_unix > expiry_unix {
@@ -183,26 +204,24 @@ pub fn execute(
     {
         return reject(state, *spend_id, "recipient violates session policy");
     }
+    // `fee` is bound directly into `limited_key_spend_digest` as `fee_cap` (preventing relayer
+    // fee inflation).
     let expected_spend =
-        limited_key_spend_digest(chain, session_id, recipient, *amount, spend_salt);
+        limited_key_spend_digest(chain, session_id, recipient, *amount, *fee, spend_salt);
+    let min_req_fee = weight_min_fee(req, ctx);
     if amount.is_zero()
-        || *fee < ctx.min_fee
+        || require_weight_fee(req, *fee, ctx).is_err()
         || *actor_pubkey != grant.session_pubkey
         || expected_spend != *spend_id
         || !actor_pubkey.verify(expected_spend.as_bytes(), &actor_sig)
     {
         return reject(state, *spend_id, "invalid limited key spend signature");
     }
-    // The key's signature doesn't cover the fee, so whoever relays a spend could pick it.
-    // Unless someone covers it (their signature binds the fee), the fee comes out of the
-    // key's limit and may be at most a few times the minimum. Otherwise a relayer could
-    // charge the owner any fee, outside the limit they agreed to.
     if sponsor.is_none()
         && fee.bits()
-            > ctx
-                .min_fee
+            > min_req_fee
                 .bits()
-                .saturating_mul(LIMITED_KEY_MAX_FEE_MULTIPLE)
+                .saturating_mul(u128::from(LIMITED_KEY_MAX_FEE_MULTIPLE))
     {
         return reject(state, *spend_id, "limited key spend fee too high");
     }
@@ -217,14 +236,18 @@ pub fn execute(
     if new_cum > max_spend {
         return reject(state, *spend_id, "exceeds limited key max_spend allowance");
     }
-    if !state.accounts.contains_key(recipient) {
+    if !state.accounts.contains_key(recipient) && !state.is_archived(recipient) {
         return reject(state, *spend_id, "recipient Pocket not found");
+    }
+    if let Err(err) = state.check_deposit_filter_allowed(&grant.owner, recipient, *amount) {
+        return reject(state, *spend_id, err);
     }
 
     let mut bal_map: BTreeMap<Address, Amount> = BTreeMap::new();
-    let Some(owner_cur) = state.accounts.get(&grant.owner).map(|p| p.state.balance) else {
+    let mut stub_map: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    if !state.accounts.contains_key(&grant.owner) {
         return reject(state, *spend_id, "owner Pocket not found");
-    };
+    }
 
     if let Some((sp_addr, sp_pk, sp_sig_bytes)) = sponsor {
         let Some(sp_sig) = Signature::from_bytes(sp_sig_bytes) else {
@@ -238,50 +261,42 @@ pub fn execute(
         {
             return reject(state, *spend_id, "invalid covered-fee signature");
         }
-        let Some(new_owner_bal) = owner_cur.checked_sub(*amount) else {
-            return reject(state, *spend_id, "insufficient owner balance");
+        let owner_debit = if *sp_addr == grant.owner {
+            match amount.checked_add(*fee) {
+                Some(t) => t,
+                None => return reject(state, *spend_id, "overflow"),
+            }
+        } else {
+            *amount
+        };
+        let new_owner_bal = match debit_balance_checked(state, &grant.owner, owner_debit) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *spend_id, err),
         };
         bal_map.insert(grant.owner, new_owner_bal);
-        let sp_cur = bal_map
-            .get(sp_addr)
-            .copied()
-            .or_else(|| state.accounts.get(sp_addr).map(|p| p.state.balance))
-            .unwrap_or(Amount::ZERO);
-        let Some(new_sp_bal) = sp_cur.checked_sub(*fee) else {
-            return reject(state, *spend_id, "fee coverer has insufficient balance");
-        };
-        bal_map.insert(*sp_addr, new_sp_bal);
+        if *sp_addr != grant.owner {
+            let new_sp_bal = match debit_balance_checked(state, sp_addr, *fee) {
+                Ok(b) => b,
+                Err(err) => return reject(state, *spend_id, err),
+            };
+            bal_map.insert(*sp_addr, new_sp_bal);
+        }
     } else {
         let Some(tot) = amount.checked_add(*fee) else {
             return reject(state, *spend_id, "overflow");
         };
-        let Some(new_owner_bal) = owner_cur.checked_sub(tot) else {
-            return reject(state, *spend_id, "insufficient owner balance");
+        let new_owner_bal = match debit_balance_checked(state, &grant.owner, tot) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *spend_id, err),
         };
         bal_map.insert(grant.owner, new_owner_bal);
     }
 
-    let held = bal_map
-        .get(recipient)
-        .copied()
-        .or_else(|| state.accounts.get(recipient).map(|p| p.state.balance));
-    let Some(rcv_cur) = held else {
-        return reject(
-            state,
-            *spend_id,
-            "the recipient has no Pocket to be paid into",
-        );
-    };
-    // The owner and the sponsor are debited only by the record below. Refuse first when the
-    // recipient cannot hold the payment, so neither of those debits is written.
-    let Some(credited) = rcv_cur.checked_add(*amount) else {
-        return reject(
-            state,
-            *spend_id,
-            "the payment does not fit in the recipient balance",
-        );
-    };
-    bal_map.insert(*recipient, credited);
+    if let Err(err) =
+        credit_account_or_archived(state, &mut bal_map, &mut stub_map, recipient, *amount)
+    {
+        return reject(state, *spend_id, err);
+    }
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let sponsored_tag = if sponsor.is_some() {
@@ -289,32 +304,34 @@ pub fn execute(
     } else {
         ""
     };
-    Change::receipt(
-        vec![
-            WalRecord::UpsertSessionState {
-                tx_id: *spend_id,
-                state: StoredSessionState {
-                    session_id: *session_id,
-                    cumulative_spent: new_cum,
-                    revoked: false,
-                },
-                account_updates: bal_map.into_iter().collect(),
-                fee_burned: fs.burned,
-            },
-            // A note of the payment, so the key's owner can see what it was spent on.
-            WalRecord::LimitedKeySpendNote(StoredLimitedKeySpend {
+    let mut records = vec![
+        WalRecord::UpsertSessionState {
+            tx_id: *spend_id,
+            state: StoredSessionState {
                 session_id: *session_id,
-                spend_id: *spend_id,
-                recipient: *recipient,
-                amount: *amount,
-                fee: if sponsor.is_some() {
-                    Amount::ZERO
-                } else {
-                    *fee
-                },
-                unix: ctx.now_unix,
-            }),
-        ],
+                cumulative_spent: new_cum,
+                revoked: false,
+            },
+            account_updates: bal_map.into_iter().collect(),
+            fee_burned: fs.burned,
+        },
+        // A note of the payment, so the key's owner can see what it was spent on.
+        WalRecord::LimitedKeySpendNote(StoredLimitedKeySpend {
+            session_id: *session_id,
+            spend_id: *spend_id,
+            recipient: *recipient,
+            amount: *amount,
+            fee: if sponsor.is_some() {
+                Amount::ZERO
+            } else {
+                *fee
+            },
+            unix: ctx.now_unix,
+        }),
+    ];
+    records.extend(archive_stub_record(stub_map));
+    Change::receipt(
+        records,
         Some(fs),
         *spend_id,
         *amount,
@@ -343,7 +360,7 @@ mod tests {
     const SHOP: [u8; 32] = [2; 32];
     const PARENT: [u8; 32] = [3; 32];
 
-    fn credits(n: u64) -> Amount {
+    fn credits(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
@@ -353,7 +370,7 @@ mod tests {
             WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: AccountState::new(balance, Amount::from_bits(u64::MAX)),
+                state: AccountState::new(balance, Amount::from_bits(u128::MAX)),
             },
             true,
         );
@@ -378,7 +395,7 @@ mod tests {
         covered_by: Option<&[u8; 32]>,
     ) -> NodeRpcRequest {
         let (spend_id, actor_signature_bytes) = grant
-            .sign_session_spend(chain, recipient, amount, [8; 16])
+            .sign_session_spend(chain, recipient, amount, fee, [8; 16])
             .unwrap();
         NodeRpcRequest::ExecuteLimitedKey {
             is_revoke: false,
@@ -403,7 +420,7 @@ mod tests {
         for covered in [false, true] {
             let mut state = LedgerState::new();
             let owner = fund(&mut state, &OWNER, credits(50));
-            let shop = fund(&mut state, &SHOP, Amount::from_bits(u64::MAX));
+            let shop = fund(&mut state, &SHOP, Amount::from_bits(u128::MAX));
             let parent = fund(&mut state, &PARENT, credits(50));
             let grant =
                 LimitedKeyGrant::issue(&chain, &OWNER, credits(10), None, NOW + 3_600, [4; 32])
@@ -413,7 +430,7 @@ mod tests {
                 &grant,
                 shop,
                 amount,
-                ctx.min_fee,
+                crate::test_fee(&ctx),
                 covered.then_some(&PARENT),
             );
             let owner_before = balance(&state, &owner);
@@ -425,10 +442,7 @@ mod tests {
                     message,
                     ..
                 }) => {
-                    assert_eq!(
-                        message,
-                        "rejected: the payment does not fit in the recipient balance"
-                    );
+                    assert_eq!(message, "rejected: XCR balance overflow");
                 }
                 other => panic!("covered={covered}: expected rejection, got {other:?}"),
             }
@@ -450,12 +464,13 @@ mod tests {
         let shop = fund(
             &mut state,
             &SHOP,
-            Amount::from_bits(u64::MAX - amount.bits()),
+            Amount::from_bits(u128::MAX - amount.bits()),
         );
         let parent = fund(&mut state, &PARENT, credits(50));
         let grant = LimitedKeyGrant::issue(&chain, &OWNER, credits(10), None, NOW + 3_600, [4; 32])
             .unwrap();
-        let req = spend(&chain, &grant, shop, amount, ctx.min_fee, Some(&PARENT));
+        let fee = crate::test_fee(&ctx);
+        let req = spend(&chain, &grant, shop, amount, fee, Some(&PARENT));
         let Outcome::Write(change) = super::execute(&chain, &req, &state, &ctx) else {
             panic!("a credit that lands on the maximum must be accepted");
         };
@@ -468,7 +483,7 @@ mod tests {
         assert!(
             account_updates
                 .iter()
-                .any(|(addr, bal)| { *addr == shop && *bal == Amount::from_bits(u64::MAX) })
+                .any(|(addr, bal)| { *addr == shop && *bal == Amount::from_bits(u128::MAX) })
         );
         assert!(
             account_updates
@@ -476,7 +491,7 @@ mod tests {
                 .any(|(addr, bal)| *addr == owner && *bal == credits(49))
         );
         assert!(account_updates.iter().any(|(addr, bal)| {
-            *addr == parent && *bal == credits(50).checked_sub(ctx.min_fee).unwrap()
+            *addr == parent && *bal == credits(50).checked_sub(fee).unwrap()
         }));
     }
 }

@@ -35,6 +35,9 @@
 //! Deterministic sample values, so every message a table describes can be generated for tests
 //! and pinned as a vector. Nothing here is random: the same seed gives the same values.
 
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 /// How big a sampled message should be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleMode {

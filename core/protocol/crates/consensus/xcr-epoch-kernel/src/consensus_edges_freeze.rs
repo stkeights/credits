@@ -39,12 +39,16 @@ use crate::seal::{
     SEAL_TIME_CAP_EPOCHS, SEAL_TIME_MAX_AHEAD_SECS, SEAL_TIME_MAX_BEHIND_SECS, seal_time_cap_secs,
     seal_time_floor_secs,
 };
+use alloc::vec;
+use alloc::vec::Vec;
+#[allow(deprecated)]
 use xcr_consensus::{
     MAX_COMMITTEE_MEMBERS, MIN_PROLONGED_SILENCE_CPU_SHARES, PROLONGED_SILENCE_START_INTERVALS,
     PROLONGED_SILENCE_STEP_INTERVALS,
 };
 
 /// Compact pin vector for release / freeze probes.
+#[allow(deprecated)]
 pub fn pin_vector() -> Vec<(&'static str, u64)> {
     vec![
         ("quorum_formula_num", 2),
@@ -85,23 +89,26 @@ pub const fn quorum_threshold(w: u64) -> u64 {
 /// Fee-seen identity: a seal may settle at most the fees the view has already seen
 /// (`unsettled_fee_bits`). Claiming more must await; with ops present and fees seen, at least
 /// one bit must settle (CONS-11).
-pub fn fee_seen_required_floor(seen_fees: u64, ops_count: u32, matured_fee_floor_bits: u64) -> u64 {
+pub fn fee_seen_required_floor(
+    seen_fees: u128,
+    ops_count: u32,
+    matured_fee_floor_bits: u128,
+) -> u128 {
     matured_fee_floor_bits
         .min(seen_fees)
-        .max(u64::from(ops_count > 0 && seen_fees > 0))
+        .max(u128::from(ops_count > 0 && seen_fees > 0))
 }
 
-pub fn fee_seen_exceeds(settled_bits: u64, seen_fees: u64) -> bool {
+pub fn fee_seen_exceeds(settled_bits: u128, seen_fees: u128) -> bool {
     settled_bits > seen_fees
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
-    use xcr_consensus::{QuorumCommittee, QuorumMember};
+    use xcr_consensus::{HolderTally, NetworkProfile, QuorumCommittee, QuorumMember, RuleSchedule};
     use xcr_crypto::{Keypair, SignatureScheme};
-    use xcr_ponc::EpochSettlement;
+    use xcr_ponc::{EpochSettlement, reward_vesting_epoch};
     use xcr_primitives::{Amount, EpochId, Hash32};
 
     fn ed(seed: u8) -> Keypair {
@@ -115,7 +122,7 @@ mod tests {
             vec![
                 ("quorum_formula_num", 2),
                 ("quorum_formula_den", 3),
-                ("max_committee_members", 21),
+                ("max_committee_members", 64),
                 ("seal_time_max_behind_secs", 30),
                 ("seal_time_max_ahead_secs", 10),
                 ("seal_time_cap_epochs", 3),
@@ -152,6 +159,12 @@ mod tests {
         );
         assert_eq!(committee.quorum_threshold(), quorum_threshold(300));
         assert_eq!(committee.quorum_threshold(), 201);
+        // SR-20 removed: quorum threshold never drops below floor(2W/3)+1 after any silence.
+        assert_eq!(committee.quorum_threshold_after_silence(0, 0), 201);
+        assert_eq!(
+            committee.quorum_threshold_after_silence(100_000, 1_000),
+            201
+        );
     }
 
     #[test]
@@ -171,6 +184,7 @@ mod tests {
             .collect();
         let settlement = EpochSettlement {
             epoch: EpochId(7),
+            vesting_epoch: reward_vesting_epoch(EpochId(7)),
             minted_emission: Amount::ZERO,
             worker_fee_pool: Amount::ZERO,
             endurance_drip: Amount::ZERO,
@@ -194,6 +208,16 @@ mod tests {
         );
         assert_eq!(a.members(), b.members());
         assert_eq!(a.members().len(), 4);
+        // Golden committee root pinned against silent election/weighting drift.
+        let golden_root = crate::seal::committee_root(&a);
+        assert_eq!(
+            golden_root,
+            Hash32([
+                0xf6, 0xce, 0x07, 0xc2, 0xdc, 0x14, 0x11, 0x97, 0x49, 0x72, 0xac, 0x92, 0x1f, 0x81,
+                0xff, 0xbe, 0x04, 0x9f, 0x52, 0xd8, 0x12, 0xaf, 0x81, 0x2a, 0xe7, 0x68, 0x40, 0x71,
+                0x37, 0x93, 0x7c, 0xc4,
+            ]),
+        );
         // Same facts + different seed still a pure function (replayable).
         let other = Hash32([0xa5; 32]);
         assert_eq!(
@@ -234,12 +258,29 @@ mod tests {
 
     #[test]
     fn nullifier_once_uniqueness_is_pinned() {
-        let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+        // Real protocol-level nullifier deduplication & authoritative pool-value binding via
+        // `HolderTally::count_with_snapshot` and `RuleSchedule::record_holder_signal`.
+        let mut tally = HolderTally::default();
         let nf = [0x11; 32];
-        assert!(seen.insert(nf));
-        assert!(!seen.insert(nf), "same nullifier must not count twice");
-        assert_eq!(seen.len(), 1);
-        assert!(seen.insert([0x22; 32]));
-        assert_eq!(seen.len(), 2);
+        let pool_value: u128 = 10_000_000_000_000;
+        assert!(tally.count_with_snapshot(nf, 1_000, false, pool_value, pool_value));
+        assert!(
+            !tally.count_with_snapshot(nf, 1_000, false, pool_value, pool_value),
+            "same nullifier must not count twice in HolderTally"
+        );
+        assert!(
+            !tally.count_with_snapshot([0x22; 32], 1_000, false, pool_value - 1, pool_value),
+            "mismatched pool snapshot value must be rejected"
+        );
+
+        let mut schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_signalled_activation(0, EpochId(1), 10, 10, |_| {})
+            .expect("signalled schedule");
+        let v = schedule.entries().last().unwrap().rules.version;
+        assert!(schedule.record_holder_signal(v, nf, 500, false, pool_value, pool_value));
+        assert!(
+            !schedule.record_holder_signal(v, nf, 500, false, pool_value, pool_value),
+            "duplicate nullifier must be rejected by RuleSchedule::record_holder_signal"
+        );
     }
 }

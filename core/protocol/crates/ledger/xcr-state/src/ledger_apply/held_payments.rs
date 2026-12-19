@@ -46,17 +46,18 @@ impl LedgerState {
     ) {
         if let Some(cl) = held_payment {
             let cid = cl.claim_id;
-            let new_locked = if !cl.closed {
-                cl.amount.bits() as u128
-            } else {
-                0
-            };
+            let new_locked = if !cl.closed { cl.amount.bits() } else { 0 };
             let new_h = (update_acc && !cl.closed).then(|| held_payment_leaf_hash(&cl));
-            let old = self.held_payments.insert(cid, cl);
+            // Closed held payments do not enter `state_tree`; prune them from hot RAM.
+            let old = if cl.closed {
+                self.held_payments.remove(&cid)
+            } else {
+                self.held_payments.insert(cid, cl)
+            };
             let old_locked = old
                 .as_ref()
                 .filter(|o| !o.closed)
-                .map_or(0, |o| o.amount.bits() as u128);
+                .map_or(0, |o| o.amount.bits());
             self.locked_contracts_total_bits =
                 self.locked_contracts_total_bits - old_locked + new_locked;
             if update_acc {

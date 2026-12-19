@@ -100,9 +100,9 @@ fn check<T: Debug + PartialEq>(
 fn special_requests() -> Vec<NodeRpcRequest> {
     let fast_pay = |nullifier: Option<Hash32>, sig_len: usize, proof_len: usize| {
         NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction {
-                id: Hash32::from_bytes([1; 32]),
-                kind: TransactionKind::FastTransfer {
+            tx: Transaction::new(
+                Hash32::from_bytes([1; 32]),
+                TransactionKind::FastTransfer {
                     from: Address::from_bytes([2; 32]),
                     to_stealth: Address::from_bytes([3; 32]),
                     stealth_view_tag: 9,
@@ -112,8 +112,8 @@ fn special_requests() -> Vec<NodeRpcRequest> {
                     commitment: Hash32::from_bytes([4; 32]),
                     innocence_nullifier: nullifier,
                 },
-                signature_bytes: vec![6; sig_len],
-            },
+                vec![6; sig_len],
+            ),
             value_commitment: [7; 32],
             bulletproof_672: vec![8; proof_len],
         }
@@ -125,7 +125,11 @@ fn special_requests() -> Vec<NodeRpcRequest> {
     vec![
         fast_pay(None, 0, 0),
         fast_pay(Some(Hash32::from_bytes([9; 32])), 65, 672),
-        fast_pay(Some(Hash32::from_bytes([9; 32])), 65_535, 65_535),
+        fast_pay(
+            Some(Hash32::from_bytes([9; 32])),
+            xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES,
+            1_024,
+        ),
         wrap(NodeRpcRequest::GetStatus),
         wrap(NodeRpcRequest::ShutdownDaemon),
         wrap(NodeRpcRequest::GetAccount {
@@ -183,7 +187,7 @@ fn every_request_round_trips_and_survives_corruption() {
         None,
     );
     println!("{messages} request samples, {compared} corrupted inputs probed");
-    assert_eq!(request_table::TAGS.len(), 131);
+    assert_eq!(request_table::TAGS.len(), 134);
 }
 
 #[test]

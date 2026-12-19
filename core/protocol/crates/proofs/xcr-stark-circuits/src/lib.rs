@@ -39,7 +39,10 @@
 //! - Private unspent-note holder consent signals ([`holder_signal`]).
 //! - Quantum-safe Merkle-sum Proof of Reserves ([`pq_reserves`]).
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod association_set_air;
 pub mod association_set_proof;
@@ -51,23 +54,40 @@ pub mod pool_tx;
 pub mod pq_reserves;
 pub mod pq_reserves_freeze;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 pub use pq_reserves_freeze::{
     PIN_LIABILITY_COMMITMENT, PQ_SOLVENCY_AIR_ID_NEXT, pin_liability_commitment,
     pin_vector as pq_reserves_pin_vector, pq_reserves_digests_match_pins,
 };
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 pub use association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, compute_exclusion_nullifier,
     prove_clean_origin, verify_clean_origin,
 };
+pub use pool::{
+    ASSET_CM_DOMAIN, ASSET_ID_DOMAIN, COMPACT_NOTE_HEADER_BYTES, CompactNoteHeader,
+    DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EraCompactionPolicy, MAX_ASSET_MEMO_BYTES,
+    RETIRED_ERA_ARCHIVE_DOMAIN, RETIRED_ERA_ARCHIVE_ROOT_BYTES, RetiredEraArchiveRoot,
+    asset_digest, compact_view_tag, create_note_v3_with_asset, create_note_with_asset,
+    note_commitment_with_asset,
+};
+pub use pool_tx::{build_pool_tx_pq128_asset, build_pool_tx_pq128_asset_in_era};
 pub use pq_reserves::{
-    PQ_SOLVENCY_STATEMENT_BYTES, PqCustomerReserveEntry, PqCustomerSumSibling, PqCustomerTree,
-    PqSolvencyProof, PqSolvencyStatement, build_pq_customer_tree, customer_leaf_commitment,
-    merge_customer_nodes, merge_customer_sum_nodes, prove_pq_solvency,
-    prove_pq_solvency_with_os_rng, rpo_merge_sum, solvency_liability_commitment,
-    verify_pq_solvency,
+    MAX_SOLVENCY_VALUE, PQ_CUSTOMER_SUM_SIBLING_V3_BYTES, PQ_RES_LEAF_DOMAIN_V3,
+    PQ_RES_NODE_DOMAIN_V3, PQ_RES_SUM_DOMAIN_V3, PQ_SOLVENCY_DOMAIN_V3,
+    PQ_SOLVENCY_STATEMENT_BYTES, PqCustomerReserveEntry, PqCustomerReserveEntryV3,
+    PqCustomerSumSibling, PqCustomerSumSiblingV3, PqCustomerTree, PqCustomerTreeV3,
+    PqSolvencyAirV3, PqSolvencyProof, PqSolvencyProofV3, PqSolvencyStatement,
+    PqSolvencyStatementV3, build_pq_customer_tree, build_pq_customer_tree_v3,
+    customer_leaf_commitment, customer_leaf_commitment_v3, merge_customer_nodes,
+    merge_customer_nodes_v3, merge_customer_sum_nodes, merge_customer_sum_nodes_v3,
+    prove_pq_solvency, prove_pq_solvency_with_os_rng, prove_solvency_v3,
+    prove_solvency_v3_with_params, rpo_merge_sum, rpo_merge_sum_v3, solvency_liability_commitment,
+    solvency_liability_commitment_v3, verify_customer_inclusion_v3, verify_pq_solvency,
+    verify_solvency_v3, verify_solvency_v3_with_params,
 };
 
 #[allow(dead_code, deprecated, unused_imports)]

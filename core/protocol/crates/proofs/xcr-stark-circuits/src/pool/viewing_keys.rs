@@ -34,16 +34,20 @@
 
 //! Incoming and full viewing keys for shielded notes.
 
+use alloc::vec::Vec;
 use xcr_crypto::{ML_KEM_768, MlKemDecapsulationKey, PreparedMlKemDecapsKey};
 
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::Digest;
 
-use super::keys::derive_scan_keypair;
+use super::keys::{DIVERSIFIER_BYTES, derive_scan_keypair, diversify_owner};
 use super::note_tree::MAX_NOTE_ERA;
 use super::notes::{
-    EncryptedNote, MAX_NOTE_VALUE, Note, cheap_kex_view_tag, digest_bytes, digest_from_bytes,
-    mac_for_note, nullifier_in_era, xor_keystream,
+    CompactNoteHeader, DEFAULT_SCRIPT_ROOT, EncryptedNote, MAX_ASSET_MEMO_BYTES, MAX_NOTE_VALUE,
+    MEMO_PADDED_BYTES, NATIVE_ASSET_ID, NOTE_PLAIN_FLAG_ASSET, NOTE_PLAINTEXT_BYTES, Note,
+    cheap_kex_view_tag, compact_view_tag, derive_note_shared_secret_v3, digest_bytes,
+    digest_from_bytes, mac_for_note_ext, note_view_tag, nullifier_in_era, pq_view_tag_v3,
+    xor_keystream,
 };
 use super::{ct_eq_slice, zeroize_bytes, zeroize_fp4};
 
@@ -113,6 +117,33 @@ impl IncomingViewingKey {
         xcr_crypto::x25519_basepoint(&self.scan_sk)
     }
 
+    /// Evaluates a 35-byte [`CompactNoteHeader`] against this incoming viewing key using a single
+    /// X25519 scalar multiplication, skipping ~255/256 non-owner headers before downloading the
+    /// full ~1.75 KB [`EncryptedNote`] and running ML-KEM-768 decapsulation.
+    ///
+    /// Rejects all-zero and RFC 7748 low-order X25519 ephemeral public keys and zeroizes the
+    /// intermediate shared secret before returning.
+    pub fn matches_compact_header(&self, header: &CompactNoteHeader) -> bool {
+        if ct_eq_slice(&header.eph_pk, &[0u8; 32]) {
+            return false;
+        }
+        let mut x_ss = xcr_crypto::x25519(&self.scan_sk, &header.eph_pk);
+        let is_zero = ct_eq_slice(&x_ss, &[0u8; 32]);
+        let tag_matches = compact_view_tag(&x_ss, &header.eph_pk) == header.view_tag;
+        zeroize_bytes(&mut x_ss);
+        !is_zero && tag_matches
+    }
+
+    /// Shard-scoped wrapper around [`Self::matches_compact_header`]: rejects headers outside
+    /// `expected_shard` before performing X25519 scalar multiplication.
+    pub fn matches_compact_header_for_shard(
+        &self,
+        header: &CompactNoteHeader,
+        expected_shard: u16,
+    ) -> bool {
+        header.shard_hint == expected_shard && self.matches_compact_header(header)
+    }
+
     /// `xcrivk1_<hex: owner (32) ‖ ML-KEM decapsulation key>`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = digest_bytes(&self.owner).to_vec();
@@ -132,14 +163,30 @@ impl IncomingViewingKey {
         Self::from_parts(owner, MlKemDecapsulationKey::from_bytes(dk))
     }
 
-    /// Decrypts `out` if it was sent to this key (and its commitment matches the contents),
-    /// returning `(note, ran_ml_kem)`.
-    ///
-    /// Tagged notes (`ephemeral_x25519: Some(_)`) check the 1-byte X25519 view tag first and
-    /// return `(None, false)` on mismatch or low-order point, bypassing ~255/256 ML-KEM-768
-    /// decapsulations. Legacy untagged notes (`ephemeral_x25519: None`) always run ML-KEM-768.
+    /// Decrypts `out` if it was sent to this key's canonical base address (and its commitment
+    /// matches the contents), returning `(note, ran_ml_kem)`.
     pub fn decrypt_with_stats(&self, out: &EncryptedNote) -> (Option<Note>, bool) {
-        if let Some(eph_pub) = &out.ephemeral_x25519 {
+        self.decrypt_for_owner_with_stats(out, &self.owner)
+    }
+
+    /// Decrypts `out` addressed to a diversified address derived from `diversifier`.
+    pub fn decrypt_diversified(
+        &self,
+        out: &EncryptedNote,
+        diversifier: &[u8; DIVERSIFIER_BYTES],
+    ) -> Option<Note> {
+        let owner_d = diversify_owner(&self.owner, diversifier);
+        self.decrypt_for_owner_with_stats(out, &owner_d).0
+    }
+
+    fn decrypt_for_owner_with_stats(
+        &self,
+        out: &EncryptedNote,
+        expected_owner: &Digest,
+    ) -> (Option<Note>, bool) {
+        if !out.pq_view_tag
+            && let Some(eph_pub) = &out.ephemeral_x25519
+        {
             let mut x_ss = xcr_crypto::x25519(&self.scan_sk, eph_pub);
             let is_zero = ct_eq_slice(&x_ss, &[0u8; 32]);
             let tag_matches = cheap_kex_view_tag(&x_ss, eph_pub, &out.cm) == out.view_tag;
@@ -148,24 +195,61 @@ impl IncomingViewingKey {
                 return (None, false);
             }
         }
-        let Ok(mut ss) = self.prepared_kem_dk.decapsulate(&out.kem_ciphertext) else {
+        let Ok(mut kem_ss) = self.prepared_kem_dk.decapsulate(&out.kem_ciphertext) else {
             return (None, true);
         };
-        let expected_mac = mac_for_note(
-            &ss,
+        let mut enc_ss = if out.pq_view_tag {
+            match &out.ephemeral_x25519 {
+                Some(eph_pub) => {
+                    let mut x_ss = xcr_crypto::x25519(&self.scan_sk, eph_pub);
+                    let is_zero = ct_eq_slice(&x_ss, &[0u8; 32]);
+                    let ok = !is_zero
+                        && pq_view_tag_v3(&x_ss, &kem_ss, eph_pub, &out.cm) == out.view_tag;
+                    if !ok {
+                        zeroize_bytes(&mut x_ss);
+                        zeroize_bytes(&mut kem_ss);
+                        return (None, true);
+                    }
+                    let combined = derive_note_shared_secret_v3(
+                        &x_ss,
+                        &kem_ss,
+                        eph_pub,
+                        &out.kem_ciphertext,
+                        &out.cm,
+                    );
+                    zeroize_bytes(&mut x_ss);
+                    zeroize_bytes(&mut kem_ss);
+                    combined
+                }
+                None => {
+                    if note_view_tag(&kem_ss) != out.view_tag {
+                        zeroize_bytes(&mut kem_ss);
+                        return (None, true);
+                    }
+                    kem_ss
+                }
+            }
+        } else {
+            kem_ss
+        };
+        let expected_mac = mac_for_note_ext(
+            &enc_ss,
             &out.cm,
             out.view_tag,
             out.ephemeral_x25519.as_ref(),
             &out.payload,
+            out.pq_view_tag,
+            &out.scan_hint,
+            &out.out_ciphertext,
         );
         if !ct_eq_slice(&expected_mac, &out.mac) {
-            zeroize_bytes(&mut ss);
+            zeroize_bytes(&mut enc_ss);
             return (None, true);
         }
-        let mut plain = xor_keystream(&ss, &out.payload);
-        zeroize_bytes(&mut ss);
+        let mut plain = xor_keystream(&enc_ss, &out.payload);
+        zeroize_bytes(&mut enc_ss);
         let parsed = (|| -> Option<Note> {
-            if plain.len() < 32 {
+            if plain.len() != NOTE_PLAINTEXT_BYTES {
                 return None;
             }
             let value = u64::from_le_bytes(plain[..8].try_into().ok()?);
@@ -174,11 +258,32 @@ impl IncomingViewingKey {
                 Fp::from_canonical(u64::from_le_bytes(plain[16..24].try_into().ok()?))?,
                 Fp::from_canonical(u64::from_le_bytes(plain[24..32].try_into().ok()?))?,
             ];
+            let raw_meta = u16::from_le_bytes([plain[32], plain[33]]);
+            let has_asset = (raw_meta & NOTE_PLAIN_FLAG_ASSET) != 0;
+            let memo_len = (raw_meta & !NOTE_PLAIN_FLAG_ASSET) as usize;
+            let (asset_id, memo) = if has_asset {
+                if memo_len > MAX_ASSET_MEMO_BYTES || plain[66 + memo_len..].iter().any(|&b| b != 0)
+                {
+                    return None;
+                }
+                let asset_id: [u8; 32] = plain[34..66].try_into().ok()?;
+                if asset_id == NATIVE_ASSET_ID {
+                    return None;
+                }
+                (asset_id, plain[66..66 + memo_len].to_vec())
+            } else {
+                if memo_len > MEMO_PADDED_BYTES || plain[34 + memo_len..].iter().any(|&b| b != 0) {
+                    return None;
+                }
+                (NATIVE_ASSET_ID, plain[34..34 + memo_len].to_vec())
+            };
             let note = Note {
-                owner: self.owner,
+                owner: *expected_owner,
                 value,
                 r,
-                memo: plain[32..].to_vec(),
+                memo,
+                asset_id,
+                script_root: DEFAULT_SCRIPT_ROOT,
             };
             let cm_ok = ct_eq_slice(&digest_bytes(&note.commitment()), &digest_bytes(&out.cm));
             (value <= MAX_NOTE_VALUE && cm_ok).then_some(note)

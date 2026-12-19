@@ -1,0 +1,754 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! **Ephemeral RPO-XMSS Committee Signing Key** (`Q-02` Tier-A).
+//!
+//! Height-10 Merkle tree (`1,024` one-time leaves) of STARK-friendly **RPO-256** WOTS+ (`w = 16`)
+//! keys over the Goldilocks field (`p = 2^64 - 2^32 + 1`). Designed for ephemeral per-epoch
+//! committee/consensus voting where signatures can later be recursively aggregated inside a
+//! Goldilocks STARK without SHA-256 bit-decomposition overhead.
+//!
+//! **Forward-secure spent-leaf zeroization:** [`RpoXmssKeypair`] expands all per-leaf seeds at
+//! construction, immediately wipes the master seed, never implements `Clone`, tracks each leaf's
+//! spent flag, and immediately overwrites `leaf_secrets[idx]` via `xcr_crypto::zeroize_bytes`
+//! (re-exported from `xcr_csprng::zeroize_bytes`) the moment a leaf is used to sign.
+
+#![forbid(unsafe_code)]
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+
+use xcr_crypto::{domain_hash, zeroize_bytes, zeroize_slice};
+
+use crate::field::{Fp, P};
+use crate::par;
+use crate::rpo::{self, Digest};
+
+/// Height of the ephemeral RPO-XMSS Merkle tree (`2^10 = 1,024` leaves).
+pub const RPO_XMSS_HEIGHT: usize = 10;
+
+/// Maximum number of one-time signatures per [`RpoXmssKeypair`] (`1,024`).
+pub const RPO_XMSS_MAX_LEAVES: usize = 1 << RPO_XMSS_HEIGHT;
+
+/// Number of consensus step slots reserved per round in [`leaf_index`] (`0..4`).
+pub const RPO_XMSS_STEPS_PER_ROUND: u8 = 4;
+
+/// Winternitz parameter `w = 16` (`4` bits per chain step, `15` steps max).
+pub const RPO_WOTS_W: u32 = 16;
+
+/// Number of message nibble chains covering a 4×64-bit Goldilocks RPO-256 digest (`256 / 4 = 64`).
+pub const RPO_WOTS_LEN1: usize = 64;
+
+/// Number of checksum nibble chains (`64 * 15 = 960 < 16^3 = 4,096`).
+pub const RPO_WOTS_LEN2: usize = 3;
+
+/// Total WOTS+ chains per RPO-XMSS leaf (`64 + 3 = 67`).
+pub const RPO_WOTS_CHAINS: usize = RPO_WOTS_LEN1 + RPO_WOTS_LEN2;
+
+/// Canonical wire length in bytes of an [`RpoXmssPublicKey`] (`4 * 8 = 32` bytes).
+pub const RPO_XMSS_PUBLIC_KEY_BYTES: usize = 32;
+
+/// Canonical wire length in bytes of an [`RpoXmssSignature`]:
+/// `2 (leaf_index) + 32 (pub_seed) + 67 * 32 (wots) + 10 * 32 (auth_path) = 2,498` bytes.
+pub const RPO_XMSS_SIGNATURE_BYTES: usize = 2 + 32 + RPO_WOTS_CHAINS * 32 + RPO_XMSS_HEIGHT * 32;
+
+/// RPO domain tags (spaced by `0x0010_0000`, all strictly below `2^32` and disjoint from pool/AIR tags).
+const DOMAIN_CHAIN: u64 = 0x5810_0000;
+const DOMAIN_LEAF: u64 = 0x5820_0000;
+const DOMAIN_NODE: u64 = 0x5830_0000;
+const DOMAIN_MSG: u64 = 0x5840_0000;
+const DOMAIN_CHAIN_SK: u64 = 0x5850_0000;
+
+/// Deterministic mapping from consensus `(round, step)` to a unique leaf index in
+/// `0..RPO_XMSS_MAX_LEAVES`, returning `None` if `step >= RPO_XMSS_STEPS_PER_ROUND` or the slot
+/// overflows `RPO_XMSS_MAX_LEAVES`.
+#[inline]
+#[must_use]
+pub const fn leaf_index(round: u64, step: u8) -> Option<usize> {
+    if step >= RPO_XMSS_STEPS_PER_ROUND {
+        return None;
+    }
+    let Some(base) = round.checked_mul(RPO_XMSS_STEPS_PER_ROUND as u64) else {
+        return None;
+    };
+    let Some(idx) = base.checked_add(step as u64) else {
+        return None;
+    };
+    if idx >= RPO_XMSS_MAX_LEAVES as u64 {
+        return None;
+    }
+    Some(idx as usize)
+}
+
+/// Errors returned when signing with an [`RpoXmssKeypair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpoXmssError {
+    /// Requested leaf index is outside `0..RPO_XMSS_MAX_LEAVES` (or `(round, step)` out of range).
+    IndexOutOfRange,
+    /// Requested leaf was already spent and its secret has been zeroized.
+    LeafAlreadySpent(usize),
+}
+
+impl fmt::Display for RpoXmssError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IndexOutOfRange => write!(
+                f,
+                "RPO-XMSS leaf index exceeds capacity ({RPO_XMSS_MAX_LEAVES})"
+            ),
+            Self::LeafAlreadySpent(idx) => {
+                write!(f, "RPO-XMSS leaf {idx} was already spent (reuse forbidden)")
+            }
+        }
+    }
+}
+
+impl core::error::Error for RpoXmssError {}
+
+/// RPO-XMSS public key: the 4-element Goldilocks Merkle root stored as canonical `u64` limbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RpoXmssPublicKey(pub [u64; 4]);
+
+impl RpoXmssPublicKey {
+    /// Encodes the 4 canonical Goldilocks limbs as 32 little-endian bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; RPO_XMSS_PUBLIC_KEY_BYTES] {
+        let mut out = [0u8; RPO_XMSS_PUBLIC_KEY_BYTES];
+        for (i, limb) in self.0.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+        }
+        out
+    }
+
+    /// Parses canonical 32-byte little-endian encoding, rejecting wrong lengths and any limb
+    /// `>= P` (Goldilocks modulus).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != RPO_XMSS_PUBLIC_KEY_BYTES {
+            return None;
+        }
+        Some(Self(read_canonical_limbs(bytes)?))
+    }
+
+    /// Verifies `sig` over `message` against this Merkle root.
+    #[must_use]
+    pub fn verify(&self, message: &[u8], sig: &RpoXmssSignature) -> bool {
+        let Some(expected_root) = limbs_to_digest(&self.0) else {
+            return false;
+        };
+        let leaf_idx = sig.leaf_index as usize;
+        if leaf_idx >= RPO_XMSS_MAX_LEAVES {
+            return false;
+        }
+        let Some(pub_seed) = limbs_to_digest(&sig.pub_seed) else {
+            return false;
+        };
+        let msg_digest = hash_message(&pub_seed, &expected_root, leaf_idx as u32, message);
+        let digits = message_digits(&msg_digest);
+
+        let mut endpoints = [Fp::ZERO; 4 + RPO_WOTS_CHAINS * 4];
+        endpoints[..4].copy_from_slice(&pub_seed);
+        for (c, &d) in digits.iter().enumerate() {
+            let Some(cur) = limbs_to_digest(&sig.wots[c]) else {
+                return false;
+            };
+            let end = wots_chain(
+                cur,
+                &pub_seed,
+                leaf_idx as u32,
+                c as u32,
+                d,
+                (RPO_WOTS_W - 1) - d,
+            );
+            let off = 4 + c * 4;
+            endpoints[off..off + 4].copy_from_slice(&end);
+        }
+        let mut node =
+            rpo::hash_elements_in_domain(&endpoints, Fp::new(DOMAIN_LEAF + leaf_idx as u64));
+
+        let mut idx = leaf_idx;
+        for (lvl, sib_limbs) in sig.auth_path.iter().enumerate() {
+            let Some(sib) = limbs_to_digest(sib_limbs) else {
+                return false;
+            };
+            let parent_idx = idx >> 1;
+            let domain = node_domain(lvl + 1, parent_idx);
+            node = if (idx & 1) == 0 {
+                rpo::merge_in_domain(&node, &sib, domain)
+            } else {
+                rpo::merge_in_domain(&sib, &node, domain)
+            };
+            idx = parent_idx;
+        }
+        if idx != 0 {
+            return false;
+        }
+        digest_to_limbs(&node) == self.0
+    }
+}
+
+/// One-time RPO-XMSS signature (leaf index, public seed, 67 WOTS+ chain values, height-10 path).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpoXmssSignature {
+    pub leaf_index: u16,
+    pub pub_seed: [u64; 4],
+    pub wots: Box<[[u64; 4]; RPO_WOTS_CHAINS]>,
+    pub auth_path: [[u64; 4]; RPO_XMSS_HEIGHT],
+}
+
+impl RpoXmssSignature {
+    /// Encodes the signature canonically in little-endian wire order
+    /// (`leaf_index: u16 || pub_seed || wots[0..67] || auth_path[0..10]`,
+    /// [`RPO_XMSS_SIGNATURE_BYTES`] = 2,498 bytes).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RPO_XMSS_SIGNATURE_BYTES);
+        out.extend_from_slice(&self.leaf_index.to_le_bytes());
+        write_limbs(&self.pub_seed, &mut out);
+        for chain in self.wots.iter() {
+            write_limbs(chain, &mut out);
+        }
+        for node in &self.auth_path {
+            write_limbs(node, &mut out);
+        }
+        debug_assert_eq!(out.len(), RPO_XMSS_SIGNATURE_BYTES);
+        out
+    }
+
+    /// Decodes a canonical [`RPO_XMSS_SIGNATURE_BYTES`]-byte signature, rejecting any wrong
+    /// length, out-of-range `leaf_index >= RPO_XMSS_MAX_LEAVES`, or non-canonical Goldilocks limb
+    /// `>= P`.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != RPO_XMSS_SIGNATURE_BYTES {
+            return None;
+        }
+        let leaf_index = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if usize::from(leaf_index) >= RPO_XMSS_MAX_LEAVES {
+            return None;
+        }
+        let mut pos = 2usize;
+        let pub_seed = read_canonical_limbs(&bytes[pos..pos + 32])?;
+        pos += 32;
+
+        let mut wots = Box::new([[0u64; 4]; RPO_WOTS_CHAINS]);
+        for chain in wots.iter_mut() {
+            *chain = read_canonical_limbs(&bytes[pos..pos + 32])?;
+            pos += 32;
+        }
+
+        let mut auth_path = [[0u64; 4]; RPO_XMSS_HEIGHT];
+        for node in &mut auth_path {
+            *node = read_canonical_limbs(&bytes[pos..pos + 32])?;
+            pos += 32;
+        }
+        debug_assert_eq!(pos, RPO_XMSS_SIGNATURE_BYTES);
+
+        Some(Self {
+            leaf_index,
+            pub_seed,
+            wots,
+            auth_path,
+        })
+    }
+}
+
+/// Ephemeral, stateful height-10 RPO-XMSS committee keypair.
+///
+/// Intentionally does **not** implement `Clone`, redacts secrets in [`fmt::Debug`], zeroizes each
+/// leaf's secret immediately upon signing, and zeroizes all remaining secrets on [`Drop`].
+pub struct RpoXmssKeypair {
+    public_key: RpoXmssPublicKey,
+    pub_seed: [u64; 4],
+    leaf_secrets: Vec<[u8; 32]>,
+    spent: [bool; RPO_XMSS_MAX_LEAVES],
+    levels: Vec<Vec<Digest>>,
+}
+
+impl fmt::Debug for RpoXmssKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpoXmssKeypair")
+            .field("public_key", &self.public_key)
+            .field("spent_count", &self.spent_count())
+            .field("leaf_secrets", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for RpoXmssKeypair {
+    fn drop(&mut self) {
+        for s in &mut self.leaf_secrets {
+            zeroize_bytes(s);
+        }
+    }
+}
+
+impl RpoXmssKeypair {
+    /// Generates a fresh ephemeral RPO-XMSS keypair using the operating-system CSPRNG.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self::from_seed(xcr_crypto::os_random_32())
+    }
+
+    /// Deterministically expands a height-10 RPO-XMSS keypair from `master_seed`, immediately
+    /// zeroizing `master_seed` once the per-leaf secrets are derived.
+    #[must_use]
+    pub fn from_seed(mut master_seed: [u8; 32]) -> Self {
+        let pub_seed_digest = derive_pub_seed(&master_seed);
+        let pub_seed = digest_to_limbs(&pub_seed_digest);
+        let leaf_secrets: Vec<[u8; 32]> = (0..RPO_XMSS_MAX_LEAVES)
+            .map(|i| {
+                domain_hash(
+                    "XCR.RPO_XMSS.LEAF_SEED.V1",
+                    &[&master_seed, &(i as u32).to_le_bytes()],
+                )
+                .0
+            })
+            .collect();
+        zeroize_bytes(&mut master_seed);
+
+        let leaves = par::par_ranges(RPO_XMSS_MAX_LEAVES, 8, |range| {
+            range
+                .map(|i| wots_leaf_pk(&leaf_secrets[i], &pub_seed_digest, i as u32))
+                .collect()
+        });
+
+        let mut levels = Vec::with_capacity(RPO_XMSS_HEIGHT + 1);
+        levels.push(leaves);
+        for lvl in 1..=RPO_XMSS_HEIGHT {
+            let prev = levels.last().expect("non-empty levels");
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for (j, pair) in prev.as_chunks::<2>().0.iter().enumerate() {
+                next.push(rpo::merge_in_domain(
+                    &pair[0],
+                    &pair[1],
+                    node_domain(lvl, j),
+                ));
+            }
+            levels.push(next);
+        }
+
+        let root = levels[RPO_XMSS_HEIGHT][0];
+        Self {
+            public_key: RpoXmssPublicKey(digest_to_limbs(&root)),
+            pub_seed,
+            leaf_secrets,
+            spent: [false; RPO_XMSS_MAX_LEAVES],
+            levels,
+        }
+    }
+
+    /// Returns the public Merkle root.
+    #[inline]
+    #[must_use]
+    pub const fn public_key(&self) -> RpoXmssPublicKey {
+        self.public_key
+    }
+
+    /// Returns `true` if leaf `index` has already been spent.
+    #[inline]
+    #[must_use]
+    pub fn is_spent(&self, index: usize) -> bool {
+        self.spent.get(index).copied().unwrap_or(false)
+    }
+
+    /// Returns the number of spent leaves.
+    #[must_use]
+    pub fn spent_count(&self) -> usize {
+        self.spent.iter().filter(|&&s| s).count()
+    }
+
+    /// Signs `message` using the deterministic slot `(round, step)` mapped by [`leaf_index`].
+    pub fn sign_for_slot(
+        &mut self,
+        round: u64,
+        step: u8,
+        message: &[u8],
+    ) -> Result<RpoXmssSignature, RpoXmssError> {
+        let idx = leaf_index(round, step).ok_or(RpoXmssError::IndexOutOfRange)?;
+        self.sign_leaf(idx, message)
+    }
+
+    /// Signs `message` using one-time leaf `index`, immediately marking it spent and zeroizing its
+    /// secret seed before returning.
+    pub fn sign_leaf(
+        &mut self,
+        index: usize,
+        message: &[u8],
+    ) -> Result<RpoXmssSignature, RpoXmssError> {
+        if index >= RPO_XMSS_MAX_LEAVES {
+            return Err(RpoXmssError::IndexOutOfRange);
+        }
+        if self.spent[index] {
+            return Err(RpoXmssError::LeafAlreadySpent(index));
+        }
+        self.spent[index] = true;
+        let mut leaf_secret = self.leaf_secrets[index];
+        zeroize_bytes(&mut self.leaf_secrets[index]);
+
+        let pub_seed_digest = self.pub_seed.map(Fp::new);
+        let root_digest = self.public_key.0.map(Fp::new);
+        let msg_digest = hash_message(&pub_seed_digest, &root_digest, index as u32, message);
+        let digits = message_digits(&msg_digest);
+
+        let mut wots = Box::new([[0u64; 4]; RPO_WOTS_CHAINS]);
+        for (c, &d) in digits.iter().enumerate() {
+            let mut sk = wots_chain_secret(&leaf_secret, &pub_seed_digest, index as u32, c as u32);
+            let sig_node = wots_chain(sk, &pub_seed_digest, index as u32, c as u32, 0, d);
+            zeroize_slice(&mut sk);
+            wots[c] = digest_to_limbs(&sig_node);
+        }
+        zeroize_bytes(&mut leaf_secret);
+
+        let mut auth_path = [[0u64; 4]; RPO_XMSS_HEIGHT];
+        let mut idx = index;
+        for (lvl, slot) in auth_path.iter_mut().enumerate() {
+            *slot = digest_to_limbs(&self.levels[lvl][idx ^ 1]);
+            idx >>= 1;
+        }
+
+        Ok(RpoXmssSignature {
+            leaf_index: index as u16,
+            pub_seed: self.pub_seed,
+            wots,
+            auth_path,
+        })
+    }
+}
+
+#[inline]
+fn write_limbs(limbs: &[u64; 4], out: &mut Vec<u8>) {
+    for limb in limbs {
+        out.extend_from_slice(&limb.to_le_bytes());
+    }
+}
+
+#[inline]
+fn read_canonical_limbs(bytes: &[u8]) -> Option<[u64; 4]> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut limbs = [0u64; 4];
+    for (i, limb) in limbs.iter_mut().enumerate() {
+        let v = u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().ok()?);
+        if v >= P {
+            return None;
+        }
+        *limb = v;
+    }
+    Some(limbs)
+}
+
+#[inline]
+fn digest_to_limbs(d: &Digest) -> [u64; 4] {
+    [d[0].value(), d[1].value(), d[2].value(), d[3].value()]
+}
+
+#[inline]
+fn limbs_to_digest(limbs: &[u64; 4]) -> Option<Digest> {
+    if limbs.iter().any(|&v| v >= P) {
+        return None;
+    }
+    Some([
+        Fp::new(limbs[0]),
+        Fp::new(limbs[1]),
+        Fp::new(limbs[2]),
+        Fp::new(limbs[3]),
+    ])
+}
+
+#[inline]
+fn node_domain(height: usize, node_index: usize) -> Fp {
+    Fp::new(DOMAIN_NODE + ((height as u64) << 12) + (node_index as u64))
+}
+
+fn derive_pub_seed(master_seed: &[u8; 32]) -> Digest {
+    let mut out = [Fp::ZERO; 4];
+    let mut counter = 0u64;
+    let mut idx = 0usize;
+    while idx < 4 {
+        let h = domain_hash(
+            "XCR.RPO_XMSS.PUB_SEED.V1",
+            &[master_seed, &counter.to_le_bytes()],
+        )
+        .0;
+        counter += 1;
+        for chunk in h.as_chunks::<8>().0 {
+            let v = u64::from_le_bytes(*chunk);
+            if v < P && idx < 4 {
+                out[idx] = Fp::new(v);
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
+fn bytes32_to_fp8(bytes: &[u8; 32]) -> [Fp; 8] {
+    let mut out = [Fp::ZERO; 8];
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = Fp::new(u64::from(u32::from_le_bytes(*chunk)));
+    }
+    out
+}
+
+#[inline]
+fn wots_chain_secret(
+    leaf_secret: &[u8; 32],
+    pub_seed: &Digest,
+    leaf_idx: u32,
+    chain_idx: u32,
+) -> Digest {
+    let mut state = [Fp::ZERO; rpo::STATE_WIDTH];
+    let ls = bytes32_to_fp8(leaf_secret);
+    state[..8].copy_from_slice(&ls);
+    state[rpo::CAPACITY_START] = pub_seed[0];
+    state[rpo::CAPACITY_START + 1] =
+        Fp::new(DOMAIN_CHAIN_SK + ((leaf_idx as u64) << 8) + chain_idx as u64);
+    state[rpo::CAPACITY_START + 2] = pub_seed[1];
+    state[rpo::CAPACITY_START + 3] = pub_seed[2];
+    rpo::permute(&mut state);
+    let out = rpo::digest_of(&state);
+    zeroize_slice(&mut state);
+    out
+}
+
+#[inline]
+fn wots_chain(
+    mut cur: Digest,
+    pub_seed: &Digest,
+    leaf_idx: u32,
+    chain_idx: u32,
+    start: u32,
+    steps: u32,
+) -> Digest {
+    let packed_idx = Fp::new(((leaf_idx as u64) << 16) | (chain_idx as u64));
+    let domain = Fp::new(DOMAIN_CHAIN);
+    for s in start..(start + steps) {
+        let tweak = [pub_seed[0], pub_seed[1], packed_idx, Fp::new(u64::from(s))];
+        cur = rpo::merge_in_domain(&cur, &tweak, domain);
+    }
+    cur
+}
+
+fn wots_leaf_pk(leaf_secret: &[u8; 32], pub_seed: &Digest, leaf_idx: u32) -> Digest {
+    let mut endpoints = [Fp::ZERO; 4 + RPO_WOTS_CHAINS * 4];
+    endpoints[..4].copy_from_slice(pub_seed);
+    for c in 0..RPO_WOTS_CHAINS {
+        let mut sk = wots_chain_secret(leaf_secret, pub_seed, leaf_idx, c as u32);
+        let end = wots_chain(sk, pub_seed, leaf_idx, c as u32, 0, RPO_WOTS_W - 1);
+        zeroize_slice(&mut sk);
+        let off = 4 + c * 4;
+        endpoints[off..off + 4].copy_from_slice(&end);
+    }
+    rpo::hash_elements_in_domain(&endpoints, Fp::new(DOMAIN_LEAF + leaf_idx as u64))
+}
+
+fn hash_message(pub_seed: &Digest, root: &Digest, leaf_idx: u32, message: &[u8]) -> Digest {
+    let ps_bytes = RpoXmssPublicKey(digest_to_limbs(pub_seed)).to_bytes();
+    let rt_bytes = RpoXmssPublicKey(digest_to_limbs(root)).to_bytes();
+    let h = domain_hash(
+        "XCR.RPO_XMSS.MSG.V1",
+        &[&ps_bytes, &rt_bytes, &leaf_idx.to_le_bytes(), message],
+    )
+    .0;
+    let elems = bytes32_to_fp8(&h);
+    rpo::hash_elements_in_domain(&elems, Fp::new(DOMAIN_MSG))
+}
+
+fn message_digits(digest: &Digest) -> [u32; RPO_WOTS_CHAINS] {
+    let mut digits = [0u32; RPO_WOTS_CHAINS];
+    let mut csum = 0u32;
+    let mut pos = 0usize;
+    for felt in digest {
+        let v = felt.value();
+        for nib in (0..16).rev() {
+            let d = ((v >> (nib * 4)) & 0x0f) as u32;
+            digits[pos] = d;
+            csum += (RPO_WOTS_W - 1) - d;
+            pos += 1;
+        }
+    }
+    digits[RPO_WOTS_LEN1] = (csum >> 8) & 0x0f;
+    digits[RPO_WOTS_LEN1 + 1] = (csum >> 4) & 0x0f;
+    digits[RPO_WOTS_LEN1 + 2] = csum & 0x0f;
+    digits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_index_maps_round_and_step_deterministically() {
+        assert_eq!(RPO_XMSS_HEIGHT, 10);
+        assert_eq!(RPO_XMSS_MAX_LEAVES, 1_024);
+        assert_eq!(leaf_index(0, 0), Some(0));
+        assert_eq!(leaf_index(0, 3), Some(3));
+        assert_eq!(leaf_index(1, 0), Some(4));
+        assert_eq!(leaf_index(255, 3), Some(1_023));
+        assert_eq!(leaf_index(256, 0), None);
+        assert_eq!(leaf_index(0, RPO_XMSS_STEPS_PER_ROUND), None);
+        assert_eq!(leaf_index(u64::MAX, 0), None);
+    }
+
+    #[test]
+    fn rpo_xmss_round_trip_and_reuse_rejection() {
+        let mut kp = RpoXmssKeypair::from_seed([0x5a; 32]);
+        let pk = kp.public_key();
+        assert_eq!(RpoXmssPublicKey::from_bytes(&pk.to_bytes()), Some(pk));
+        assert!(format!("{kp:?}").contains("[REDACTED]"));
+        assert_eq!(kp.spent_count(), 0);
+
+        let msg = b"epoch=7|round=12|step=1|block=0xdeadbeef";
+        let sig = kp.sign_for_slot(12, 1, msg).unwrap();
+        let idx = leaf_index(12, 1).unwrap();
+        assert_eq!(sig.leaf_index as usize, idx);
+        assert!(kp.is_spent(idx));
+        assert_eq!(kp.spent_count(), 1);
+        assert_eq!(
+            kp.leaf_secrets[idx], [0u8; 32],
+            "spent leaf secret must be zeroized"
+        );
+        assert!(pk.verify(msg, &sig));
+
+        // Reusing the same leaf (directly or via slot) is rejected:
+        assert_eq!(
+            kp.sign_for_slot(12, 1, b"equivocation"),
+            Err(RpoXmssError::LeafAlreadySpent(idx))
+        );
+        assert_eq!(
+            kp.sign_leaf(idx, msg),
+            Err(RpoXmssError::LeafAlreadySpent(idx))
+        );
+        assert_eq!(
+            kp.sign_leaf(RPO_XMSS_MAX_LEAVES, msg),
+            Err(RpoXmssError::IndexOutOfRange)
+        );
+
+        // Tampered message, WOTS value, auth path, leaf index, or non-canonical limb rejected:
+        assert!(!pk.verify(b"other-message", &sig));
+        let mut bad_wots = sig.clone();
+        bad_wots.wots[0][0] ^= 1;
+        assert!(!pk.verify(msg, &bad_wots));
+        let mut bad_path = sig.clone();
+        bad_path.auth_path[0][0] ^= 1;
+        assert!(!pk.verify(msg, &bad_path));
+        let mut bad_idx = sig.clone();
+        bad_idx.leaf_index ^= 1;
+        assert!(!pk.verify(msg, &bad_idx));
+        let mut non_canon = sig;
+        non_canon.wots[0][0] = P;
+        assert!(!pk.verify(msg, &non_canon));
+
+        // Another slot still signs and verifies cleanly:
+        let sig2 = kp.sign_for_slot(255, 3, b"last-slot").unwrap();
+        assert!(pk.verify(b"last-slot", &sig2));
+        assert_eq!(kp.spent_count(), 2);
+    }
+
+    #[test]
+    fn rpo_xmss_wire_serialization_round_trip_and_hostile_rejection() {
+        assert_eq!(RPO_XMSS_PUBLIC_KEY_BYTES, 32);
+        assert_eq!(RPO_XMSS_SIGNATURE_BYTES, 2_498);
+
+        let mut kp = RpoXmssKeypair::from_seed([0x8b; 32]);
+        let pk = kp.public_key();
+        let pk_bytes = pk.to_bytes();
+        assert_eq!(RpoXmssPublicKey::from_bytes(&pk_bytes), Some(pk));
+
+        // Public key hostile length / Goldilocks overflow rejection:
+        assert_eq!(RpoXmssPublicKey::from_bytes(&[]), None);
+        assert_eq!(RpoXmssPublicKey::from_bytes(&pk_bytes[..31]), None);
+        let mut pk_extra = pk_bytes.to_vec();
+        pk_extra.push(0);
+        assert_eq!(RpoXmssPublicKey::from_bytes(&pk_extra), None);
+        for limb_idx in 0..4 {
+            for bad_val in [P, P + 1, u64::MAX] {
+                let mut bad = pk_bytes;
+                bad[limb_idx * 8..(limb_idx + 1) * 8].copy_from_slice(&bad_val.to_le_bytes());
+                assert_eq!(RpoXmssPublicKey::from_bytes(&bad), None);
+            }
+        }
+
+        // Signature canonical round-trip:
+        let msg = b"epoch-committee-transition-vote";
+        let sig = kp.sign_for_slot(7, 2, msg).unwrap();
+        let sig_bytes = sig.to_bytes();
+        assert_eq!(sig_bytes.len(), RPO_XMSS_SIGNATURE_BYTES);
+        let decoded = RpoXmssSignature::from_bytes(&sig_bytes).unwrap();
+        assert_eq!(decoded, sig);
+        assert!(pk.verify(msg, &decoded));
+
+        // Hostile truncation and trailing bytes rejected:
+        assert_eq!(RpoXmssSignature::from_bytes(&[]), None);
+        assert_eq!(RpoXmssSignature::from_bytes(&sig_bytes[..1]), None);
+        assert_eq!(RpoXmssSignature::from_bytes(&sig_bytes[..34]), None);
+        assert_eq!(
+            RpoXmssSignature::from_bytes(&sig_bytes[..RPO_XMSS_SIGNATURE_BYTES - 1]),
+            None
+        );
+        let mut sig_extra = sig_bytes.clone();
+        sig_extra.push(0);
+        assert_eq!(RpoXmssSignature::from_bytes(&sig_extra), None);
+
+        // Out-of-range leaf_index rejected:
+        for bad_leaf in [RPO_XMSS_MAX_LEAVES as u16, u16::MAX] {
+            let mut bad = sig_bytes.clone();
+            bad[0..2].copy_from_slice(&bad_leaf.to_le_bytes());
+            assert_eq!(RpoXmssSignature::from_bytes(&bad), None);
+        }
+
+        // Goldilocks limb overflow (`>= P`) rejected across pub_seed, wots, and auth_path:
+        let overflow_offsets = [
+            2usize,                                   // pub_seed limb 0
+            2 + 32,                                   // wots[0] limb 0
+            2 + 32 + (RPO_WOTS_CHAINS - 1) * 32 + 24, // wots[last] limb 3
+            2 + 32 + RPO_WOTS_CHAINS * 32,            // auth_path[0] limb 0
+            RPO_XMSS_SIGNATURE_BYTES - 8,             // auth_path[last] limb 3
+        ];
+        for off in overflow_offsets {
+            for bad_val in [P, P + 7, u64::MAX] {
+                let mut bad = sig_bytes.clone();
+                bad[off..off + 8].copy_from_slice(&bad_val.to_le_bytes());
+                assert_eq!(
+                    RpoXmssSignature::from_bytes(&bad),
+                    None,
+                    "overflow at byte offset {off} val {bad_val} must be rejected"
+                );
+            }
+        }
+    }
+}

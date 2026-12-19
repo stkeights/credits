@@ -48,7 +48,9 @@
 //! instead of duplicating it, and commits to the leaf count in the root, so a proof can't be
 //! replayed for a different tree shape (the CVE-2012-2459 class of bug).
 
-use std::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_crypto::{Keypair, Signature, SignatureScheme, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
@@ -342,16 +344,21 @@ pub struct QuorumCertificate {
 }
 
 impl QuorumCertificate {
-    /// Builds the smallest certificate from verified `(vote, weight)` pairs: the heaviest votes
-    /// until `threshold` is reached. Fewer signatures keep hybrid certificates small.
+    /// Builds the smallest certificate from verified `(vote, weight)` pairs: deduplicates by
+    /// validator and picks the heaviest votes until `threshold` is reached. Fewer signatures keep
+    /// hybrid certificates small.
     pub fn minimal(epoch: EpochId, mut weighted: Vec<(BatchVote, u64)>, threshold: u64) -> Self {
         weighted.sort_by(|(a, wa), (b, wb)| wb.cmp(wa).then(a.validator.cmp(&b.validator)));
+        let mut seen = BTreeSet::new();
         let mut votes = Vec::new();
         let mut weight: u128 = 0;
         let threshold_u128 = u128::from(threshold);
         for (vote, w) in weighted {
             if weight >= threshold_u128 {
                 break;
+            }
+            if !seen.insert(vote.validator) {
+                continue;
             }
             weight += u128::from(w);
             votes.push(vote);
@@ -435,8 +442,8 @@ impl QuorumCertificate {
     }
 }
 
-/// Most votes a certificate may carry on the wire.
-pub const MAX_CERTIFICATE_VOTES: usize = 512;
+/// Most votes a certificate may carry on the wire (aligned with [`crate::COMMITTEE_DECODE_BOUND`]).
+pub const MAX_CERTIFICATE_VOTES: usize = crate::COMMITTEE_DECODE_BOUND;
 
 fn take_array<const N: usize>(bytes: &[u8], pos: &mut usize) -> Option<[u8; N]> {
     let end = pos.checked_add(N)?;
@@ -665,15 +672,21 @@ mod tests {
                 (batch.vote(0, kp.address(), &sig).unwrap(), 100)
             })
             .collect();
-        let cert = QuorumCertificate::minimal(comm.epoch, weighted, comm.quorum_threshold());
-        assert_eq!(cert.votes.len(), 3); // 300 of 400 >= 267; the 4th vote is dropped
+        // Duplicate entries for the same validator are deduplicated before assembling.
+        let dup_weighted: Vec<(BatchVote, u64)> = weighted
+            .iter()
+            .cloned()
+            .chain(std::iter::once(weighted[0].clone()))
+            .collect();
+        let cert = QuorumCertificate::minimal(comm.epoch, dup_weighted, comm.quorum_threshold());
+        assert_eq!(cert.votes.len(), 3); // 300 of 400 >= 267; the 4th vote and duplicate are dropped
         assert!(cert.verify(CHAIN, &comm, &tx, None));
     }
 
     #[test]
     fn worst_case_hybrid_commit_fits_one_transport_packet() {
-        // 21 equal-weight hybrid validators (the cap), deepest possible proofs.
-        let (comm, mut kps) = hybrid_committee(crate::MAX_COMMITTEE_MEMBERS as u8, 3);
+        // 21 equal-weight hybrid validators (the default cap), deepest possible proofs.
+        let (comm, mut kps) = hybrid_committee(crate::DEFAULT_COMMITTEE_MEMBERS as u8, 3);
         let txs = ids(MAX_VOTE_BATCH);
         let target = txs[MAX_VOTE_BATCH - 1];
         let batch = VoteBatch::new(txs).unwrap();

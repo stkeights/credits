@@ -39,6 +39,10 @@
 //! [`GUARDIAN_ROTATION_DELAY_SECS`] (`xcr_sdk::guardian_keys`).
 //! `GetGuardianKey` reads the key that is stored.
 
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 #[cfg(doc)]
 use xcr_contracts::guardian_keys::GUARDIAN_ROTATION_DELAY_SECS;
 use xcr_contracts::guardian_keys::{
@@ -49,7 +53,7 @@ use xcr_state::{LedgerState, StoredGuardianKey, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wire_protocol::rpc_guardian::{GuardianKeyWire, GuardianRegistrationWire};
 
-use crate::{Change, Ctx, Outcome, reject, unchanged};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
 
 /// The guardian registration and the read of the stored key.
 pub fn execute(
@@ -154,18 +158,35 @@ fn register_guardian_key(
             next.generation, next.active_from_unix
         )
     };
+    let fee = ctx.min_fee;
+    let new_owner_bal = match debit_balance_checked(state, &r.owner, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, r.tx_id, err),
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let fee_tx = xcr_crypto::domain_hash("XCR.GUARDIAN.REG_FEE.V1", &[r.tx_id.as_bytes()]);
     Change::receipt(
-        vec![WalRecord::UpsertGuardianKey {
-            tx_id: r.tx_id,
-            key: StoredGuardianKey {
-                owner: r.owner,
-                generation: next.generation,
-                root: next.root,
-                active_from_unix: next.active_from_unix,
-                previous_root: next.previous_root,
+        vec![
+            WalRecord::UpsertGuardianKey {
+                tx_id: r.tx_id,
+                key: StoredGuardianKey {
+                    owner: r.owner,
+                    generation: next.generation,
+                    root: next.root,
+                    active_from_unix: next.active_from_unix,
+                    previous_root: next.previous_root,
+                },
             },
-        }],
-        None,
+            WalRecord::UpsertLaneOrBundle {
+                tx_id: fee_tx,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: vec![(r.owner, new_owner_bal)],
+                fee_burned: fs.burned,
+            },
+        ],
+        Some(fs),
         r.tx_id,
         Amount::ZERO,
         msg,

@@ -34,12 +34,18 @@
 
 //! Stage-1 **Encrypted P2P Mesh Wire Protocol (`P2pHandshakePacket`, `SyncItem` & `P2pMessage`)**.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: `P2pMessage::GossipShare` (tag `5`) — its exact wire bytes are hashed
+//!   into `seal_body_digest` via `XCR.MESH.SEAL.SHARE.V3`.
+//! - `[P2P-WIRE-FROZEN]`: All other existing P2P message tags and layouts; only new
+//!   capability-negotiated tags or trailing `Hello` fields are soft-compatible.
+//!
 //! Carries Kademlia DHT peer exchange, STUN external address reflection, UDP hole-punching
 //! rendezvous signals, continuous multi-epoch PoNC Share-DAG gossip, certified epoch seals,
 //! 1-RTT distributed validator quorum votes, finality broadcasts, and **`<= 1,200-byte` MTU-safe
 //! paged WAN state sync (`SyncChunkRequest` / `SyncChunkResponse`)** inside AEAD `SessionCipher`s.
 
-use std::net::SocketAddr;
+use core::net::SocketAddr;
 
 use xcr_consensus::{
     BITCOIN_HEADER_BYTES, DagOrderCertificate, DagOrderVote, DagVertex, HandoverCertificate,
@@ -47,20 +53,22 @@ use xcr_consensus::{
     MAX_DAG_VERTEX_SHARED_TXS, MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS,
     NetworkProfile, QuorumCertificate, SealCertificate, SealProposal, SealVote,
 };
+use xcr_contracts::consensus_tx::EncryptedEnvelope;
 use xcr_crypto::{
     HYBRID_KEY_BUNDLE_BYTES, HYBRID_SIGNATURE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES,
-    HandshakeAuth, HandshakeInit, HandshakeResp, HybridKeyBundle, PublicKey,
-    STEALTH_META_ADDRESS_BYTES, Signature, SignatureScheme,
+    HandshakeAuth, HandshakeInit, HandshakeResp, HybridKeyBundle, PublicKey, Signature,
+    SignatureScheme,
 };
 use xcr_ponc::{
-    ComputeShare, MAX_RELAY_RECEIPTS_PER_BUNDLE, RelayTrafficKind, SignedRelayReceipt, WorkProof,
+    ComputeShare, MAX_RELAY_RECEIPTS_PER_BUNDLE, MAX_SHARE_PARENTS, RelayTrafficKind,
+    SignedRelayReceipt, WorkProof,
 };
 use xcr_primitives::{
-    AccountState, Address, Amount, ChainDomain, EpochId, Hash32, StateCommitment, Transaction,
-    TransactionKind,
+    AccountState, Address, Amount, ChainDomain, EpochId, Hash32, ShardId, StateCommitment,
+    Transaction, TransactionKind,
 };
 
-use crate::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
+use crate::peer::{PeerDescriptor, encode_socket_addr};
 
 mod fields;
 mod handshake;

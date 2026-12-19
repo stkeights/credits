@@ -34,10 +34,17 @@
 
 //! Every node RPC request: its tag and the layout of its fields, one line each.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Mutating `NodeRpcRequest` tags and field wire layouts are consensus-critical
+//!   (`consensus_dispatch.rs`, `contract_op_id`, and `weight_min_fee` via `encoded_size_hint()`).
+//! - `[INTEROP-FROZEN]`: Read-only and local-admin tags (`Get*`, `InspectQuery`, `ShutdownDaemon`);
+//!   safe to add new tags, never mutate or reuse existing ones.
+//!
 //! This table is the wire format. Tags are never reused: 50, 51, 52, 186, 188 and 189 are retired
 //! (`RETIRED_REQUEST_TAGS`) and decode as unknown. To add a request, add its variant to
 //! [`NodeRpcRequest`] and one line here with a new tag.
 
+use alloc::vec::Vec;
 use xcr_crypto::STEALTH_META_ADDRESS_BYTES;
 
 use super::NodeRpcRequest;
@@ -45,7 +52,8 @@ use super::fields::CookieInner;
 use super::offline_wire::{MAX_OFFLINE_ALLOWANCE_QUERY, MAX_OFFLINE_PAYMENT_WIRE_BYTES};
 use super::wire::{
     MAX_LIMITED_KEY_GRANT_BYTES, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES,
-    MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES,
+    MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES, MAX_STEALTH_CLAIM_V3_BYTES,
+    MAX_STEALTH_MEMO_V3_BYTES, MAX_STEALTH_OUTPUT_V3_BYTES,
 };
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
@@ -54,7 +62,7 @@ use xcr_contracts::metered_cheques::MeteredCheque;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Epoch, ExactBytes, Flag, Hash, Kem, List8, NonEmptyBytes, Opt, Pubkey, Raw,
-    Sig, Str, U8, U16, U32, U64,
+    Sig, Str, U8, U16, U32, U64, U128,
 };
 
 use crate::p2p::BtcHeaders;
@@ -85,7 +93,6 @@ wire_table! {
     3 => GetAccount { address: Addr },
     5 => ShutdownDaemon,
     6 => GetLightAccountProof { address: Addr },
-    7 => UnlockMainnetGenesis { btc_block_hash_hex: Str(256), public_headline: Str(512) },
     8 => AnnounceStealthOutput {
         one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, kem_ciphertext: Kem,
     },
@@ -154,13 +161,13 @@ wire_table! {
     34 => GetSupplyAndContractsSummary,
     35 => PlaceOrder {
         order_id: Hash, maker: Addr, maker_pubkey: Pubkey, asset_id: Hash, is_sell_asset: Flag,
-        asset_units: U64, price_bits_per_unit: U64, immediate_or_cancel: Flag, fee: Amt, salt: Raw,
+        asset_units: U64, price_bits_per_unit: U128, immediate_or_cancel: Flag, fee: Amt, salt: Raw,
         signature_bytes: Sig,
     },
     36 => CancelOrder { order_id: Hash, maker: Addr, maker_pubkey: Pubkey, signature_bytes: Sig },
     37 => ConvertingPayment {
         tx_id: Hash, payer: Addr, payer_pubkey: Pubkey, recipient: Addr, in_asset_id: Hash,
-        max_in_units: U64, out_asset_id: Opt(Hash), min_out_amount_or_units: U64, fee: Amt,
+        max_in_units: U64, out_asset_id: Opt(Hash), min_out_amount_or_units: U128, fee: Amt,
         salt: Raw, signature_bytes: Sig,
     },
     38 => TokenFeeTransfer {
@@ -194,7 +201,8 @@ wire_table! {
         salt: Raw, signature_bytes: Sig,
     },
     47 => PollAction {
-        kind: U8, tx_id: Hash, actor: Addr, actor_pubkey: Pubkey, target_id: Hash, title: Str(48),
+        kind: U8, tx_id: Hash, actor: Addr, actor_pubkey: Pubkey, target_id: Hash,
+        title: Str(xcr_contracts::polls::MAX_POLL_TITLE_BYTES),
         param_key: Str(40), param_value: U64, deadline_unix: U64, choice: U8, salt: Raw, signature_bytes: Sig,
     },
     48 => SetDepositFilter {
@@ -208,7 +216,7 @@ wire_table! {
     },
     54 => BestPriceSwap {
         tx_id: Hash, trader: Addr, trader_pubkey: Pubkey, asset_id: Hash, is_buy_asset: Flag,
-        amount_in_bits_or_units: U64, min_out_units_or_bits: U64, fee: Amt, salt: Raw, signature_bytes: Sig,
+        amount_in_bits_or_units: U128, min_out_units_or_bits: U128, fee: Amt, salt: Raw, signature_bytes: Sig,
     },
     55 => GetPoolsAndPrices,
     56 => SubmitPriceReport {
@@ -240,17 +248,17 @@ wire_table! {
     },
     63 => BurnWithReceipt {
         burn_id: Hash, burner: Addr, burner_pubkey: Pubkey, asset_id: Opt(Hash),
-        amount_bits_or_units: U64, memo: Str(64), fee: Amt, salt: Raw, signature_bytes: Sig,
+        amount_bits_or_units: U128, memo: Str(64), fee: Amt, salt: Raw, signature_bytes: Sig,
     },
     64 => BindOrUseRestrictedKey {
         is_execute: Flag, tx_id: Hash, owner: Addr, actor_pubkey: Pubkey, proxy_pubkey: Pubkey,
-        role: U8, target_id: Hash, vote_choice_or_side: U8, units: U64, price_bits: U64, fee: Amt,
+        role: U8, target_id: Hash, vote_choice_or_side: U8, units: U64, price_bits: U128, fee: Amt,
         salt: Raw, signature_bytes: Sig,
     },
     65 => PublishStealthAddress { meta_bytes: ExactBytes(STEALTH_META_ADDRESS_BYTES) },
     66 => LookupStealthAddress { id: Hash },
-    67 => PqPoolTransact { tx_bytes: Bytes(MAX_PQ_POOL_TX_BYTES) },
-    68 => GetPqPoolNotes { start_index: U32 },
+    67 => PqPoolTransact { tx_bytes: NonEmptyBytes(MAX_PQ_POOL_TX_BYTES) },
+    68 => GetPqPoolNotes { start_index: U64 },
     69 => CheckPqNullifiers { nullifiers: List8(0..=MAX_PQ_NULLIFIER_QUERY, Raw) },
     70 => GetStealthOutputsAfter { after: Addr },
     71 => ReclaimDrop { drop_id: Hash, creator: Addr, creator_pubkey: Pubkey, signature_bytes: Sig },
@@ -269,11 +277,6 @@ wire_table! {
     151 => CancelCancellableSend { send_id: Hash, sender: Addr, sender_pubkey: Pubkey, sig: Sig },
     152 => GetCancellableSends { address: Addr },
     153 => GetContractReceipt { op_id: Hash },
-    // Retired with phone mining: every node refuses 160 and 161. Kept so the tags aren't reused.
-    160 => GetMiningJob,
-    161 => SubmitEarnOnlyShare {
-        epoch: Epoch, nonce: U64, signal_bits: U32, author_pubkey: Pubkey,
-    },
     170 => GetPeers { limit: U16 },
     194 => ParallelLanePayV2 {
         tx_id: Hash, sender: Addr, sender_pubkey: Pubkey, recipient: Addr, lane_id: U32,
@@ -383,6 +386,29 @@ wire_table! {
         target_locator_bytes: NonEmptyBytes(MAX_LOCALITY_TARGET_LOCATOR_BYTES),
     },
     240 => GetLocalityBridgeStatus { nullifier: Hash },
+    // Unlinkable V3 stealth output announcement and claim.
+    241 => AnnounceStealthOutputV3 {
+        output_bytes: NonEmptyBytes(MAX_STEALTH_OUTPUT_V3_BYTES),
+        encrypted_memo: Bytes(MAX_STEALTH_MEMO_V3_BYTES),
+    },
+    242 => ClaimStealthUtxoV3 {
+        one_time_address: Addr, claimant_account: Addr, claimant_pubkey: Pubkey,
+        claim_bytes: NonEmptyBytes(MAX_STEALTH_CLAIM_V3_BYTES),
+    },
+    243 => GetStealthOutputsV3,
+    244 => GetStealthOutputsV3After { after: Addr },
+    // Compact 35-byte shielded scan headers for fast light-wallet synchronization.
+    245 => GetPqPoolCompactHeaders {
+        start_index: U64,
+        shard_hint: Opt(U16),
+        limit: U16,
+    },
+    // Chronological sequence-indexed stealth output pagination with optional view-tag filter.
+    246 => GetStealthOutputsSince {
+        from_seq: U64,
+        view_tag_filter: Opt(U8),
+        max_items: U16,
+    },
 }
 
 impl NodeRpcRequest {

@@ -35,6 +35,8 @@
 //! `P2pMessage`: every message two nodes exchange inside an encrypted session.
 
 use super::*;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Authenticated & encrypted peer-to-peer mesh messages carried inside `SessionCipher::seal`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +83,15 @@ pub enum P2pMessage {
         fee_burned: Amount,
         certificate: QuorumCertificate,
     },
+    /// Batch-amortized finalized transaction (`tag 81`): carries `batch_id` and a Merkle
+    /// inclusion proof (~320 B) instead of duplicating the ~56 KB batch signatures per tx.
+    FinalityCommitCompact {
+        tx: Transaction,
+        fee_worker: Amount,
+        fee_burned: Amount,
+        batch_id: Hash32,
+        merkle_proof: Vec<Hash32>,
+    },
     /// Asks for page `page` of catch-up snapshot `snapshot_id`. A `snapshot_id` of 0 asks
     /// for a new snapshot, starting at page 0.
     SyncChunkRequest {
@@ -105,14 +116,6 @@ pub enum P2pMessage {
         sender: Address,
         from_nonce: u64,
     },
-    /// Retired. A bare Bitcoin block hash proves nothing, so nodes never send this and ignore it
-    /// when received; `Epoch 0` is unlocked only by [`Self::AnnounceGenesisProof`]. The tag stays
-    /// reserved so it is never reused.
-    AnnounceGenesisBeacon {
-        btc_block_hash_hex: String,
-        public_headline: String,
-        timestamp_unix: u64,
-    },
     GossipStealthOutput {
         one_time_address: Address,
         ephemeral_pub: [u8; 32],
@@ -127,11 +130,32 @@ pub enum P2pMessage {
         encrypted_memo: Vec<u8>,
         kem_ciphertext: Vec<u8>,
     },
-    /// A contract operation waiting to be put in order (`tag 45`): an encoded
-    /// `NodeRpcRequest`. Nodes keep it and pass it on, and run it only when a certified seal
-    /// lists it (`docs/CONSENSUS_PONC.md` §4.2), in the seal's order and at the seal's time.
+    /// Deprecated: a contract operation carrying a raw encoded `NodeRpcRequest` (`tag 45`).
+    /// New code should use [`Self::ConsensusTxOp`] (tag 76) over canonical `ConsensusTx` bytes.
+    #[deprecated(
+        since = "0.5.7",
+        note = "use `P2pMessage::ConsensusTxOp` carrying canonical `ConsensusTx` bytes"
+    )]
     ContractOp {
         encoded_rpc: Vec<u8>,
+    },
+    /// Canonical consensus transaction envelope (`tag 76`): carries encoded
+    /// `xcr_contracts::consensus_tx::ConsensusTx` bytes (bounded by [`MAX_CONSENSUS_TX_BYTES`]),
+    /// completely decoupled from `NodeRpcRequest`. Identified via `XCR.CONSENSUS_TX.V1`.
+    ConsensusTxOp {
+        tx: Vec<u8>,
+    },
+    /// `Q-04` encrypted transaction envelope (`tag 77`) for MEV-resistant commit-reveal or
+    /// reserved threshold-LWE mempool submission.
+    EncryptedTxEnvelope {
+        envelope: EncryptedEnvelope,
+    },
+    /// `S-03` compact block/seal announcement (`tag 78`) carrying 6-byte salted short tx IDs.
+    CompactBlockAnnounce {
+        epoch: EpochId,
+        seal_id: Hash32,
+        nonce: u64,
+        short_ids: Vec<[u8; 6]>,
     },
     /// Asks for the certified payments that paid into these stealth outputs (`tag 47`). A node
     /// sends it when a seal reserves more of an output than the node holds, which means a
@@ -151,10 +175,6 @@ pub enum P2pMessage {
     /// misattributed.
     ValidatorKeyBundle {
         bundle: HybridKeyBundle,
-    },
-    /// A published hybrid stealth address (short codes, `xcrsid1_`), spread to every node.
-    GossipStealthAddress {
-        meta_bytes: Vec<u8>,
     },
     /// Asks peers for a stealth address this node was asked about but doesn't have.
     RequestStealthAddress {
@@ -380,6 +400,87 @@ pub enum P2pMessage {
         wave: u64,
         batch_digest: Hash32,
     },
+    /// Resumable Merkle-range snap-sync request (`tag 79`) for state items in
+    /// `[start_key, end_key]` under `root` on `shard_id`.
+    SyncRangeRequest {
+        root: Hash32,
+        shard_id: ShardId,
+        start_key: Hash32,
+        end_key: Hash32,
+        max_items: u32,
+        max_bytes: u32,
+    },
+    /// Resumable Merkle-range snap-sync response (`tag 80`) carrying state items, a Merkle
+    /// boundary proof, and a continuation flag.
+    SyncRangeResponse {
+        root: Hash32,
+        items: Vec<SyncItem>,
+        boundary_proof: Vec<u8>,
+        has_more: bool,
+    },
+}
+
+/// Retired P2P message tags that are never reused and always rejected on decode:
+/// `6` (`GossipAccountUpsert`), `12` (`EpochSeal`), `16` (`AnnounceGenesisBeacon`),
+/// `18` (`GossipStealthClaim`), `20` (`GossipContractRpc`), `22` (`GossipStealthAddress`),
+/// `28` (`CertifiedEpochSeal`), `29` (`ContractVoteRequest`), `30` (`CertifiedContractCommit`).
+pub const RETIRED_P2P_TAGS: [u8; 9] = [6, 12, 16, 18, 20, 22, 28, 29, 30];
+
+/// Maximum canonical `ConsensusTx` bytes carried in [`P2pMessage::ConsensusTxOp`].
+pub const MAX_CONSENSUS_TX_BYTES: usize = 128 * 1024;
+
+/// Maximum 6-byte short IDs carried in [`P2pMessage::CompactBlockAnnounce`] (`S-03`).
+pub const MAX_COMPACT_BLOCK_SHORT_IDS: usize = 4_096;
+
+/// Maximum Merkle proof depth in [`P2pMessage::FinalityCommitCompact`].
+pub const MAX_COMPACT_FINALITY_PROOF_DEPTH: usize = 32;
+
+/// Maximum items requested/returned in one [`P2pMessage::SyncRangeRequest`] /
+/// [`P2pMessage::SyncRangeResponse`].
+pub const MAX_SYNC_RANGE_ITEMS: usize = MAX_SYNC_PAGE_ITEMS;
+
+/// Maximum total encoded item bytes requested/returned in one Merkle-range snap-sync response.
+pub const MAX_SYNC_RANGE_BYTES: usize = 512 * 1024;
+
+/// Maximum Merkle boundary proof bytes in [`P2pMessage::SyncRangeResponse`].
+pub const MAX_SYNC_BOUNDARY_PROOF_BYTES: usize = 64 * 1024;
+
+/// Maximum payload bytes inside a [`WireProofEnvelope`].
+pub const MAX_PROOF_ENVELOPE_BYTES: usize = 512 * 1024;
+
+/// Agile cryptographic proof/signature envelope (`suite_id` + non-empty `payload`) for
+/// `SealCertificate` and `BatchVote` migration across post-quantum signature suites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireProofEnvelope {
+    pub suite_id: u8,
+    pub payload: Vec<u8>,
+}
+
+impl WireProofEnvelope {
+    /// Exact encoded byte length.
+    pub fn encoded_len(&self) -> usize {
+        1 + 4 + self.payload.len()
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.push(self.suite_id);
+        let len = u32::try_from(self.payload.len())
+            .expect("WireProofEnvelope payload length exceeds u32::MAX");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+    }
+
+    pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let mut cur = *pos;
+        let suite_id = *bytes.get(cur)?;
+        cur = cur.checked_add(1)?;
+        let payload = take_bytes_bounded(bytes, &mut cur, MAX_PROOF_ENVELOPE_BYTES)?;
+        if payload.is_empty() {
+            return None;
+        }
+        *pos = cur;
+        Some(Self { suite_id, payload })
+    }
 }
 
 /// Maximum encoded byte length of one signed transport locator record carried in
@@ -395,12 +496,16 @@ pub const GOSSIP_SKETCH_KIND_SHARES: u8 = 0;
 /// Gossip sketch domain `1`: pending contract operations.
 pub const GOSSIP_SKETCH_KIND_CONTRACT_OPS: u8 = 1;
 
-/// The network commitment carried in [`P2pMessage::Hello`]: the chain id and which run of that
-/// network the sender is on (`NetworkProfile::run`), so two runs of the practice network, which
-/// share a chain id, never take each other's data.
-pub fn hello_chain_id_hash(chain_id: &str, run: u32) -> Hash32 {
+/// The network commitment carried in [`P2pMessage::Hello`]: the chain id, which run of that
+/// network the sender is on (`NetworkProfile::run`), and its `genesis_hash`, so two networks or
+/// runs with different genesis states never accept each other's messages.
+pub fn hello_chain_id_hash(chain_id: &str, run: u32, genesis_hash: &Hash32) -> Hash32 {
     xcr_crypto::domain_hash(
-        "XCR.P2P.HELLO_NETWORK.V1",
-        &[chain_id.as_bytes(), &run.to_le_bytes()],
+        "XCR.P2P.HELLO_NETWORK.V2",
+        &[
+            chain_id.as_bytes(),
+            &run.to_le_bytes(),
+            genesis_hash.as_bytes(),
+        ],
     )
 }

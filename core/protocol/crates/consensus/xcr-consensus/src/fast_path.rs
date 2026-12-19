@@ -36,6 +36,8 @@
 //! refuses a second spend of the same nonce.
 
 use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Individual validator co-signature on a 1-RTT Fast-Path payment.
 #[derive(Clone, Debug)]
@@ -106,6 +108,9 @@ pub struct FastPathEngine {
     non_equivocation_locks: BTreeMap<(Address, u64), Hash32>,
     equivocation_proofs: Vec<EquivocationProof>,
     pub collected_epoch_fees: Amount,
+    /// When `true`, fees wait whole for the epoch seal via [`FeeSplit::charged_for_seal`] instead
+    /// of burning 15% immediately upon execution (`ProtocolRules::supply_line`).
+    pub supply_line: bool,
 }
 
 impl FastPathEngine {
@@ -121,7 +126,15 @@ impl FastPathEngine {
             non_equivocation_locks: BTreeMap::new(),
             equivocation_proofs: Vec::new(),
             collected_epoch_fees: Amount::ZERO,
+            supply_line: false,
         }
+    }
+
+    /// Configures whether fees are deferred to the epoch seal (`ProtocolRules::supply_line`).
+    #[inline]
+    pub const fn with_supply_line(mut self, supply_line: bool) -> Self {
+        self.supply_line = supply_line;
+        self
     }
 
     /// The network this engine checks signatures for.
@@ -249,10 +262,17 @@ impl FastPathEngine {
             .spend_fast(total_debit, *nonce, day_index)
             .map_err(ConsensusError::AccountFailure)?;
 
-        // Prune finalized historical locks for `from` below `cur_account.nonce`:
+        // Prune finalized historical locks for `from` below `cur_account.nonce` in O(log |M|)
+        // using a targeted BTreeMap range scan instead of scanning the entire lock table.
         let cur_nonce = cur_account.nonce;
-        self.non_equivocation_locks
-            .retain(|&(acct, n), _| acct != *from || n >= cur_nonce);
+        let stale_nonces: Vec<u64> = self
+            .non_equivocation_locks
+            .range((*from, 0)..(*from, cur_nonce))
+            .map(|(&(_, n), _)| n)
+            .collect();
+        for n in stale_nonces {
+            self.non_equivocation_locks.remove(&(*from, n));
+        }
 
         // Every counted vote is a real batch-of-one signature, verified against the committee
         // entry (`docs/QUANTUM_READINESS.md` §3.3). One-time (WOTS+) keys never sign per-transaction
@@ -293,7 +313,11 @@ impl FastPathEngine {
             *account_slot = next_account;
         }
         self.collected_epoch_fees = self.collected_epoch_fees.saturating_add(*fee);
-        let fee_split = FeeSplit::compute(*fee);
+        let fee_split = if self.supply_line {
+            FeeSplit::charged_for_seal(*fee)
+        } else {
+            FeeSplit::compute(*fee)
+        };
         if let Some(bundle) = newly_published {
             self.key_bundles.entry(*from).or_insert(bundle);
         }

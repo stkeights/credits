@@ -34,12 +34,18 @@
 
 //! Running independent work on every core, with scoped threads from the standard library.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local prover-side parallelism helpers only; tuning chunking or scheduling
+//!   affects prover throughput without altering verified proof validity or consensus rules.
+//!
 //! The prover was single-threaded (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.6). Every helper
 //! here returns exactly what the serial loop would, in the same order, so proofs don't change.
 
-use std::ops::Range;
+use alloc::vec::Vec;
+use core::ops::Range;
 
 /// Threads to use: the machine's cores, at most 16.
+#[cfg(feature = "std")]
 pub fn threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -47,8 +53,15 @@ pub fn threads() -> usize {
         .clamp(1, 16)
 }
 
+/// Threads to use: `1` in `no_std` builds without scoped threads.
+#[cfg(not(feature = "std"))]
+pub const fn threads() -> usize {
+    1
+}
+
 /// Splits `0..n` into contiguous ranges (each at least `min_chunk` long), runs `f` on each
 /// range on its own thread, and concatenates the results in order.
+#[cfg(feature = "std")]
 pub fn par_ranges<R: Send>(
     n: usize,
     min_chunk: usize,
@@ -73,6 +86,16 @@ pub fn par_ranges<R: Send>(
     })
 }
 
+/// Sequential fallback for `par_ranges` in `no_std` builds.
+#[cfg(not(feature = "std"))]
+pub fn par_ranges<R: Send>(
+    n: usize,
+    _min_chunk: usize,
+    f: impl Fn(Range<usize>) -> Vec<R> + Sync,
+) -> Vec<R> {
+    f(0..n)
+}
+
 /// `items.iter().map(f).collect()`, on every core.
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     par_ranges(items.len(), 1, |r| items[r].iter().map(&f).collect())
@@ -80,6 +103,7 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
 
 /// The smallest `n` for which `ok(n)` holds, searched on every core in rounds of fixed-size
 /// blocks, so the answer is the one a serial search from 0 would find.
+#[cfg(feature = "std")]
 pub fn first_match(ok: impl Fn(u64) -> bool + Sync) -> u64 {
     const BLOCK: u64 = 4_096;
     let t = threads() as u64;
@@ -102,6 +126,18 @@ pub fn first_match(ok: impl Fn(u64) -> bool + Sync) -> u64 {
             return n;
         }
         base += t * BLOCK;
+    }
+}
+
+/// Sequential fallback for `first_match` in `no_std` builds.
+#[cfg(not(feature = "std"))]
+pub fn first_match(ok: impl Fn(u64) -> bool + Sync) -> u64 {
+    let mut n = 0u64;
+    loop {
+        if ok(n) {
+            return n;
+        }
+        n += 1;
     }
 }
 

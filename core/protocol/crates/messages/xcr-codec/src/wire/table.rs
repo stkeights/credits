@@ -53,6 +53,14 @@
 //! A message whose layout does not fit a list of fields is written by hand in its own module
 //! and named with `via`; that module provides the three `delegates` functions.
 //!
+//! By default, a legacy delegate `decode(tag, &[u8]) -> Option<T>` has no output cursor, so
+//! `decode_from` advances `*pos` to `bytes.len()` (consuming everything left in the slice).
+//! Do **not** embed a legacy delegated variant as a non-final field in a multi-message buffer.
+//! To advance `*pos` by only the exact bytes consumed, supply a cursor-based delegate hook
+//! `fn(tag: u8, bytes: &[u8], pos: &mut usize) -> Option<T>` (entered with `*pos` pointing at
+//! the tag byte) either per arm with `via module { decode_from: decode_from_fn },` or
+//! table-wide with `delegates(encode_fn, decode_fn, hint_fn, decode_from_fn);`.
+//!
 //! The macro expands, in the calling module, to:
 //! - `size_hint(&T) -> usize`, the exact encoded length for table messages;
 //! - `encode_into(&T, &mut Vec<u8>)`;
@@ -67,7 +75,13 @@ macro_rules! wire_table {
         $ty:ident, delegates($enc:ident, $dec:ident, $hint:ident);
         $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty ($enc $dec $hint) [] [] $($rest)*);
+        $crate::wire_table!(@collect $ty ($enc $dec $hint ()) [] [] $($rest)*);
+    };
+    (
+        $ty:ident, delegates($enc:ident, $dec:ident, $hint:ident, $dec_from:ident);
+        $($rest:tt)*
+    ) => {
+        $crate::wire_table!(@collect $ty ($enc $dec $hint ($dec_from)) [] [] $($rest)*);
     };
 
     // tag => Variant { field: codec, ... },
@@ -97,16 +111,68 @@ macro_rules! wire_table {
     ) => {
         $crate::wire_table!(@collect $ty $d [$($n)* [$tag $v () (true)]] [$($c)*] $($rest)*);
     };
+    // tags => [Variant, ...] via module { decode_from: decode_from_fn },
+    (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
+        $tags:pat => [$($v:ident),+ $(,)?] via $path:path { decode_from: $dec_from:ident }, $($rest:tt)*
+    ) => {
+        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (cursor $dec_from) $($v)+]] $($rest)*);
+    };
     // tags => [Variant, ...] via module,
     (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
         $tags:pat => [$($v:ident),+ $(,)?] via $path:path, $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) $($v)+]] $($rest)*);
+        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (default) $($v)+]] $($rest)*);
     };
 
-    (@collect $ty:ident ($enc:ident $dec:ident $hint:ident)
+    (@decode_from_delegate
+        $cpath:path, (cursor $dec_from:ident), ($dec:ident $default_dec_from:tt),
+        $tag:ident, $bytes:ident, $pos:ident, $start:ident
+    ) => {{
+        use $cpath as delegate;
+        *$pos = $start;
+        let message = delegate::$dec_from($tag, $bytes, $pos)?;
+        if *$pos <= $start || *$pos > $bytes.len() {
+            return None;
+        }
+        Some(message)
+    }};
+    (@decode_from_delegate
+        $cpath:path, (default), ($dec:ident ($dec_from:ident)),
+        $tag:ident, $bytes:ident, $pos:ident, $start:ident
+    ) => {{
+        use $cpath as delegate;
+        *$pos = $start;
+        let message = delegate::$dec_from($tag, $bytes, $pos)?;
+        if *$pos <= $start || *$pos > $bytes.len() {
+            return None;
+        }
+        Some(message)
+    }};
+    (@decode_from_delegate
+        $cpath:path, (default), ($dec:ident ()),
+        $tag:ident, $bytes:ident, $pos:ident, $start:ident
+    ) => {{
+        use $cpath as delegate;
+        // Legacy slice delegate has no output cursor; it consumes the remainder of `bytes`.
+        let message = delegate::$dec($tag, &$bytes[$start..])?;
+        *$pos = $bytes.len();
+        Some(message)
+    }};
+
+    (@decode_whole $cpath:path, (cursor $dec_from:ident), $dec:ident, $tag:ident, $bytes:ident) => {{
+        use $cpath as delegate;
+        let mut pos = 0usize;
+        let message = delegate::$dec_from($tag, $bytes, &mut pos)?;
+        (pos == $bytes.len()).then_some(message)
+    }};
+    (@decode_whole $cpath:path, (default), $dec:ident, $tag:ident, $bytes:ident) => {{
+        use $cpath as delegate;
+        delegate::$dec($tag, $bytes)
+    }};
+
+    (@collect $ty:ident ($enc:ident $dec:ident $hint:ident $default_dec_from:tt)
         [$([$tag:literal $v:ident ($($shape:tt)?) ($rule:expr) $(($f:ident $codec:expr))*])*]
-        [$([($ctags:pat) ($cpath:path) $($cv:ident)+])*]
+        [$([($ctags:pat) ($cpath:path) $mode:tt $($cv:ident)+])*]
     ) => {
         /// Encoded length. Exact for table messages; hand-written modules give their own.
         pub(crate) fn size_hint(message: &$ty) -> usize {
@@ -133,8 +199,11 @@ macro_rules! wire_table {
             }
         }
 
-        /// Reads one message starting at `pos` and moves `pos` past it. A hand-written
-        /// message takes everything that is left.
+        /// Reads one message starting at `pos` and moves `pos` past it.
+        ///
+        /// Delegated variants with a cursor hook (`via module { decode_from: decode_from_fn }` or
+        /// 4-arg `delegates(..., decode_from_fn)`) advance `pos` by only the exact bytes consumed.
+        /// Legacy slice delegates without a cursor hook consume the entire remainder of `bytes`.
         #[allow(dead_code)]
         pub(crate) fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<$ty> {
             let start = *pos;
@@ -147,10 +216,10 @@ macro_rules! wire_table {
                     allowed.then_some($ty::$v $($shape)?)
                 })*
                 $($ctags => {
-                    use $cpath as delegate;
-                    let message = delegate::$dec(tag, &bytes[start..])?;
-                    *pos = bytes.len();
-                    Some(message)
+                    $crate::wire_table!(
+                        @decode_from_delegate $cpath, $mode, ($dec $default_dec_from),
+                        tag, bytes, pos, start
+                    )
                 })*
                 _ => None,
             }
@@ -158,9 +227,18 @@ macro_rules! wire_table {
 
         /// Reads a message that must be all of `bytes`.
         pub(crate) fn decode(bytes: &[u8]) -> Option<$ty> {
-            let mut pos = 0usize;
-            let message = decode_from(bytes, &mut pos)?;
-            (pos == bytes.len()).then_some(message)
+            let &tag = bytes.first()?;
+            #[allow(clippy::match_single_binding)]
+            match tag {
+                $($ctags => {
+                    $crate::wire_table!(@decode_whole $cpath, $mode, $dec, tag, bytes)
+                })*
+                _ => {
+                    let mut pos = 0usize;
+                    let message = decode_from(bytes, &mut pos)?;
+                    (pos == bytes.len()).then_some(message)
+                }
+            }
         }
 
         /// Tag and name of every table message, in table order.

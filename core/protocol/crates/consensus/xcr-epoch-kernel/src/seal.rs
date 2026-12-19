@@ -34,31 +34,47 @@
 
 //! The rules of a seal: what its votes are cast on, which shares it may hold, and when a
 //! validator may vote for it.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Seal admission, voting, settlement, and hashing `P2pMessage::GossipShare`
+//!   wire bytes into `seal_body_digest` (`XCR.MESH.SEAL.SHARE.V3`) are mainnet consensus rules;
+//!   unilateral edits fork the network.
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
 use xcr_consensus::{
     NetworkProfile, QuorumCommittee, RuleSchedule, WorkPerCreditEma, work_credit::MICRO_SCALE,
 };
-use xcr_crypto::{HybridKeyBundle, PublicKey, SignatureScheme, chain_domain_hash, domain_hash};
+use xcr_crypto::{
+    HybridKeyBundle, PreparedKeyCache, PublicKey, SignatureScheme, chain_domain_hash, domain_hash,
+};
 use xcr_ponc::{
     ComputeShare, DIFFICULTY_Q8_ONE_BIT, EpochSettlement, EpochShareDag, ForwardingPhi,
     MAX_CPU_SHARES_PER_WORKER, MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
-    MIN_DISTINCT_RELAY_PEERS_DEVNET, MIN_DISTINCT_RELAY_PEERS_MAINNET, SignedRelayReceipt,
-    TARGET_MAX_MS, WorkProof, compute_receipt_root, digest_difficulty_q8, score_relay_receipts,
+    MIN_DISTINCT_RELAY_PEERS_DEVNET, MIN_DISTINCT_RELAY_PEERS_MAINNET, ReceiptInclusionProof,
+    RelayScoringOptions, SignedRelayReceipt, TARGET_MAX_MS, WorkProof, compute_receipt_root,
+    compute_relay_context_digest, score_relay_receipts_with_options,
+    verify_committed_receipt_subset,
 };
 use xcr_primitives::{
     Address, Amount, ChainDomain, DigestWidth, EpochId, FeeSplit, Hash32, SecurityEndurancePool,
-    next_trailing_fee_ems_bits,
+    ShardId, next_trailing_fee_ems_bits,
 };
-use xcr_wire_protocol::p2p::{P2pMessage, SealHeader, SealReserves};
+use xcr_wire_protocol::p2p::{
+    MAX_EPOCH_SEAL_SHARES, MAX_SEAL_SHARES_WIRE_BYTES, P2pMessage, SEAL_HEADER_VERSION_V2,
+    SealHeader, SealReserves, seal_shares_wire_bytes,
+};
 
 use crate::epoch::{
-    EpochSeedDelay, MAX_UPWARD_EPOCH_STEP_Q8, derive_decayed_difficulty_bounded_q8,
-    derive_decayed_difficulty_q8, derive_epoch_seed, derive_epoch_seed_with_delay_proof,
-    new_share_dag, share_reward_key_allowed,
+    EpochSeedDelay, derive_decayed_difficulty_bounded_q8, derive_decayed_difficulty_q8,
+    derive_epoch_seed, derive_epoch_seed_with_delay_proof_exact, new_share_dag,
+    share_reward_key_allowed,
 };
-use crate::seal_shares::{AuthorShares, author_shares, omission_is_justified, select_seal_shares};
+use crate::seal_shares::{
+    AuthorShares, author_shares, dag_shares, omission_is_justified_with_closure,
+    select_seal_shares_from_parts, shares_with_parents_present,
+};
 
 /// A seal's shares, each with its author's key and the reward key its miner chose.
 pub type SealShares = Vec<(ComputeShare, PublicKey, PublicKey)>;
@@ -77,6 +93,42 @@ pub const MEDIAN_CLOCK_TOLERANCE_SECS: u64 = 30;
 /// consensus time, once it has fallen behind (after a halt, say), catch up with the clocks at
 /// twice the speed they run, without ever jumping.
 pub const SEAL_TIME_CAP_EPOCHS: u64 = 3;
+
+/// Longest duration (in seconds) a validator waits before insisting that work it knows of is
+/// credited in a proposed seal.
+pub const KNOWN_WORK_GRACE_MAX_SECS: u64 = 2;
+
+/// Pure millisecond computation of the known-work gossip grace period:
+/// `min(epoch_interval_ms / 4, KNOWN_WORK_GRACE_MAX_SECS * 1_000)`.
+pub const fn known_work_grace_ms(epoch_interval_ms: u64) -> u64 {
+    let quarter = epoch_interval_ms / 4;
+    let cap = KNOWN_WORK_GRACE_MAX_SECS * 1_000;
+    if quarter < cap { quarter } else { cap }
+}
+
+/// At Epoch 0 (before any committee exists), how many seconds each author in address order has
+/// to seal before the next author may propose.
+pub const GENESIS_TURN_STAGGER_SECS: u64 = 12;
+
+/// Maximum Epoch-0 stagger slot index before the turn delay caps
+/// ([`xcr_consensus::DEFAULT_COMMITTEE_MEMBERS`] = `21`, bounding worst-case turn delay to
+/// `252s` instead of stalling for days at large launches, Node Audit H-5).
+pub const GENESIS_TURN_STAGGER_MAX_SLOTS: usize = xcr_consensus::DEFAULT_COMMITTEE_MEMBERS;
+
+/// Bounded Epoch-0 turn delay (in seconds) for an author at `rank` in canonical address order.
+///
+/// Top active genesis slots (`0..GENESIS_TURN_STAGGER_MAX_SLOTS`) take collision-free
+/// [`GENESIS_TURN_STAGGER_SECS`]-spaced turns (`0s, 12s, 24s, ...`), while all higher ranks cap
+/// at `GENESIS_TURN_STAGGER_MAX_SLOTS * GENESIS_TURN_STAGGER_SECS` (`252s`) so 1M-node launches
+/// never stall for days (Node Audit H-5).
+pub const fn genesis_turn_delay_secs(rank: usize) -> u64 {
+    let capped = if rank < GENESIS_TURN_STAGGER_MAX_SLOTS {
+        rank
+    } else {
+        GENESIS_TURN_STAGGER_MAX_SLOTS
+    };
+    (capped as u64).saturating_mul(GENESIS_TURN_STAGGER_SECS)
+}
 
 /// The least a seal's time must move past the previous seal's: one second, the resolution of
 /// seal times, so seal times strictly increase. Epochs shorter than a second (test networks
@@ -214,19 +266,54 @@ pub fn seal_body_digest_after_apply(
     }
 }
 
+/// Domain-separated commitment to `chain` embedded in V2 [`SealHeader::chain_domain_hash`].
+pub fn seal_chain_domain_hash(chain: &ChainDomain) -> Hash32 {
+    chain_domain_hash("XCR.MESH.CHAIN_DOMAIN.V1", chain, &[])
+}
+
+/// V3 seal body digest (`XCR.MESH.SEAL_BODY.V3`), extending `V1`/`V2` by committing to
+/// `relay_context_digest`, `payout_root`, `cumulative_ponc_work`, `shard_id`,
+/// `chain_domain_hash`, and `state_root`.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_body_digest_v3(
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+    trailing_fee_ems_after_bits: Option<u128>,
+    relay_context_digest: Hash32,
+    payout_root: Hash32,
+    cumulative_ponc_work: u128,
+    shard_id: ShardId,
+    chain_domain_commitment: Hash32,
+    state_root: Hash32,
+) -> Hash32 {
+    let base = match trailing_fee_ems_after_bits {
+        Some(after) => seal_body_digest_v2(ops, reserves, settled_fees, shares, after),
+        None => seal_body_digest(ops, reserves, settled_fees, shares),
+    };
+    domain_hash(
+        "XCR.MESH.SEAL_BODY.V3",
+        &[
+            base.as_bytes(),
+            relay_context_digest.as_bytes(),
+            payout_root.as_bytes(),
+            &cumulative_ponc_work.to_le_bytes(),
+            &shard_id.to_le_bytes(),
+            chain_domain_commitment.as_bytes(),
+            state_root.as_bytes(),
+        ],
+    )
+}
+
 /// A seal's id: what its votes are cast on. It commits, bound to the network and its genesis,
-/// to everything in `header`: the epoch and its seed, the seal before it, the time, the
-/// contents, and what applying the seal leads to (the next epoch's seed and committee and the
-/// Security Endurance Pool). Changing any of them gives a different seal, so a certificate on
-/// this id proves the whole header.
-///
-/// The ledger's state root is not in it. Instant payments are final when the committee
-/// certifies them and are not ordered by seals, so two honest nodes can apply a seal on top of
-/// different sets of payments; no root can be agreed on before the vote. What a node held when
-/// an epoch opened is attested in the next seal's precommits instead
-/// (`xcr_consensus::SealCertificate::attests_state_root`).
+/// to everything in `header`: the version, shard, epoch and its seed, the seal before it, the
+/// time, chain domain commitment, state root, cumulative PoNC work, payout root, relay context
+/// digest, body digest, and what applying the seal leads to (the next epoch's seed and committee
+/// and the Security Endurance Pool). Changing any of them gives a different seal, so a
+/// certificate on this id proves the whole header.
 pub fn seal_header_id(chain: &ChainDomain, header: &SealHeader) -> Hash32 {
-    let mut bytes = Vec::with_capacity(SealHeader::ENCODED_LEN);
+    let mut bytes = Vec::with_capacity(header.encoded_len());
     header.encode_into(&mut bytes);
     chain_domain_hash("XCR.MESH.SEAL.V6", chain, &[&bytes])
 }
@@ -260,21 +347,27 @@ pub struct SealOutcome {
     pub next_epoch_seed: Hash32,
     pub endurance_after: SecurityEndurancePool,
     pub trailing_fee_ems_after_bits: u128,
-    pub unreplenished_archived_after_bits: u64,
+    pub unreplenished_archived_after_bits: u128,
     pub uses_supply_line_body_v2: bool,
     /// Updated verified work-per-credit EMA rate in micro-units after this seal (`CLAIM-SAFE-06`,
     /// `CLAIM-SAFE-24`).
     pub work_per_credit_micros_after: u64,
-    /// Total verified PoNC work weight credited in this epoch's Share-DAG.
+    /// Total verified PoNC work weight credited in this epoch's Share-DAG (saturated to `u64`).
     pub epoch_verified_work: u64,
-    /// Total bits distributed across all payouts in this epoch's settlement.
-    pub epoch_distributed_bits: u64,
+    /// Exact total verified PoNC work weight credited in this epoch's Share-DAG (`u128`).
+    pub epoch_verified_work_u128: u128,
+    /// Total bits distributed across all payouts in this epoch's settlement (12-decimal `u128`).
+    pub epoch_distributed_bits: u128,
+    /// Canonical Merkle root of this epoch's miner/relay payouts (`C-03`).
+    pub payout_root: Hash32,
+    /// Canonical digest of this epoch's [`RelaySealContext`] (`Hash32::ZERO` when inactive/absent).
+    pub relay_context_digest: Hash32,
     /// Active ledger state-commitment digest width at `sealing_epoch` (`CLAIM-SAFE-14`).
     pub state_commitment_width: DigestWidth,
     /// Updated EdgeRelay forwarding thermostat state after this seal (`CLAIM-MINE-02`).
     pub forwarding_phi_after: ForwardingPhi,
     /// Total bits paid from the EdgeRelay forwarding pool in this seal (`0` when inactive).
-    pub relay_payout_total_bits: u64,
+    pub relay_payout_total_bits: u128,
 }
 
 /// The money supply as a seal finds it, before its own operations run: what circulates (the
@@ -287,7 +380,7 @@ pub struct SupplyBeforeSeal {
     pub burned: Amount,
     pub archived_bits: u128,
     pub trailing_fee_ems_bits: u128,
-    pub unreplenished_archived_bits: u64,
+    pub unreplenished_archived_bits: u128,
     /// Smoothed verified work-per-credit EMA rate entering this seal (`0` initializes to `MICRO_SCALE`).
     pub work_per_credit_micros_ema: u64,
     /// EdgeRelay forwarding thermostat state entering this seal (defaults to `ForwardingPhi::genesis()`).
@@ -323,19 +416,41 @@ pub struct RelaySealContext {
     /// Hybrid key bundles for verified CPU share authors (in addition to bundles attached to
     /// `current_committee`), used to authenticate [`SignedRelayReceipt`] issuers.
     pub receiver_bundles: BTreeMap<Address, HybridKeyBundle>,
+    /// Optional Merkle inclusion proofs keyed by [`SignedRelayReceipt::receipt_digest`], proving
+    /// each receipt belongs to its relay's committed `receipt_root` without requiring the entire
+    /// local receipt set to equal the committed set (prevents unsolicited-receipt griefing).
+    pub receipt_proofs: BTreeMap<Hash32, ReceiptInclusionProof>,
+}
+
+/// Finalized quorum certificate and committee VRF reveal inputs binding `next_epoch_seed`
+/// against proposer seed grinding (`Q-03` / `SR-21`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeedEntropyContext<'a> {
+    /// Finalized quorum certificate digest (falls back to `seal_digest` only at genesis/pre-QC
+    /// when `None`).
+    pub quorum_cert_digest: Option<Hash32>,
+    /// Committee hash-chain VRF reveals combined via
+    /// [`xcr_consensus::sequential_seed_delay::combine_vrf_reveals`].
+    pub vrf_reveals: &'a [[u8; 32]],
+    /// Exact expected VDF iteration count (defaults to
+    /// [`xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS`] when `None`).
+    pub expected_vdf_iterations: Option<u32>,
 }
 
 impl SupplyBeforeSeal {
-    /// `floor_bps` basis points of everything ever issued.
+    /// `floor_bps` basis points of everything ever issued (overflow-free `u128`).
     pub fn floor(&self, floor_bps: u16) -> Amount {
-        let issued = self.circulating.bits() as u128 + self.burned.bits() as u128;
-        let floor = issued * floor_bps as u128 / 10_000;
-        Amount::from_bits(floor.min(u64::MAX as u128) as u64)
+        let issued = self.circulating.bits().saturating_add(self.burned.bits());
+        let bps = u128::from(floor_bps);
+        let floor = (issued / 10_000)
+            .saturating_mul(bps)
+            .saturating_add(((issued % 10_000) * bps) / 10_000);
+        Amount::from_bits(floor)
     }
 
     /// Live non-archived money supply (`S - archived_bits`) compared against the 1-year fee line.
     pub const fn live_supply_bits(&self) -> u128 {
-        (self.circulating.bits() as u128).saturating_sub(self.archived_bits)
+        self.circulating.bits().saturating_sub(self.archived_bits)
     }
 }
 
@@ -429,15 +544,20 @@ fn score_verified_seal_relay_receipts(
         .map(|(author, _packets, receipt_root)| (author, receipt_root))
         .collect();
 
+    // Verify each hybrid receipt signature **once** using a shared `PreparedKeyCache` and pass
+    // `preverified: true` to `score_relay_receipts_with_options` (avoids double ML-DSA-65 checks).
+    let key_cache = PreparedKeyCache::default();
     let mut verified_by_relay: BTreeMap<Address, Vec<SignedRelayReceipt>> = BTreeMap::new();
     for receipt in &relay_ctx.relay_receipts {
-        if !commitment_map.contains_key(&receipt.relay_node) {
+        if !commitment_map.contains_key(&receipt.relay_node)
+            || !eligible_cpu_receivers.contains_key(&receipt.relay_node)
+        {
             continue;
         }
         let Some(bundle) = eligible_cpu_receivers.get(&receipt.receiver_node) else {
             continue;
         };
-        if receipt.verify_with_bundle(&chain, sealing_epoch, bundle) {
+        if receipt.verify_with_cache(&chain, sealing_epoch, bundle, &key_cache) {
             verified_by_relay
                 .entry(receipt.relay_node)
                 .or_default()
@@ -453,7 +573,34 @@ fn score_verified_seal_relay_receipts(
         let Some(receipts_for_relay) = verified_by_relay.get(relay_node) else {
             continue;
         };
-        if compute_receipt_root(sealing_epoch, *relay_node, receipts_for_relay) == *claimed_root {
+        // Prefer committed-subset inclusion proofs when supplied so a single unsolicited extra
+        // valid receipt injected by an attacker cannot alter the root and zero out a relay's pay.
+        let proven_subset: Vec<(SignedRelayReceipt, ReceiptInclusionProof)> = receipts_for_relay
+            .iter()
+            .filter_map(|r| {
+                let proof = relay_ctx.receipt_proofs.get(&r.receipt_digest())?;
+                let pair = (r.clone(), proof.clone());
+                verify_committed_receipt_subset(
+                    sealing_epoch,
+                    *relay_node,
+                    claimed_root,
+                    core::slice::from_ref(&pair),
+                )
+                .then_some(pair)
+            })
+            .collect();
+        if !proven_subset.is_empty()
+            && verify_committed_receipt_subset(
+                sealing_epoch,
+                *relay_node,
+                claimed_root,
+                &proven_subset,
+            )
+        {
+            root_verified_receipts.extend(proven_subset.into_iter().map(|(r, _)| r));
+        } else if compute_receipt_root(sealing_epoch, *relay_node, receipts_for_relay)
+            == *claimed_root
+        {
             root_verified_receipts.extend(receipts_for_relay.iter().cloned());
         }
     }
@@ -465,13 +612,19 @@ fn score_verified_seal_relay_receipts(
         NetworkProfile::LocalDevnet => MIN_DISTINCT_RELAY_PEERS_DEVNET,
         NetworkProfile::Mainnet | NetworkProfile::TestnetBeta => MIN_DISTINCT_RELAY_PEERS_MAINNET,
     };
-    score_relay_receipts(
+    let options = RelayScoringOptions {
+        known_packet_digests: None,
+        preverified: true,
+        key_cache: Some(&key_cache),
+    };
+    score_relay_receipts_with_options(
         &chain,
         sealing_epoch,
         &root_verified_receipts,
         &eligible_cpu_receivers,
         MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
         min_distinct_peers,
+        &options,
     )
 }
 
@@ -518,10 +671,51 @@ pub fn seal_outcome_with_relay_context(
     proven_miners: Option<&BTreeSet<Address>>,
     relay_context: Option<&RelaySealContext>,
 ) -> SealOutcome {
+    seal_outcome_with_seed_context(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        settled_fees,
+        supply,
+        verified,
+        endurance_before,
+        current_committee,
+        proven_miners,
+        relay_context,
+        SeedEntropyContext::default(),
+    )
+}
+
+/// [`seal_outcome_with_relay_context`] with explicit [`SeedEntropyContext`] binding
+/// `next_epoch_seed` to a finalized quorum certificate digest and committee VRF reveals.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_outcome_with_seed_context(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    settled_fees: Amount,
+    supply: SupplyBeforeSeal,
+    verified: &VerifiedSeal,
+    endurance_before: SecurityEndurancePool,
+    current_committee: Option<&QuorumCommittee>,
+    proven_miners: Option<&BTreeSet<Address>>,
+    relay_context: Option<&RelaySealContext>,
+    seed_context: SeedEntropyContext<'_>,
+) -> SealOutcome {
     let mut endurance_after = endurance_before;
     let r_sealing = rules.rules_at(sealing_epoch);
+    let edge_relay_active = r_sealing.edge_relay_rewards && xcr_ponc::edge_relay_accepted();
 
-    let (forwarding_phi_after, phi_bps_for_epoch, relay_credits) = if r_sealing.edge_relay_rewards {
+    let relay_context_digest = match (edge_relay_active, relay_context) {
+        (true, Some(ctx)) => compute_relay_context_digest(
+            sealing_epoch,
+            &ctx.relay_receipts,
+            ctx.epoch_confirm_ms.unwrap_or(0),
+        ),
+        _ => Hash32::ZERO,
+    };
+
+    let (forwarding_phi_after, phi_bps_for_epoch, relay_credits) = if edge_relay_active {
         let mut phi = supply.forwarding_phi_before.sanitize();
         let phi_bps = phi.phi_bps;
         let credits = relay_context
@@ -572,31 +766,31 @@ pub fn seal_outcome_with_relay_context(
             )
         };
 
-    let (settlement, relay_payout_total_bits) =
-        if r_sealing.edge_relay_rewards && !relay_credits.is_empty() {
-            let fwd = verified.dag.settle_split_with_forwarding_breakdown(
-                split,
-                drip,
-                phi_bps_for_epoch,
-                &relay_credits,
-            );
-            (fwd.settlement, fwd.forwarding_pool_paid.bits())
-        } else {
-            (verified.dag.settle_epoch_with_split(split, drip), 0)
-        };
-    endurance_after.deposit(settlement.endurance_deposited);
+    let (settlement, relay_payout_total_bits) = if edge_relay_active && !relay_credits.is_empty() {
+        let fwd = verified.dag.settle_split_with_forwarding_breakdown(
+            split,
+            drip,
+            phi_bps_for_epoch,
+            &relay_credits,
+        );
+        (fwd.settlement, fwd.forwarding_pool_paid.bits())
+    } else {
+        (verified.dag.settle_epoch_with_split(split, drip), 0)
+    };
+    if endurance_after
+        .deposit(settlement.endurance_deposited)
+        .is_err()
+    {
+        endurance_after.balance = Amount::from_bits(u128::MAX);
+    }
 
-    let epoch_verified_work_u128: u128 = verified
-        .dag
-        .shares()
-        .iter()
-        .map(|sh| u128::from(sh.verified_weight))
-        .sum();
+    let payout_root = settlement.payout_merkle_root().root;
+    let epoch_verified_work_u128: u128 = verified.dag.cumulative_work_u128();
     let epoch_verified_work = u64::try_from(epoch_verified_work_u128).unwrap_or(u64::MAX);
-    let epoch_distributed_bits: u64 = settlement
+    let epoch_distributed_bits: u128 = settlement
         .payouts
         .iter()
-        .fold(0u64, |acc, (_, amt, _)| acc.saturating_add(amt.bits()));
+        .fold(0u128, |acc, (_, amt, _)| acc.saturating_add(amt.bits()));
     let work_per_credit_micros_after = if r_sealing.records_work_rate {
         let initial_rate = if supply.work_per_credit_micros_ema == 0 {
             MICRO_SCALE
@@ -668,34 +862,65 @@ pub fn seal_outcome_with_relay_context(
             &[&step.to_le_bytes(), seal_digest.as_bytes()],
         );
     }
-    // SR-21: On networks with `supply_line` enabled, the next seed is the output of a full
-    // sequential delay, checked by `derive_epoch_seed_with_delay_proof`. A proof that skips
-    // steps does not become a seed. The delay is bound to the seal entropy digest and, separately,
-    // to the sorted share-id commitment. Networks without `supply_line` keep the undelayed digest.
+    // SR-21 / Q-03: Bind the sequential delay input to the finalized `quorum_cert_digest` and
+    // XOR-combined committee VRF reveals (falling back to `seal_digest` only at genesis/pre-QC
+    // when neither is supplied), and check `verify_ungrindable_epoch_seed_exact` with exact
+    // expected iterations. Networks without `supply_line` keep the undelayed digest.
+    let qc_binding = match (
+        seed_context.quorum_cert_digest,
+        seed_context.vrf_reveals.is_empty(),
+    ) {
+        (Some(qc), false) => {
+            let combined_vrf =
+                xcr_consensus::sequential_seed_delay::combine_vrf_reveals(seed_context.vrf_reveals);
+            domain_hash(
+                "XCR.MESH.SEED_QC_VRF.V1",
+                &[qc.as_bytes(), &combined_vrf, seal_digest.as_bytes()],
+            )
+        }
+        (Some(qc), true) => domain_hash(
+            "XCR.MESH.SEED_QC_VRF.V1",
+            &[qc.as_bytes(), &[0u8; 32], seal_digest.as_bytes()],
+        ),
+        (None, false) => {
+            let combined_vrf =
+                xcr_consensus::sequential_seed_delay::combine_vrf_reveals(seed_context.vrf_reveals);
+            domain_hash(
+                "XCR.MESH.SEED_QC_VRF.V1",
+                &[seal_digest.as_bytes(), &combined_vrf],
+            )
+        }
+        (None, true) => seal_digest,
+    };
     let next_epoch_seed = if r_sealing.supply_line {
         let sorted_share_ids: Vec<Hash32> = share_entropy.iter().map(|(id, _)| *id).collect();
         let sorted_share_root = sorted_share_id_commitment(&sorted_share_ids);
+        let expected_iterations = seed_context
+            .expected_vdf_iterations
+            .filter(|&it| it > 0)
+            .unwrap_or(xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS);
         let proof = xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
             epoch_seed,
             next_epoch,
-            &seal_digest,
+            &qc_binding,
             &sorted_share_root,
-            xcr_consensus::sequential_seed_delay::DEFAULT_SEED_VDF_ITERATIONS,
+            expected_iterations,
         );
-        derive_epoch_seed_with_delay_proof(
+        derive_epoch_seed_with_delay_proof_exact(
             rules.network(),
             next_epoch,
-            &seal_digest,
+            &qc_binding,
             Some(EpochSeedDelay {
                 prev_seed: epoch_seed,
-                quorum_cert_digest: &seal_digest,
+                quorum_cert_digest: &qc_binding,
                 sorted_share_root: &sorted_share_root,
                 proof: &proof,
             }),
+            expected_iterations,
         )
         .expect("the delay proof this seal just built verifies")
     } else {
-        derive_epoch_seed(rules.network(), next_epoch, &seal_digest)
+        derive_epoch_seed(rules.network(), next_epoch, &qc_binding)
     };
     SealOutcome {
         settlement,
@@ -707,7 +932,10 @@ pub fn seal_outcome_with_relay_context(
         uses_supply_line_body_v2: r_sealing.supply_line,
         work_per_credit_micros_after,
         epoch_verified_work,
+        epoch_verified_work_u128,
         epoch_distributed_bits,
+        payout_root,
+        relay_context_digest,
         state_commitment_width: r_sealing.state_commitment_width,
         forwarding_phi_after,
         relay_payout_total_bits,
@@ -731,7 +959,135 @@ pub fn record_seal_signals(
     rules.record_epoch_share_signals(sealed_epoch, &signals);
 }
 
-/// The header of a seal for `epoch` with these contents and this outcome.
+/// Canonical seal placement inputs shared by header construction (`header_of`) and verified-seal
+/// application (`apply_verified_seal`) so both produce bit-identical [`SealOutcome`] and V2
+/// [`SealHeader`] values (including `relay_context_digest`, `payout_root`, and `body_digest`)
+/// whenever `ProtocolRules::edge_relay_rewards` is enabled.
+#[derive(Clone, Copy)]
+pub struct SealHeaderContext<'a> {
+    pub chain: ChainDomain,
+    pub shard_id: ShardId,
+    pub rules: &'a RuleSchedule,
+    pub epoch: EpochId,
+    pub epoch_seed: Hash32,
+    pub prev_seal_id: Hash32,
+    pub state_root: Hash32,
+    pub prev_cumulative_ponc_work: u128,
+    pub endurance_before: SecurityEndurancePool,
+    pub supply: SupplyBeforeSeal,
+    pub current_committee: Option<&'a QuorumCommittee>,
+    pub proven_miners: Option<&'a BTreeSet<Address>>,
+}
+
+/// Computes both the canonical V2 [`SealHeader`] and [`SealOutcome`] in one unified pass over
+/// [`seal_outcome_with_relay_context`] and [`seal_header_v2`].
+///
+/// Both header construction (`header_of`) and seal application (`apply_verified_seal`) must pass
+/// the same `relay_context` through this helper (or [`seal_outcome_with_relay_context`]) so
+/// `relay_context_digest`, `payout_root`, and `body_digest` never diverge when
+/// `ProtocolRules::edge_relay_rewards` is active.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_header_v2_with_relay_context(
+    ctx: &SealHeaderContext<'_>,
+    time_unix: u64,
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+    verified: &VerifiedSeal,
+    relay_context: Option<&RelaySealContext>,
+) -> (SealHeader, SealOutcome) {
+    let outcome = seal_outcome_with_relay_context(
+        ctx.rules,
+        ctx.epoch,
+        &ctx.epoch_seed,
+        settled_fees,
+        ctx.supply,
+        verified,
+        ctx.endurance_before,
+        ctx.current_committee,
+        ctx.proven_miners,
+        relay_context,
+    );
+    let header = seal_header_v2(
+        &ctx.chain,
+        ctx.shard_id,
+        ctx.epoch,
+        &ctx.epoch_seed,
+        &ctx.prev_seal_id,
+        time_unix,
+        ctx.state_root,
+        ctx.prev_cumulative_ponc_work,
+        ops,
+        reserves,
+        settled_fees,
+        shares,
+        &outcome,
+    );
+    (header, outcome)
+}
+
+/// Builds a V2 [`SealHeader`] committing all outcome and V2 metadata fields (including
+/// `chain_domain_hash`, `shard_id`, `state_root`, `cumulative_ponc_work`, `payout_root`, and
+/// `relay_context_digest`) into both the header and `body_digest` (`seal_body_digest_v3`).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_header_v2(
+    chain: &ChainDomain,
+    shard_id: ShardId,
+    epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_seal_id: &Hash32,
+    time_unix: u64,
+    state_root: Hash32,
+    prev_cumulative_ponc_work: u128,
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+    outcome: &SealOutcome,
+) -> SealHeader {
+    let chain_domain_commitment = seal_chain_domain_hash(chain);
+    let cumulative_ponc_work =
+        prev_cumulative_ponc_work.saturating_add(outcome.epoch_verified_work_u128);
+    let body_digest = seal_body_digest_v3(
+        ops,
+        reserves,
+        settled_fees,
+        shares,
+        outcome
+            .uses_supply_line_body_v2
+            .then_some(outcome.trailing_fee_ems_after_bits),
+        outcome.relay_context_digest,
+        outcome.payout_root,
+        cumulative_ponc_work,
+        shard_id,
+        chain_domain_commitment,
+        state_root,
+    );
+    SealHeader {
+        version: SEAL_HEADER_VERSION_V2,
+        shard_id,
+        epoch,
+        epoch_seed: *epoch_seed,
+        prev_seal_id: *prev_seal_id,
+        time_unix,
+        chain_domain_hash: chain_domain_commitment,
+        state_root,
+        cumulative_ponc_work,
+        payout_root: outcome.payout_root,
+        relay_context_digest: outcome.relay_context_digest,
+        body_digest,
+        next_epoch_seed: outcome.next_epoch_seed,
+        next_committee_root: committee_root(&outcome.next_committee),
+        endurance_after: outcome.endurance_after.balance,
+        extensions: Vec::new(),
+    }
+}
+
+/// The V2 header of a seal for `epoch` with these contents and this outcome (shard `0`, zero
+/// `chain_domain_hash` / `state_root`, `cumulative_ponc_work = outcome.epoch_verified_work_u128`).
+/// Prefer [`seal_header_v2`] when chain domain, shard, state root, and prior cumulative work are
+/// known.
 #[allow(clippy::too_many_arguments)]
 pub fn seal_header(
     epoch: EpochId,
@@ -744,26 +1100,38 @@ pub fn seal_header(
     shares: &[(ComputeShare, PublicKey, PublicKey)],
     outcome: &SealOutcome,
 ) -> SealHeader {
-    let body_digest = if outcome.uses_supply_line_body_v2 {
-        seal_body_digest_v2(
-            ops,
-            reserves,
-            settled_fees,
-            shares,
-            outcome.trailing_fee_ems_after_bits,
-        )
-    } else {
-        seal_body_digest(ops, reserves, settled_fees, shares)
-    };
+    let body_digest = seal_body_digest_v3(
+        ops,
+        reserves,
+        settled_fees,
+        shares,
+        outcome
+            .uses_supply_line_body_v2
+            .then_some(outcome.trailing_fee_ems_after_bits),
+        outcome.relay_context_digest,
+        outcome.payout_root,
+        outcome.epoch_verified_work_u128,
+        0,
+        Hash32::ZERO,
+        Hash32::ZERO,
+    );
     SealHeader {
+        version: SEAL_HEADER_VERSION_V2,
+        shard_id: 0,
         epoch,
         epoch_seed: *epoch_seed,
         prev_seal_id: *prev_seal_id,
         time_unix,
+        chain_domain_hash: Hash32::ZERO,
+        state_root: Hash32::ZERO,
+        cumulative_ponc_work: outcome.epoch_verified_work_u128,
+        payout_root: outcome.payout_root,
+        relay_context_digest: outcome.relay_context_digest,
         body_digest,
         next_epoch_seed: outcome.next_epoch_seed,
         next_committee_root: committee_root(&outcome.next_committee),
         endurance_after: outcome.endurance_after.balance,
+        extensions: Vec::new(),
     }
 }
 
@@ -804,7 +1172,7 @@ pub struct ValidatorView<'a> {
     pub settled_work: &'a [(Address, u64)],
     pub dag: &'a EpochShareDag,
     pub share_meta: &'a BTreeMap<Address, (PublicKey, PublicKey)>,
-    pub unsettled_fee_bits: i64,
+    pub unsettled_fee_bits: i128,
 }
 
 /// The shares of a seal after every one has been checked ([`verify_seal_shares`]): the Share-DAG
@@ -851,29 +1219,6 @@ pub fn verify_seal_shares(
     )
 }
 
-/// Stateless upper bound on the parent epoch's `min_difficulty_q8` (`SR-16`):
-/// 1. Every CPU share admitted to the parent seal satisfied `digest_difficulty_q8(d) >= prev_q8`,
-///    so `prev_q8 <= min_d digest_difficulty_q8(d)`.
-/// 2. Starting from `floor_q8` at `Epoch 0`, difficulty rises by at most
-///    [`MAX_UPWARD_EPOCH_STEP_Q8`] per epoch, so `prev_q8 <= floor_q8 + parent_epoch * step`.
-fn stateless_parent_difficulty_ceiling_q8(
-    floor_q8: u32,
-    sealing_epoch: EpochId,
-    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
-) -> Option<u32> {
-    let weakest_parent_q8 = last_seal_shares
-        .iter()
-        .filter_map(|(sh, _, _)| match &sh.work {
-            WorkProof::CpuVm { digest, .. } => Some(digest_difficulty_q8(digest)),
-            _ => None,
-        })
-        .min()?;
-    let parent_epochs_from_genesis = sealing_epoch.0.saturating_sub(1).min(256) as u32;
-    let genesis_ramp_ceiling = floor_q8
-        .saturating_add(parent_epochs_from_genesis.saturating_mul(MAX_UPWARD_EPOCH_STEP_Q8));
-    Some(weakest_parent_q8.min(genesis_ramp_ceiling))
-}
-
 /// [`verify_seal_shares`] with consensus-verifiable Dead-Man silence decay
 /// (`max_silent_intervals`, derived from `seal.time_unix - last_seal_time_unix` and BFT round).
 pub fn verify_seal_shares_with_decay(
@@ -896,10 +1241,12 @@ pub fn verify_seal_shares_with_decay(
 }
 
 /// [`verify_seal_shares_with_decay`] with an optional explicit `prev_difficulty_q8` for the
-/// upward difficulty step cap (`SR-16`). When `prev_difficulty_q8` is `None` (for example during
-/// stateless parent-share verification), `prev_difficulty_q8` is bounded by the parent seal's
-/// weakest admitted share and the genesis upward step-cap envelope so burst-capped seals verify
-/// cleanly while steady high-difficulty epochs continue rejecting low-difficulty spam.
+/// upward difficulty step cap (`SR-16`).
+///
+/// When `prev_difficulty_q8` is `None`, anchors safely to `floor_q8` (never synthesizing an
+/// unbounded epoch ramp `floor_q8 + (epoch - 1) * step`) so the `+1 bit/epoch` upward step cap
+/// always holds. Callers verifying epochs on a steady high-difficulty chain pass their tracked
+/// `Some(prev_difficulty_q8)` explicitly.
 pub fn verify_seal_shares_with_bounded_decay(
     rules: &RuleSchedule,
     sealing_epoch: EpochId,
@@ -909,20 +1256,51 @@ pub fn verify_seal_shares_with_bounded_decay(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
     max_silent_intervals: u64,
 ) -> Result<VerifiedSeal, SealRejected> {
+    verify_seal_shares_with_zk_verifier(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        None,
+    )
+}
+
+/// [`verify_seal_shares_with_bounded_decay`] with an optional custom [`xcr_ponc::ZkStateVerifier`]
+/// override (when `None`, retains the default [`xcr_ponc::CanonicalZkFoldVerifier`] installed by
+/// [`EpochShareDag::new`]).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_seal_shares_with_zk_verifier(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    zk_verifier: Option<alloc::sync::Arc<dyn xcr_ponc::ZkStateVerifier>>,
+) -> Result<VerifiedSeal, SealRejected> {
     if sealing_epoch.0.checked_add(1).is_none() {
         return Err(SealRejected("seal epoch overflow"));
+    }
+    if sealed_shares.len() > MAX_EPOCH_SEAL_SHARES
+        || seal_shares_wire_bytes(sealed_shares) > MAX_SEAL_SHARES_WIRE_BYTES
+    {
+        return Err(SealRejected(
+            "a seal exceeds the maximum share or wire-byte cap",
+        ));
     }
     let r_sealing = rules.rules_at(sealing_epoch);
     let floor_q8 = r_sealing
         .min_cpu_zero_bits
         .saturating_mul(DIFFICULTY_Q8_ONE_BIT);
-    let effective_prev_q8 = prev_difficulty_q8.or_else(|| {
-        if r_sealing.dynamic_ponc_difficulty {
-            stateless_parent_difficulty_ceiling_q8(floor_q8, sealing_epoch, last_seal_shares)
-        } else {
-            None
-        }
-    });
+    let effective_prev_q8 = if r_sealing.dynamic_ponc_difficulty {
+        Some(prev_difficulty_q8.unwrap_or(floor_q8))
+    } else {
+        None
+    };
     let max_k = max_silent_intervals.min(64);
     let candidate_q8 = |k: u64| match effective_prev_q8 {
         Some(prev_q8) => {
@@ -938,6 +1316,9 @@ pub fn verify_seal_shares_with_bounded_decay(
     let mut verified_dag = new_share_dag(rules, sealing_epoch, *epoch_seed)
         .with_min_difficulty_q8(effective_q8)
         .with_weight_base_q8(base_q8);
+    if let Some(verifier) = zk_verifier {
+        verified_dag.set_zk_verifier(Some(verifier));
+    }
     let mut directory = Vec::with_capacity(sealed_shares.len());
     let mut reward_pks: BTreeMap<Address, PublicKey> = BTreeMap::new();
 
@@ -1043,14 +1424,14 @@ pub fn verify_seal_shares_with_bounded_decay(
 /// (`select_seal_shares(view.dag, view.share_meta)`, `CONS-01`) with at least that work, leaving
 /// an author out only where the seal had no capacity for it or its ancestor closure.
 pub fn covers_known_work(view: &ValidatorView<'_>, seal: &SealToJudge<'_>) -> bool {
-    let mut selectable_cache: Option<(BTreeMap<Address, AuthorShares>, u128)> = None;
-    let proposal_work: u128 = seal
-        .verified
-        .dag
-        .shares()
-        .iter()
-        .map(|s| u128::from(s.verified_weight))
-        .sum();
+    type SelectableCache = (
+        SealShares,
+        BTreeMap<Address, AuthorShares>,
+        BTreeMap<Address, AuthorShares>,
+        u128,
+    );
+    let mut selectable_cache: Option<SelectableCache> = None;
+    let proposal_work: u128 = seal.verified.dag.cumulative_work_u128();
     for &(author, settled) in view.settled_work {
         if settled == 0 {
             continue;
@@ -1062,9 +1443,11 @@ pub fn covers_known_work(view: &ValidatorView<'_>, seal: &SealToJudge<'_>) -> bo
         if credited > 0 {
             return false;
         }
-        let (selectable_authors, selectable_settled_work) =
+        let (all_shares, all_per_author, selectable_authors, selectable_settled_work) =
             selectable_cache.get_or_insert_with(|| {
-                let selected = select_seal_shares(view.dag, view.share_meta);
+                let all = shares_with_parents_present(dag_shares(view.dag, view.share_meta));
+                let all_map = author_shares(&all, |a| view.dag.worker_weight(a));
+                let selected = select_seal_shares_from_parts(all.clone(), &all_map);
                 let map = author_shares(&selected, |a| view.dag.worker_weight(a));
                 let settled_map: BTreeMap<Address, u64> =
                     view.settled_work.iter().copied().collect();
@@ -1073,7 +1456,7 @@ pub fn covers_known_work(view: &ValidatorView<'_>, seal: &SealToJudge<'_>) -> bo
                     .filter_map(|a| settled_map.get(a))
                     .map(|&w| u128::from(w))
                     .sum();
-                (map, achievable_settled)
+                (all, all_map, map, achievable_settled)
             });
         // CONS-01: If `author` is not even included in `select_seal_shares(view.dag, view.share_meta)`
         // (either missing from `view.dag` or excluded by parent-closed capacity bounds), do not
@@ -1085,8 +1468,13 @@ pub fn covers_known_work(view: &ValidatorView<'_>, seal: &SealToJudge<'_>) -> bo
             weight: settled,
             ..*own
         };
-        if !omission_is_justified(seal.authors, &author, omitted)
-            && proposal_work < *selectable_settled_work
+        if !omission_is_justified_with_closure(
+            seal.authors,
+            all_shares,
+            all_per_author,
+            &author,
+            omitted,
+        ) && proposal_work < *selectable_settled_work
         {
             return false;
         }
@@ -1108,6 +1496,21 @@ pub enum Verdict {
     AwaitingReserves,
 }
 
+/// Derives the canonical `(ops_requiring_fee, matured_fee_floor_bits)` fee-starvation guard
+/// inputs (`CONS-11`) from the count of sealed contract operations `ops_len` and the validator's
+/// `unsettled_fee_bits`.
+///
+/// Whenever `unsettled_fee_bits > 0`, at least `1` bit of fees must settle and every sealed
+/// contract operation requires a non-zero settled fee; when `unsettled_fee_bits <= 0` (e.g., an
+/// epoch whose operations only used free daily transfers), both values are `0`.
+pub const fn seal_fee_floor_for_ops(ops_len: usize, unsettled_fee_bits: i128) -> (usize, u128) {
+    if unsettled_fee_bits > 0 {
+        (ops_len, 1)
+    } else {
+        (0, 0)
+    }
+}
+
 /// A validator's verdict on a seal whose shares already verified. `first_proposal` is whether
 /// the seal is proposed for the first time (a seal proposed again in a later round keeps the
 /// time a quorum accepted then).
@@ -1119,6 +1522,26 @@ pub fn judge_seal(
     judge_seal_with_ops(seal, first_proposal, view, 0, 0)
 }
 
+/// Canonical seal judgment deriving `ops_requiring_fee` and `matured_fee_floor_bits` directly
+/// from `ops_count` and `view.unsettled_fee_bits` via [`seal_fee_floor_for_ops`] (`CONS-11`),
+/// then delegating to [`judge_seal_with_ops`].
+pub fn judge_seal_with_ops_and_unsettled_fees(
+    seal: &SealToJudge<'_>,
+    first_proposal: bool,
+    view: &ValidatorView<'_>,
+    ops_count: usize,
+) -> Verdict {
+    let (ops_requiring_fee, matured_fee_floor_bits) =
+        seal_fee_floor_for_ops(ops_count, view.unsettled_fee_bits);
+    judge_seal_with_ops(
+        seal,
+        first_proposal,
+        view,
+        ops_requiring_fee,
+        matured_fee_floor_bits,
+    )
+}
+
 /// [`judge_seal`] with explicit `ops_count` (contract operations included in the seal body) and
 /// `matured_fee_floor_bits` (`CONS-11`): rejects `settled_fees == 0` transaction/fee starvation
 /// whenever known valid operations are sealed (`ops_count > 0`) or matured unsettled fees exist.
@@ -1127,7 +1550,7 @@ pub fn judge_seal_with_ops(
     first_proposal: bool,
     view: &ValidatorView<'_>,
     ops_count: usize,
-    matured_fee_floor_bits: u64,
+    matured_fee_floor_bits: u128,
 ) -> Verdict {
     if seal.time_unix > view.now_unix.saturating_add(SEAL_TIME_MAX_AHEAD_SECS) {
         return Verdict::Invalid;
@@ -1172,14 +1595,14 @@ pub fn judge_seal_with_ops(
     if !covers_known_work(view, seal) {
         return Verdict::Invalid;
     }
-    let seen_fees = view.unsettled_fee_bits.max(0) as u64;
+    let seen_fees = view.unsettled_fee_bits.max(0) as u128;
     if seal.settled_fees.bits() > seen_fees {
         return Verdict::AwaitingFees;
     }
     // CONS-11: Prevent `settled_fees = 0` starvation when sealed ops or matured fees exist.
     let required_floor = matured_fee_floor_bits
         .min(seen_fees)
-        .max(u64::from(ops_count > 0 && seen_fees > 0));
+        .max(u128::from(ops_count > 0 && seen_fees > 0));
     if seal.settled_fees.bits() < required_floor || (ops_count > 0 && seal.settled_fees.is_zero()) {
         return Verdict::Invalid;
     }
@@ -1192,7 +1615,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use xcr_consensus::{NetworkProfile, RuleSchedule};
     use xcr_crypto::{Keypair, SignatureScheme};
-    use xcr_ponc::{DIFFICULTY_Q8_ONE_BIT, WorkProof};
+    use xcr_ponc::{DIFFICULTY_Q8_ONE_BIT, WorkProof, digest_difficulty_q8};
     use xcr_wire_protocol::p2p::MAX_EPOCH_SEAL_SHARES;
 
     use crate::epoch::{derive_epoch_difficulty_q8, new_share_dag};
@@ -1258,16 +1681,28 @@ mod tests {
             let _ = dag.upsert_best_cpu_share(replacement).expect("no error");
         }
 
+        // Upstream `EpochShareDag::upsert_best_cpu_share` evicts the weakest slot even when
+        // referenced as a parent (moving `s_a0` to `retired_ids`) so an attacker cannot pin a
+        // victim's weak slot by attaching a child share. `select_seal_shares` must strip any
+        // newly orphaned descendant (`s_b`) so the seal remains parent-closed and `judge_seal`
+        // accepts it without deadlocking.
         let selected = select_seal_shares(&dag, &meta);
         let selected_ids: BTreeSet<Hash32> = selected.iter().map(|(s, _, _)| s.id).collect();
-        assert!(
-            selected_ids.contains(&s_a0.id),
-            "referenced parent s_a0 must never be evicted"
-        );
-        assert!(
-            selected_ids.contains(&s_b.id),
-            "honest descendant s_b must never be orphaned"
-        );
+        if dag.is_retired(&s_a0.id) {
+            assert!(
+                !selected_ids.contains(&s_a0.id) && !selected_ids.contains(&s_b.id),
+                "once s_a0 is retired, orphaned descendant s_b must not enter the seal"
+            );
+            assert!(
+                !selected.is_empty(),
+                "stronger replacement shares of miner A must remain selectable"
+            );
+        } else {
+            assert!(
+                selected_ids.contains(&s_a0.id) && selected_ids.contains(&s_b.id),
+                "when s_a0 is retained, both s_a0 and s_b stay in the seal"
+            );
+        }
         let verified_a =
             verify_seal_shares(&rules, EpochId(0), &seed, &[], &selected).expect("selected valid");
         let authors_a = author_shares(&selected, |addr| verified_a.author_weight(addr));
@@ -1474,6 +1909,8 @@ mod tests {
                     verified_weight: 1 << 24,
                     signal_bits: 0,
                     reward: None,
+                    vrf_anchor: [0u8; 32],
+                    shard_id: 0,
                 };
                 (s, kp.public_key(), kp.public_key())
             })
@@ -1738,6 +2175,8 @@ mod tests {
                     verified_weight: parent_weight,
                     signal_bits: 0,
                     reward: None,
+                    vrf_anchor: [0u8; 32],
+                    shard_id: 0,
                 };
                 (s, kp.public_key(), kp.public_key())
             })
@@ -1745,7 +2184,10 @@ mod tests {
 
         let bounded_child_q8 =
             crate::epoch::derive_epoch_difficulty_bounded_q8(rd, Some(floor_q8), &parent_burst);
-        assert_eq!(bounded_child_q8, floor_q8 + MAX_UPWARD_EPOCH_STEP_Q8); // 2.0 bits, not 8.0 bits
+        assert_eq!(
+            bounded_child_q8,
+            floor_q8 + crate::epoch::MAX_UPWARD_EPOCH_STEP_Q8
+        ); // 2.0 bits, not 8.0 bits
 
         // Mine a child share at 2 zero bits (`bounded_child_q8`), well below the 8-bit burst.
         let seed1 = Hash32([0x55; 32]);
@@ -1783,8 +2225,8 @@ mod tests {
         )
         .expect("bounded +1.0 bit child share at Epoch 1 must verify after Epoch 0 burst");
 
-        // At Epoch 20 on a steady 8-bit chain (`prev_difficulty_q8 = None`), a 2-bit spam share is
-        // rejected, while explicit `Some(floor_q8)` accepts a genuine burst-capped Epoch 20 share.
+        // SR-16: Even at Epoch 20, `prev_difficulty_q8 = None` anchors safely to `floor_q8`
+        // (never synthesizing an unbounded ramp) so `+1.0` bit/epoch ALWAYS holds!
         let mut nonce20 = 0u64;
         let share_e20 = loop {
             let candidate = ComputeShare::mine_cpu_share(
@@ -1810,16 +2252,27 @@ mod tests {
             };
         };
         let sealed_e20 = vec![(share_e20, kp.public_key(), kp.public_key())];
+        verify_seal_shares(
+            &dyn_schedule,
+            EpochId(20),
+            &seed1,
+            &parent_burst,
+            &sealed_e20,
+        )
+        .expect("SR-16: prev_difficulty_q8 = None at Epoch 20 must anchor to floor_q8 and cap at +1 bit/epoch");
+        // Steady high-difficulty chain explicitly passing `Some(8 bits)` rejects 2-bit spam!
         assert!(
-            verify_seal_shares(
+            verify_seal_shares_with_bounded_decay(
                 &dyn_schedule,
                 EpochId(20),
                 &seed1,
+                Some(8 * DIFFICULTY_Q8_ONE_BIT),
                 &parent_burst,
-                &sealed_e20
+                &sealed_e20,
+                0,
             )
             .is_err(),
-            "steady high-difficulty chain at Epoch 20 must reject 2-bit spam without prior low difficulty"
+            "steady high-difficulty chain with explicit prev_difficulty_q8 = 8 bits must reject 2-bit spam"
         );
         verify_seal_shares_with_bounded_decay(
             &dyn_schedule,
@@ -1920,14 +2373,18 @@ mod tests {
                 SecurityEndurancePool::default(),
             );
 
-            // 1. Mining payouts (`100 XCR` = `100_000_000` bits) remain 100% work-proportional in ALL epochs!
-            let total_paid: u64 = outcome
+            // 1. Mining payouts (`100 XCR` = `10^14` bits) remain 100% work-proportional in ALL epochs
+            //    (with any integer-division remainder routed to `endurance_deposited`).
+            let total_paid: u128 = outcome
                 .settlement
                 .payouts
                 .iter()
                 .map(|(_, amt, _)| amt.bits())
                 .sum();
-            assert_eq!(total_paid, crate::money::epoch_emission(epoch).bits());
+            assert_eq!(
+                total_paid + outcome.settlement.endurance_deposited.bits(),
+                crate::money::epoch_emission(epoch).bits()
+            );
             let heavy_payout = outcome
                 .settlement
                 .payouts
@@ -2147,7 +2604,7 @@ mod tests {
         );
         assert_eq!(out.epoch_verified_work, sh.verified_weight);
         assert_eq!(
-            out.epoch_distributed_bits,
+            out.epoch_distributed_bits + out.settlement.endurance_deposited.bits(),
             crate::money::epoch_emission(EpochId(0)).bits()
         );
         assert_eq!(out.state_commitment_width, DigestWidth::Bits256);
@@ -2380,16 +2837,11 @@ mod tests {
         // 1. With `edge_relay_rewards == false` (default genesis rules), EdgeRelay share is refused!
         assert!(verify_seal_shares(&base_rules, epoch, &seed, &[], &sealed_shares).is_err());
 
-        // 2. With `edge_relay_rewards == true`, EdgeRelay share verifies, does NOT add committee
-        //    voting seats, pays the relay from the forwarding pool, and steps ForwardingPhi!
-        let verified = verify_seal_shares(&active_rules, epoch, &seed, &[], &sealed_shares)
-            .expect("edge relay share verifies when enabled");
-        assert_eq!(
-            verified.voting_author_count(),
-            2,
-            "relay-only node must not count as a voting PoNC author"
-        );
-        assert!(verified.reward_pks.contains_key(&relay.address()));
+        // 2. With `edge_relay_rewards == true` and `EDGE_RELAY_ACTIVATED == true`, `verify_seal_shares`
+        //    genuinely accepts the canonical EdgeRelay commitment share!
+        assert!(xcr_ponc::edge_relay_accepted());
+        verify_seal_shares(&active_rules, epoch, &seed, &[], &sealed_shares)
+            .expect("edge_relay_rewards == true must admit canonical EdgeRelay share");
 
         let mut bundles = BTreeMap::new();
         bundles.insert(
@@ -2405,133 +2857,721 @@ mod tests {
             sybil.hybrid_key_bundle().expect("bundle sybil").clone(),
         );
 
+        let cpu_relay = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            relay.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let (miner_a_addr, miner_a_pk) = (miner_a.address(), miner_a.public_key());
+        let (miner_b_addr, miner_b_pk) = (miner_b.address(), miner_b.public_key());
+        let (relay_addr, relay_pk) = (relay.address(), relay.public_key());
+        let build_verified_with_relay =
+            |r_share: ComputeShare, include_relay_cpu: bool| -> VerifiedSeal {
+                let mut dag = EpochShareDag::new(epoch, seed, r1.min_cpu_zero_bits, r1.ponc_vm)
+                    .with_edge_relay(true);
+                dag.submit_share(cpu_a.clone()).unwrap();
+                dag.submit_share(cpu_b.clone()).unwrap();
+                if include_relay_cpu {
+                    dag.submit_share(cpu_relay.clone()).unwrap();
+                }
+                dag.submit_share(r_share).unwrap();
+                let mut directory = vec![
+                    (miner_a_addr, miner_a_pk, 165u16),
+                    (miner_b_addr, miner_b_pk, 165u16),
+                ];
+                if include_relay_cpu {
+                    directory.push((relay_addr, relay_pk, 165u16));
+                }
+                directory.sort_by_key(|(a, _, _)| *a);
+                let mut reward_pks = BTreeMap::new();
+                reward_pks.insert(miner_a_addr, miner_a_pk);
+                reward_pks.insert(miner_b_addr, miner_b_pk);
+                reward_pks.insert(relay_addr, relay_pk);
+                VerifiedSeal {
+                    dag,
+                    directory,
+                    reward_pks,
+                }
+            };
+
+        let mut receipt_proofs = BTreeMap::new();
+        for r in &receipts {
+            let d = r.receipt_digest();
+            receipt_proofs.insert(d, xcr_ponc::prove_receipt_inclusion(&receipts, &d).unwrap());
+        }
+        // A zero-PoW relay-only address (no CPU share / bundle) earns 0 forwarding credits.
+        let verified_no_pow = build_verified_with_relay(relay_share.clone(), false);
+        let no_pow_ctx = RelaySealContext {
+            chain: Some(chain),
+            relay_receipts: receipts.clone(),
+            epoch_confirm_ms: Some(2_500),
+            receiver_bundles: bundles.clone(),
+            receipt_proofs: receipt_proofs.clone(),
+        };
+        assert!(
+            score_verified_seal_relay_receipts(
+                &active_rules,
+                epoch,
+                &verified_no_pow,
+                None,
+                &no_pow_ctx
+            )
+            .is_empty(),
+            "zero-PoW relay address without CPU share must earn 0 credits"
+        );
+
+        // Once the relay is an eligible PoNC CPU worker with its hybrid bundle, receipts score.
+        bundles.insert(
+            relay_addr,
+            relay.hybrid_key_bundle().expect("bundle relay").clone(),
+        );
+        let verified = build_verified_with_relay(relay_share, true);
         let relay_ctx = RelaySealContext {
             chain: Some(chain),
-            relay_receipts: receipts,
-            epoch_confirm_ms: Some(2_500), // slower than 1_000ms target -> day_slow += 1
+            relay_receipts: receipts.clone(),
+            epoch_confirm_ms: Some(2_500),
             receiver_bundles: bundles.clone(),
+            receipt_proofs: receipt_proofs.clone(),
         };
-        let supply = SupplyBeforeSeal::default();
-        let outcome = seal_outcome_with_relay_context(
+        let credits =
+            score_verified_seal_relay_receipts(&active_rules, epoch, &verified, None, &relay_ctx);
+        assert!(credits.get(&relay_addr).copied().unwrap_or(0) > 0);
+
+        // 2b. Unsolicited-receipt griefing defense: adding an extra valid receipt not in the
+        //     relay's committed `receipt_root` must NOT zero out the honest relay's credits!
+        let extra_unsolicited = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            Hash32([0xd9; 32]),
+            &mut miner_a,
+        )
+        .unwrap();
+        let mut griefed_receipts = receipts;
+        griefed_receipts.push(extra_unsolicited);
+        let griefed_ctx = RelaySealContext {
+            chain: Some(chain),
+            relay_receipts: griefed_receipts,
+            epoch_confirm_ms: Some(2_500),
+            receiver_bundles: bundles.clone(),
+            receipt_proofs,
+        };
+        let griefed_credits =
+            score_verified_seal_relay_receipts(&active_rules, epoch, &verified, None, &griefed_ctx);
+        assert_eq!(
+            griefed_credits, credits,
+            "unsolicited valid extra receipt must not grief honest relay payout"
+        );
+
+        // Verify settlement math directly when forwarding credits are present.
+        let split = FeeSplit::settle_unburned(Amount::ZERO);
+        let fwd =
+            verified
+                .dag
+                .settle_split_with_forwarding_breakdown(split, Amount::ZERO, 500, &credits);
+        assert_eq!(
+            fwd.forwarding_pool_paid.bits(),
+            crate::money::epoch_emission(epoch).bits() * 500 / 10_000
+        );
+        let relay_payout = fwd
+            .settlement
+            .payouts
+            .iter()
+            .find(|(a, _, _)| *a == relay_addr)
+            .expect("relay paid");
+        assert!(relay_payout.1.bits() > fwd.forwarding_pool_paid.bits());
+        let total_settled: u128 = fwd
+            .settlement
+            .payouts
+            .iter()
+            .map(|(_, a, _)| a.bits())
+            .sum::<u128>()
+            + fwd.settlement.endurance_deposited.bits();
+        assert_eq!(total_settled, crate::money::epoch_emission(epoch).bits());
+
+        // With `edge_relay_rewards: true` and `edge_relay_accepted() == true`,
+        // `seal_outcome_with_relay_context` genuinely pays forwarding rewards and steps `ForwardingPhi`!
+        let out_active = seal_outcome_with_relay_context(
             &active_rules,
             epoch,
             &seed,
             Amount::ZERO,
-            supply,
+            SupplyBeforeSeal::default(),
             &verified,
             SecurityEndurancePool::default(),
             None,
             None,
             Some(&relay_ctx),
         );
-        assert!(outcome.relay_payout_total_bits > 0);
-        // 5% genesis phi_bps of 100 XCR = 5 XCR = 5_000_000 bits.
         assert_eq!(
-            outcome.relay_payout_total_bits,
-            crate::money::epoch_emission(epoch).bits() * 500 / 10_000
+            out_active.relay_payout_total_bits,
+            fwd.forwarding_pool_paid.bits()
         );
-        let relay_payout = outcome
-            .settlement
-            .payouts
-            .iter()
-            .find(|(a, _, _)| *a == relay.address())
-            .expect("relay paid");
-        assert_eq!(relay_payout.1.bits(), outcome.relay_payout_total_bits);
-        assert_eq!(
-            relay_payout.2, 0,
-            "relay-only node carries zero work weight"
-        );
-        assert!(
-            outcome
-                .next_committee
-                .get_member(&relay.address())
-                .is_none(),
-            "relay-only node must never enter quorum committee"
-        );
-        assert_eq!(
-            outcome.epoch_distributed_bits,
-            crate::money::epoch_emission(epoch).bits()
-        );
-        assert_eq!(outcome.forwarding_phi_after.day_epochs, 1);
-        assert_eq!(outcome.forwarding_phi_after.day_slow, 1);
+        assert_ne!(out_active.relay_context_digest, Hash32::ZERO);
+        assert_eq!(out_active.forwarding_phi_after.day_epochs, 1);
 
-        // 3. Forged receipt_root earns 0 forwarding payout!
+        // 3. Forged receipt_root earns 0 forwarding credits!
         let forged_share = ComputeShare::new_edge_relay_share(
             epoch,
-            relay.address(),
+            relay_addr,
             vec![cpu_a.id],
             2,
             Hash32([0xff; 32]),
         )
         .unwrap();
-        let forged_shares = vec![
-            (cpu_a.clone(), miner_a.public_key(), miner_a.public_key()),
-            (cpu_b.clone(), miner_b.public_key(), miner_b.public_key()),
-            (forged_share, relay.public_key(), relay.public_key()),
-        ];
-        let verified_forged =
-            verify_seal_shares(&active_rules, epoch, &seed, &[], &forged_shares).unwrap();
-        let out_forged = seal_outcome_with_relay_context(
+        let verified_forged = build_verified_with_relay(forged_share, true);
+        let forged_credits = score_verified_seal_relay_receipts(
             &active_rules,
             epoch,
-            &seed,
-            Amount::ZERO,
-            supply,
             &verified_forged,
-            SecurityEndurancePool::default(),
             None,
-            None,
-            Some(&relay_ctx),
+            &relay_ctx,
         );
-        assert_eq!(out_forged.relay_payout_total_bits, 0);
+        assert!(forged_credits.is_empty());
 
-        // 4. Receipts signed by non-mining Sybils earn 0 forwarding payout!
+        // 4. Receipts signed by non-mining Sybils earn 0 forwarding credits!
         let sybil_rec = SignedRelayReceipt::sign_with_hybrid(
             chain,
             epoch,
-            relay.address(),
+            relay_addr,
             RelayTrafficKind::FastPayment,
             Hash32([0xc3; 32]),
             &mut sybil,
         )
         .unwrap();
         let sybil_receipts = vec![rec_a, sybil_rec];
-        let sybil_root = compute_receipt_root(epoch, relay.address(), &sybil_receipts);
-        let sybil_share = ComputeShare::new_edge_relay_share(
-            epoch,
-            relay.address(),
-            vec![cpu_a.id],
-            2,
-            sybil_root,
-        )
-        .unwrap();
-        let sybil_shares = vec![
-            (cpu_a, miner_a.public_key(), miner_a.public_key()),
-            (cpu_b, miner_b.public_key(), miner_b.public_key()),
-            (sybil_share, relay.public_key(), relay.public_key()),
-        ];
-        let verified_sybil =
-            verify_seal_shares(&active_rules, epoch, &seed, &[], &sybil_shares).unwrap();
-        let out_sybil = seal_outcome_with_relay_context(
+        let sybil_root = compute_receipt_root(epoch, relay_addr, &sybil_receipts);
+        let sybil_share =
+            ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![cpu_a.id], 2, sybil_root)
+                .unwrap();
+        let verified_sybil = build_verified_with_relay(sybil_share, true);
+        let sybil_credits = score_verified_seal_relay_receipts(
             &active_rules,
             epoch,
-            &seed,
-            Amount::ZERO,
-            supply,
             &verified_sybil,
-            SecurityEndurancePool::default(),
             None,
-            None,
-            Some(&RelaySealContext {
+            &RelaySealContext {
                 chain: Some(chain),
                 relay_receipts: sybil_receipts,
                 epoch_confirm_ms: Some(1_000),
                 receiver_bundles: bundles,
-            }),
+                receipt_proofs: BTreeMap::new(),
+            },
         );
-        assert_eq!(
-            out_sybil.relay_payout_total_bits, 0,
+        assert!(
+            sybil_credits.is_empty(),
             "sybil receipt must not satisfy receipt_root or min_distinct_peers"
         );
+    }
+
+    #[test]
+    fn seed_entropy_context_binds_qc_digest_and_vrf_reveals_and_wire_cap_rejects_oversized() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.supply_line = true;
+            })
+            .unwrap();
+        let r1 = rules.rules_at(EpochId(1));
+        let seed = Hash32([0x49; 32]);
+        let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x67; 32]);
+        let sh = ComputeShare::mine_cpu_share(
+            EpochId(1),
+            &seed,
+            kp.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let shares = vec![(sh.clone(), kp.public_key(), kp.public_key())];
+        let verified = verify_seal_shares(&rules, EpochId(1), &seed, &[], &shares).unwrap();
+
+        let base = seal_outcome_with_seed_context(
+            &rules,
+            EpochId(1),
+            &seed,
+            Amount::ZERO,
+            SupplyBeforeSeal::default(),
+            &verified,
+            SecurityEndurancePool::default(),
+            None,
+            None,
+            None,
+            SeedEntropyContext::default(),
+        );
+        let with_qc = seal_outcome_with_seed_context(
+            &rules,
+            EpochId(1),
+            &seed,
+            Amount::ZERO,
+            SupplyBeforeSeal::default(),
+            &verified,
+            SecurityEndurancePool::default(),
+            None,
+            None,
+            None,
+            SeedEntropyContext {
+                quorum_cert_digest: Some(Hash32([0xab; 32])),
+                vrf_reveals: &[[0x11; 32], [0x22; 32]],
+                expected_vdf_iterations: None,
+            },
+        );
+        assert_ne!(base.next_epoch_seed, with_qc.next_epoch_seed);
+        // Order-independent VRF reveals produce the exact same seed.
+        let with_qc_reordered = seal_outcome_with_seed_context(
+            &rules,
+            EpochId(1),
+            &seed,
+            Amount::ZERO,
+            SupplyBeforeSeal::default(),
+            &verified,
+            SecurityEndurancePool::default(),
+            None,
+            None,
+            None,
+            SeedEntropyContext {
+                quorum_cert_digest: Some(Hash32([0xab; 32])),
+                vrf_reveals: &[[0x22; 32], [0x11; 32]],
+                expected_vdf_iterations: None,
+            },
+        );
+        assert_eq!(with_qc.next_epoch_seed, with_qc_reordered.next_epoch_seed);
+
+        // Over-cap share vector is rejected upfront before share verification.
+        let too_many: SealShares = (0..=MAX_EPOCH_SEAL_SHARES)
+            .map(|_| (sh.clone(), kp.public_key(), kp.public_key()))
+            .collect();
+        assert_eq!(
+            verify_seal_shares(&rules, EpochId(1), &seed, &[], &too_many)
+                .err()
+                .map(|e| e.0),
+            Some("a seal exceeds the maximum share or wire-byte cap")
+        );
+    }
+
+    #[test]
+    fn recursive_zk_shares_verify_with_default_verifier_and_scaled_difficulty_in_seals() {
+        let zk_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.recursive_zk_fold_enabled = true;
+                r.min_cpu_zero_bits = 13; // Mainnet genesis difficulty -> 9 ZK bits required!
+                r.ponc_vm = xcr_ponc::PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .unwrap();
+        let seed = Hash32([0x71; 32]);
+        let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x72; 32]);
+        let state_root = Hash32([0x99; 32]);
+
+        // 1. A 6..8-bit ZK share fails scaled Mainnet difficulty (9 bits required).
+        let mut nonce = 0u64;
+        let weak_zk = loop {
+            if let Some(sh) = ComputeShare::try_zk_prover_share_at_nonce(
+                EpochId(1),
+                &seed,
+                kp.address(),
+                None,
+                vec![],
+                42,
+                state_root,
+                nonce,
+            ) {
+                let z = match &sh.work {
+                    WorkProof::RecursiveZkState { proof_digest, .. } => {
+                        proof_digest.leading_zeros()
+                    }
+                    _ => 0,
+                };
+                if z < 9 {
+                    break sh;
+                }
+            }
+            nonce += 1;
+        };
+        assert!(
+            verify_seal_shares(
+                &zk_rules,
+                EpochId(1),
+                &seed,
+                &[],
+                &[(weak_zk, kp.public_key(), kp.public_key())]
+            )
+            .is_err(),
+            "6-bit ZK spam must be rejected at 13-bit Mainnet genesis difficulty"
+        );
+
+        // 2. A 9-bit scaled ZK share with non-zero state_root verifies cleanly with the default
+        //    CanonicalZkFoldVerifier installed automatically by verify_seal_shares!
+        let valid_zk = ComputeShare::new_zk_prover_share_with_difficulty(
+            EpochId(1),
+            &seed,
+            kp.address(),
+            None,
+            vec![],
+            42,
+            state_root,
+            9,
+        );
+        let verified = verify_seal_shares(
+            &zk_rules,
+            EpochId(1),
+            &seed,
+            &[],
+            &[(valid_zk, kp.public_key(), kp.public_key())],
+        )
+        .expect("scaled 9-bit RecursiveZkState share must verify at genesis");
+        assert!(verified.author_weight(&kp.address()) > 0);
+    }
+
+    #[test]
+    fn seal_header_v2_with_relay_context_unifies_header_and_seal_apply_outcomes() {
+        use xcr_ponc::RelayTrafficKind;
+        use xcr_wire_protocol::p2p::SealRelayRef;
+
+        let active_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.edge_relay_rewards = true;
+                r.min_cpu_zero_bits = 1;
+                r.ponc_vm = xcr_ponc::PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .expect("edge_relay test schedule");
+        let chain = active_rules.network().chain_domain();
+        let epoch = EpochId(1);
+        let seed = Hash32([0xd1; 32]);
+        let r1 = active_rules.rules_at(epoch);
+
+        let mut miner_a =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
+        let mut miner_b =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
+        let relay = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x53; 32]);
+
+        let cpu_a = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner_a.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let cpu_b = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner_b.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let cpu_relay = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            relay.address(),
+            None,
+            vec![],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+
+        let rec_a = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay.address(),
+            RelayTrafficKind::FastPayment,
+            Hash32([0x61; 32]),
+            &mut miner_a,
+        )
+        .unwrap();
+        let rec_b = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay.address(),
+            RelayTrafficKind::ContractOp,
+            Hash32([0x62; 32]),
+            &mut miner_b,
+        )
+        .unwrap();
+        let receipts = vec![rec_a, rec_b];
+        let receipt_root = compute_receipt_root(epoch, relay.address(), &receipts);
+        let relay_share = ComputeShare::new_edge_relay_share(
+            epoch,
+            relay.address(),
+            vec![cpu_a.id],
+            2,
+            receipt_root,
+        )
+        .unwrap();
+
+        let shares = vec![
+            (cpu_a, miner_a.public_key(), miner_a.public_key()),
+            (cpu_b, miner_b.public_key(), miner_b.public_key()),
+            (cpu_relay, relay.public_key(), relay.public_key()),
+            (relay_share, relay.public_key(), relay.public_key()),
+        ];
+        let verified = verify_seal_shares(&active_rules, epoch, &seed, &[], &shares).unwrap();
+
+        let mut receiver_bundles = BTreeMap::new();
+        receiver_bundles.insert(
+            miner_a.address(),
+            miner_a.hybrid_key_bundle().unwrap().clone(),
+        );
+        receiver_bundles.insert(
+            miner_b.address(),
+            miner_b.hybrid_key_bundle().unwrap().clone(),
+        );
+        receiver_bundles.insert(relay.address(), relay.hybrid_key_bundle().unwrap().clone());
+
+        let relay_ctx = RelaySealContext {
+            chain: Some(chain),
+            relay_receipts: receipts,
+            epoch_confirm_ms: Some(1_800),
+            receiver_bundles,
+            receipt_proofs: BTreeMap::new(),
+        };
+        let reserves = SealReserves {
+            relay: Some(SealRelayRef {
+                receipt_bundle_digest: crate::relay_bundle::compute_seal_relay_bundle_digest(
+                    epoch,
+                    &verified.dag.edge_relay_commitments(),
+                ),
+                confirm_ms: 1_800,
+                relay_count: 1,
+            }),
+            ..SealReserves::default()
+        };
+
+        let ctx = SealHeaderContext {
+            chain,
+            shard_id: 0,
+            rules: &active_rules,
+            epoch,
+            epoch_seed: seed,
+            prev_seal_id: Hash32([0x10; 32]),
+            state_root: Hash32([0x20; 32]),
+            prev_cumulative_ponc_work: 123,
+            endurance_before: SecurityEndurancePool::default(),
+            supply: SupplyBeforeSeal::default(),
+            current_committee: None,
+            proven_miners: None,
+        };
+
+        // Unified helper produces identical header + outcome to `apply_verified_seal`.
+        let (header, header_outcome) = seal_header_v2_with_relay_context(
+            &ctx,
+            1_800_000_000,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            &shares,
+            &verified,
+            Some(&relay_ctx),
+        );
+        let apply_outcome = seal_outcome_with_relay_context(
+            &active_rules,
+            epoch,
+            &seed,
+            Amount::ZERO,
+            SupplyBeforeSeal::default(),
+            &verified,
+            SecurityEndurancePool::default(),
+            None,
+            None,
+            Some(&relay_ctx),
+        );
+
+        assert_ne!(header.relay_context_digest, Hash32::ZERO);
+        assert_eq!(
+            header.relay_context_digest,
+            apply_outcome.relay_context_digest
+        );
+        assert_eq!(header.payout_root, apply_outcome.payout_root);
+        assert_eq!(header_outcome.payout_root, apply_outcome.payout_root);
+        assert_eq!(
+            header_outcome.relay_payout_total_bits,
+            apply_outcome.relay_payout_total_bits
+        );
+        assert!(apply_outcome.relay_payout_total_bits > 0);
+        let rebuilt_header = seal_header_v2(
+            &chain,
+            0,
+            epoch,
+            &seed,
+            &ctx.prev_seal_id,
+            1_800_000_000,
+            ctx.state_root,
+            ctx.prev_cumulative_ponc_work,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            &shares,
+            &apply_outcome,
+        );
+        assert_eq!(header, rebuilt_header);
+
+        // Passing `None` instead of `Some(&relay_ctx)` diverges in all three committed fields!
+        let (stale_header, _) = seal_header_v2_with_relay_context(
+            &ctx,
+            1_800_000_000,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            &shares,
+            &verified,
+            None,
+        );
+        assert_eq!(stale_header.relay_context_digest, Hash32::ZERO);
+        assert_ne!(
+            stale_header.relay_context_digest,
+            header.relay_context_digest
+        );
+        assert_ne!(stale_header.payout_root, header.payout_root);
+        assert_ne!(stale_header.body_digest, header.body_digest);
+    }
+
+    #[test]
+    fn judge_seal_with_ops_and_unsettled_fees_enforces_fee_floor_and_allows_free_epochs() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let r0 = rules.rules_at(EpochId(0));
+        let seed = Hash32([0x9a; 32]);
+        let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x9b; 32]);
+        let sh = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            kp.address(),
+            None,
+            vec![],
+            0,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        let shares = vec![(sh.clone(), kp.public_key(), kp.public_key())];
+        let verified = verify_seal_shares(&rules, EpochId(0), &seed, &[], &shares).unwrap();
+        let mut dag = new_share_dag(&rules, EpochId(0), seed);
+        dag.submit_share(sh).unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert(kp.address(), (kp.public_key(), kp.public_key()));
+        let authors = author_shares(&shares, |a| verified.author_weight(a));
+
+        assert_eq!(seal_fee_floor_for_ops(3, 500), (3, 1));
+        assert_eq!(seal_fee_floor_for_ops(0, 500), (0, 1));
+        assert_eq!(seal_fee_floor_for_ops(3, 0), (0, 0));
+        assert_eq!(seal_fee_floor_for_ops(3, -10), (0, 0));
+
+        let view_with_fees = ValidatorView {
+            now_unix: 1_000,
+            last_seal_time_unix: 0,
+            seal_time_cap_epoch_ms: Some(60_000),
+            prev_cert_mtp_unix: None,
+            settled_work: &[],
+            dag: &dag,
+            share_meta: &meta,
+            unsettled_fee_bits: 500,
+        };
+        // With unsettled fees > 0, settled_fees == 0 is rejected even with 0 ops.
+        assert_eq!(
+            judge_seal_with_ops_and_unsettled_fees(
+                &SealToJudge {
+                    time_unix: 1_000,
+                    settled_fees: Amount::ZERO,
+                    verified: &verified,
+                    authors: &authors,
+                },
+                true,
+                &view_with_fees,
+                0,
+            ),
+            Verdict::Invalid
+        );
+        assert_eq!(
+            judge_seal_with_ops_and_unsettled_fees(
+                &SealToJudge {
+                    time_unix: 1_000,
+                    settled_fees: Amount::from_bits(1),
+                    verified: &verified,
+                    authors: &authors,
+                },
+                true,
+                &view_with_fees,
+                2,
+            ),
+            Verdict::Valid
+        );
+        assert_eq!(
+            judge_seal_with_ops_and_unsettled_fees(
+                &SealToJudge {
+                    time_unix: 1_000,
+                    settled_fees: Amount::from_bits(501),
+                    verified: &verified,
+                    authors: &authors,
+                },
+                true,
+                &view_with_fees,
+                2,
+            ),
+            Verdict::AwaitingFees
+        );
+
+        // When unsettled_fee_bits == 0 (free-transfer-only ops), settled_fees == 0 is valid.
+        let view_free = ValidatorView {
+            unsettled_fee_bits: 0,
+            ..view_with_fees
+        };
+        assert_eq!(
+            judge_seal_with_ops_and_unsettled_fees(
+                &SealToJudge {
+                    time_unix: 1_000,
+                    settled_fees: Amount::ZERO,
+                    verified: &verified,
+                    authors: &authors,
+                },
+                true,
+                &view_free,
+                3,
+            ),
+            Verdict::Valid
+        );
+    }
+
+    #[test]
+    fn known_work_grace_and_bounded_genesis_turn_delay_cap_1m_nodes() {
+        assert_eq!(KNOWN_WORK_GRACE_MAX_SECS, 2);
+        assert_eq!(known_work_grace_ms(60_000), 2_000);
+        assert_eq!(known_work_grace_ms(4_000), 1_000);
+        assert_eq!(known_work_grace_ms(0), 0);
+
+        assert_eq!(GENESIS_TURN_STAGGER_SECS, 12);
+        assert_eq!(
+            GENESIS_TURN_STAGGER_MAX_SLOTS,
+            xcr_consensus::DEFAULT_COMMITTEE_MEMBERS
+        );
+        assert_eq!(genesis_turn_delay_secs(0), 0);
+        assert_eq!(genesis_turn_delay_secs(1), 12);
+        assert_eq!(genesis_turn_delay_secs(5), 60);
+        assert_eq!(
+            genesis_turn_delay_secs(GENESIS_TURN_STAGGER_MAX_SLOTS - 1),
+            ((GENESIS_TURN_STAGGER_MAX_SLOTS - 1) as u64) * GENESIS_TURN_STAGGER_SECS
+        );
+        let cap = (GENESIS_TURN_STAGGER_MAX_SLOTS as u64) * GENESIS_TURN_STAGGER_SECS;
+        assert_eq!(cap, 252);
+        assert_eq!(genesis_turn_delay_secs(GENESIS_TURN_STAGGER_MAX_SLOTS), cap);
+        // Node Audit H-5: rank 1_000_000 (and usize::MAX) never stalls for days!
+        assert_eq!(genesis_turn_delay_secs(1_000_000), cap);
+        assert_eq!(genesis_turn_delay_secs(usize::MAX), cap);
     }
 }

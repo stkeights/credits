@@ -54,6 +54,8 @@
 //! No record exists until a signalled upgrade switches key rotation on
 //! (`xcr_consensus::KeyRotationRules`); until then this module changes nothing.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::{AccountKeys, KeyRecord, key_record_commitment};
 use xcr_contracts::wire::{Flag, Hash, Opt, Pubkey, U32};
@@ -108,7 +110,7 @@ impl LedgerState {
             .get(&address)
             .is_some_and(|b| !crate::ledger_queries::key_bundle_matches(&record.active_pubkey, b))
         {
-            self.key_bundles.remove(&address);
+            self.remove_cached_key_bundle(&address);
         }
         let owned: Vec<String> = self
             .handles

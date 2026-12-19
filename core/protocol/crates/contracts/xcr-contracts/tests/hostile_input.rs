@@ -41,17 +41,23 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
-use xcr_contracts::bundles::{BundleOp, decode_bundle_ops, encode_bundle_ops};
-use xcr_contracts::cheques::DigitalCheque;
+use xcr_contracts::bundles::{
+    AtomicBundleOp, AtomicOpBundle, BundleOp, decode_bundle_ops, encode_bundle_ops,
+};
+use xcr_contracts::cheques::{DigitalCheque, DtnOfflineVoucher};
 use xcr_contracts::cosigner_cancel::{CopilotChange, parse_copilot_key_code};
 use xcr_contracts::credscript::{
     CredOp, CredScript, CredWitnessItem, decode_witness_stack, encode_witness_stack,
 };
+use xcr_contracts::cross_shard::{CrossShardReceipt, CrossShardReceiptProof};
 use xcr_contracts::drops::decode_drop_uri;
 use xcr_contracts::endorsements::EndorsementProof;
+use xcr_contracts::extension_rollup::ExtensionDaCommitment;
+use xcr_contracts::htlc::BtcSpvClaimWitness;
+use xcr_contracts::key_rotation::{EscapeKeyKind, MultisigEscapePolicy};
 use xcr_contracts::metered_cheques::{MeterReading, MeteredCheque};
 use xcr_contracts::offline_allowance::{OfflineAllowanceTerms, OfflinePayment};
-use xcr_contracts::restricted_keys::TradeKeyBand;
+use xcr_contracts::restricted_keys::{AgentQuotaPolicy, TradeKeyBand};
 use xcr_contracts::session_keys::LimitedKeyGrant;
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_primitives::{Address, Amount, Hash32};
@@ -191,6 +197,10 @@ fn hostile_contract_records_never_panic() {
             salt: [8; 16],
             owner_signature_bytes: vec![1; 65],
             session_secret,
+            allowed_opcodes: Vec::new(),
+            per_asset_caps: Vec::new(),
+            allowed_recipients: None,
+            p256_webauthn_pk: None,
         };
         never_panics("limited key", &mut rng, &grant.to_bytes(), |b: &[u8]| {
             LimitedKeyGrant::from_bytes(&CHAIN, b)
@@ -213,6 +223,13 @@ fn hostile_contract_records_never_panic() {
             CredOp::And,
             CredOp::Or,
             CredOp::PushFalse,
+            CredOp::CheckRecipient(addr(7)),
+            CredOp::CheckMinAmount(100),
+            CredOp::CheckLockEpochs(50),
+            CredOp::CheckOraclePrice {
+                min_price_bits: 10,
+                max_price_bits: 20,
+            },
         ],
     };
     never_panics(
@@ -348,6 +365,123 @@ fn hostile_contract_records_never_panic() {
             CopilotChange::decode,
         );
     }
+
+    let atomic_bundle = AtomicOpBundle {
+        sender: addr(1),
+        nonce: 2,
+        expiry_epoch: 300,
+        max_fee_bits: 500,
+        ops: vec![AtomicBundleOp {
+            opcode: xcr_contracts::consensus_tx::opcodes::OP_TOKENS,
+            payload: vec![1, 2, 3],
+        }],
+    };
+    never_panics(
+        "atomic op bundle",
+        &mut rng,
+        &atomic_bundle.encode().unwrap(),
+        AtomicOpBundle::decode,
+    );
+
+    let receipt = CrossShardReceipt {
+        source_shard: 0,
+        dest_shard: 1,
+        source_epoch: 10,
+        sequence: 1,
+        sender: addr(2),
+        recipient: addr(3),
+        asset_id: id(4),
+        amount: Amount::from_bits(50),
+        payload_hash: id(6),
+    };
+    never_panics(
+        "cross shard receipt",
+        &mut rng,
+        &receipt.encode(),
+        CrossShardReceipt::decode,
+    );
+    let receipt_proof = CrossShardReceiptProof {
+        leaf_index: 1,
+        siblings: vec![id(7), id(8)],
+    };
+    never_panics(
+        "cross shard receipt proof",
+        &mut rng,
+        &receipt_proof.encode().unwrap(),
+        CrossShardReceiptProof::decode,
+    );
+
+    let da = ExtensionDaCommitment {
+        blob_commitment: id(9),
+        shred_count: 64,
+    };
+    never_panics(
+        "extension da commitment",
+        &mut rng,
+        &da.encode(),
+        ExtensionDaCommitment::decode,
+    );
+
+    let spv = BtcSpvClaimWitness {
+        expected_btc_txid_le: [0x12; 32],
+        expected_min_confirmations: 6,
+        merkle_branch: vec![[0x34; 32], [0x56; 32]],
+        tx_index: 1,
+    };
+    never_panics(
+        "btc spv witness",
+        &mut rng,
+        &spv.encode().unwrap(),
+        BtcSpvClaimWitness::decode,
+    );
+
+    let dtn = DtnOfflineVoucher {
+        voucher_id: id(1),
+        issuer: addr(2),
+        recipient: addr(3),
+        amount: Amount::from_bits(100),
+        issued_epoch: 10,
+        valid_until_epoch: 20,
+        max_hops: 5,
+        tie_breaker: id(4),
+    };
+    never_panics(
+        "dtn offline voucher",
+        &mut rng,
+        &dtn.encode(),
+        DtnOfflineVoucher::decode,
+    );
+
+    let agent_policy = AgentQuotaPolicy {
+        agent_key: key(5),
+        max_bits_per_epoch: 1_000,
+        max_bits_per_tx: 250,
+        allowed_recipients: vec![addr(6), addr(7)],
+        revoked_by_owner: false,
+    };
+    never_panics(
+        "agent quota policy",
+        &mut rng,
+        &agent_policy.encode().unwrap(),
+        AgentQuotaPolicy::decode,
+    );
+
+    let msig_escape = MultisigEscapePolicy::new(
+        addr(8),
+        1,
+        vec![
+            EscapeKeyKind::ForsRoot(id(9)),
+            EscapeKeyKind::SlhDsaKey(id(10)),
+        ],
+        false,
+    )
+    .unwrap();
+    never_panics(
+        "multisig escape policy",
+        &mut rng,
+        &msig_escape.encode(),
+        MultisigEscapePolicy::decode,
+    );
 }
 
 #[test]

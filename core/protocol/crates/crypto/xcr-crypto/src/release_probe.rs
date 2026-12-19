@@ -5,24 +5,23 @@
 
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
-use crate::hybrid::HYBRID_ML_DSA_SIG_BYTES;
 use crate::ml_dsa::MlDsaError;
 use crate::ml_kem::MlKemError;
 use crate::wots_merkle::{EphemeralLeafStore, OneTimeLeafStore, OneTimeSignError};
 use crate::{
     Argon2Error, Argon2Params, Argon2Variant, Blake2b, EdwardsPoint, HYBRID_KEY_BUNDLE_BYTES,
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, HandshakeAuth, HandshakeAuthError, HandshakeInit,
-    HandshakeResp, HybridKeyBundle, InitiatorHandshake, Keypair, MAX_MULTISIG_MEMBERS,
-    MAX_STEALTH_MEMO_BYTES, ML_DSA_44, ML_DSA_65, ML_DSA_87, ML_KEM_512, ML_KEM_768, ML_KEM_1024,
-    MultisigPolicy, PeerIdentity, PrecomputedPointTable, PublicKey, ResponderHandshake, SHA256_IV,
-    STEALTH_META_ADDRESS_BYTES, STEALTH_VIEW_KEY_BYTES, Scalar, SessionCipher, Sha256, Shake128,
-    Signature, SignatureScheme, SpendSignatureError, StealthKeypair, StealthMetaAddress,
-    StealthViewKey, WORD_ADDRESS, WORD_NODE, WORD_PRIVATE, WORD_SHIELDED, WOTS_MAX_SIGNATURES,
-    WOTS_SIGNATURE_BYTES, argon2, argon2id, blake2b_512, blake2b_into, chain_domain_hash,
-    ct_eq_slice, domain_hash, handshake_network_id, parse_address_text, parse_node_address,
-    parse_payable_address, parse_stealth_short_code, schnorr_sign, schnorr_sign_hedged,
-    schnorr_verify, sha3_224, sha3_256, sha3_384, sha3_512, sha256, sha256_compress_words,
-    shake128, shake256, x25519, x25519_basepoint, zeroize_bytes, zeroize_slice,
+    HandshakeAuth, HandshakeAuthError, HandshakeInit, HandshakeResp, HybridKeyBundle,
+    InitiatorHandshake, Keypair, MAX_MULTISIG_MEMBERS, MAX_STEALTH_MEMO_BYTES, ML_DSA_44,
+    ML_DSA_65, ML_DSA_87, ML_KEM_512, ML_KEM_768, ML_KEM_1024, MultisigPolicy, PeerIdentity,
+    PrecomputedPointTable, PublicKey, ResponderHandshake, SHA256_IV, STEALTH_META_ADDRESS_BYTES,
+    STEALTH_VIEW_KEY_BYTES, Scalar, SessionCipher, Sha256, Shake128, Signature, SignatureScheme,
+    SpendSignatureError, StealthKeypair, StealthMetaAddress, StealthViewKey, WORD_ADDRESS,
+    WORD_NODE, WORD_PRIVATE, WORD_SHIELDED, WOTS_MAX_SIGNATURES, WOTS_SIGNATURE_BYTES, argon2,
+    argon2id, blake2b_512, blake2b_into, chain_domain_hash, ct_eq_slice, domain_hash,
+    handshake_network_id, parse_address_text, parse_node_address, parse_payable_address,
+    parse_stealth_short_code, schnorr_sign, schnorr_sign_hedged, schnorr_verify, sha3_224,
+    sha3_256, sha3_384, sha3_512, sha256, sha256_compress_words, shake128, shake256, x25519,
+    x25519_basepoint, zeroize_bytes, zeroize_slice,
 };
 use crate::{
     FORS_TREES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert,
@@ -98,8 +97,11 @@ fn address_line() -> Result<String, String> {
         return Err("crypto.address a bad checksum was accepted".into());
     }
     let raw = xcr_primitives::hex_encode(addr.as_bytes());
-    if raw.len() != 64 || parse_payable_address(&raw) != Some(addr) {
-        return Err("crypto.address raw 64 hex was refused".into());
+    if raw.len() != 64
+        || parse_payable_address(&raw).is_some()
+        || crate::parse_raw_hex_unchecksummed(&raw) != Some(addr)
+    {
+        return Err("crypto.address raw 64 hex must be refused by parse_payable_address".into());
     }
     if parse_payable_address(&raw[..63]).is_some()
         || parse_payable_address(&format!("{raw}00")).is_some()
@@ -145,7 +147,7 @@ fn address_line() -> Result<String, String> {
     {
         return Err("crypto.address a private string parsed under the payable word".into());
     }
-    Ok("crypto.address payable=accept truncated=refuse checksum=refuse raw64=accept node=separated".into())
+    Ok("crypto.address payable=accept truncated=refuse checksum=refuse raw64=refuse node=separated".into())
 }
 
 fn hash_line() -> Result<String, String> {
@@ -586,7 +588,10 @@ fn account_line() -> Result<String, String> {
     if SignatureScheme::from_u8(0).is_some()
         || SignatureScheme::from_u8(1) != Some(SignatureScheme::AccountSchnorr25519)
         || SignatureScheme::from_u8(5) != Some(SignatureScheme::HybridMultisig)
-        || SignatureScheme::from_u8(6).is_some()
+        || SignatureScheme::from_u8(6) != Some(SignatureScheme::SlhDsa)
+        || SignatureScheme::from_u8(7) != Some(SignatureScheme::HybridMlDsa87)
+        || SignatureScheme::from_u8(8) != Some(SignatureScheme::SlhDsa256s)
+        || SignatureScheme::from_u8(9).is_some()
         || SignatureScheme::AccountSchnorr25519.is_quantum_safe_account()
         || !SignatureScheme::HybridSchnorr25519MlDsa65.is_quantum_safe_account()
         || !SignatureScheme::HybridMultisig.is_quantum_safe_account()
@@ -691,8 +696,10 @@ fn account_line() -> Result<String, String> {
         return Err("crypto.account a failing leaf store was accepted".into());
     }
 
-    let escape = ForsFewTimeKeypair::from_seed([0x42; 32]);
-    let fors_sig = escape.sign(msg);
+    let mut escape = ForsFewTimeKeypair::from_seed([0x42; 32]);
+    let fors_sig = escape
+        .sign(msg)
+        .map_err(|e| format!("crypto.hash_sig fors sign failed: {e}"))?;
     if !escape.public_key().verify(msg, &fors_sig)
         || escape.public_key().verify(b"other", &fors_sig)
     {
@@ -709,11 +716,11 @@ fn account_line() -> Result<String, String> {
     if escape.public_key().verify(msg, &short_trees) || short_trees.trees.len() == FORS_TREES {
         return Err("crypto.hash_sig a fors signature with no trees was accepted".into());
     }
-    rotation_line(&escape)?;
+    rotation_line(&mut escape)?;
     Ok("crypto.account fast=accept wots=accept fors=accept store=refuse".into())
 }
 
-fn rotation_line(escape: &ForsFewTimeKeypair) -> Result<(), String> {
+fn rotation_line(escape: &mut ForsFewTimeKeypair) -> Result<(), String> {
     let chain = ChainDomain::new("xcr-release-probe", Hash32([0x11; 32]));
     let wrong_chain = ChainDomain::new("xcr-release-probe", Hash32([0x12; 32]));
     let mut old = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
@@ -796,7 +803,9 @@ fn rotation_line(escape: &ForsFewTimeKeypair) -> Result<(), String> {
         &old.public_key(),
         EpochId(2),
     );
-    let escape_sig = escape.sign(escape_digest.as_bytes());
+    let escape_sig = escape
+        .sign(escape_digest.as_bytes())
+        .map_err(|e| format!("crypto.hash_sig fors escape sign failed: {e}"))?;
     let escape_cert = KeyRotationCert {
         account,
         generation: 2,
@@ -1118,10 +1127,7 @@ fn stealth_line() -> Result<String, String> {
         .ok_or_else(|| "crypto.stealth a stealth output was not derived".to_owned())?;
     let (output2, stealth_tweak2) = crate::derive_stealth_output(&meta, &eph)
         .ok_or_else(|| "crypto.stealth derive without a memo key was refused".to_owned())?;
-    if output2 != output
-        || stealth_tweak2 != stealth_tweak
-        || crate::one_time_address_for(&meta.spend_pub, &stealth_tweak) != output.one_time_address
-    {
+    if output2 != output || stealth_tweak2 != stealth_tweak {
         return Err("crypto.stealth the two derive paths disagreed".into());
     }
     if kp.scan_and_open(&output) != Some(stealth_tweak)
@@ -1140,12 +1146,13 @@ fn stealth_line() -> Result<String, String> {
     let bad_meta = StealthMetaAddress {
         scan_pub: [0u8; 32],
         scan_kem_ek: vec![],
+        spend_schnorr_pk: [0u8; 32],
         spend_pub: [0u8; 32],
     };
     if crate::derive_stealth_output(&bad_meta, &eph).is_some() {
         return Err("crypto.stealth a short encapsulation key still derived an output".into());
     }
-    let many = kp.scan_and_open_many(std::slice::from_ref(&output));
+    let many = kp.scan_and_open_many(core::slice::from_ref(&output));
     if many != vec![Some(stealth_tweak)] {
         return Err("crypto.stealth a one-output scan disagreed".into());
     }
@@ -1161,52 +1168,31 @@ fn stealth_line() -> Result<String, String> {
 
     let chain = ChainDomain::new("xcr-release-probe", Hash32([0x11; 32]));
     let claimant_account = Address::from_bytes([0x44; 32]);
-    let claim = kp.sign_claim(&chain, &output.one_time_address, &claimant_account);
-    if !crate::verify_stealth_claim(
+    let claim = kp.sign_claim(
         &chain,
         &output.one_time_address,
         &claimant_account,
-        &meta.spend_pub,
         &stealth_tweak,
-        &claim,
-    ) {
+    );
+    if !crate::verify_stealth_claim(&chain, &output.one_time_address, &claimant_account, &claim) {
         return Err("crypto.stealth a claim was refused".into());
     }
-    let mut bad_stealth_tweak = stealth_tweak;
-    bad_stealth_tweak[0] ^= 1;
-    let mut flipped_claim = claim.clone();
-    if let Some(byte) = flipped_claim.get_mut(20) {
-        *byte ^= 1;
-    }
+    let mut bad_bytes = claim.to_bytes();
+    bad_bytes[40] ^= 1;
+    let flipped_claim = crate::StealthClaim::from_bytes(&bad_bytes)
+        .ok_or_else(|| "crypto.stealth a flipped unlinkable claim did not decode".to_owned())?;
     if crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
-        &claimant_account,
-        &meta.spend_pub,
-        &bad_stealth_tweak,
-        &claim,
-    ) || crate::verify_stealth_claim(
-        &chain,
-        &output.one_time_address,
         &Address::from_bytes([0x45; 32]),
-        &meta.spend_pub,
-        &stealth_tweak,
         &claim,
     ) || crate::verify_stealth_claim(
         &chain,
         &output.one_time_address,
         &claimant_account,
-        &meta.spend_pub,
-        &stealth_tweak,
         &flipped_claim,
-    ) || crate::verify_stealth_claim(
-        &chain,
-        &output.one_time_address,
-        &claimant_account,
-        &meta.spend_pub,
-        &stealth_tweak,
-        &[],
-    ) || claim.len() > HYBRID_SIGNATURE_WITH_KEY_BYTES
+    ) || crate::StealthClaim::from_bytes(&[]).is_some()
+        || claim.to_bytes().len() != crate::STEALTH_UNLINKABLE_CLAIM_BYTES
     {
         return Err(
             "crypto.stealth a bad kdf, pocket, or signature was accepted as a claim".into(),
@@ -1415,9 +1401,10 @@ fn handshake_line() -> Result<String, String> {
     if ResponderHandshake::accept(&res, &net, &low, &[0x42; 32]).is_some() {
         return Err("crypto.aead a zero ephemeral key was accepted".into());
     }
-    if !init_hs.answered()
+    let (unanswered, _) = InitiatorHandshake::start(&ini, &net, &[0x43; 32]);
+    if !unanswered.answered()
         && !matches!(
-            init_hs.finish(&ini, &blank_auth()),
+            unanswered.finish(&ini, &blank_auth()),
             Err(HandshakeAuthError::NotForThisHandshake)
         )
     {
@@ -1430,11 +1417,7 @@ fn handshake_line() -> Result<String, String> {
     if HandshakeResp::from_bytes(&[]).is_some() {
         return Err("crypto.aead an empty flight 2 was accepted".into());
     }
-    if !matches!(
-        resp_hs.finish(&res, &blank_auth()),
-        Err(HandshakeAuthError::NotForThisHandshake)
-    ) || resp_hs.confirms(&blank_auth())
-    {
+    if resp_hs.confirms(&blank_auth()) {
         return Err("crypto.aead a blank flight 3 was accepted".into());
     }
     let auth3 = init_hs
@@ -1472,11 +1455,8 @@ fn handshake_line() -> Result<String, String> {
 
 fn blank_auth() -> HandshakeAuth {
     HandshakeAuth {
-        static_pub: [0u8; 32],
-        key_bundle: vec![0u8; HYBRID_KEY_BUNDLE_BYTES],
-        schnorr_signature: [0u8; 64],
-        ml_dsa_signature: vec![0u8; HYBRID_ML_DSA_SIG_BYTES],
-        confirm: [0u8; 32],
+        ciphertext: vec![0u8; HandshakeAuth::PLAINTEXT_LEN],
+        tag: [0u8; 16],
     }
 }
 

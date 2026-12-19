@@ -35,7 +35,8 @@
 //! Fiat-Shamir transcript over SHA-256: the prover's messages are absorbed in order, and every
 //! verifier challenge is derived from everything absorbed before it.
 
-use xcr_crypto::domain_hash;
+use alloc::vec::Vec;
+use xcr_crypto::{domain_hash, domain_hash_384};
 
 use crate::field::{Fp, Fp3, P};
 
@@ -108,5 +109,158 @@ impl Transcript {
         let ok = self.pow_ok(nonce, bits);
         self.absorb(&nonce.to_le_bytes());
         ok
+    }
+}
+
+/// Fiat-Shamir transcript over SHA3-384 (`48 B` chaining state; 128-bit quantum BHT collision
+/// resistance).
+pub struct Transcript384 {
+    state: [u8; 48],
+    counter: u64,
+}
+
+impl Transcript384 {
+    pub fn new(label: &[u8]) -> Self {
+        Self {
+            state: domain_hash_384("XCR.STARK.TRANSCRIPT.SHA3_384.V1", &[label]),
+            counter: 0,
+        }
+    }
+
+    pub fn absorb(&mut self, bytes: &[u8]) {
+        self.state = domain_hash_384("XCR.STARK.ABSORB.SHA3_384.V1", &[&self.state, bytes]);
+        self.counter = 0;
+    }
+
+    fn squeeze(&mut self) -> [u8; 48] {
+        let block = domain_hash_384(
+            "XCR.STARK.SQUEEZE.SHA3_384.V1",
+            &[&self.state, &self.counter.to_le_bytes()],
+        );
+        self.counter += 1;
+        block
+    }
+
+    pub fn draw_fp(&mut self) -> Fp {
+        loop {
+            let block = self.squeeze();
+            let v = u64::from_le_bytes(block[..8].try_into().unwrap());
+            if v < P {
+                return Fp::new(v);
+            }
+        }
+    }
+
+    pub fn draw_fp3(&mut self) -> Fp3 {
+        Fp3::new(self.draw_fp(), self.draw_fp(), self.draw_fp())
+    }
+
+    pub fn draw_index(&mut self, bound: usize) -> usize {
+        debug_assert!(bound.is_power_of_two());
+        let block = self.squeeze();
+        (u64::from_le_bytes(block[..8].try_into().unwrap()) as usize) & (bound - 1)
+    }
+
+    fn pow_ok(&self, nonce: u64, bits: u32) -> bool {
+        let h = domain_hash_384(
+            "XCR.STARK.POW.SHA3_384.V1",
+            &[&self.state, &nonce.to_le_bytes()],
+        );
+        let lead = u64::from_be_bytes(h[..8].try_into().unwrap()).leading_zeros();
+        lead >= bits
+    }
+
+    pub fn grind(&mut self, bits: u32) -> u64 {
+        let nonce = crate::par::first_match(|n| self.pow_ok(n, bits));
+        self.absorb(&nonce.to_le_bytes());
+        nonce
+    }
+
+    pub fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
+        let ok = self.pow_ok(nonce, bits);
+        self.absorb(&nonce.to_le_bytes());
+        ok
+    }
+}
+
+/// Crate-internal abstraction over [`Transcript`] (SHA-256, suite `0x01`) and
+/// [`Transcript384`] (SHA3-384, suite `0x02`) so prover and verifier share one implementation.
+pub(crate) trait FiatShamirTranscript {
+    fn new(label: &[u8]) -> Self;
+    fn absorb(&mut self, bytes: &[u8]);
+    fn absorb_elements(&mut self, elems: &[Fp]) {
+        let mut buf = Vec::with_capacity(elems.len() * 8);
+        for e in elems {
+            buf.extend_from_slice(&e.value().to_le_bytes());
+        }
+        self.absorb(&buf);
+    }
+    fn draw_fp3(&mut self) -> Fp3;
+    fn draw_index(&mut self, bound: usize) -> usize;
+    fn grind(&mut self, bits: u32) -> u64;
+    fn check_pow(&mut self, nonce: u64, bits: u32) -> bool;
+}
+
+impl FiatShamirTranscript for Transcript {
+    #[inline]
+    fn new(label: &[u8]) -> Self {
+        Self::new(label)
+    }
+
+    #[inline]
+    fn absorb(&mut self, bytes: &[u8]) {
+        self.absorb(bytes);
+    }
+
+    #[inline]
+    fn draw_fp3(&mut self) -> Fp3 {
+        self.draw_fp3()
+    }
+
+    #[inline]
+    fn draw_index(&mut self, bound: usize) -> usize {
+        self.draw_index(bound)
+    }
+
+    #[inline]
+    fn grind(&mut self, bits: u32) -> u64 {
+        self.grind(bits)
+    }
+
+    #[inline]
+    fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
+        self.check_pow(nonce, bits)
+    }
+}
+
+impl FiatShamirTranscript for Transcript384 {
+    #[inline]
+    fn new(label: &[u8]) -> Self {
+        Self::new(label)
+    }
+
+    #[inline]
+    fn absorb(&mut self, bytes: &[u8]) {
+        self.absorb(bytes);
+    }
+
+    #[inline]
+    fn draw_fp3(&mut self) -> Fp3 {
+        self.draw_fp3()
+    }
+
+    #[inline]
+    fn draw_index(&mut self, bound: usize) -> usize {
+        self.draw_index(bound)
+    }
+
+    #[inline]
+    fn grind(&mut self, bits: u32) -> u64 {
+        self.grind(bits)
+    }
+
+    #[inline]
+    fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
+        self.check_pow(nonce, bits)
     }
 }

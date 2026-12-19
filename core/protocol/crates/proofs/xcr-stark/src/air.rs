@@ -35,6 +35,7 @@
 //! Algebraic intermediate representation: the statement a STARK proves.
 
 use crate::field::{FieldElement, Fp};
+use alloc::vec::Vec;
 
 /// A column must equal `value` at `row`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,13 @@ pub trait Air: Sync {
 
     /// Encoding of the public statement, bound into the Fiat-Shamir transcript.
     fn public_inputs(&self) -> Vec<u8>;
+
+    /// Optional native Goldilocks field-element representation of [`Air::public_inputs`].
+    /// When `Some`, its little-endian bytes must match [`Air::public_inputs`]; algebraic
+    /// transcripts (suite `0x05`) absorb these elements directly without byte packing.
+    fn public_input_elements(&self) -> Option<Vec<Fp>> {
+        None
+    }
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

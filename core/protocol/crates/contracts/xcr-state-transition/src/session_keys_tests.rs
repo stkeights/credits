@@ -50,7 +50,7 @@ const OWNER: [u8; 32] = [1; 32];
 const SHOP: [u8; 32] = [2; 32];
 const PARENT: [u8; 32] = [3; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -87,7 +87,7 @@ fn spend(
     covered_by: Option<&[u8; 32]>,
 ) -> NodeRpcRequest {
     let (spend_id, actor_signature_bytes) = grant
-        .sign_session_spend(chain, recipient, amount, [8; 16])
+        .sign_session_spend(chain, recipient, amount, fee, [8; 16])
         .unwrap();
     NodeRpcRequest::ExecuteLimitedKey {
         is_revoke: false,
@@ -116,7 +116,7 @@ fn a_spend_counts_its_fee_against_the_cap_unless_covered() {
     for floor in [0, 5_000] {
         for covered in [false, true] {
             let ctx = ctx(floor);
-            let fee = ctx.min_fee;
+            let fee = crate::test_fee(&ctx);
             let state = with_accounts(&[OWNER, SHOP, PARENT]);
             let grant = LimitedKeyGrant::issue(&chain, &OWNER, xcr(10), None, NOW + 3_600, [4; 32])
                 .unwrap();
@@ -185,8 +185,10 @@ fn an_uncovered_fee_above_the_multiple_is_refused() {
     let grant =
         LimitedKeyGrant::issue(&chain, &OWNER, xcr(10), None, NOW + 3_600, [4; 32]).unwrap();
     let shop = account_keypair(&SHOP).address();
+    let probe = spend(&chain, &grant, shop, xcr(1), crate::test_fee(&ctx), None);
+    let min_req = crate::weight_min_fee(&probe, &ctx);
     let too_much = Amount::from_bits(
-        ctx.min_fee.bits() * crate::session_keys::LIMITED_KEY_MAX_FEE_MULTIPLE + 1,
+        min_req.bits() * u128::from(crate::session_keys::LIMITED_KEY_MAX_FEE_MULTIPLE) + 1,
     );
     let req = spend(&chain, &grant, shop, xcr(1), too_much, None);
     let Some(Outcome::Answer(NodeRpcResponse::ContractReceipt {

@@ -40,8 +40,11 @@
 //! everything an order takes and later pays stays in the owner's Account.
 //! [`NodeRpcRequest::GetRestrictedKey`] answers with the key in force ([`key_info`]).
 
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::key_rotation::may_act;
-use xcr_contracts::order_book::LimitOrder;
 use xcr_contracts::restricted_keys::{
     KEY_ROLE_POLL_ONLY, KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage,
     check_trade_key_order_with_caps, restricted_key_bind_digest, restricted_key_use_digest,
@@ -52,17 +55,20 @@ use xcr_state::{LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRe
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 use crate::polls::POLLS_NOT_ON_THIS_NETWORK;
-use crate::staged_ledger::StagedLedger;
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{StagedLedger, checked_quote_bits_u128};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged,
+};
 
 /// Maximum active restricted delegate keys bound to a single owner (`STATE-09`).
 pub const MAX_RESTRICTED_KEYS_PER_OWNER: usize = 64;
 
-/// Why the first form of bind is refused for a trade-only key.
-pub const TRADE_KEY_NEEDS_LIMITS: &str = "a trade-only key must be bound with its limits: the token it may trade, its lowest sell \
-     price, its highest buy price and its daily caps (`restricted-key-bind --role trade` with \
-     `--asset`, `--min-sell-bits`, `--max-buy-bits`, `--max-units-day`, `--max-fee-bits` and \
-     `--max-fee-bits-day`)";
+/// Why the first form of bind is refused for a trade-only key (fits inside `Str(256)` with
+/// `"rejected: "` prefix).
+pub const TRADE_KEY_NEEDS_LIMITS: &str = "a trade-only key must be bound with its limits: \
+     use `restricted-key-bind --role trade` with `--asset`, `--min-sell-bits`, `--max-buy-bits`, \
+     `--max-units-day`, `--max-fee-bits`, and `--max-fee-bits-day`";
 
 /// Why a trade-only key with no band on record can place no order.
 pub const TRADE_KEY_HAS_NO_LIMITS: &str =
@@ -116,9 +122,10 @@ pub fn bind_trade_key(
     ) {
         return reject(state, *tx_id, &e.to_string());
     }
-    if *fee < min_fee {
-        return reject(state, *tx_id, "the fee is below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *tx_id, "fee below weight-scaled minimum");
     }
+    let _ = min_fee;
     if !state.tokens.contains_key(&band.asset_id) {
         return reject(state, *tx_id, "the token this key may trade does not exist");
     }
@@ -144,11 +151,9 @@ pub fn bind_trade_key(
             );
         }
     }
-    let Some(o_cur) = state.accounts.get(owner).map(|p| p.state.balance) else {
-        return reject(state, *tx_id, "owner Pocket not found");
-    };
-    let Some(o_new) = o_cur.checked_sub(*fee) else {
-        return reject(state, *tx_id, "insufficient owner XCR for fee");
+    let o_new = match debit_balance_checked(state, owner, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *tx_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     records.push(WalRecord::UpsertTradeKey {
@@ -190,7 +195,6 @@ pub fn bind_or_use(
     ctx: &Ctx,
 ) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
-    let min_fee = ctx.min_fee;
     let polls_enabled = ctx.polls_enabled;
     let now_unix = ctx.now_unix;
     let NodeRpcRequest::BindOrUseRestrictedKey {
@@ -234,8 +238,8 @@ pub fn bind_or_use(
             if !may_act(state, owner, actor_pubkey)
                 || *role > KEY_ROLE_TRADE_ONLY
                 || expected != *tx_id
+                || require_weight_fee(req, *fee, ctx).is_err()
                 || !bind_sig_ok
-                || *fee < min_fee
             {
                 return reject(state, *tx_id, "invalid RestrictedKey bind signature");
             }
@@ -263,11 +267,9 @@ pub fn bind_or_use(
                     }
                 }
             }
-            let Some(o_cur) = state.accounts.get(owner).map(|p| p.state.balance) else {
-                return reject(state, *tx_id, "owner Pocket not found");
-            };
-            let Some(o_new) = o_cur.checked_sub(*fee) else {
-                return reject(state, *tx_id, "insufficient owner XCR for fee");
+            let o_new = match debit_balance_checked(state, owner, *fee) {
+                Ok(b) => b,
+                Err(err) => return reject(state, *tx_id, err),
             };
             let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
             let role_name = match *role {
@@ -381,7 +383,7 @@ pub fn bind_or_use(
             } else if *role == KEY_ROLE_TRADE_ONLY {
                 if *units == 0
                     || *price_bits == 0
-                    || *fee < min_fee
+                    || require_weight_fee(req, *fee, ctx).is_err()
                     || !state.tokens.contains_key(target_id)
                 {
                     return reject(state, *tx_id, "invalid restricted-key order");
@@ -410,9 +412,11 @@ pub fn bind_or_use(
                     usage,
                     ..stored.clone()
                 };
-                if !state.accounts.contains_key(owner) {
+                let Some(initial_owner_bal) = state.accounts.get(owner).map(|p| p.state.balance)
+                else {
                     return reject(state, *tx_id, "owner Pocket not found");
-                }
+                };
+                let price_u128 = *price_bits;
                 let mut stage = StagedLedger::new(state);
                 if let Err(e) = stage.debit_xcr(owner, *fee) {
                     return reject(state, *tx_id, e);
@@ -422,11 +426,11 @@ pub fn bind_or_use(
                     if let Err(e) = stage.debit_asset(owner, target_id, *units) {
                         return reject(state, *tx_id, e);
                     }
-                    let (sold, xcr_bits) =
-                        match stage.sell_into_bids(target_id, *units, *price_bits) {
-                            Ok(v) => v,
-                            Err(e) => return reject(state, *tx_id, e),
-                        };
+                    let (sold, xcr_bits) = match stage.sell_into_bids(target_id, *units, price_u128)
+                    {
+                        Ok(v) => v,
+                        Err(e) => return reject(state, *tx_id, e),
+                    };
                     if let Err(e) = stage.credit_xcr(owner, Amount::from_bits(xcr_bits)) {
                         return reject(state, *tx_id, e);
                     }
@@ -448,7 +452,7 @@ pub fn bind_or_use(
                                 asset_id: *target_id,
                                 is_sell_asset: true,
                                 remaining_units: rem,
-                                price_bits_per_unit: *price_bits,
+                                price_bits_per_unit: price_u128,
                                 escrowed_xcr: bond,
                                 closed: false,
                             },
@@ -458,21 +462,25 @@ pub fn bind_or_use(
                         Amount::ZERO
                     }
                 } else {
-                    let Some(max_quote_bits) = LimitOrder::checked_quote_bits(*units, *price_bits)
-                    else {
+                    let Some(max_quote_bits) = checked_quote_bits_u128(*units, price_u128) else {
                         return reject(state, *tx_id, "order quote overflow");
                     };
                     if let Err(e) = stage.debit_xcr(owner, Amount::from_bits(max_quote_bits)) {
                         return reject(state, *tx_id, e);
                     }
                     let (bought, spent_bits) =
-                        match stage.buy_from_asks(target_id, *units, *price_bits, max_quote_bits) {
+                        match stage.buy_from_asks(target_id, *units, price_u128, max_quote_bits) {
                             Ok(v) => v,
                             Err(e) => return reject(state, *tx_id, e),
                         };
-                    stage.credit_asset(owner, target_id, bought);
+                    if let Err(e) = stage.credit_asset(owner, target_id, bought) {
+                        return reject(state, *tx_id, e);
+                    }
                     let rem_units = *units - bought;
-                    let rem_escrow_bits = rem_units * (*price_bits);
+                    let Some(rem_escrow_bits) = checked_quote_bits_u128(rem_units, price_u128)
+                    else {
+                        return reject(state, *tx_id, "order escrow overflow");
+                    };
                     let refund_bits = max_quote_bits - spent_bits - rem_escrow_bits;
                     if let Err(e) = stage.credit_xcr(owner, Amount::from_bits(refund_bits)) {
                         return reject(state, *tx_id, e);
@@ -499,7 +507,7 @@ pub fn bind_or_use(
                                 asset_id: *target_id,
                                 is_sell_asset: false,
                                 remaining_units: rem_units,
-                                price_bits_per_unit: *price_bits,
+                                price_bits_per_unit: price_u128,
                                 escrowed_xcr: esc,
                                 closed: false,
                             },
@@ -509,6 +517,13 @@ pub fn bind_or_use(
                         Amount::ZERO
                     }
                 };
+                let final_owner_bal = stage.account_bal(owner).unwrap_or(Amount::ZERO);
+                if let Some(net_debit) = initial_owner_bal.checked_sub(final_owner_bal)
+                    && !net_debit.is_zero()
+                    && let Err(e) = debit_balance_checked(state, owner, net_debit)
+                {
+                    return reject(state, *tx_id, e);
+                }
                 let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 let ((order_updates, asset_updates, account_updates), archive_rec) =
                     stage.into_deltas_with_archive();
@@ -600,7 +615,7 @@ mod state_14_16_17_tests {
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let rules = schedule.rules_at(EpochId(0));
         let ctx = Ctx::new(rules, 1_900_000_000);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
 
         let s_alice = [0x11; 32];
         let s_bob = [0x22; 32];
@@ -659,7 +674,7 @@ mod state_14_16_17_tests {
             issuer: m.issuer,
             issuer_pubkey: m.issuer_pubkey,
             ticker: m.ticker,
-            total_supply: m.total_supply,
+            total_supply: m.total_supply as u64,
             decimals: m.decimals,
             fee: m.fee,
             salt: m.salt,
@@ -759,6 +774,7 @@ mod state_14_16_17_tests {
             daily_limit: bob_account.state.daily_limit,
             archived_at_epoch: EpochId(5),
             aux_commitment: bob_account.state.aux_commitment,
+            archive_seq: 0,
         };
         let arch_tree = DormantArchiveTree::build(vec![leaf]);
         let arch_root = arch_tree.root();
@@ -841,7 +857,7 @@ mod state_14_16_17_tests {
             state.apply_in_memory(r, true);
         }
         // STATE-16: TradeOnly order matched immediately against Bob's bid (10 * 1_000_000 bits)!
-        assert!(state.book_orders[&bid_id].closed);
+        assert!(!state.book_orders.contains_key(&bid_id));
         assert!(!state.book_orders.contains_key(&use_id));
         assert_eq!(state.asset_balances[&(bob.address(), m.asset_id)], 10);
         assert_eq!(

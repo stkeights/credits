@@ -40,6 +40,8 @@
 //! - Fixed, immutable `total_supply: u64` bound cryptographically into `asset_id`.
 //! - Pure bearer ownership (`(Address, AssetId) -> u64`) with **zero** issuer freeze or clawback keys.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -50,7 +52,7 @@ pub struct TokenIssue {
     pub issuer: Address,
     pub issuer_pubkey: PublicKey,
     pub ticker: String,
-    pub total_supply: u64,
+    pub total_supply: u128,
     pub decimals: u8,
     pub fee: Amount,
     pub salt: [u8; 16],
@@ -62,7 +64,7 @@ impl TokenIssue {
         chain: &ChainDomain,
         issuer: &Address,
         ticker: &str,
-        total_supply: u64,
+        total_supply: u128,
         decimals: u8,
         fee: Amount,
         salt: &[u8; 16],
@@ -92,7 +94,7 @@ impl TokenIssue {
         chain: &ChainDomain,
         master_seed: &[u8; 32],
         ticker: &str,
-        total_supply: u64,
+        total_supply: u128,
         decimals: u8,
         fee: Amount,
         salt: [u8; 16],
@@ -163,7 +165,7 @@ pub fn token_send_digest(
     asset_id: &Hash32,
     sender: &Address,
     recipient: &Address,
-    units: u64,
+    units: u128,
     fee: Amount,
     salt: &[u8; 16],
 ) -> Hash32 {
@@ -187,7 +189,7 @@ pub fn sign_token_send(
     master_seed: &[u8; 32],
     asset_id: &Hash32,
     recipient: &Address,
-    units: u64,
+    units: u128,
     fee: Amount,
     salt: [u8; 16],
 ) -> (Address, PublicKey, Hash32, Vec<u8>) {

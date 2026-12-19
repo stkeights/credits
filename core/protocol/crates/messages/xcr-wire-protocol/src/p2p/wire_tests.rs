@@ -63,10 +63,13 @@ fn label(mode: SampleMode) -> String {
     format!("{mode:?}").to_lowercase()
 }
 
-/// Messages the table does not sample: the two written by hand, and shapes worth pinning.
+/// Messages the table does not sample: those written by hand, and shapes worth pinning.
 fn special_messages() -> Vec<(&'static str, P2pMessage)> {
+    use xcr_primitives::{
+        MAX_BATCH_FAST_OUTPUTS, MAX_DIRECT_STEALTH_OUTPUTS, StealthTransferOutput,
+    };
     let hello = P2pMessage::Hello {
-        chain_id_hash: hello_chain_id_hash("xcr-test", 3),
+        chain_id_hash: hello_chain_id_hash("xcr-test", 3, &Hash32::from_bytes([0xaa; 32])),
         protocol_version: 2,
         max_known_version: 3,
         build_number: 53,
@@ -80,12 +83,84 @@ fn special_messages() -> Vec<(&'static str, P2pMessage)> {
         id: 9,
         payload: hello.encode(),
     };
+    let pool_spends_smallest = P2pMessage::SealPoolSpends {
+        spends: vec![Hash32::from_bytes([0x01; 32])],
+        releases: Vec::new(),
+    };
+    let pool_spends_typical = P2pMessage::SealPoolSpends {
+        spends: vec![
+            Hash32::from_bytes([0x01; 32]),
+            Hash32::from_bytes([0x02; 32]),
+        ],
+        releases: vec![Hash32::from_bytes([0x03; 32])],
+    };
+    let sender = Address::from_bytes([0x11; 32]);
+    let mk_out = |i: u8| StealthTransferOutput {
+        to_stealth: Address::from_bytes([0x20 + i; 32]),
+        stealth_view_tag: 0x80 + i,
+        amount: Amount::from_bits(1_000 * u128::from(i)),
+    };
+    let batch_empty = P2pMessage::QuorumVoteRequest {
+        request_id: 1,
+        tx: Transaction::new(
+            Hash32::from_bytes([0x41; 32]),
+            TransactionKind::BatchFastTransfer {
+                from: sender,
+                outputs: Vec::new(),
+                fee: Amount::from_bits(20),
+                nonce: 1,
+                expires_epoch: EpochId(50),
+            },
+            vec![0x5a; 65],
+        ),
+        value_commitment: [0; 32],
+        bulletproof_672: Vec::new(),
+    };
+    let batch_full = P2pMessage::QuorumVoteRequest {
+        request_id: 2,
+        tx: Transaction::new(
+            Hash32::from_bytes([0x42; 32]),
+            TransactionKind::BatchFastTransfer {
+                from: sender,
+                outputs: (1..=MAX_BATCH_FAST_OUTPUTS as u8).map(mk_out).collect(),
+                fee: Amount::from_bits(45),
+                nonce: 2,
+                expires_epoch: EpochId(100),
+            },
+            vec![0x5b; 65],
+        ),
+        value_commitment: [0; 32],
+        bulletproof_672: Vec::new(),
+    };
+    let direct_stealth = P2pMessage::QuorumVoteRequest {
+        request_id: 3,
+        tx: Transaction::new(
+            Hash32::from_bytes([0x43; 32]),
+            TransactionKind::DirectStealthTransfer {
+                input_one_time_address: Address::from_bytes([0x31; 32]),
+                input_amount: Amount::from_bits(3_015),
+                spend_pub: [0x41; 32],
+                stealth_tweak: [0x51; 32],
+                outputs: (1..=MAX_DIRECT_STEALTH_OUTPUTS as u8).map(mk_out).collect(),
+                fee: Amount::from_bits(15),
+                expires_epoch: EpochId(200),
+            },
+            vec![0x5c; 65],
+        ),
+        value_commitment: [0; 32],
+        bulletproof_672: Vec::new(),
+    };
     vec![
         ("Hello", hello),
         ("GenesisSeal.smallest", genesis(SampleMode::Smallest)),
         ("GenesisSeal.typical", genesis(SampleMode::Typical)),
         ("GenesisSeal.largest", genesis(SampleMode::Largest)),
+        ("SealPoolSpends.smallest", pool_spends_smallest),
+        ("SealPoolSpends.typical", pool_spends_typical),
         ("ReliableGossip.hello", relayed),
+        ("BatchFastTransfer.empty", batch_empty),
+        ("BatchFastTransfer.max", batch_full),
+        ("DirectStealthTransfer.max", direct_stealth),
     ]
 }
 
@@ -148,7 +223,7 @@ fn every_message_round_trips_and_survives_corruption() {
         }
     }
     println!("{} messages, {probed} corrupted inputs probed", all.len());
-    assert_eq!(message_table::TAGS.len(), 52);
+    assert_eq!(message_table::TAGS.len(), 55);
 }
 
 #[test]

@@ -34,14 +34,21 @@
 
 //! Endorsements: issue one and revoke it.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::endorsements::{
-    endorsement_issue_digest, endorsement_revoke_digest, verify_endorsement_sig_in,
+    MAX_ENDORSEMENT_SCHEMA_BYTES, endorsement_issue_digest, endorsement_revoke_digest,
+    verify_endorsement_sig_in,
 };
 use xcr_primitives::{Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredEndorsement, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, check_expiry_bounds, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// `IssueOrRevokeEndorsement`: issues an endorsement of a subject for a fee, or lets its
 /// endorser revoke it (free). One `UpsertDeedOrEndorsement` record.
@@ -125,7 +132,8 @@ pub fn issue_or_revoke_endorsement(
         || expected != *endorsement_id
         || *tx_id != *endorsement_id
         || schema.is_empty()
-        || *fee < ctx.min_fee
+        || schema.len() > MAX_ENDORSEMENT_SCHEMA_BYTES
+        || require_weight_fee(req, *fee, ctx).is_err()
         || !verify_endorsement_sig_in(
             state,
             endorser_pubkey,
@@ -136,11 +144,14 @@ pub fn issue_or_revoke_endorsement(
     {
         return reject(state, *endorsement_id, "invalid endorsement issue");
     }
-    let Some(cur_bal) = state.accounts.get(endorser).map(|p| p.state.balance) else {
-        return reject(state, *endorsement_id, "endorser Pocket not found");
-    };
-    let Some(new_bal) = cur_bal.checked_sub(*fee) else {
-        return reject(state, *endorsement_id, "insufficient fee");
+    if *expiry_unix != 0
+        && let Err(err) = check_expiry_bounds(*expiry_unix, ctx.now_unix)
+    {
+        return reject(state, *endorsement_id, err);
+    }
+    let new_bal = match debit_balance_checked(state, endorser, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *endorsement_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(

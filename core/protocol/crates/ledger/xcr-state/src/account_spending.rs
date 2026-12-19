@@ -54,6 +54,7 @@
 //! Instant payments are not contract records: each carries its own new daily spend, day and
 //! certified epoch ([`WalRecord::RecordFastFinality`]).
 
+use alloc::vec::Vec;
 use xcr_primitives::{AccountError, AccountState, Address, Amount, EpochId};
 
 use crate::ledger_state::LedgerState;
@@ -87,8 +88,8 @@ pub struct DailyLimitExceeded {
     pub requested: Amount,
 }
 
-impl std::fmt::Display for DailyLimitExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for DailyLimitExceeded {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "Pocket {} may spend {} more today; this needs {}",
@@ -99,7 +100,7 @@ impl std::fmt::Display for DailyLimitExceeded {
     }
 }
 
-impl std::error::Error for DailyLimitExceeded {}
+impl core::error::Error for DailyLimitExceeded {}
 
 /// The error an append returns when a free transfer names another day than the seal it runs
 /// in.
@@ -110,8 +111,8 @@ pub struct FreeTransferOffSealDay {
     pub seal_day: u64,
 }
 
-impl std::fmt::Display for FreeTransferOffSealDay {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FreeTransferOffSealDay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "a free transfer for day {} cannot run in a seal of day {}: sign it again for that day",
@@ -120,7 +121,7 @@ impl std::fmt::Display for FreeTransferOffSealDay {
     }
 }
 
-impl std::error::Error for FreeTransferOffSealDay {}
+impl core::error::Error for FreeTransferOffSealDay {}
 
 /// Minimum cooling timelock (`24 hours` = `86,400,000 ms`) for a Safety Vault
 /// deposit to be exempt from the Account's `daily_limit` (`STATE-05`).
@@ -135,7 +136,7 @@ pub const MIN_DAILY_LIMIT_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
 /// balance (matching [`LedgerState::apply_account_and_burn_updates`]) so one record can never
 /// double-charge an Account's daily limit.
 pub fn contract_debits(
-    accounts: &std::collections::BTreeMap<Address, StoredAccount>,
+    accounts: &alloc::collections::BTreeMap<Address, StoredAccount>,
     record: &WalRecord,
 ) -> Vec<(Address, Amount)> {
     let own_vault = match record {
@@ -147,7 +148,7 @@ pub fn contract_debits(
         }
         _ => None,
     };
-    let mut final_balances = std::collections::BTreeMap::new();
+    let mut final_balances = alloc::collections::BTreeMap::new();
     for &(address, new_balance) in record.account_updates() {
         if own_vault != Some(address) {
             final_balances.insert(address, new_balance);
@@ -241,16 +242,50 @@ impl LedgerState {
         Ok(())
     }
 
+    /// Centralized checked debit helper for state-transition modules: verifies balance and
+    /// `daily_limit` on the active seal day, deducts `amount`, advances `current_day`,
+    /// `daily_spent`, and `last_touched_epoch`, updates `accounts_total_bits` and `state_tree`,
+    /// and touches legacy-plan liveness.
+    pub fn apply_checked_debit(
+        &mut self,
+        address: &Address,
+        amount: Amount,
+        update_acc: bool,
+    ) -> Result<AccountState, AccountError> {
+        let next = self.contract_debit_preview(address, amount)?;
+        let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
+        let account = self
+            .accounts
+            .get_mut(address)
+            .expect("account verified by contract_debit_preview");
+        let old_bal = account.state.balance;
+        let old_leaf = account_leaf_hash(address, &account.public_key, &account.state);
+        account.state = next;
+        account.state.touch(active_epoch);
+        self.accounts_total_bits =
+            self.accounts_total_bits - old_bal.bits() + account.state.balance.bits();
+        let new_leaf = account_leaf_hash(address, &account.public_key, &account.state);
+        let result = account.state.clone();
+        if update_acc && new_leaf != old_leaf {
+            self.state_tree.replace(Some(&old_leaf), Some(new_leaf));
+        }
+        if let Some(clock) = self.seal_clock {
+            self.touch_legacy_activity_mem(address, clock.epoch.0, update_acc);
+        }
+        Ok(result)
+    }
+
     /// Charges what `record` takes from each Account to that Account's daily spend, after the
     /// record itself has set the new balances, and counts it as a sign of life at the seal's
     /// epoch. `debits` is [`contract_debits`] of the record, taken before it was applied.
     pub fn charge_contract_debits(&mut self, debits: Vec<(Address, Amount)>, update_acc: bool) {
+        let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
         for (address, taken) in debits {
             let Some(account) = self.accounts.get(&address) else {
                 continue;
             };
             let day = self.spending_day(&account.state);
-            let old_leaf = account_leaf_hash(&address, &account.state);
+            let old_leaf = account_leaf_hash(&address, &account.public_key, &account.state);
             let Some(account) = self.accounts.get_mut(&address) else {
                 continue;
             };
@@ -261,7 +296,8 @@ impl LedgerState {
             }
             // Checked when the record was appended; a record read back from the log was too.
             state.daily_spent = state.daily_spent.saturating_add(taken);
-            let new_leaf = account_leaf_hash(&address, state);
+            state.touch(active_epoch);
+            let new_leaf = account_leaf_hash(&address, &account.public_key, state);
             if update_acc && new_leaf != old_leaf {
                 self.state_tree.replace(Some(&old_leaf), Some(new_leaf));
             }

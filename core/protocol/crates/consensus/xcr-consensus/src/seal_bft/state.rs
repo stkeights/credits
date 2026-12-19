@@ -36,6 +36,7 @@
 //! remember across a restart.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// Base timeouts for the three steps of a round. Each later round waits `round_delta_ms`
 /// longer, so validators on a slow network eventually overlap in the same round.
@@ -154,6 +155,27 @@ impl SealSafetyState {
                 .entry((round, kind))
                 .or_insert((reported_unix, wide_state_commitment));
         }
+    }
+
+    /// Atomically records this validator's vote and optional V3 metadata for `(round, kind)` before
+    /// signing or gossiping. Returns `false` if a conflicting `seal_id` was already recorded for
+    /// `(round, kind)`; preserves the first recorded metadata on idempotent calls.
+    pub fn record_own_vote(
+        &mut self,
+        round: u32,
+        kind: SealVoteKind,
+        seal_id: Option<Hash32>,
+        reported_unix: Option<u64>,
+        wide_state_commitment: Option<StateCommitment>,
+    ) -> bool {
+        if let Some(&existing) = self.signed.get(&(round, kind))
+            && existing != seal_id
+        {
+            return false;
+        }
+        self.signed.insert((round, kind), seal_id);
+        self.record_signed_vote_metadata(round, kind, reported_unix, wide_state_commitment);
+        true
     }
 
     /// V3 wire layout (`0xC0` bits on the lock flag byte):

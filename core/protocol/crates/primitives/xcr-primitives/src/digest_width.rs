@@ -1,8 +1,13 @@
 //! Planned digest widths (`CLAIM-SAFE-14`). Not the genesis [`super::Hash32`] wire type.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Unilateral edits to `ACTIVE_DIGEST_WIDTH` (`Bits256`) or commitment
+//!   encodings fork mainnet; widening to `Bits384`/`Bits512` is safe ONLY via governed activation.
+//!
 //! The active width is 256 bits. 384-bit and 512-bit commitments round-trip as bytes so a
 //! later era can widen a root without this type rewriting today's 32-byte hashes.
 
+use alloc::vec::Vec;
 /// Width of a state commitment, in bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DigestWidth {

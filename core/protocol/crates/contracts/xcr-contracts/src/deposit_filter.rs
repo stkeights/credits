@@ -35,6 +35,7 @@
 //!
 //! A merchant, exchange or treasury can set a `min_deposit` and a sender allowlist on *their own*
 //! `Spending Account`, to refuse unwanted `1-bit` dust.
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 pub fn deposit_filter_digest(

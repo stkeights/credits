@@ -36,8 +36,13 @@
 //! An issuer's signed claim about a subject, kept on-chain as a commitment
 //! `(endorser, subject, schema, claim_commitment, expiry_unix, revoked)` storing **zero PII**
 //! on-chain while allowing instant cryptographic verification and `1-RTT` revocation.
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+
+/// Maximum UTF-8 byte length of an endorsement schema identifier.
+pub const MAX_ENDORSEMENT_SCHEMA_BYTES: usize = 64;
 /// Computes a zero-PII salted SHA-256 commitment to an off-chain credential or compliance statement.
 pub fn compute_claim_commitment(raw_claim: &str, claim_salt: &[u8; 16]) -> Hash32 {
     domain_hash("XCR.ENDORSE.CLAIM.V1", &[raw_claim.as_bytes(), claim_salt])

@@ -145,7 +145,7 @@ fn apply(state: &mut LedgerState, change: Change) {
 }
 
 /// `(yes, no)` of the only poll.
-fn tally(state: &LedgerState, ctx: &Ctx) -> (u64, u64) {
+fn tally(state: &LedgerState, ctx: &Ctx) -> (u128, u128) {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let Some(Outcome::Answer(NodeRpcResponse::PollSnapshot { polls, .. })) =
         crate::execute(&chain, &NodeRpcRequest::GetPollSummary, state, ctx)
@@ -189,16 +189,16 @@ fn poll_fee_delegation_and_votes() {
         };
         let alice = account_keypair(&ALICE).address();
         let bob = account_keypair(&BOB).address();
-        let alice_bal = state.accounts[&alice].state.balance.bits();
-        let bob_bal = state.accounts[&bob].state.balance.bits();
 
         let delegate = poll_request(1, &ALICE, Hash32::from_bytes(*bob.as_bytes()), 0);
         let change = write(crate::execute(&chain, &delegate, &state, &ctx));
-        assert!(change.fees.is_empty());
+        assert_eq!(change.fees, vec![crate::charge_split(floor, ctx.min_fee)]);
         apply(&mut state, change);
+        let alice_bal = state.accounts[&alice].state.balance.bits();
 
         let bob_yes = poll_request(2, &BOB, poll_id, 1);
         let mut change = write(crate::execute(&chain, &bob_yes, &state, &ctx));
+        assert_eq!(change.fees, vec![crate::charge_split(floor, ctx.min_fee)]);
         let NodeRpcResponse::ContractReceipt { amount, .. } = std::mem::replace(
             &mut change.reply,
             crate::Reply::Receipt {
@@ -210,15 +210,47 @@ fn poll_fee_delegation_and_votes() {
         .into_response(Hash32::ZERO) else {
             panic!("an accepted receipt");
         };
-        assert_eq!(amount.bits(), bob_bal);
         apply(&mut state, change);
+        let bob_bal = state.accounts[&bob].state.balance.bits();
+        assert_eq!(amount.bits(), bob_bal);
         assert_eq!(tally(&state, &ctx), (bob_bal + alice_bal, 0));
 
         let alice_no = poll_request(2, &ALICE, poll_id, 0);
         let change = write(crate::execute(&chain, &alice_no, &state, &ctx));
+        assert_eq!(change.fees, vec![crate::charge_split(floor, ctx.min_fee)]);
         apply(&mut state, change);
-        assert_eq!(tally(&state, &ctx), (bob_bal, alice_bal));
+        let alice_bal_after = state.accounts[&alice].state.balance.bits();
+        assert_eq!(tally(&state, &ctx), (bob_bal, alice_bal_after));
     }
+}
+
+#[test]
+fn poll_tally_does_not_truncate_above_u64_max() {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx = ctx(0, true);
+    let mut state = LedgerState::new();
+    let huge = Amount::from_bits(u128::from(u64::MAX) + 123_456_789);
+    let kp = account_keypair(&ALICE);
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            state: AccountState::new(huge, huge),
+        },
+        true,
+    );
+    let create = poll_request(0, &ALICE, Hash32::ZERO, 0);
+    let change = write(crate::execute(&chain, &create, &state, &ctx));
+    apply(&mut state, change);
+    let NodeRpcRequest::PollAction { tx_id: poll_id, .. } = create else {
+        unreachable!()
+    };
+    let vote = poll_request(2, &ALICE, poll_id, 1);
+    let change = write(crate::execute(&chain, &vote, &state, &ctx));
+    apply(&mut state, change);
+    let alice_bal = state.accounts[&kp.address()].state.balance.bits();
+    assert!(alice_bal > u128::from(u64::MAX));
+    assert_eq!(tally(&state, &ctx), (alice_bal, 0));
 }
 
 /// Setting a deposit filter is free and writes one record; the query then reports it active.
@@ -241,7 +273,7 @@ fn deposit_filter_is_free_and_reported() {
         signature_bytes,
     };
     let change = write(crate::execute(&chain, &req, &state, &ctx));
-    assert!(change.fees.is_empty());
+    assert_eq!(change.fees, vec![crate::charge_split(0, ctx.min_fee)]);
     apply(&mut state, change);
     let Some(Outcome::Answer(NodeRpcResponse::DepositFilterRecord {
         active,

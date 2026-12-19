@@ -34,6 +34,7 @@
 
 //! Per-epoch consensus lifecycle state machine (`EpochLifecycleEngine`, `EpochTransitionReport`).
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_ponc::{EpochSettlement, EpochShareDag};
 use xcr_primitives::{
@@ -59,6 +60,10 @@ pub struct EpochTransitionReport {
 }
 
 /// Autonomous multi-epoch protocol state. One monetary phase from epoch 0.
+#[deprecated(
+    since = "0.5.7",
+    note = "legacy simulation helper; use `xcr-epoch-kernel` for consensus epoch transitions"
+)]
 pub struct EpochLifecycleEngine {
     pub beacon: VerifiableGenesisBeacon,
     pub current_epoch: EpochId,
@@ -73,6 +78,7 @@ pub struct EpochLifecycleEngine {
     pub active_committee: Option<QuorumCommittee>,
 }
 
+#[allow(deprecated)]
 impl EpochLifecycleEngine {
     /// Initializes a brand-new network at `Epoch 0` with `0.000000 XCR` circulating supply.
     pub fn from_fair_genesis(beacon: VerifiableGenesisBeacon) -> Self {
@@ -117,7 +123,7 @@ impl EpochLifecycleEngine {
         let endurance_drip = self.endurance_pool.release_for_epoch();
         let settlement =
             share_dag.settle_epoch_with_endurance(collected_epoch_fees, endurance_drip);
-        self.endurance_pool.deposit(settlement.endurance_deposited);
+        let _ = self.endurance_pool.deposit(settlement.endurance_deposited);
 
         let total_share_weight_u128: u128 = settlement
             .payouts
@@ -178,9 +184,9 @@ impl EpochLifecycleEngine {
         let paid_bits: u128 = settlement
             .payouts
             .iter()
-            .map(|(_, paid, _)| paid.bits() as u128)
+            .map(|(_, paid, _)| paid.bits())
             .sum();
-        let distributed = Amount::from_bits(u64::try_from(paid_bits).unwrap_or(u64::MAX));
+        let distributed = Amount::from_bits(paid_bits);
         let work_rate_micros = self.work_rate.observe_epoch(verified_work, distributed);
         self.phase = MonetaryPhase::Phase1Bootstrap {
             epoch: next_epoch,
@@ -203,6 +209,7 @@ impl EpochLifecycleEngine {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::genesis_beacon::{GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile};
@@ -234,6 +241,7 @@ mod tests {
         else {
             panic!("Genesis timestamp with valid public beacon must unlock Epoch 0");
         };
+        #[allow(deprecated)]
         let mut lifecycle = EpochLifecycleEngine::from_fair_genesis(beacon);
         assert_eq!(lifecycle.circulating_supply, Amount::ZERO);
 
@@ -273,11 +281,13 @@ mod tests {
         );
         assert!(r0.work_rate_micros > 0);
         assert_eq!(r0.total_burned, Amount::from_bits(1_500));
-        assert_eq!(lifecycle.endurance_pool.balance, Amount::from_bits(1_500));
-        // Supply conservation: 100 XCR minted - 1,500 burned - 1,500 deposited to endurance pool.
+        // 15% endurance fee (1,500 bits) + 2-bit integer division remainder from splitting
+        // (10^14 + 7,000) across 3 equal workers routes into the endurance pool.
+        assert_eq!(lifecycle.endurance_pool.balance, Amount::from_bits(1_502));
+        // Supply conservation: 100 XCR minted - 1,500 burned - 1,502 deposited to endurance pool.
         assert_eq!(
             r0.circulating_supply,
-            Amount::from_bits(100_000_000 - 3_000)
+            Amount::from_bits(xcr_ponc::INITIAL_EPOCH_EMISSION_BITS - 3_002)
         );
         assert_eq!(
             r0.circulating_supply

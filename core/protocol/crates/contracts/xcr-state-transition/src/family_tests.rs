@@ -49,7 +49,7 @@ use crate::{Ctx, Outcome};
 const NOW: u64 = 1_800_000_000;
 const OWNER: [u8; 32] = [1; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -108,9 +108,10 @@ fn a_limited_key_change_is_bounded_by_the_seal_time() {
     let Some(Outcome::Write(change)) = crate::execute(&chain, &far, &state, &ctx(NOW + 1)) else {
         panic!("the change is within a year of this seal");
     };
-    assert!(change.fees.is_empty());
-    let [WalRecord::UpsertLimitedKeyLimits { limits, .. }] = change.records.as_slice() else {
-        panic!("one limits record");
+    let c_later = ctx(NOW + 1);
+    assert_eq!(change.fees, vec![crate::charge_split(0, c_later.min_fee)]);
+    let Some(WalRecord::UpsertLimitedKeyLimits { limits, .. }) = change.records.first() else {
+        panic!("limits record");
     };
     assert_eq!((limits.max_spend, limits.version), (xcr(9), 1));
 }

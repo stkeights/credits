@@ -49,7 +49,7 @@ use crate::{Ctx, Outcome, charge_split};
 const NOW: u64 = 1_900_000_000;
 const ISSUER: [u8; 32] = [0x01; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -133,7 +133,7 @@ fn liquidity(
 fn a_pool_mints_the_geometric_mean_and_gives_the_reserves_back() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ISSUER], xcr(10));
     let m = TokenIssue::sign_new(&chain, &ISSUER, "TOK", 1_000, 0, fee, [3; 16]).unwrap();
     let issue = NodeRpcRequest::IssueToken {
@@ -141,7 +141,7 @@ fn a_pool_mints_the_geometric_mean_and_gives_the_reserves_back() {
         issuer: m.issuer,
         issuer_pubkey: m.issuer_pubkey,
         ticker: m.ticker,
-        total_supply: m.total_supply,
+        total_supply: m.total_supply as u64,
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
@@ -156,14 +156,13 @@ fn a_pool_mints_the_geometric_mean_and_gives_the_reserves_back() {
         panic!("a deposit writes");
     };
     assert_eq!(change.fees, vec![charge_split(5_000, fee)]);
-    let gross = isqrt_u128(u128::from(xcr(2).bits()) * 400);
+    let gross = isqrt_u128(xcr(2).bits() * 400);
     let minted = gross - crate::amm_pools::MINIMUM_LIQUIDITY;
     assert_eq!(state.amm_lp_shares[&(provider, m.asset_id)], minted);
     assert_eq!(state.asset_balances[&(provider, m.asset_id)], 600);
 
     let out_units = ((400u128 * u128::from(minted)) / u128::from(gross)) as u64;
-    let out_xcr_bits =
-        ((u128::from(xcr(2).bits()) * u128::from(minted)) / u128::from(gross)) as u64;
+    let out_xcr_bits = (xcr(2).bits() * u128::from(minted)) / u128::from(gross);
     let locked_xcr = Amount::from_bits(xcr(2).bits() - out_xcr_bits);
     let remove = liquidity(&chain, true, &m.asset_id, Amount::ZERO, minted, fee);
     assert!(accepted(&run(&chain, &remove, &mut state, &ctx)));
@@ -186,7 +185,7 @@ fn a_pool_mints_the_geometric_mean_and_gives_the_reserves_back() {
 fn amm_locks_minimum_liquidity_debits_proportionally_and_rejects_dust_drain_state_06() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ISSUER], xcr(100));
     let m = TokenIssue::sign_new(&chain, &ISSUER, "AMM", 1_000_000, 0, fee, [4; 16]).unwrap();
     let issue = NodeRpcRequest::IssueToken {
@@ -194,7 +193,7 @@ fn amm_locks_minimum_liquidity_debits_proportionally_and_rejects_dust_drain_stat
         issuer: m.issuer,
         issuer_pubkey: m.issuer_pubkey,
         ticker: m.ticker,
-        total_supply: m.total_supply,
+        total_supply: m.total_supply as u64,
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
@@ -264,7 +263,7 @@ fn canonical_5_30_100_bps_tier_pools_debit_base_asset_and_report_tickers() {
 
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ISSUER], xcr(100));
     let m = TokenIssue::sign_new(&chain, &ISSUER, "USDX", 100_000, 0, fee, [8; 16]).unwrap();
     let issue = NodeRpcRequest::IssueToken {
@@ -272,7 +271,7 @@ fn canonical_5_30_100_bps_tier_pools_debit_base_asset_and_report_tickers() {
         issuer: m.issuer,
         issuer_pubkey: m.issuer_pubkey,
         ticker: m.ticker,
-        total_supply: m.total_supply,
+        total_supply: m.total_supply as u64,
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,

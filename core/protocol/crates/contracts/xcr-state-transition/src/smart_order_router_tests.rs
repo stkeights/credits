@@ -49,7 +49,7 @@ use crate::{Ctx, Outcome, charge_split};
 const NOW: u64 = 1_900_000_000;
 const ISSUER: [u8; 32] = [0x01; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -98,14 +98,14 @@ fn accepted(outcome: &Outcome) -> bool {
 /// A token of `ISSUER`'s with a pool of 4 XCR and 400 units.
 fn pooled(chain: &ChainDomain, ctx: &Ctx) -> (LedgerState, Hash32) {
     let mut state = with_accounts(&[ISSUER], xcr(10));
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(ctx);
     let m = TokenIssue::sign_new(chain, &ISSUER, "TOK", 1_000, 0, fee, [3; 16]).unwrap();
     let issue = NodeRpcRequest::IssueToken {
         asset_id: m.asset_id,
         issuer: m.issuer,
         issuer_pubkey: m.issuer_pubkey,
         ticker: m.ticker,
-        total_supply: m.total_supply,
+        total_supply: m.total_supply as u64,
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
@@ -143,8 +143,8 @@ fn swap(
     chain: &ChainDomain,
     asset_id: &Hash32,
     buy: bool,
-    amount_in: u64,
-    min_out: u64,
+    amount_in: u128,
+    min_out: u128,
     fee: Amount,
     salt: u8,
 ) -> NodeRpcRequest {
@@ -170,7 +170,7 @@ fn swap(
 fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let (mut state, asset_id) = pooled(&chain, &ctx);
     let trader = account_keypair(&ISSUER).address();
     let dx = xcr(1).bits();
@@ -194,12 +194,12 @@ fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
     assert_eq!(change.fees, vec![charge_split(5_000, fee)]);
     assert_eq!(
         state.asset_balances[&(trader, asset_id)],
-        units_before + out
+        units_before + u64::try_from(out).unwrap()
     );
     assert_eq!(state.liquidity_pools[&asset_id].reserve_xcr, xcr(5));
 
     let pool = state.liquidity_pools[&asset_id].clone();
-    let back = pool_swap_out(pool.reserve_asset, pool.reserve_xcr.bits(), out).unwrap();
+    let back = pool_swap_out(u128::from(pool.reserve_asset), pool.reserve_xcr.bits(), out).unwrap();
     let coins_before = state.accounts[&trader].state.balance;
     assert!(accepted(&run(
         &chain,
@@ -223,7 +223,7 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
 
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ISSUER], xcr(500));
     state.circulating_supply = xcr(500);
 
@@ -233,7 +233,7 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         issuer: m.issuer,
         issuer_pubkey: m.issuer_pubkey,
         ticker: m.ticker,
-        total_supply: m.total_supply,
+        total_supply: m.total_supply as u64,
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
@@ -299,14 +299,14 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         let accounted_after = state.total_live_accounted_bits();
         let supply_after = state.circulating_supply.bits();
         if leg_idx == 0 {
-            assert_eq!(accounted_before - accounted_after, fee.bits() as u128);
+            assert_eq!(accounted_before - accounted_after, fee.bits());
             assert_eq!(supply_before - supply_after, fs.burned.bits());
         } else {
             assert_eq!(accounted_after, accounted_before);
             assert_eq!(supply_after, supply_before);
         }
     }
-    let bought_units = state.asset_balances[&(trader, m.asset_id)] - units_before;
+    let bought_units = u128::from(state.asset_balances[&(trader, m.asset_id)] - units_before);
     assert!(bought_units > single_best_buy);
 
     // Verify full tree recomputation matches incremental state root.
@@ -320,7 +320,12 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         .into_iter()
         .filter_map(|bps| {
             let p = &state.liquidity_pools[&pool_key_for_tier(&m.asset_id, bps).unwrap()];
-            pool_swap_out_with_fee_bps(p.reserve_asset, p.reserve_xcr.bits(), 15_000, bps)
+            pool_swap_out_with_fee_bps(
+                u128::from(p.reserve_asset),
+                p.reserve_xcr.bits(),
+                15_000,
+                bps,
+            )
         })
         .max()
         .unwrap();
@@ -343,7 +348,7 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         state.apply_in_memory(rec, true);
         let accounted_after = state.total_live_accounted_bits();
         if leg_idx == 0 {
-            assert_eq!(accounted_before - accounted_after, fee.bits() as u128);
+            assert_eq!(accounted_before - accounted_after, fee.bits());
         } else {
             assert_eq!(accounted_after, accounted_before);
         }
@@ -357,7 +362,7 @@ fn router_prefers_cheaper_orderbook_on_unit_tie_and_prechecks_daily_limit_for_mu
 
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let (mut state, asset_id) = pooled(&chain, &ctx);
     let trader = account_keypair(&ISSUER).address();
 
@@ -377,7 +382,7 @@ fn router_prefers_cheaper_orderbook_on_unit_tie_and_prechecks_daily_limit_for_mu
             maker: trader,
             asset_id,
             is_sell_asset: true,
-            remaining_units: amm_out,
+            remaining_units: u64::try_from(amm_out).unwrap(),
             price_bits_per_unit: ask_price,
             escrowed_xcr: Amount::ZERO,
             closed: false,
@@ -398,7 +403,7 @@ fn router_prefers_cheaper_orderbook_on_unit_tie_and_prechecks_daily_limit_for_mu
         "expected order book on equal units with lower spend, got: {message}"
     );
     // Maker == trader so only the fee was burned; crucially the order closed and the pool was untouched!
-    assert!(state.book_orders[&ask_id].closed);
+    assert!(!state.book_orders.contains_key(&ask_id));
     assert_eq!(state.liquidity_pools[&asset_id].reserve_xcr, xcr(4));
     assert_eq!(
         state.accounts[&trader].state.balance,
@@ -416,7 +421,7 @@ fn router_prefers_cheaper_orderbook_on_unit_tie_and_prechecks_daily_limit_for_mu
             issuer: m.issuer,
             issuer_pubkey: m.issuer_pubkey,
             ticker: m.ticker,
-            total_supply: m.total_supply,
+            total_supply: m.total_supply as u64,
             decimals: m.decimals,
             fee: m.fee,
             salt: m.salt,

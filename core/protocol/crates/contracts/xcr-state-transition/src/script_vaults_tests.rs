@@ -111,7 +111,7 @@ fn a_lock_writes_the_vault_and_its_opened_marker() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let mut state = with_accounts(&[[1; 32]]);
         let req = lock_request(&chain, Amount::from_credits(5).unwrap(), fee);
         let NodeRpcRequest::LockScriptVault { vault_id, .. } = req else {
@@ -130,10 +130,7 @@ fn a_lock_writes_the_vault_and_its_opened_marker() {
         };
         assert_eq!(*fee_burned, split.burned);
         assert_eq!(nullifiers, &vec![crate::opened_marker(&vault_id)]);
-        assert_eq!(
-            before - state.total_live_accounted_bits(),
-            u128::from(fee.bits())
-        );
+        assert_eq!(before - state.total_live_accounted_bits(), fee.bits());
     }
 }
 
@@ -145,14 +142,18 @@ fn a_spent_vault_pays_out_once_and_cannot_be_locked_again() {
     let ctx = ctx(0);
     let mut state = with_accounts(&[[1; 32], [2; 32]]);
     let amount = Amount::from_credits(5).unwrap();
-    let lock = lock_request(&chain, amount, ctx.min_fee);
+    let lock = lock_request(&chain, amount, crate::test_fee(&ctx));
     let NodeRpcRequest::LockScriptVault { vault_id, .. } = lock else {
         unreachable!()
     };
     write(&chain, &lock, &mut state, &ctx);
     let heir = account_keypair(&[2; 32]).address();
     let half = Amount::from_credits(2).unwrap();
-    let rest = amount.checked_sub(half).unwrap();
+    let rest = amount
+        .checked_sub(half)
+        .unwrap()
+        .checked_sub(ctx.min_fee)
+        .unwrap();
     let spend = NodeRpcRequest::SpendScriptVault {
         vault_id,
         script_bytes: always_true().to_bytes(),
@@ -161,7 +162,7 @@ fn a_spent_vault_pays_out_once_and_cannot_be_locked_again() {
     };
     let before = state.total_live_accounted_bits();
     let change = write(&chain, &spend, &mut state, &ctx);
-    assert!(change.fees.is_empty());
+    assert_eq!(change.fees, vec![crate::charge_split(0, ctx.min_fee)]);
     let [
         WalRecord::UpsertScriptVault {
             account_updates, ..
@@ -172,9 +173,18 @@ fn a_spent_vault_pays_out_once_and_cannot_be_locked_again() {
     };
     assert_eq!(
         account_updates,
-        &vec![(heir, Amount::from_credits(55).unwrap())]
+        &vec![(
+            heir,
+            Amount::from_credits(55)
+                .unwrap()
+                .checked_sub(ctx.min_fee)
+                .unwrap()
+        )]
     );
-    assert_eq!(before, state.total_live_accounted_bits());
+    assert_eq!(
+        before - state.total_live_accounted_bits(),
+        ctx.min_fee.bits()
+    );
     // Spending again, or locking again, writes nothing.
     assert!(matches!(
         crate::execute(&chain, &spend, &state, &ctx),

@@ -44,7 +44,12 @@
 //! The operations take the seal's epoch, which is not in [`Ctx`], so the node calls them
 //! through [`crate::inheritance::execute_at_epoch`] rather than [`crate::execute`].
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::guardian_keys::verify_guardian_authorization;
 use xcr_contracts::vault::{
@@ -60,7 +65,7 @@ use xcr_wire_protocol::rpc_vault::{
 };
 
 use crate::inheritance::{receipt, touch_owner_liveness};
-use crate::{Change, Ctx, Outcome, charge_split};
+use crate::{Change, Ctx, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split};
 
 /// Minimum Safety Vault timelock on public networks (`10 minutes` = `600,000 ms`).
 pub const MIN_PUBLIC_VAULT_TIMELOCK_MS: u64 = 600_000;
@@ -69,7 +74,7 @@ pub const MIN_LOCAL_VAULT_TIMELOCK_MS: u64 = 1_000;
 /// Maximum Safety Vault timelock (`30 days` = `2,592,000,000 ms`).
 pub const MAX_VAULT_TIMELOCK_MS: u64 = 30 * 86_400_000;
 /// Maximum fee allowed on a Safety Vault operation (`STATE-05`).
-pub const MAX_VAULT_OP_FEE_BITS: u64 = 1_000 * xcr_primitives::MIN_BASE_FEE_BITS;
+pub const MAX_VAULT_OP_FEE_BITS: u128 = 1_000 * xcr_primitives::MIN_BASE_FEE_BITS;
 /// Minimum timelock (`24h`) required to exempt a Safety Vault deposit from `daily_limit`.
 pub const MIN_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
 
@@ -606,7 +611,8 @@ pub fn settle_matured(state: &LedgerState, now_ms: u64) -> (Vec<WalRecord>, usiz
     let due = state
         .vaults
         .iter()
-        .filter(|(_, v)| v.pending.iter().any(|w| w.unlock_at_ms <= now_ms));
+        .filter(|(_, v)| v.pending.iter().any(|w| w.unlock_at_ms <= now_ms))
+        .take(MAX_SWEEP_ITEMS_PER_SEAL);
     for (&owner, vault) in due {
         let mut vault = vault.clone();
         let matured = vault.release_matured(now_ms);

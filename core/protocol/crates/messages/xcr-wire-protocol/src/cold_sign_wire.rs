@@ -1,0 +1,1256 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Pure, zero-I/O framing and codecs for air-gapped cold signing (`xcrunsigned1_`,
+//! `xcrunsigned2_`, `xcrsigned2_`, `xcrview1_`, `xcrclaimreq1_`, `xcrclaimsig1_`, `xcrpart1_`)
+//! and post-quantum proof-of-reserves artifacts (`xcrreserves1_`, `xcrreserve1_`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: These ASCII prefixes, binary layouts, base64url/hex envelopes, and
+//!   challenge formats are exchanged across independently upgraded air-gapped signers, watch-only
+//!   wallets, and external reserve auditors; preserve strict backwards compatibility.
+
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use xcr_codec::base64url::{b64url_decode, b64url_encode};
+use xcr_codec::hex::{hex_decode, hex_encode};
+use xcr_consensus::tx_signing_digest;
+pub use xcr_contracts::multipart_qr::{
+    MAX_PARTS, PART_PREFIX, Part, PartCollector, PartProgress, QR_PART_CHARS, SMS_PART_CHARS,
+    TEXT_PARTS_DOMAIN, parse_part, split_into_parts,
+};
+use xcr_crypto::{
+    HYBRID_SIGNATURE_WITH_KEY_BYTES, MAX_MULTISIG_SIGNATURE_BYTES, MAX_STEALTH_MEMO_BYTES,
+    PublicKey, STEALTH_META_ADDRESS_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, Signature,
+    StealthMetaAddress, StealthViewKey, domain_hash, verify_account_spend, zeroize_bytes,
+    zeroize_slice, zeroize_vec,
+};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
+
+// ── Air-Gapped Cold-Sign Wire Codecs ────────────────────────────────────────────────────────────
+
+/// Domain tag mapping a 32-byte Pedersen value commitment to a FastTransfer commitment tag.
+pub const COLD_COMMIT_TAG_DOMAIN: &str = "XCR.CLI.COMMIT_TAG.V1";
+/// Domain tag identifying a [`ColdClaimRequest`] body in `xcrclaimsig1_` replies.
+pub const COLD_CLAIM_REQUEST_DOMAIN: &str = "XCR.COLD.CLAIM_REQUEST.V1";
+/// Prefix of an exported stealth view key.
+pub const VIEW_KEY_PREFIX: &str = "xcrview1_";
+/// Most private payments carried in one `xcrclaimreq1_` / `xcrclaimsig1_` round.
+pub const MAX_COLD_CLAIMS: usize = 8;
+
+/// Why a cold-signing framing or verification step was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdSignError {
+    RetiredReplyFormat,
+    NotAReply,
+    SignatureNotHybrid,
+    AccountNotQuantumSafe,
+    WrongWallet,
+    WrongAccountKey,
+    DifferentTransfer,
+    InvalidSignature,
+    NotARequest,
+    RecipientMismatch,
+    AmountMismatch,
+    AmountOverflow,
+    NotYourPayment,
+    ClaimToAnotherAccount,
+    TooManyClaims,
+    DifferentClaimRequest,
+}
+
+impl ColdSignError {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::RetiredReplyFormat => {
+                "`xcrsigned1_` replies are no longer accepted: sign the transfer again with a current wallet to get an `xcrsigned2_` reply"
+            }
+            Self::NotAReply => "not a complete `xcrsigned2_` cold-signing reply",
+            Self::SignatureNotHybrid => {
+                "the reply must carry a hybrid (Schnorr + ML-DSA-65) signature with its key bundle, or a multisig of them"
+            }
+            Self::AccountNotQuantumSafe => {
+                "cold signing needs a hybrid (Schnorr + ML-DSA-65) or hybrid multisig account key"
+            }
+            Self::WrongWallet => "this wallet does not own the transfer's `from` Pocket",
+            Self::WrongAccountKey => "the account key does not match the transfer's `from` Pocket",
+            Self::DifferentTransfer => "the reply answers a different transfer",
+            Self::InvalidSignature => "the reply's signature does not verify for this account",
+            Self::NotARequest => {
+                "not a complete cold-signing request (`xcrunsigned2_`, `xcrunsigned1_` or `xcrclaimreq1_`)"
+            }
+            Self::RecipientMismatch => {
+                "the request does not pay the recipient it names: its one-time address isn't the one their private address makes, so it was changed and is refused"
+            }
+            Self::AmountMismatch => {
+                "the request's value commitment doesn't match its amount, so it was changed and is refused"
+            }
+            Self::AmountOverflow => "the amounts add up to more than an amount can hold",
+            Self::NotYourPayment => {
+                "the claim request names a payment that wasn't sent to this wallet"
+            }
+            Self::ClaimToAnotherAccount => {
+                "the claim request would move the payments into a Pocket that isn't this wallet's own, so it is refused"
+            }
+            Self::TooManyClaims => "a claim request holds between 1 and 8 payments",
+            Self::DifferentClaimRequest => "the reply answers a different claim request",
+        }
+    }
+}
+
+impl fmt::Display for ColdSignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl core::error::Error for ColdSignError {}
+
+/// Requires a quantum-safe (`Hybrid` or `HybridMultisig`) account key for cold signing.
+pub fn require_quantum_safe_account(account_key: &PublicKey) -> Result<(), ColdSignError> {
+    if account_key.scheme.is_quantum_safe_account() {
+        Ok(())
+    } else {
+        Err(ColdSignError::AccountNotQuantumSafe)
+    }
+}
+
+fn is_self_contained_hybrid(signature: &Signature) -> bool {
+    matches!(
+        signature,
+        Signature::Hybrid {
+            key_bundle: Some(_),
+            ..
+        }
+    )
+}
+
+/// Normalizes a cold transfer memo to trimmed UTF-8 truncated at a char boundary to
+/// [`MAX_STEALTH_MEMO_BYTES`].
+pub fn cold_memo(memo: &str) -> String {
+    let trimmed = memo.trim();
+    let mut end = trimmed.len().min(MAX_STEALTH_MEMO_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
+/// Compact 137-byte unsigned FastTransfer request (`xcrunsigned1_<274-hex>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsignedColdTransfer {
+    pub from: Address,
+    pub to_stealth: Address,
+    pub stealth_view_tag: u8,
+    pub amount: Amount,
+    pub fee: Amount,
+    pub nonce: u64,
+    pub value_commitment: [u8; 32],
+}
+
+impl UnsignedColdTransfer {
+    pub const PREFIX: &'static str = "xcrunsigned1_";
+    pub const RAW_LEN: usize = 137;
+
+    pub fn to_transaction_kind(&self) -> TransactionKind {
+        let commitment = domain_hash(COLD_COMMIT_TAG_DOMAIN, &[&self.value_commitment]);
+        TransactionKind::FastTransfer {
+            from: self.from,
+            to_stealth: self.to_stealth,
+            stealth_view_tag: self.stealth_view_tag,
+            amount: self.amount,
+            fee: self.fee,
+            nonce: self.nonce,
+            commitment,
+            innocence_nullifier: None,
+        }
+    }
+
+    pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
+        tx_signing_digest(chain, &self.to_transaction_kind())
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::RAW_LEN] {
+        let mut raw = [0u8; Self::RAW_LEN];
+        raw[0..32].copy_from_slice(self.from.as_bytes());
+        raw[32..64].copy_from_slice(self.to_stealth.as_bytes());
+        raw[64] = self.stealth_view_tag;
+        raw[65..81].copy_from_slice(&self.amount.bits().to_le_bytes());
+        raw[81..97].copy_from_slice(&self.fee.bits().to_le_bytes());
+        raw[97..105].copy_from_slice(&self.nonce.to_le_bytes());
+        raw[105..137].copy_from_slice(&self.value_commitment);
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() != Self::RAW_LEN {
+            return None;
+        }
+        let mut from = [0u8; 32];
+        from.copy_from_slice(&raw[0..32]);
+        let mut to_stealth = [0u8; 32];
+        to_stealth.copy_from_slice(&raw[32..64]);
+        let stealth_view_tag = raw[64];
+        let amount = Amount::from_bits(u128::from_le_bytes(raw[65..81].try_into().ok()?));
+        let fee = Amount::from_bits(u128::from_le_bytes(raw[81..97].try_into().ok()?));
+        let nonce = u64::from_le_bytes(raw[97..105].try_into().ok()?);
+        let mut value_commitment = [0u8; 32];
+        value_commitment.copy_from_slice(&raw[105..137]);
+        Some(Self {
+            from: Address::from_bytes(from),
+            to_stealth: Address::from_bytes(to_stealth),
+            stealth_view_tag,
+            amount,
+            fee,
+            nonce,
+            value_commitment,
+        })
+    }
+
+    pub fn to_uri(&self) -> String {
+        format!("{}{}", Self::PREFIX, hex_encode(&self.to_bytes()))
+    }
+
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
+        Self::from_bytes(&hex_decode(hex_part)?)
+    }
+
+    pub fn attach_verified_signature(
+        &self,
+        chain: &ChainDomain,
+        signed: &SignedColdTransfer,
+        account_key: &PublicKey,
+    ) -> Result<Transaction, ColdSignError> {
+        require_quantum_safe_account(account_key)?;
+        if account_key.to_address() != self.from {
+            return Err(ColdSignError::WrongAccountKey);
+        }
+        let expected_id = self.signing_digest(chain);
+        if signed.tx_id != expected_id {
+            return Err(ColdSignError::DifferentTransfer);
+        }
+        verify_account_spend(account_key, expected_id.as_bytes(), &signed.signature, None)
+            .map_err(|_| ColdSignError::InvalidSignature)?;
+        Ok(Transaction::new(
+            expected_id,
+            self.to_transaction_kind(),
+            signed.signature.to_bytes(),
+        ))
+    }
+}
+
+/// Checked cold transfer request wire payload (`xcrunsigned2_<base64url>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdTransferRequest {
+    pub transfer: UnsignedColdTransfer,
+    pub recipient: StealthMetaAddress,
+    pub entropy: [u8; 32],
+    pub memo: String,
+}
+
+impl ColdTransferRequest {
+    pub const PREFIX: &'static str = "xcrunsigned2_";
+    pub const RECIPIENT_PRIVATE: u8 = 1;
+    pub const MIN_RAW_LEN: usize =
+        UnsignedColdTransfer::RAW_LEN + 32 + 1 + STEALTH_META_ADDRESS_BYTES + 1;
+    pub const MAX_RAW_LEN: usize = Self::MIN_RAW_LEN + MAX_STEALTH_MEMO_BYTES;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let memo = self.memo.as_bytes();
+        let memo_len = memo.len().min(MAX_STEALTH_MEMO_BYTES);
+        let mut raw = Vec::with_capacity(Self::MIN_RAW_LEN + memo_len);
+        raw.extend_from_slice(&self.transfer.to_bytes());
+        raw.extend_from_slice(&self.entropy);
+        raw.push(Self::RECIPIENT_PRIVATE);
+        raw.extend_from_slice(&self.recipient.to_bytes());
+        raw.push(memo_len as u8);
+        raw.extend_from_slice(&memo[..memo_len]);
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ColdSignError> {
+        if raw.len() < Self::MIN_RAW_LEN || raw.len() > Self::MAX_RAW_LEN {
+            return Err(ColdSignError::NotARequest);
+        }
+        let (v1, rest) = raw.split_at(UnsignedColdTransfer::RAW_LEN);
+        let transfer = UnsignedColdTransfer::from_bytes(v1).ok_or(ColdSignError::NotARequest)?;
+        let (entropy, rest) = rest.split_at(32);
+        let (kind, rest) = rest.split_at(1);
+        if kind[0] != Self::RECIPIENT_PRIVATE {
+            return Err(ColdSignError::NotARequest);
+        }
+        let (meta, rest) = rest.split_at(STEALTH_META_ADDRESS_BYTES);
+        let recipient = StealthMetaAddress::from_bytes(meta).ok_or(ColdSignError::NotARequest)?;
+        let (memo_len, memo) = rest.split_at(1);
+        if usize::from(memo_len[0]) != memo.len() {
+            return Err(ColdSignError::NotARequest);
+        }
+        let memo = String::from_utf8(memo.to_vec()).map_err(|_| ColdSignError::NotARequest)?;
+        Ok(Self {
+            transfer,
+            recipient,
+            entropy: entropy.try_into().map_err(|_| ColdSignError::NotARequest)?,
+            memo,
+        })
+    }
+
+    pub fn to_uri(&self) -> String {
+        format!("{}{}", Self::PREFIX, b64url_encode(&self.to_bytes()))
+    }
+
+    pub fn from_uri(uri: &str) -> Result<Self, ColdSignError> {
+        let body = uri
+            .trim()
+            .strip_prefix(Self::PREFIX)
+            .ok_or(ColdSignError::NotARequest)?;
+        let raw = b64url_decode(body).ok_or(ColdSignError::NotARequest)?;
+        Self::from_bytes(&raw)
+    }
+
+    pub fn to_qr_parts(&self) -> Vec<String> {
+        split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
+    }
+}
+
+const fn reply_chars(raw_len: usize) -> usize {
+    SignedColdTransfer::PREFIX.len() + (raw_len * 4).div_ceil(3)
+}
+
+/// Air-gapped cold-signing reply (`xcrsigned2_<base64url: tx_id (32) || signature>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedColdTransfer {
+    tx_id: Hash32,
+    signature: Signature,
+}
+
+impl SignedColdTransfer {
+    pub const PREFIX: &'static str = "xcrsigned2_";
+    pub const RETIRED_PREFIX: &'static str = "xcrsigned1_";
+    pub const SINGLE_KEY_RAW_LEN: usize = 32 + HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    pub const MAX_RAW_LEN: usize = 32 + MAX_MULTISIG_SIGNATURE_BYTES;
+    pub const SINGLE_KEY_QR_PARTS: usize =
+        reply_chars(Self::SINGLE_KEY_RAW_LEN).div_ceil(QR_PART_CHARS);
+    pub const MAX_QR_PARTS: usize = reply_chars(Self::MAX_RAW_LEN).div_ceil(QR_PART_CHARS);
+
+    pub fn new(tx_id: Hash32, signature: Signature) -> Result<Self, ColdSignError> {
+        let quantum_safe = match &signature {
+            Signature::Hybrid { .. } => is_self_contained_hybrid(&signature),
+            Signature::Multisig { shares, .. } => {
+                !shares.is_empty() && shares.iter().all(|(_, s)| is_self_contained_hybrid(s))
+            }
+            Signature::Hybrid87 { key_bundle, .. } => key_bundle.is_some(),
+            Signature::FastSchnorr { .. } | Signature::PqWots { .. } | Signature::SlhDsa(_) => {
+                false
+            }
+        };
+        if quantum_safe {
+            Ok(Self { tx_id, signature })
+        } else {
+            Err(ColdSignError::SignatureNotHybrid)
+        }
+    }
+
+    pub const fn tx_id(&self) -> Hash32 {
+        self.tx_id
+    }
+
+    pub const fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    pub fn to_uri(&self) -> String {
+        let sig = self.signature.to_bytes();
+        let mut raw = Vec::with_capacity(32 + sig.len());
+        raw.extend_from_slice(self.tx_id.as_bytes());
+        raw.extend_from_slice(&sig);
+        format!("{}{}", Self::PREFIX, b64url_encode(&raw))
+    }
+
+    pub fn from_uri(uri: &str) -> Result<Self, ColdSignError> {
+        let uri = uri.trim();
+        if uri.starts_with(Self::RETIRED_PREFIX) {
+            return Err(ColdSignError::RetiredReplyFormat);
+        }
+        let body = uri
+            .strip_prefix(Self::PREFIX)
+            .ok_or(ColdSignError::NotAReply)?;
+        let raw = b64url_decode(body).ok_or(ColdSignError::NotAReply)?;
+        if raw.len() <= 32 || raw.len() > Self::MAX_RAW_LEN {
+            return Err(ColdSignError::NotAReply);
+        }
+        let mut tx_id = [0u8; 32];
+        tx_id.copy_from_slice(&raw[..32]);
+        let signature = Signature::from_bytes(&raw[32..]).ok_or(ColdSignError::NotAReply)?;
+        Self::new(Hash32::from_bytes(tx_id), signature)
+    }
+
+    pub fn to_qr_parts(&self) -> Vec<String> {
+        split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
+    }
+}
+
+const _: () = assert!(SignedColdTransfer::MAX_QR_PARTS <= MAX_PARTS);
+
+/// Progress of collecting an `xcrsigned2_` reply across multipart QR scans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColdReplyProgress {
+    Partial { have: usize, count: usize },
+    Complete(Box<Transaction>),
+}
+
+const REPLY_HEAD_CHARS: usize = SignedColdTransfer::PREFIX.len() + 42;
+
+/// Watch-only collector joining `xcrpart1_` parts of an `xcrsigned2_` reply and verifying it.
+#[derive(Clone, Debug)]
+pub struct ColdReplyCollector {
+    chain: ChainDomain,
+    unsigned: UnsignedColdTransfer,
+    account_key: PublicKey,
+    expected_head: String,
+    parts: PartCollector,
+}
+
+impl ColdReplyCollector {
+    pub fn new(
+        chain: ChainDomain,
+        unsigned: UnsignedColdTransfer,
+        account_key: PublicKey,
+    ) -> Result<Self, ColdSignError> {
+        require_quantum_safe_account(&account_key)?;
+        if account_key.to_address() != unsigned.from {
+            return Err(ColdSignError::WrongAccountKey);
+        }
+        let mut expected_head = format!(
+            "{}{}",
+            SignedColdTransfer::PREFIX,
+            b64url_encode(unsigned.signing_digest(&chain).as_bytes())
+        );
+        expected_head.truncate(REPLY_HEAD_CHARS);
+        Ok(Self {
+            chain,
+            unsigned,
+            account_key,
+            expected_head,
+            parts: PartCollector::new(),
+        })
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        self.parts.progress()
+    }
+
+    pub fn reset(&mut self) {
+        self.parts.reset();
+    }
+
+    pub fn add(&mut self, scanned: &str) -> Result<ColdReplyProgress, ColdSignError> {
+        let result = self.add_inner(scanned);
+        if result.is_err() {
+            self.parts.reset();
+        }
+        result
+    }
+
+    fn add_inner(&mut self, scanned: &str) -> Result<ColdReplyProgress, ColdSignError> {
+        for part in scanned.split_whitespace().filter_map(parse_part) {
+            if part.index == 1 {
+                self.check_head(&part.text)?;
+            }
+        }
+        match self.parts.add(scanned) {
+            PartProgress::Partial { have, count } => Ok(ColdReplyProgress::Partial { have, count }),
+            PartProgress::Whole(code) | PartProgress::Complete(code) => {
+                let signed = SignedColdTransfer::from_uri(&code)?;
+                let tx = self.unsigned.attach_verified_signature(
+                    &self.chain,
+                    &signed,
+                    &self.account_key,
+                )?;
+                Ok(ColdReplyProgress::Complete(Box::new(tx)))
+            }
+        }
+    }
+
+    fn check_head(&self, start: &str) -> Result<(), ColdSignError> {
+        let n = start.len().min(self.expected_head.len());
+        let (start, expected) = (&start.as_bytes()[..n], &self.expected_head.as_bytes()[..n]);
+        if start == expected {
+            return Ok(());
+        }
+        let retired = SignedColdTransfer::RETIRED_PREFIX.as_bytes();
+        let current = SignedColdTransfer::PREFIX.as_bytes();
+        Err(if start.starts_with(retired) {
+            ColdSignError::RetiredReplyFormat
+        } else if start.starts_with(current) {
+            ColdSignError::DifferentTransfer
+        } else {
+            ColdSignError::NotAReply
+        })
+    }
+}
+
+/// Encodes a stealth view key as `xcrview1_<hex>`.
+pub fn view_key_to_uri(view_key: &StealthViewKey) -> String {
+    format!("{VIEW_KEY_PREFIX}{}", hex_encode(&view_key.to_bytes()))
+}
+
+/// Decodes an `xcrview1_` stealth view key URI.
+pub fn view_key_from_uri(uri: &str) -> Option<StealthViewKey> {
+    StealthViewKey::from_bytes(&hex_decode(uri.trim().strip_prefix(VIEW_KEY_PREFIX)?)?)
+}
+
+/// One private payment to claim in a [`ColdClaimRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColdClaim {
+    pub one_time_address: Address,
+    pub stealth_tweak: [u8; 32],
+    pub amount: Amount,
+}
+
+const CLAIM_BYTES: usize = 32 + 32 + 16;
+
+/// Request to claim up to [`MAX_COLD_CLAIMS`] private payments (`xcrclaimreq1_<base64url>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdClaimRequest {
+    claimant: Address,
+    claims: Vec<ColdClaim>,
+}
+
+impl ColdClaimRequest {
+    pub const PREFIX: &'static str = "xcrclaimreq1_";
+
+    pub fn new(claimant: Address, claims: Vec<ColdClaim>) -> Result<Self, ColdSignError> {
+        if claims.is_empty() || claims.len() > MAX_COLD_CLAIMS {
+            return Err(ColdSignError::TooManyClaims);
+        }
+        for (i, c) in claims.iter().enumerate() {
+            if claims[..i]
+                .iter()
+                .any(|d| d.one_time_address == c.one_time_address)
+            {
+                return Err(ColdSignError::NotARequest);
+            }
+        }
+        Ok(Self { claimant, claims })
+    }
+
+    pub const fn claimant(&self) -> Address {
+        self.claimant
+    }
+
+    pub fn claims(&self) -> &[ColdClaim] {
+        &self.claims
+    }
+
+    pub fn total(&self) -> Option<Amount> {
+        self.claims
+            .iter()
+            .try_fold(Amount::ZERO, |sum, c| sum.checked_add(c.amount))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(33 + CLAIM_BYTES * self.claims.len());
+        raw.extend_from_slice(self.claimant.as_bytes());
+        raw.push(self.claims.len() as u8);
+        for c in &self.claims {
+            raw.extend_from_slice(c.one_time_address.as_bytes());
+            raw.extend_from_slice(&c.stealth_tweak);
+            raw.extend_from_slice(&c.amount.bits().to_le_bytes());
+        }
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ColdSignError> {
+        if raw.len() < 33 {
+            return Err(ColdSignError::NotARequest);
+        }
+        let count = usize::from(raw[32]);
+        if raw.len() != 33 + CLAIM_BYTES * count {
+            return Err(ColdSignError::NotARequest);
+        }
+        let claimant = Address::from_bytes(
+            raw[..32]
+                .try_into()
+                .map_err(|_| ColdSignError::NotARequest)?,
+        );
+        let claims = raw[33..]
+            .as_chunks::<CLAIM_BYTES>()
+            .0
+            .iter()
+            .map(|c| ColdClaim {
+                one_time_address: Address::from_bytes(c[..32].try_into().unwrap_or_default()),
+                stealth_tweak: c[32..64].try_into().unwrap_or_default(),
+                amount: Amount::from_bits(u128::from_le_bytes(
+                    c[64..80].try_into().unwrap_or_default(),
+                )),
+            })
+            .collect();
+        Self::new(claimant, claims)
+    }
+
+    pub fn id(&self) -> Hash32 {
+        domain_hash(COLD_CLAIM_REQUEST_DOMAIN, &[&self.to_bytes()])
+    }
+
+    pub fn to_uri(&self) -> String {
+        format!("{}{}", Self::PREFIX, b64url_encode(&self.to_bytes()))
+    }
+
+    pub fn from_uri(uri: &str) -> Result<Self, ColdSignError> {
+        let body = uri
+            .trim()
+            .strip_prefix(Self::PREFIX)
+            .ok_or(ColdSignError::NotARequest)?;
+        let raw = b64url_decode(body).ok_or(ColdSignError::NotARequest)?;
+        Self::from_bytes(&raw)
+    }
+
+    pub fn to_qr_parts(&self) -> Vec<String> {
+        split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
+    }
+}
+
+/// Offline device's reply to a [`ColdClaimRequest`] (`xcrclaimsig1_<base64url>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedColdClaims {
+    request_id: Hash32,
+    signatures: Vec<Vec<u8>>,
+}
+
+impl SignedColdClaims {
+    pub const PREFIX: &'static str = "xcrclaimsig1_";
+    pub const MAX_RAW_LEN: usize = 33 + MAX_COLD_CLAIMS * STEALTH_UNLINKABLE_CLAIM_BYTES;
+    pub const MAX_QR_PARTS: usize =
+        (Self::PREFIX.len() + (Self::MAX_RAW_LEN * 4).div_ceil(3)).div_ceil(QR_PART_CHARS);
+
+    pub fn new(request_id: Hash32, signatures: Vec<Vec<u8>>) -> Result<Self, ColdSignError> {
+        if signatures.is_empty() || signatures.len() > MAX_COLD_CLAIMS {
+            return Err(ColdSignError::TooManyClaims);
+        }
+        if signatures
+            .iter()
+            .any(|s| s.len() != STEALTH_UNLINKABLE_CLAIM_BYTES)
+        {
+            return Err(ColdSignError::SignatureNotHybrid);
+        }
+        Ok(Self {
+            request_id,
+            signatures,
+        })
+    }
+
+    pub const fn request_id(&self) -> Hash32 {
+        self.request_id
+    }
+
+    pub fn signatures(&self) -> &[Vec<u8>] {
+        &self.signatures
+    }
+
+    pub fn to_uri(&self) -> String {
+        let mut raw =
+            Vec::with_capacity(33 + self.signatures.len() * STEALTH_UNLINKABLE_CLAIM_BYTES);
+        raw.extend_from_slice(self.request_id.as_bytes());
+        raw.push(self.signatures.len() as u8);
+        for s in &self.signatures {
+            raw.extend_from_slice(s);
+        }
+        format!("{}{}", Self::PREFIX, b64url_encode(&raw))
+    }
+
+    pub fn from_uri(uri: &str) -> Result<Self, ColdSignError> {
+        let body = uri
+            .trim()
+            .strip_prefix(Self::PREFIX)
+            .ok_or(ColdSignError::NotAReply)?;
+        let raw = b64url_decode(body).ok_or(ColdSignError::NotAReply)?;
+        if raw.len() < 33 || raw.len() > Self::MAX_RAW_LEN {
+            return Err(ColdSignError::NotAReply);
+        }
+        let count = usize::from(raw[32]);
+        if raw.len() != 33 + count * STEALTH_UNLINKABLE_CLAIM_BYTES {
+            return Err(ColdSignError::NotAReply);
+        }
+        let request_id =
+            Hash32::from_bytes(raw[..32].try_into().map_err(|_| ColdSignError::NotAReply)?);
+        let signatures = raw[33..]
+            .as_chunks::<STEALTH_UNLINKABLE_CLAIM_BYTES>()
+            .0
+            .iter()
+            .map(|c| c.to_vec())
+            .collect();
+        Self::new(request_id, signatures)
+    }
+
+    pub fn to_qr_parts(&self) -> Vec<String> {
+        split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
+    }
+}
+
+const _: () = assert!(SignedColdClaims::MAX_QR_PARTS <= MAX_PARTS);
+
+// ── Proof-of-Reserves Wire Codecs (xcrreserves1_ / xcrreserve1_) ────────────────────────────────
+
+/// Text prefix of a post-quantum proof-of-reserves report.
+pub const RESERVES_REPORT_PREFIX: &str = "xcrreserves1_";
+/// Text prefix of one customer's proof-of-reserves Merkle-sum inclusion entry.
+pub const RESERVES_ENTRY_PREFIX: &str = "xcrreserve1_";
+/// Current wire version of [`ReservesEntryWire`] (`2`).
+pub const RESERVES_ENTRY_VERSION: u8 = 2;
+/// Current wire version of [`ReservesReportWire`] (`3`).
+pub const RESERVES_REPORT_VERSION: u8 = 3;
+/// Most customers (leaves) a report may list.
+pub const MAX_RESERVES_LEAVES: usize = 200_000;
+/// Most accounts a report may count as assets.
+pub const MAX_RESERVES_ADDRESSES: usize = 64;
+/// Longest report label (shop name).
+pub const MAX_RESERVES_LABEL_BYTES: usize = 64;
+/// Longest customer id the shop may use.
+pub const MAX_CUSTOMER_ID_BYTES: usize = 128;
+/// Maximum byte length of an `xcrown1_` ownership proof string in a report.
+pub const MAX_OWNERSHIP_PROOF_CHARS: usize = 32_768;
+/// Maximum customer Merkle-sum tree depth (`32`).
+pub const MAX_RESERVES_TREE_DEPTH: usize = 32;
+/// Maximum 60-bit note/liability value (`2^60 - 1`).
+pub const MAX_RESERVES_NOTE_VALUE: u64 = (1u64 << 60) - 1;
+/// Goldilocks prime modulus `P = 2^64 - 2^32 + 1`.
+const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
+
+/// Domain tag for salted customer liability leaf tags.
+pub const RESERVES_CUSTOMER_DOMAIN: &str = "XCR.RESERVES.CUSTOMER.V1";
+/// Domain tag for deriving 3 Goldilocks salt elements from a 16-byte customer salt.
+pub const RESERVES_PQ_SALT_DOMAIN: &str = "XCR.RESERVES.PQ_SALT.V1";
+/// Domain tag for deterministic leaf shuffling order.
+pub const RESERVES_ORDER_DOMAIN: &str = "XCR.RESERVES.ORDER.V1";
+/// Domain tag for deterministic per-leaf 16-byte customer salts.
+pub const RESERVES_SALT_DOMAIN: &str = "XCR.RESERVES.SALT.V1";
+/// Domain tag for deterministic STARK solvency prover seed derivation.
+pub const RESERVES_SURPLUS_SEED_DOMAIN: &str = "XCR.RESERVES.SURPLUS_SEED.V2";
+/// Domain tag for binding the custodian label into the STARK solvency statement.
+pub const RESERVES_CUSTODIAN_DOMAIN: &str = "XCR.RESERVES.CUSTODIAN.V1";
+
+/// Checks that `bytes` encodes four canonical Goldilocks field limbs (`< 2^64 - 2^32 + 1`).
+#[must_use]
+pub fn is_canonical_goldilocks_digest(bytes: &[u8; 32]) -> bool {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .all(|chunk| u64::from_le_bytes(*chunk) < GOLDILOCKS_MODULUS)
+}
+
+/// Computes the salted customer leaf tag bound to `(label, as_of_unix, salt, customer_id)`.
+#[must_use]
+pub fn reserves_customer_tag(
+    label: &str,
+    as_of_unix: u64,
+    salt: &[u8; 16],
+    customer_id: &str,
+) -> Hash32 {
+    domain_hash(
+        RESERVES_CUSTOMER_DOMAIN,
+        &[
+            label.as_bytes(),
+            &as_of_unix.to_le_bytes(),
+            salt,
+            customer_id.as_bytes(),
+        ],
+    )
+}
+
+/// Computes the 32-byte custodian identifier from the report `label`.
+#[must_use]
+pub fn reserves_custodian_id(label: &str) -> [u8; 32] {
+    domain_hash(RESERVES_CUSTODIAN_DOMAIN, &[label.as_bytes()]).0
+}
+
+/// Formats the canonical challenge text signed by every asset account's `xcrown1_` ownership proof.
+#[must_use]
+pub fn reserves_report_challenge(
+    label: &str,
+    as_of_unix: u64,
+    pq_customer_tree_root: &[u8; 32],
+    entry_count: u32,
+    asset_total: Amount,
+) -> String {
+    format!(
+        "Credits proof of reserves\nreport: {}\nas of: {}\npq_liabilities: {}\nentries: {}\nassets: {}",
+        label.trim(),
+        as_of_unix,
+        hex_encode(pq_customer_tree_root),
+        entry_count,
+        asset_total.bits()
+    )
+}
+
+/// Wire error for malformed `xcrreserves1_` / `xcrreserve1_` artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservesWireError;
+
+impl fmt::Display for ReservesWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("That isn't a reserves report or entry, or it's damaged.")
+    }
+}
+
+impl core::error::Error for ReservesWireError {}
+
+/// An account counted as assets in an `xcrreserves1_` report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetClaimWire {
+    pub address: Address,
+    pub balance: Amount,
+    pub ownership_proof: String,
+}
+
+/// Pure wire representation of a V3 `xcrreserves1_` proof-of-reserves report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReservesReportWire {
+    pub label: String,
+    pub as_of_unix: u64,
+    pub entry_count: u32,
+    pub assets: Vec<AssetClaimWire>,
+    pub surplus_proof: Vec<u8>,
+}
+
+impl ReservesReportWire {
+    pub fn asset_total(&self) -> Option<Amount> {
+        self.assets
+            .iter()
+            .try_fold(Amount::ZERO, |t, a| t.checked_add(a.balance))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(32 + self.surplus_proof.len());
+        raw.push(RESERVES_REPORT_VERSION);
+        push_str8(&mut raw, &self.label);
+        raw.extend_from_slice(&self.as_of_unix.to_le_bytes());
+        raw.extend_from_slice(&self.entry_count.to_le_bytes());
+        raw.push(self.assets.len() as u8);
+        for a in &self.assets {
+            raw.extend_from_slice(a.address.as_bytes());
+            raw.extend_from_slice(&a.balance.bits().to_le_bytes());
+            raw.extend_from_slice(&(a.ownership_proof.len() as u32).to_le_bytes());
+            raw.extend_from_slice(a.ownership_proof.as_bytes());
+        }
+        raw.extend_from_slice(&self.surplus_proof);
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ReservesWireError> {
+        let mut r = ReservesReader::new(raw);
+        if r.u8()? != RESERVES_REPORT_VERSION {
+            return Err(ReservesWireError);
+        }
+        let label = r.str8()?;
+        let as_of_unix = r.u64()?;
+        let entry_count = r.u32()?;
+        if entry_count == 0 || (entry_count as usize) > MAX_RESERVES_LEAVES {
+            return Err(ReservesWireError);
+        }
+        let m = r.u8()? as usize;
+        if m == 0 || m > MAX_RESERVES_ADDRESSES {
+            return Err(ReservesWireError);
+        }
+        let mut assets = Vec::with_capacity(m);
+        for _ in 0..m {
+            let address = Address(r.array::<32>()?);
+            let balance = Amount::from_bits(r.u128()?);
+            let len = r.u32()? as usize;
+            if len > MAX_OWNERSHIP_PROOF_CHARS {
+                return Err(ReservesWireError);
+            }
+            let ownership_proof =
+                String::from_utf8(r.take(len)?.to_vec()).map_err(|_| ReservesWireError)?;
+            assets.push(AssetClaimWire {
+                address,
+                balance,
+                ownership_proof,
+            });
+        }
+        let surplus_proof = r.rest()?.to_vec();
+        if surplus_proof.is_empty() {
+            return Err(ReservesWireError);
+        }
+        Ok(Self {
+            label,
+            as_of_unix,
+            entry_count,
+            assets,
+            surplus_proof,
+        })
+    }
+
+    pub fn to_text(&self) -> String {
+        format!("{RESERVES_REPORT_PREFIX}{}", hex_encode(&self.to_bytes()))
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, ReservesWireError> {
+        let raw = text
+            .trim()
+            .strip_prefix(RESERVES_REPORT_PREFIX)
+            .and_then(hex_decode)
+            .ok_or(ReservesWireError)?;
+        Self::from_bytes(&raw)
+    }
+}
+
+/// Wire form of one `RPO-256` Merkle-sum sibling (`32` canonical Goldilocks digest bytes + `8`-byte sum).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservesSiblingWire {
+    pub hash_bytes: [u8; 32],
+    pub sum_bits: u64,
+}
+
+/// Pure wire representation of a V2 `xcrreserve1_` customer Merkle-sum inclusion entry.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReservesEntryWire {
+    pub label: String,
+    pub as_of_unix: u64,
+    pub index: u32,
+    pub customer_id: String,
+    pub salt: [u8; 16],
+    pub balance: Amount,
+    pub siblings: Vec<ReservesSiblingWire>,
+}
+
+impl fmt::Debug for ReservesEntryWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReservesEntryWire")
+            .field("label", &self.label)
+            .field("as_of_unix", &self.as_of_unix)
+            .field("index", &self.index)
+            .field("customer_id", &"[redacted]")
+            .field("salt", &"[redacted]")
+            .field("balance", &"[redacted]")
+            .field("siblings", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for ReservesEntryWire {
+    fn drop(&mut self) {
+        let mut id_bytes = core::mem::take(&mut self.customer_id).into_bytes();
+        zeroize_vec(&mut id_bytes);
+        zeroize_bytes(&mut self.salt);
+        self.balance = Amount::ZERO;
+        for sib in &mut self.siblings {
+            zeroize_bytes(&mut sib.hash_bytes);
+            zeroize_slice(core::slice::from_mut(&mut sib.sum_bits));
+        }
+        self.siblings.clear();
+    }
+}
+
+impl ReservesEntryWire {
+    pub fn tag(&self) -> Hash32 {
+        reserves_customer_tag(&self.label, self.as_of_unix, &self.salt, &self.customer_id)
+    }
+
+    pub fn to_code(&self) -> String {
+        let depth = self.siblings.len().min(MAX_RESERVES_TREE_DEPTH) as u8;
+        let mut raw = Vec::with_capacity(64 + (depth as usize) * 40);
+        raw.push(RESERVES_ENTRY_VERSION);
+        push_str8(&mut raw, &self.label);
+        raw.extend_from_slice(&self.as_of_unix.to_le_bytes());
+        raw.extend_from_slice(&self.index.to_le_bytes());
+        push_str8(&mut raw, &self.customer_id);
+        raw.extend_from_slice(&self.salt);
+        raw.extend_from_slice(&self.balance.bits().to_le_bytes());
+        raw.push(depth);
+        for sib in self.siblings.iter().take(depth as usize) {
+            raw.extend_from_slice(&sib.hash_bytes);
+            raw.extend_from_slice(&sib.sum_bits.to_le_bytes());
+        }
+        let code = format!("{RESERVES_ENTRY_PREFIX}{}", hex_encode(&raw));
+        zeroize_vec(&mut raw);
+        code
+    }
+
+    pub fn from_code(code: &str) -> Result<Self, ReservesWireError> {
+        let mut raw = code
+            .trim()
+            .strip_prefix(RESERVES_ENTRY_PREFIX)
+            .and_then(hex_decode)
+            .ok_or(ReservesWireError)?;
+        let res = (|| {
+            let mut r = ReservesReader::new(&raw);
+            if r.u8()? != RESERVES_ENTRY_VERSION {
+                return Err(ReservesWireError);
+            }
+            let label = r.str8()?;
+            let as_of_unix = r.u64()?;
+            let index = r.u32()?;
+            let customer_id = r.str8()?;
+            let salt = r.array::<16>()?;
+            let balance_bits = r.u128()?;
+            if balance_bits > u128::from(MAX_RESERVES_NOTE_VALUE) {
+                return Err(ReservesWireError);
+            }
+            let balance = Amount::from_bits(balance_bits);
+            let depth = r.u8()? as usize;
+            if !(1..=MAX_RESERVES_TREE_DEPTH).contains(&depth) {
+                return Err(ReservesWireError);
+            }
+            let mut siblings = Vec::with_capacity(depth);
+            for _ in 0..depth {
+                let hash_bytes = r.array::<32>()?;
+                if !is_canonical_goldilocks_digest(&hash_bytes) {
+                    return Err(ReservesWireError);
+                }
+                let sum_bits = r.u64()?;
+                if sum_bits > MAX_RESERVES_NOTE_VALUE {
+                    return Err(ReservesWireError);
+                }
+                siblings.push(ReservesSiblingWire {
+                    hash_bytes,
+                    sum_bits,
+                });
+            }
+            r.end()?;
+            Ok(Self {
+                label,
+                as_of_unix,
+                index,
+                customer_id,
+                salt,
+                balance,
+                siblings,
+            })
+        })();
+        zeroize_vec(&mut raw);
+        res
+    }
+}
+
+fn push_str8(out: &mut Vec<u8>, s: &str) {
+    let b = &s.as_bytes()[..s.len().min(255)];
+    out.push(b.len() as u8);
+    out.extend_from_slice(b);
+}
+
+struct ReservesReader<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ReservesReader<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self { raw, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ReservesWireError> {
+        let end = self.pos.checked_add(n).ok_or(ReservesWireError)?;
+        let s = self.raw.get(self.pos..end).ok_or(ReservesWireError)?;
+        self.pos = end;
+        Ok(s)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], ReservesWireError> {
+        Ok(self.take(N)?.try_into().expect("length checked"))
+    }
+    fn u8(&mut self) -> Result<u8, ReservesWireError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, ReservesWireError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+    fn u64(&mut self) -> Result<u64, ReservesWireError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    fn u128(&mut self) -> Result<u128, ReservesWireError> {
+        Ok(u128::from_le_bytes(self.array()?))
+    }
+    fn str8(&mut self) -> Result<String, ReservesWireError> {
+        let n = self.u8()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| ReservesWireError)
+    }
+    fn end(&self) -> Result<(), ReservesWireError> {
+        (self.pos == self.raw.len())
+            .then_some(())
+            .ok_or(ReservesWireError)
+    }
+    fn rest(&mut self) -> Result<&'a [u8], ReservesWireError> {
+        let s = self.raw.get(self.pos..).ok_or(ReservesWireError)?;
+        self.pos = self.raw.len();
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use xcr_crypto::{Keypair, SignatureScheme, StealthKeypair};
+
+    #[test]
+    fn cold_unsigned_v1_v2_and_signed_v2_roundtrip() {
+        let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+        let chain = ChainDomain::new("xcr-testnet-beta-2027", Hash32::ZERO);
+        let u1 = UnsignedColdTransfer {
+            from: kp.address(),
+            to_stealth: Address::from_bytes([0x22; 32]),
+            stealth_view_tag: 7,
+            amount: Amount::from_credits(10).unwrap(),
+            fee: Amount::from_bits(1_000),
+            nonce: 3,
+            value_commitment: [0x33; 32],
+        };
+        let uri1 = u1.to_uri();
+        assert!(uri1.starts_with(UnsignedColdTransfer::PREFIX));
+        assert_eq!(UnsignedColdTransfer::from_uri(&uri1), Some(u1.clone()));
+
+        let recipient = StealthKeypair::from_seed(&[0x44; 32]).meta_address();
+        let req2 = ColdTransferRequest {
+            transfer: u1.clone(),
+            recipient,
+            entropy: [0x55; 32],
+            memo: cold_memo("  coffee  "),
+        };
+        let uri2 = req2.to_uri();
+        assert!(uri2.starts_with(ColdTransferRequest::PREFIX));
+        assert_eq!(ColdTransferRequest::from_uri(&uri2), Ok(req2.clone()));
+        assert!(!req2.to_qr_parts().is_empty());
+
+        let tx_id = u1.signing_digest(&chain);
+        let sig = kp.sign_publishing_key_bundle(tx_id.as_bytes()).unwrap();
+        let reply = SignedColdTransfer::new(tx_id, sig).unwrap();
+        let reply_uri = reply.to_uri();
+        assert!(reply_uri.starts_with(SignedColdTransfer::PREFIX));
+        assert_eq!(SignedColdTransfer::from_uri(&reply_uri), Ok(reply.clone()));
+        assert_eq!(
+            SignedColdTransfer::from_uri("xcrsigned1_abc"),
+            Err(ColdSignError::RetiredReplyFormat)
+        );
+
+        let mut collector = ColdReplyCollector::new(chain, u1, kp.public_key()).unwrap();
+        let parts = reply.to_qr_parts();
+        let mut final_tx = None;
+        for part in parts.iter().rev() {
+            if let ColdReplyProgress::Complete(tx) = collector.add(part).unwrap() {
+                final_tx = Some(tx);
+            }
+        }
+        assert!(final_tx.is_some());
+    }
+
+    #[test]
+    fn cold_claim_and_view_key_wire_roundtrip() {
+        let vk = StealthViewKey::from_seed(&[0x77; 32]);
+        let vk_uri = view_key_to_uri(&vk);
+        assert!(vk_uri.starts_with(VIEW_KEY_PREFIX));
+        assert_eq!(
+            view_key_from_uri(&vk_uri).unwrap().to_bytes(),
+            vk.to_bytes()
+        );
+
+        let req = ColdClaimRequest::new(
+            Address::from_bytes([0xaa; 32]),
+            vec![ColdClaim {
+                one_time_address: Address::from_bytes([0xbb; 32]),
+                stealth_tweak: [0xcc; 32],
+                amount: Amount::from_credits(5).unwrap(),
+            }],
+        )
+        .unwrap();
+        let req_uri = req.to_uri();
+        assert!(req_uri.starts_with(ColdClaimRequest::PREFIX));
+        assert_eq!(ColdClaimRequest::from_uri(&req_uri), Ok(req.clone()));
+
+        let sigs =
+            SignedColdClaims::new(req.id(), vec![vec![0x11; STEALTH_UNLINKABLE_CLAIM_BYTES]])
+                .unwrap();
+        let sigs_uri = sigs.to_uri();
+        assert!(sigs_uri.starts_with(SignedColdClaims::PREFIX));
+        assert_eq!(SignedColdClaims::from_uri(&sigs_uri), Ok(sigs));
+    }
+
+    #[test]
+    fn reserves_report_and_entry_wire_roundtrip_and_rejection() {
+        let report = ReservesReportWire {
+            label: "Acme Exchange".to_owned(),
+            as_of_unix: 1_750_000_000,
+            entry_count: 16,
+            assets: vec![AssetClaimWire {
+                address: Address::from_bytes([0x12; 32]),
+                balance: Amount::from_credits(1_000).unwrap(),
+                ownership_proof: "xcrown1_deadbeef".to_owned(),
+            }],
+            surplus_proof: vec![0x99; 64],
+        };
+        let text = report.to_text();
+        assert!(text.starts_with(RESERVES_REPORT_PREFIX));
+        assert_eq!(ReservesReportWire::from_text(&text), Ok(report.clone()));
+        assert!(ReservesReportWire::from_text("xcrreserves1_00").is_err());
+
+        let challenge = reserves_report_challenge(
+            &report.label,
+            report.as_of_unix,
+            &[0xaa; 32],
+            report.entry_count,
+            report.asset_total().unwrap(),
+        );
+        assert!(challenge.starts_with("Credits proof of reserves\nreport: Acme Exchange\n"));
+
+        let mut sib_hash = [0u8; 32];
+        sib_hash[0..8].copy_from_slice(&42u64.to_le_bytes());
+        let entry = ReservesEntryWire {
+            label: "Acme Exchange".to_owned(),
+            as_of_unix: 1_750_000_000,
+            index: 3,
+            customer_id: "alice@example.com".to_owned(),
+            salt: [0x55; 16],
+            balance: Amount::from_bits(50_000),
+            siblings: vec![ReservesSiblingWire {
+                hash_bytes: sib_hash,
+                sum_bits: 100_000,
+            }],
+        };
+        let code = entry.to_code();
+        assert!(code.starts_with(RESERVES_ENTRY_PREFIX));
+        let decoded = ReservesEntryWire::from_code(&code).unwrap();
+        assert_eq!(decoded, entry);
+        assert_eq!(decoded.tag(), entry.tag());
+
+        // Non-canonical Goldilocks limb rejected
+        let mut bad_entry = entry;
+        bad_entry.siblings[0].hash_bytes[0..8].copy_from_slice(&GOLDILOCKS_MODULUS.to_le_bytes());
+        let bad_code = bad_entry.to_code();
+        assert!(ReservesEntryWire::from_code(&bad_code).is_err());
+    }
+}

@@ -34,6 +34,7 @@
 
 //! UpsertScriptVault.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount};
 
 use crate::ledger_state::LedgerState;
@@ -50,16 +51,12 @@ impl LedgerState {
     ) {
         let vid = vault.vault_id;
         let now_unspent = !vault.spent;
-        let new_locked = if now_unspent {
-            vault.amount.bits() as u128
-        } else {
-            0
-        };
+        let new_locked = if now_unspent { vault.amount.bits() } else { 0 };
         let new_h = (update_acc && now_unspent).then(|| script_vault_leaf_hash(&vault));
         let old = self.script_vaults.insert(vid, vault);
         let was_unspent = old.as_ref().is_some_and(|o| !o.spent);
         let old_locked = if was_unspent {
-            old.as_ref().unwrap().amount.bits() as u128
+            old.as_ref().unwrap().amount.bits()
         } else {
             0
         };

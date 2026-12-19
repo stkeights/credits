@@ -35,7 +35,14 @@
 //! Shared pieces of the record format: list counts, the record checksum, and which tags a record may
 //! carry. The layout of each record is in `wal_table`; the log file around them is
 //! `xcr-storage`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Local WAL persistence format only (never hashed into
+//!   `state_merkle_root()` and never forks L1 consensus); safe to evolve with backward-compatible
+//!   replay or `TAG_EXTENDED` while keeping existing on-disk logs readable.
 
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_crypto::domain_hash;
 
 use crate::archival::TAG_ARCHIVE;
@@ -102,6 +109,203 @@ pub fn record_checksum_16(seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
 
 pub const MAX_WAL_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
+/// Current version byte carried by versioned `XCRWAL02` record frames.
+pub const WAL_RECORD_VERSION: u8 = 1;
+
+/// Escape tag reserved for extended 16-bit WAL record tags (`0xFF` followed by `u16` LE).
+pub const TAG_EXTENDED: u8 = 0xFF;
+
+/// Maximum chunk count accepted for a single chunked logical WAL frame (`WalChunk`).
+pub const MAX_WAL_CHUNKS: u32 = 4_096;
+
+/// Versioned 16-byte record checksum for `XCRWAL02` frames.
+pub fn record_checksum_16_v2(version: u8, seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
+    let h = domain_hash(
+        "XCR.STORAGE.WAL_MAC.V2",
+        &[&[version], &seq.to_le_bytes(), &[tag], payload],
+    );
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.0[..16]);
+    out
+}
+
+/// One fragment of a logical WAL record larger than [`MAX_WAL_PAYLOAD_LEN`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalChunk {
+    pub stream_id: u64,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub data: Vec<u8>,
+}
+
+impl WalChunk {
+    /// Fixed header length (`stream_id: 8`, `chunk_index: 4`, `total_chunks: 4`, `data_len: 4`).
+    pub const HEADER_LEN: usize = 20;
+
+    /// Splits a logical payload into contiguous [`WalChunk`]s of at most `max_chunk_bytes` each.
+    pub fn split(stream_id: u64, payload: &[u8], max_chunk_bytes: usize) -> Option<Vec<Self>> {
+        let cap = max_chunk_bytes.clamp(1, MAX_WAL_PAYLOAD_LEN);
+        let slices: Vec<&[u8]> = if payload.is_empty() {
+            vec![&[]]
+        } else {
+            payload.chunks(cap).collect()
+        };
+        let total = u32::try_from(slices.len()).ok()?;
+        if total == 0 || total > MAX_WAL_CHUNKS {
+            return None;
+        }
+        Some(
+            slices
+                .into_iter()
+                .enumerate()
+                .map(|(idx, data)| Self {
+                    stream_id,
+                    chunk_index: idx as u32,
+                    total_chunks: total,
+                    data: data.to_vec(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Encodes the chunk into canonical little-endian wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + self.data.len());
+        out.extend_from_slice(&self.stream_id.to_le_bytes());
+        out.extend_from_slice(&self.chunk_index.to_le_bytes());
+        out.extend_from_slice(&self.total_chunks.to_le_bytes());
+        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    /// Decodes a canonical [`WalChunk`], enforcing bounds and exact length.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::HEADER_LEN {
+            return None;
+        }
+        let stream_id = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let chunk_index = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let total_chunks = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        let data_len = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        if total_chunks == 0
+            || total_chunks > MAX_WAL_CHUNKS
+            || chunk_index >= total_chunks
+            || data_len > MAX_WAL_PAYLOAD_LEN
+            || bytes.len() != Self::HEADER_LEN + data_len
+        {
+            return None;
+        }
+        Some(Self {
+            stream_id,
+            chunk_index,
+            total_chunks,
+            data: bytes[Self::HEADER_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Maximum concurrent in-flight chunk streams buffered by [`WalChunkReassembler`].
+pub const MAX_ACTIVE_WAL_STREAMS: usize = 64;
+/// Maximum total buffered payload bytes across all streams in [`WalChunkReassembler`].
+pub const MAX_TOTAL_WAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum reassembled payload size for a single stream in [`WalChunkReassembler`].
+pub const MAX_REASSEMBLED_WAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Deterministic reassembler for [`WalChunk`] sequences keyed by `stream_id`.
+#[derive(Clone, Debug, Default)]
+pub struct WalChunkReassembler {
+    streams: alloc::collections::BTreeMap<u64, (u32, alloc::collections::BTreeMap<u32, Vec<u8>>)>,
+    buffered_bytes: usize,
+}
+
+impl WalChunkReassembler {
+    /// Creates an empty reassembler.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            streams: alloc::collections::BTreeMap::new(),
+            buffered_bytes: 0,
+        }
+    }
+
+    /// Removes and discards any buffered chunks for `stream_id`, returning `true` if present.
+    pub fn remove_stream(&mut self, stream_id: u64) -> bool {
+        let Some((_, parts)) = self.streams.remove(&stream_id) else {
+            return false;
+        };
+        let removed_bytes: usize = parts
+            .values()
+            .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(removed_bytes);
+        true
+    }
+
+    /// Inserts `chunk` and returns `Ok(Some(payload))` once every chunk `0..total_chunks` for
+    /// `chunk.stream_id` has arrived. Rejects conflicting `total_chunks`, duplicate indices, or
+    /// chunks that exceed the reassembler's active-stream or byte limits.
+    pub fn push(&mut self, chunk: WalChunk) -> Result<Option<Vec<u8>>, &'static str> {
+        if chunk.total_chunks == 0
+            || chunk.total_chunks > MAX_WAL_CHUNKS
+            || chunk.chunk_index >= chunk.total_chunks
+            || chunk.data.len() > MAX_WAL_PAYLOAD_LEN
+        {
+            return Err("invalid WAL chunk bounds");
+        }
+        let existing_stream_bytes =
+            if let Some((expected_total, parts)) = self.streams.get(&chunk.stream_id) {
+                if *expected_total != chunk.total_chunks {
+                    return Err("conflicting WAL chunk total_chunks");
+                }
+                if parts.contains_key(&chunk.chunk_index) {
+                    return Err("duplicate WAL chunk index");
+                }
+                parts
+                    .values()
+                    .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+                    .ok_or("WAL stream length overflow")?
+            } else {
+                if self.streams.len() >= MAX_ACTIVE_WAL_STREAMS {
+                    return Err("too many active WAL chunk streams");
+                }
+                0
+            };
+        let next_stream_bytes = existing_stream_bytes
+            .checked_add(chunk.data.len())
+            .ok_or("WAL stream length overflow")?;
+        if next_stream_bytes > MAX_REASSEMBLED_WAL_BYTES {
+            return Err("WAL stream exceeds maximum reassembled size");
+        }
+        let next_buffered = self
+            .buffered_bytes
+            .checked_add(chunk.data.len())
+            .ok_or("WAL reassembler byte overflow")?;
+        if next_buffered > MAX_TOTAL_WAL_CHUNK_BYTES {
+            return Err("WAL reassembler total byte limit exceeded");
+        }
+        let entry = self
+            .streams
+            .entry(chunk.stream_id)
+            .or_insert_with(|| (chunk.total_chunks, alloc::collections::BTreeMap::new()));
+        entry.1.insert(chunk.chunk_index, chunk.data);
+        self.buffered_bytes = next_buffered;
+        if entry.1.len() as u32 == entry.0 {
+            let (_, parts) = self.streams.remove(&chunk.stream_id).expect("present");
+            let total_len = parts
+                .values()
+                .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+                .ok_or("WAL stream length overflow")?;
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(total_len);
+            let mut full = Vec::with_capacity(total_len);
+            for part in parts.into_values() {
+                full.extend_from_slice(&part);
+            }
+            return Ok(Some(full));
+        }
+        Ok(None)
+    }
+}
+
 /// Whether WAL record `tag` belonged to a kind of record that has been removed. Its number stays
 /// reserved and is never given to a new record (`docs/UPGRADES.md` §8).
 #[must_use]
@@ -137,6 +341,14 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_UPSERT_RECURRING_MANDATE
         || tag == crate::wal_record::TAG_SET_WORK_RATE
         || tag == crate::wal_record::TAG_SET_FORWARDING_PHI
+        || tag == crate::wal_record::TAG_SNAPSHOT_PQ_POOL
+        || tag == crate::wal_record::TAG_RECORD_PAYOUT_ROOT
+        || tag == crate::wal_record::TAG_RECORD_ARCHIVED_BATCH_ROOT
+        || tag == crate::wal_record::TAG_RECORD_EXTENSION_ENTRY
+        || tag == crate::wal_record::TAG_RECORD_HOLDER_TALLY_ROOT
+        || tag == crate::wal_record::TAG_UPSERT_SWAP_OFFER
+        || tag == crate::wal_record::TAG_REMOVE_SWAP_OFFER
+        || tag == crate::wal_record::TAG_SET_EXTENSION_LOCKED
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
@@ -150,3 +362,26 @@ pub fn record_mac_16(seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
     record_checksum_16(seq, tag, payload)
 }
 // xcr-rename: keep-end
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn wal_chunk_split_roundtrip_and_out_of_order_reassembly() {
+        let payload: Vec<u8> = (0..10_000u32)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let chunks = WalChunk::split(42, &payload, 3_000).unwrap();
+        assert_eq!(chunks.len(), 4);
+        let mut reassembler = WalChunkReassembler::new();
+        for c in chunks.into_iter().rev() {
+            let wire = c.to_bytes();
+            let decoded = WalChunk::from_bytes(&wire).unwrap();
+            assert_eq!(decoded, c);
+            if let Some(done) = reassembler.push(decoded).unwrap() {
+                assert_eq!(done, payload);
+            }
+        }
+    }
+}

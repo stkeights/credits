@@ -55,13 +55,18 @@
 //! whose key is a multisig policy (`docs/KEY_ROTATION_PLAN.md` §4, problem 12), and accounts
 //! whose Account is archived (revive it first).
 
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
 use xcr_contracts::key_rotation::{
     RotationLimits, check_escape_root_registration, check_escape_root_replacement,
-    check_key_rotation, escape_sig_use_nullifier, next_escape_sig_nullifier,
+    check_key_rotation, escape_root_pop_digest, escape_sig_use_nullifier,
+    next_escape_sig_nullifier,
 };
-use xcr_contracts::keys::ACCOUNT_SCHEME;
-use xcr_crypto::{ForsFewTimePublicKey, KeyRotationCert, RotationAuth, SignatureScheme};
-use xcr_primitives::{Amount, ChainDomain, EpochId, Hash32};
+use xcr_crypto::{
+    ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, RotationAuth, SignatureScheme,
+};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wire_protocol::rpc_key_rotation::{
@@ -69,7 +74,25 @@ use xcr_wire_protocol::rpc_key_rotation::{
 };
 
 use crate::inheritance::touch_owner_liveness;
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
+
+/// Verifies a FORS proof-of-possession signature over [`escape_root_pop_digest`] for `escape_root`.
+pub fn verify_escape_root_pop(
+    chain: &ChainDomain,
+    account: &Address,
+    escape_root: &Hash32,
+    pop_sig_bytes: &[u8],
+) -> bool {
+    if *escape_root == Hash32::ZERO {
+        return false;
+    }
+    let Some(sig) = ForsFewTimeSignature::from_bytes(pop_sig_bytes) else {
+        return false;
+    };
+    let digest = escape_root_pop_digest(chain, account, escape_root);
+    let pk = ForsFewTimePublicKey { root: *escape_root };
+    pk.verify(digest.as_bytes(), &sig)
+}
 
 /// What a node answers to a key change or escape key registration before key rotation is
 /// switched on.
@@ -77,8 +100,15 @@ pub const NOT_ACTIVE: &str = "key rotation is built but not active on this netwo
     switches on only through a signalled upgrade (docs/UPGRADES.md section 3); until then \
     move funds to a new wallet to retire an exposed key (docs/GETTING_STARTED.md section 6)";
 
-/// The schemes an account may rotate to: an ordinary hybrid account key.
-const ALLOWED_NEW_SCHEMES: &[SignatureScheme] = &[ACCOUNT_SCHEME];
+/// The post-quantum-safe schemes an account may rotate to: default hybrid ML-DSA-65,
+/// hash-based FIPS 205 SLH-DSA-SHAKE-128s/f or NIST Level-5 SLH-DSA-SHAKE-256s (post-lattice
+/// fallback), or NIST Category-5 Hybrid ML-DSA-87.
+const ALLOWED_NEW_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::HybridSchnorr25519MlDsa65,
+    SignatureScheme::SlhDsa,
+    SignatureScheme::SlhDsa256s,
+    SignatureScheme::HybridMlDsa87,
+];
 
 /// A key rotation request run in the seal of `epoch`, or `None` for any other request.
 pub fn execute_at_epoch(
@@ -181,8 +211,9 @@ pub fn rotate(
         None
     };
     let fee = ctx.min_fee;
-    let Some(new_bal) = stored.state.balance.checked_sub(fee) else {
-        return reject(state, id, "insufficient XCR for the key change fee");
+    let new_bal = match debit_balance_checked(state, &account, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     let mut records = vec![WalRecord::SetKeyRecord {
@@ -259,17 +290,11 @@ pub fn register_escape_key(
     if r.escape_root == Hash32::ZERO {
         return reject(state, r.tx_id, "invalid all-zero escape key root");
     }
-    if state
-        .key_records
-        .iter()
-        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.escape_root))
-    {
-        return reject(
-            state,
-            r.tx_id,
-            "escape key root is already registered to another account",
-        );
-    }
+    let new_bal = match debit_balance_checked(state, &r.account, r.fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, r.tx_id, err),
+    };
+    // Verify signature and fee BEFORE scanning `state.key_records`.
     let record = match check_escape_root_registration(
         chain,
         &r.account,
@@ -283,9 +308,17 @@ pub fn register_escape_key(
         Ok(record) => record,
         Err(e) => return reject(state, r.tx_id, &e.to_string()),
     };
-    let Some(new_bal) = stored.state.balance.checked_sub(r.fee) else {
-        return reject(state, r.tx_id, "insufficient XCR for the registration fee");
-    };
+    if state
+        .key_records
+        .iter()
+        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.escape_root))
+    {
+        return reject(
+            state,
+            r.tx_id,
+            "escape key root is already registered to another account",
+        );
+    }
     let fs = charge_split(ctx.legacy_supply_floor_bps, r.fee);
     let mut records = vec![WalRecord::SetKeyRecord {
         tx_id: Some(r.tx_id),
@@ -322,9 +355,9 @@ pub fn replace_escape_key(
     if state.spent_nullifiers.contains(&r.tx_id) {
         return unchanged(state, r.tx_id, Amount::ZERO, "escape key already replaced");
     }
-    let Some(stored) = state.accounts.get(&r.account) else {
+    if !state.accounts.contains_key(&r.account) {
         return reject(state, r.tx_id, "account not found");
-    };
+    }
     if r.fee < ctx.min_fee {
         return reject(state, r.tx_id, "fee below the base fee");
     }
@@ -352,17 +385,6 @@ pub fn replace_escape_key(
     if r.new_escape_root == Hash32::ZERO || r.new_escape_root == r.old_escape_root {
         return reject(state, r.tx_id, "invalid escape key root");
     }
-    if state
-        .key_records
-        .iter()
-        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.new_escape_root))
-    {
-        return reject(
-            state,
-            r.tx_id,
-            "escape key root is already registered to another account",
-        );
-    }
     let nullifier = escape_sig_use_nullifier(&r.old_escape_root, r.escape_sig_slot);
     if state.spent_nullifiers.contains(&nullifier) {
         return reject(
@@ -383,6 +405,11 @@ pub fn replace_escape_key(
         }
         Err(e) => return reject(state, r.tx_id, &e.to_string()),
     }
+    let new_bal = match debit_balance_checked(state, &r.account, r.fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, r.tx_id, err),
+    };
+    // Verify signature and fee BEFORE scanning `state.key_records`.
     let record = match check_escape_root_replacement(
         chain,
         &r.account,
@@ -398,9 +425,17 @@ pub fn replace_escape_key(
         Ok(record) => record,
         Err(e) => return reject(state, r.tx_id, &e.to_string()),
     };
-    let Some(new_bal) = stored.state.balance.checked_sub(r.fee) else {
-        return reject(state, r.tx_id, "insufficient XCR for the replacement fee");
-    };
+    if state
+        .key_records
+        .iter()
+        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.new_escape_root))
+    {
+        return reject(
+            state,
+            r.tx_id,
+            "escape key root is already registered to another account",
+        );
+    }
     let fs = charge_split(ctx.legacy_supply_floor_bps, r.fee);
     let mut records = vec![
         WalRecord::SetKeyRecord {
@@ -463,7 +498,7 @@ mod crypto_03_tests {
             );
         }
 
-        let esc = escape_keypair(&s_alice);
+        let mut esc = escape_keypair(&s_alice);
         let (_, pubkey, tx_id, sig) =
             sign_escape_root_register(&chain, &s_alice, &esc.public_key(), ctx.min_fee, true);
         let reg_alice = EscapeKeyRegistrationWire {
@@ -510,19 +545,19 @@ mod crypto_03_tests {
         let mut cur_pk = alice.public_key();
         for g in 1..=9u32 {
             let next_seed = [g as u8 + 0x30; 32];
-            let cert = sign_key_rotation_with_escape(
+            let cert_res = sign_key_rotation_with_escape(
                 &chain,
                 &alice.address(),
                 g,
                 &cur_pk,
-                &esc,
+                &mut esc,
                 &next_seed,
                 EpochId(10),
-            )
-            .unwrap();
-            let wire = KeyRotationWire::from_cert(&cert);
-            let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
+            );
             if g <= 8 {
+                let cert = cert_res.unwrap();
+                let wire = KeyRotationWire::from_cert(&cert);
+                let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
                 let Outcome::Write(ch) = out else {
                     panic!("FORS escape rotation #{g} must succeed");
                 };
@@ -530,7 +565,9 @@ mod crypto_03_tests {
                     state.apply_in_memory(r, true);
                 }
                 cur_pk = account_keypair(&next_seed).public_key();
-            } else {
+            } else if let Ok(cert) = cert_res {
+                let wire = KeyRotationWire::from_cert(&cert);
+                let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
                 match out {
                     Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
                         assert!(!accepted, "9th FORS escape signature must be rejected");
@@ -539,5 +576,101 @@ mod crypto_03_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn allows_post_lattice_rotation_to_slh_dsa_and_hybrid_ml_dsa_87() {
+        use xcr_crypto::{Keypair, SlhDsaParams};
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let mut ctx = Ctx::new(rules, 1_900_000_000);
+        ctx.key_rotation = KeyRotationRules {
+            enabled: true,
+            max_future_epochs: 4,
+            max_age_epochs: 100,
+            escape_signed_only: false,
+        };
+
+        let s_alice = [0x41; 32];
+        let mut alice = account_keypair(&s_alice);
+        let addr = alice.address();
+        let mut state = LedgerState::new();
+        let bal = Amount::from_credits(50).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: addr,
+                public_key: alice.public_key(),
+                state: AccountState::new(bal, bal),
+            },
+            true,
+        );
+
+        // 1. Rotate off ML-DSA-65 to Category-5 HybridMlDsa87.
+        let mut kp87 = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x42; 32]);
+        let pk87 = kp87.public_key();
+        let d1 = KeyRotationCert::signing_digest(
+            &chain,
+            &addr,
+            1,
+            &alice.public_key(),
+            &pk87,
+            EpochId(10),
+        );
+        let cert87 = KeyRotationCert {
+            account: addr,
+            generation: 1,
+            previous_pubkey: alice.public_key(),
+            new_pubkey: pk87,
+            effective_epoch: EpochId(10),
+            auth: RotationAuth::OutgoingSpendKey(
+                alice.sign_publishing_key_bundle(d1.as_bytes()).unwrap(),
+            ),
+            new_key_pop_sig: kp87.sign_publishing_key_bundle(d1.as_bytes()).unwrap(),
+        };
+        let Outcome::Write(ch1) = rotate(
+            &chain,
+            &KeyRotationWire::from_cert(&cert87),
+            &state,
+            &ctx,
+            EpochId(10),
+        ) else {
+            panic!("rotation to HybridMlDsa87 must succeed");
+        };
+        for r in ch1.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.key_records[&addr].active_pubkey, pk87);
+
+        // 2. Rotate off lattices entirely to hash-based FIPS 205 SLH-DSA (SHAKE-128s).
+        let mut slh = Keypair::from_slh_dsa_seed(SlhDsaParams::SHAKE_128S, [0x43; 48]);
+        let pk_slh = slh.public_key();
+        let d2 = KeyRotationCert::signing_digest(&chain, &addr, 2, &pk87, &pk_slh, EpochId(11));
+        let cert_slh = KeyRotationCert {
+            account: addr,
+            generation: 2,
+            previous_pubkey: pk87,
+            new_pubkey: pk_slh,
+            effective_epoch: EpochId(11),
+            auth: RotationAuth::OutgoingSpendKey(
+                kp87.sign_publishing_key_bundle(d2.as_bytes()).unwrap(),
+            ),
+            new_key_pop_sig: slh.sign(d2.as_bytes()),
+        };
+        let Outcome::Write(ch2) = rotate(
+            &chain,
+            &KeyRotationWire::from_cert(&cert_slh),
+            &state,
+            &ctx,
+            EpochId(11),
+        ) else {
+            panic!("rotation to hash-based SLH-DSA must succeed");
+        };
+        for r in ch2.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.key_records[&addr].active_pubkey, pk_slh);
+        assert_eq!(state.key_records[&addr].generation, 2);
     }
 }

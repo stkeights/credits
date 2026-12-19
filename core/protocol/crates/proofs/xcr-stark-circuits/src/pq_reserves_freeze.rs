@@ -34,8 +34,10 @@
 
 //! PQ STARK proof-of-reserves circuit digest freeze (SHOULD S-C5).
 //!
-//! Gateway may stay classical at launch; enabling PQ reserves later must reuse these circuit IDs,
-//! RPO domains, statement layout, and golden liability digests.
+//! Gateway may stay classical at launch; if V2 is retained its frozen circuit ID, RPO domains,
+//! and golden liability commitment stay unchanged. Any breaking statement-layout or AIR update
+//! (such as gateway activation with an updated proof system) must bump to
+//! [`PQ_SOLVENCY_AIR_ID_NEXT`] (`V3`) rather than redefining V2 in place.
 
 use crate::closed_pool_freeze::PQ_SOLVENCY_AIR_ID;
 use crate::pool::digest_bytes;
@@ -43,6 +45,8 @@ use crate::pq_reserves::{
     PQ_RES_LEAF_DOMAIN, PQ_RES_NODE_DOMAIN, PQ_RES_SUM_DOMAIN, PQ_SOLVENCY_DOMAIN,
     PQ_SOLVENCY_STATEMENT_BYTES, solvency_liability_commitment,
 };
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_stark::field::Fp;
 
 /// Reserved successor AIR identity (gateway activation must bump here, not redefine V2).
@@ -97,15 +101,15 @@ pub fn pq_reserves_digests_match_pins() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_crypto::{DOMAIN_INVENTORY_ACTIVE, RESERVED_SUCCESSORS};
+    use xcr_crypto::DOMAIN_INVENTORY_ACTIVE;
 
     #[test]
     fn pq_reserves_circuit_digests_are_reserved() {
         assert_eq!(pin_liability_commitment(), PIN_LIABILITY_COMMITMENT);
         assert!(pq_reserves_digests_match_pins());
-        assert_eq!(PQ_SOLVENCY_STATEMENT_BYTES, 72);
+        assert_eq!(PQ_SOLVENCY_STATEMENT_BYTES, 128);
         assert_eq!(pin_vector()[2], ("pq_solvency_domain", 0x5051_5233));
         assert!(DOMAIN_INVENTORY_ACTIVE.contains(&PQ_SOLVENCY_AIR_ID));
-        assert!(RESERVED_SUCCESSORS.contains(&PQ_SOLVENCY_AIR_ID_NEXT));
+        assert!(DOMAIN_INVENTORY_ACTIVE.contains(&PQ_SOLVENCY_AIR_ID_NEXT));
     }
 }

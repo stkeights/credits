@@ -34,6 +34,7 @@
 
 //! UpsertCopilot.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::cosigner_cancel::StoredCopilot;

@@ -37,26 +37,41 @@
 //! orders gives more, and only if that is at least the trader's minimum. An order book fill
 //! pays each maker in the same record.
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::amm_pools::{
-    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, pool_key_for_tier,
-    pool_swap_out_with_fee_bps, verify_pool_sig_in,
+    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, mul_u128_wide, pool_key_for_tier,
+    pool_swap_out_with_fee_bps_u128, verify_pool_sig_in,
 };
-use xcr_contracts::order_book::LimitOrder;
 use xcr_contracts::smart_order_router::best_price_swap_digest;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredLiquidityPool, StoredOrder, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::checked_quote_bits_u128;
+use crate::{
+    Change, Ctx, MAX_ORDER_FILLS_PER_TX, Outcome, charge_split, reject, require_weight_fee,
+    unchanged,
+};
 
 #[derive(Clone, Debug)]
 struct PoolSplitLeg {
     fee_bps: u16,
-    dx: u64,
-    dy: u64,
+    dx: u128,
+    dy: u128,
     updated_pool: StoredLiquidityPool,
+}
+
+#[inline]
+fn wide_ge(a: (u128, u128), b: (u128, u128)) -> bool {
+    // mul_u128_wide returns (lo, hi)
+    (a.1, a.0) >= (b.1, b.0)
 }
 
 fn split_leg_tx_id(tx_id: &Hash32, leg_index: usize) -> Hash32 {
@@ -70,19 +85,24 @@ fn eval_pool_leg(
     pool: &StoredLiquidityPool,
     fee_bps: u16,
     is_buy_asset: bool,
-    dx: u64,
-) -> Option<(u64, StoredLiquidityPool)> {
+    dx: u128,
+) -> Option<(u128, StoredLiquidityPool)> {
     if dx == 0 {
         return None;
     }
-    let k_before = (pool.reserve_xcr.bits() as u128) * (pool.reserve_asset as u128);
+    let k_before = mul_u128_wide(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
     if is_buy_asset {
-        let dy =
-            pool_swap_out_with_fee_bps(pool.reserve_xcr.bits(), pool.reserve_asset, dx, fee_bps)?;
+        let dy = pool_swap_out_with_fee_bps_u128(
+            pool.reserve_xcr.bits(),
+            u128::from(pool.reserve_asset),
+            dx,
+            fee_bps,
+        )?;
+        let dy_u64 = u64::try_from(dy).ok()?;
         let reserve_xcr = pool.reserve_xcr.checked_add(Amount::from_bits(dx))?;
-        let reserve_asset = pool.reserve_asset.checked_sub(dy)?;
-        let k_after = (reserve_xcr.bits() as u128) * (reserve_asset as u128);
-        if dy == 0 || reserve_asset == 0 || k_after < k_before {
+        let reserve_asset = pool.reserve_asset.checked_sub(dy_u64)?;
+        let k_after = mul_u128_wide(reserve_xcr.bits(), u128::from(reserve_asset));
+        if dy == 0 || reserve_asset == 0 || !wide_ge(k_after, k_before) {
             return None;
         }
         Some((
@@ -95,12 +115,17 @@ fn eval_pool_leg(
             },
         ))
     } else {
-        let dy =
-            pool_swap_out_with_fee_bps(pool.reserve_asset, pool.reserve_xcr.bits(), dx, fee_bps)?;
-        let reserve_asset = pool.reserve_asset.checked_add(dx)?;
+        let dx_u64 = u64::try_from(dx).ok()?;
+        let dy = pool_swap_out_with_fee_bps_u128(
+            u128::from(pool.reserve_asset),
+            pool.reserve_xcr.bits(),
+            dx,
+            fee_bps,
+        )?;
+        let reserve_asset = pool.reserve_asset.checked_add(dx_u64)?;
         let reserve_xcr = pool.reserve_xcr.checked_sub(Amount::from_bits(dy))?;
-        let k_after = (reserve_xcr.bits() as u128) * (reserve_asset as u128);
-        if dy == 0 || reserve_xcr.is_zero() || k_after < k_before {
+        let k_after = mul_u128_wide(reserve_xcr.bits(), u128::from(reserve_asset));
+        if dy == 0 || reserve_xcr.is_zero() || !wide_ge(k_after, k_before) {
             return None;
         }
         Some((
@@ -118,12 +143,12 @@ fn eval_pool_leg(
 fn consider_split(
     active: &[(u16, StoredLiquidityPool)],
     is_buy_asset: bool,
-    dx_total: u64,
-    alloc: &[u64; 3],
-    best: &mut (u64, [u64; 3], Vec<PoolSplitLeg>),
+    dx_total: u128,
+    alloc: &[u128; 3],
+    best: &mut (u128, [u128; 3], Vec<PoolSplitLeg>),
 ) {
     let n = active.len();
-    let mut sum_dx = 0u64;
+    let mut sum_dx = 0u128;
     for &x in &alloc[..n] {
         let Some(next_sum) = sum_dx.checked_add(x) else {
             return;
@@ -133,7 +158,7 @@ fn consider_split(
     if sum_dx != dx_total {
         return;
     }
-    let mut dy_total = 0u64;
+    let mut dy_total = 0u128;
     let mut legs = Vec::with_capacity(n);
     for idx in 0..n {
         let dx = alloc[idx];
@@ -172,8 +197,8 @@ fn quote_multi_tier_pools(
     state: &LedgerState,
     asset_id: &Hash32,
     is_buy_asset: bool,
-    dx_total: u64,
-) -> (u64, Vec<PoolSplitLeg>) {
+    dx_total: u128,
+) -> (u128, Vec<PoolSplitLeg>) {
     if dx_total == 0 {
         return (0, Vec::new());
     }
@@ -192,32 +217,34 @@ fn quote_multi_tier_pools(
     }
 
     let n = active.len();
-    let mut best: (u64, [u64; 3], Vec<PoolSplitLeg>) = (0, [0; 3], Vec::new());
+    let mut best: (u128, [u128; 3], Vec<PoolSplitLeg>) = (0, [0; 3], Vec::new());
 
     // 1. Evaluate all single-tier 100% allocations first.
     for idx in 0..n {
-        let mut alloc = [0u64; 3];
+        let mut alloc = [0u128; 3];
         alloc[idx] = dx_total;
         consider_split(&active, is_buy_asset, dx_total, &alloc, &mut best);
     }
 
     if n >= 2 && dx_total >= 2 {
         // 2. Deterministic 1/16th grid splits across all active tier pools.
-        for w0 in 0..=16u64 {
+        for w0 in 0..=16u128 {
             for w1 in 0..=(16 - w0) {
                 let w2 = if n == 3 { 16 - w0 - w1 } else { 0 };
                 if n == 2 && w0 + w1 != 16 {
                     continue;
                 }
                 let weights = [w0, w1, w2];
-                let mut alloc = [0u64; 3];
-                let mut assigned = 0u64;
+                let mut alloc = [0u128; 3];
+                let mut assigned = 0u128;
                 let mut max_w_idx = 0usize;
                 for idx in 0..n {
                     if weights[idx] > weights[max_w_idx] {
                         max_w_idx = idx;
                     }
-                    let share = ((dx_total as u128) * (weights[idx] as u128) / 16) as u64;
+                    let share =
+                        xcr_contracts::amm_pools::mul_div_floor_u128(dx_total, weights[idx], 16)
+                            .unwrap_or(0);
                     alloc[idx] = share;
                     assigned += share;
                 }
@@ -227,14 +254,14 @@ fn quote_multi_tier_pools(
         }
 
         // 3. Greedy 1%-chunk marginal allocation across active tier pools.
-        let chunks = 100u64.min(dx_total);
+        let chunks = 100u128.min(dx_total);
         let base_chunk = dx_total / chunks;
         let rem_chunk = dx_total % chunks;
-        let mut greedy = [0u64; 3];
-        let mut cur_out = [0u64; 3];
+        let mut greedy = [0u128; 3];
+        let mut cur_out = [0u128; 3];
         for step in 0..chunks {
             let delta = base_chunk + if step == 0 { rem_chunk } else { 0 };
-            let mut best_pool: Option<(usize, u64, u64)> = None;
+            let mut best_pool: Option<(usize, u128, u128)> = None;
             for idx in 0..n {
                 let cand_dx = greedy[idx].saturating_add(delta);
                 let cand_dy = eval_pool_leg(&active[idx].1, active[idx].0, is_buy_asset, cand_dx)
@@ -313,7 +340,6 @@ fn format_pool_route_label(legs: &[PoolSplitLeg]) -> String {
 /// Runs a [`NodeRpcRequest::BestPriceSwap`].
 pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
-    let min_fee = ctx.min_fee;
     let NodeRpcRequest::BestPriceSwap {
         tx_id,
         trader,
@@ -344,9 +370,9 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             salt,
         );
         if expected != *tx_id
-            || !verify_pool_sig_in(state, trader_pubkey, trader, tx_id, signature_bytes)
-            || *fee < min_fee
+            || require_weight_fee(req, *fee, ctx).is_err()
             || *amount_in_bits_or_units == 0
+            || !verify_pool_sig_in(state, trader_pubkey, trader, tx_id, signature_bytes)
             || !state.tokens.contains_key(asset_id)
         {
             return reject(state, *tx_id, "invalid BestPriceSwap signature");
@@ -361,6 +387,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             .copied()
             .unwrap_or(0);
 
+        let min_out = *min_out_units_or_bits;
         if *is_buy_asset {
             let dx_bits = *amount_in_bits_or_units;
             let Some(tot_xcr_needed) = Amount::from_bits(dx_bits).checked_add(*fee) else {
@@ -373,17 +400,14 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             // 1) Quote & split across all active canonical tier liquidity pools (`5 / 30 / 100 bps`):
             let (amm_out, amm_legs) = quote_multi_tier_pools(state, asset_id, true, dx_bits);
 
-            // 2) Quote Limit Orderbook (`Ask`s sorted lowest price first):
+            // 2) Quote Limit Orderbook (`Ask`s sorted lowest price first, capped at MAX_ORDER_FILLS_PER_TX):
             let (ob_units, ob_spent_bits, ob_orders, ob_maker_credits) =
                 quote_orderbook_buy(state, asset_id, dx_bits);
 
-            let prefer_amm = amm_out > ob_units
-                || (amm_out == ob_units && (ob_units == 0 || dx_bits <= ob_spent_bits));
-            if prefer_amm
-                && amm_out > 0
-                && amm_out >= *min_out_units_or_bits
-                && !amm_legs.is_empty()
-            {
+            let ob_units_u128 = u128::from(ob_units);
+            let prefer_amm = amm_out > ob_units_u128
+                || (amm_out == ob_units_u128 && (ob_units == 0 || dx_bits <= ob_spent_bits));
+            if prefer_amm && amm_out > 0 && amm_out >= min_out && !amm_legs.is_empty() {
                 if let Err(err) = state.contract_debit_preview(trader, tot_xcr_needed) {
                     return reject(state, *tx_id, &err.to_string());
                 }
@@ -413,7 +437,13 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         return reject(state, *tx_id, "insufficient XCR");
                     };
                     running_xcr = next_xcr;
-                    running_units = running_units.saturating_add(leg.dy);
+                    let Ok(dy_u64) = u64::try_from(leg.dy) else {
+                        return reject(state, *tx_id, "token output overflow");
+                    };
+                    let Some(next_units) = running_units.checked_add(dy_u64) else {
+                        return reject(state, *tx_id, "trader token balance overflow");
+                    };
+                    running_units = next_units;
                     records.push(WalRecord::UpsertLiquidityPool {
                         tx_id: rec_tx_id,
                         pool: Some(leg.updated_pool.clone()),
@@ -439,14 +469,21 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         Amount::from_bits(dx_bits).format_symbolic()
                     ),
                 )
-            } else if ob_units > 0 && ob_units >= *min_out_units_or_bits {
+            } else if ob_units > 0 && ob_units_u128 >= min_out {
                 let mut p_map: BTreeMap<Address, Amount> = BTreeMap::new();
                 let mut stub_map = BTreeMap::new();
-                let Some(trader_after) = Amount::from_bits(ob_spent_bits)
-                    .checked_add(*fee)
-                    .and_then(|debit| trader_xcr.checked_sub(debit))
+                let Some(ob_total_debit) = Amount::from_bits(ob_spent_bits).checked_add(*fee)
                 else {
+                    return reject(state, *tx_id, "XCR debit overflow");
+                };
+                if let Err(err) = state.contract_debit_preview(trader, ob_total_debit) {
+                    return reject(state, *tx_id, &err.to_string());
+                }
+                let Some(trader_after) = trader_xcr.checked_sub(ob_total_debit) else {
                     return reject(state, *tx_id, "insufficient XCR");
+                };
+                let Some(next_trader_units) = trader_units.checked_add(ob_units) else {
+                    return reject(state, *tx_id, "trader token balance overflow");
                 };
                 p_map.insert(*trader, trader_after);
                 for (maker, credit_bits) in ob_maker_credits {
@@ -466,11 +503,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                     pool: None,
                     lp_updates: Vec::new(),
                     order_updates: ob_orders,
-                    asset_updates: vec![(
-                        *trader,
-                        *asset_id,
-                        trader_units.saturating_add(ob_units),
-                    )],
+                    asset_updates: vec![(*trader, *asset_id, next_trader_units)],
                     account_updates: p_map.into_iter().collect(),
                     fee_burned: fs.burned,
                 });
@@ -493,18 +526,21 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 )
             }
         } else {
-            let dx_units = *amount_in_bits_or_units;
+            let Ok(dx_units) = u64::try_from(*amount_in_bits_or_units) else {
+                return reject(state, *tx_id, "asset sell units exceed u64");
+            };
             if trader_units < dx_units || trader_xcr < *fee {
                 return reject(state, *tx_id, "insufficient asset units or XCR fee");
             }
-            let (amm_out_bits, amm_legs) = quote_multi_tier_pools(state, asset_id, false, dx_units);
+            let (amm_out_bits, amm_legs) =
+                quote_multi_tier_pools(state, asset_id, false, u128::from(dx_units));
             let (ob_sold, ob_out_bits, ob_orders, ob_maker_assets, ob_maker_refunds) =
                 quote_orderbook_sell(state, asset_id, dx_units);
             let ob_effective = if ob_sold == dx_units { ob_out_bits } else { 0 };
 
             if amm_out_bits >= ob_effective
                 && amm_out_bits > 0
-                && amm_out_bits >= *min_out_units_or_bits
+                && amm_out_bits >= min_out
                 && !amm_legs.is_empty()
             {
                 if let Some(leg0_net_debit) = fee
@@ -542,7 +578,10 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         return reject(state, *tx_id, "XCR overflow");
                     };
                     running_xcr = next_xcr;
-                    running_units -= leg.dx;
+                    let Ok(dx_u64) = u64::try_from(leg.dx) else {
+                        return reject(state, *tx_id, "token leg overflow");
+                    };
+                    running_units -= dx_u64;
                     records.push(WalRecord::UpsertLiquidityPool {
                         tx_id: rec_tx_id,
                         pool: Some(leg.updated_pool.clone()),
@@ -568,7 +607,14 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         Amount::from_bits(amm_out_bits).format_symbolic()
                     ),
                 )
-            } else if ob_effective > 0 && ob_effective >= *min_out_units_or_bits {
+            } else if ob_effective > 0 && ob_effective >= min_out {
+                if let Some(net_debit) = fee
+                    .checked_sub(Amount::from_bits(ob_effective))
+                    .filter(|d| !d.is_zero())
+                    && let Err(err) = state.contract_debit_preview(trader, net_debit)
+                {
+                    return reject(state, *tx_id, &err.to_string());
+                }
                 let mut a_map: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
                 a_map.insert((*trader, *asset_id), trader_units - dx_units);
                 for (maker, gain_u) in ob_maker_assets {
@@ -577,7 +623,10 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         .copied()
                         .or_else(|| state.asset_balances.get(&(maker, *asset_id)).copied())
                         .unwrap_or(0);
-                    a_map.insert((maker, *asset_id), base.saturating_add(gain_u));
+                    let Some(next_u) = base.checked_add(gain_u) else {
+                        return reject(state, *tx_id, "maker token balance overflow");
+                    };
+                    a_map.insert((maker, *asset_id), next_u);
                 }
                 let Some(new_xcr) = trader_xcr
                     .checked_add(Amount::from_bits(ob_effective))
@@ -632,23 +681,23 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 
 /// What resting asks sell for a budget: units bought, coins spent, the asks as the fill
 /// leaves them, and each maker's credit in bits.
-type OrderbookBuyQuote = (u64, u64, Vec<StoredOrder>, Vec<(Address, u64)>);
+type OrderbookBuyQuote = (u64, u128, Vec<StoredOrder>, Vec<(Address, u128)>);
 /// What resting bids pay for units: units sold, coins paid, the bids as the fill leaves them,
 /// each maker's units, and any storage-bond XCR refunded on closed bids.
 type OrderbookSellQuote = (
     u64,
-    u64,
+    u128,
     Vec<StoredOrder>,
     Vec<(Address, u64)>,
-    Vec<(Address, u64)>,
+    Vec<(Address, u128)>,
 );
 
 fn quote_orderbook_buy(
     state: &LedgerState,
     asset_id: &Hash32,
-    mut rem_budget_bits: u64,
+    mut rem_budget_bits: u128,
 ) -> OrderbookBuyQuote {
-    let mut ask_keys: Vec<(u64, u64, Hash32)> = state
+    let mut ask_keys: Vec<(u128, u64, Hash32)> = state
         .book_orders
         .values()
         .filter(|o| {
@@ -666,17 +715,17 @@ fn quote_orderbook_buy(
             .then_with(|| a.2.cmp(&b.2))
     });
     let mut bought = 0u64;
-    let mut spent = 0u64;
+    let mut spent = 0u128;
     let mut touched = Vec::new();
     let mut maker_credits = Vec::new();
-    for (price, _, oid) in ask_keys {
-        let affordable = rem_budget_bits / price;
+    for (price, _, oid) in ask_keys.into_iter().take(MAX_ORDER_FILLS_PER_TX) {
+        let affordable = u64::try_from(rem_budget_bits / price).unwrap_or(u64::MAX);
         if affordable == 0 {
             break;
         }
         let base_ask = &state.book_orders[&oid];
         let fill = base_ask.remaining_units.min(affordable);
-        let Some(cost) = LimitOrder::checked_quote_bits(fill, price) else {
+        let Some(cost) = checked_quote_bits_u128(fill, price) else {
             break;
         };
         let Some(next_bought) = bought.checked_add(fill) else {
@@ -707,7 +756,7 @@ fn quote_orderbook_sell(
     asset_id: &Hash32,
     mut rem_units: u64,
 ) -> OrderbookSellQuote {
-    let mut bid_keys: Vec<(u64, u64, Hash32)> = state
+    let mut bid_keys: Vec<(u128, u64, Hash32)> = state
         .book_orders
         .values()
         .filter(|o| {
@@ -721,17 +770,17 @@ fn quote_orderbook_sell(
             .then_with(|| a.2.cmp(&b.2))
     });
     let mut sold = 0u64;
-    let mut out_bits = 0u64;
+    let mut out_bits = 0u128;
     let mut touched = Vec::new();
     let mut maker_assets = Vec::new();
     let mut maker_refunds = Vec::new();
-    for (price, _, oid) in bid_keys {
+    for (price, _, oid) in bid_keys.into_iter().take(MAX_ORDER_FILLS_PER_TX) {
         if rem_units == 0 {
             break;
         }
         let base_bid = &state.book_orders[&oid];
         let fill = rem_units.min(base_bid.remaining_units);
-        let Some(proceeds) = LimitOrder::checked_quote_bits(fill, price) else {
+        let Some(proceeds) = checked_quote_bits_u128(fill, price) else {
             break;
         };
         let Some(next_out_bits) = out_bits.checked_add(proceeds) else {

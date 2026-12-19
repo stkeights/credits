@@ -34,6 +34,10 @@
 
 //! **Zero-knowledge Proof of Innocence for pool payments** (`docs/ZK_COMPLIANCE.md` §4).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: Off-chain compliance circuit and proof format (no L1 consensus fork), but
+//!   changing constraints or serialization breaks interop across wallets, recipients, and publishers.
+//!
 //! A [`PoolInnocence`] travels with a shielded-pool payment from the payer's wallet to the
 //! recipient. It holds one [`CleanOriginProof`] per note the transaction spends. Each proof shows,
 //! in zero knowledge, that the note is a leaf of a published clean-deposit set (the
@@ -61,8 +65,9 @@
 //! an exclusion nullifier per input and the STARK proofs. It learns no Merkle path, leaf, leaf
 //! position, note commitment, value or owner.
 
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::fmt;
-use std::collections::BTreeMap;
 
 use xcr_crypto::domain_hash;
 use xcr_primitives::ChainDomain;
@@ -71,7 +76,9 @@ use crate::association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, clean_leaf_in_era,
     prove_clean_origin, verify_clean_origin,
 };
-use crate::pool::{MAX_NOTE_ERA, NoteTree, digest_bytes, digest_from_bytes, nullifier_in_era};
+use crate::pool::{
+    CLEAN_SET_DEPTH, MAX_NOTE_ERA, NoteTree, digest_bytes, digest_from_bytes, nullifier_in_era,
+};
 use crate::pool_air::SpendInput;
 use crate::pool_tx::PoolTx;
 use xcr_stark::proof::MAX_PROOF_BYTES;
@@ -86,18 +93,23 @@ pub const MAX_POI_INPUTS: usize = 2;
 pub const MAX_POI_BYTES: usize =
     MAGIC.len() + 1 + MAX_POI_INPUTS * (CleanOriginStatement::WIRE_BYTES + 4 + 1 + MAX_PROOF_BYTES);
 
+/// Maximum encoded byte length accepted by [`CleanSet::from_bytes`] (`16 MiB`) to prevent
+/// unbounded OOM allocation DoS on untrusted snapshots.
+pub const MAX_CLEAN_SET_BYTES: usize = 16 * 1024 * 1024;
+
 /// A published clean set (`docs/ZK_COMPLIANCE.md` §4): pool notes named at their positions
-/// (`clean_leaf(cm, position)`), as an RPO Merkle tree of the same shape as the pool's note tree,
-/// with every root the publisher has published. A proof against any of those roots counts.
+/// (`clean_leaf(cm, position)`), as a depth-48 RPO Merkle tree ([`CLEAN_SET_DEPTH`], holding up
+/// to `2^48` leaves), with every root the publisher has published. A proof against any of those
+/// roots counts.
 #[derive(Clone)]
 pub struct CleanSet {
     tree: NoteTree,
-    leaves: BTreeMap<[u8; 32], u32>,
+    leaves: BTreeMap<[u8; 32], u64>,
     roots: Vec<Digest>,
 }
 
-/// Wire tag and version of an encoded [`CleanSet`].
-const CLEAN_SET_MAGIC: [u8; 4] = *b"XCS1";
+/// Wire tag and version of an encoded [`CleanSet`] (checked 64-bit little-endian counts).
+const CLEAN_SET_MAGIC: [u8; 4] = *b"XCS2";
 
 impl Default for CleanSet {
     fn default() -> Self {
@@ -109,7 +121,7 @@ impl CleanSet {
     /// An empty set, with nothing published yet.
     pub fn new() -> Self {
         Self {
-            tree: NoteTree::new(),
+            tree: NoteTree::with_depth(CLEAN_SET_DEPTH),
             leaves: BTreeMap::new(),
             roots: Vec::new(),
         }
@@ -134,10 +146,11 @@ impl CleanSet {
         let mut added = 0;
         for (cm, position) in notes {
             let leaf = clean_leaf_in_era(cm, era, *position);
-            if let std::collections::btree_map::Entry::Vacant(e) =
+            if let alloc::collections::btree_map::Entry::Vacant(e) =
                 self.leaves.entry(digest_bytes(&leaf))
             {
-                e.insert(self.tree.append(leaf));
+                let pos = self.tree.append(leaf).expect("clean set depth 48 capacity");
+                e.insert(pos);
                 added += 1;
             }
         }
@@ -167,10 +180,11 @@ impl CleanSet {
         let mut added = 0;
         for &(era, cm, index) in notes {
             let leaf = clean_leaf_in_era(&cm, era, index);
-            if let std::collections::btree_map::Entry::Vacant(e) =
+            if let alloc::collections::btree_map::Entry::Vacant(e) =
                 self.leaves.entry(digest_bytes(&leaf))
             {
-                e.insert(self.tree.append(leaf));
+                let pos = self.tree.append(leaf).expect("clean set depth 48 capacity");
+                e.insert(pos);
                 added += 1;
             }
         }
@@ -225,15 +239,18 @@ impl CleanSet {
         })
     }
 
-    /// Wire form: tag, the published roots, then the leaves (32 bytes each).
+    /// Wire form: tag (`XCS2`), checked `u64` root count, the published roots, checked `u64`
+    /// leaf count, then the leaves (32 bytes each).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = CLEAN_SET_MAGIC.to_vec();
-        out.extend_from_slice(&(self.roots.len() as u32).to_le_bytes());
+        let n_roots = u64::try_from(self.roots.len()).expect("clean set root count fits in u64");
+        out.extend_from_slice(&n_roots.to_le_bytes());
         for r in &self.roots {
             out.extend_from_slice(&digest_bytes(r));
         }
-        out.extend_from_slice(&(self.tree.len() as u32).to_le_bytes());
-        for pos in 0..self.tree.len() as u32 {
+        let n_leaves = u64::try_from(self.tree.len()).expect("clean set leaf count fits in u64");
+        out.extend_from_slice(&n_leaves.to_le_bytes());
+        for pos in 0..n_leaves {
             if let Some(leaf) = self.tree.leaf(pos) {
                 out.extend_from_slice(&digest_bytes(&leaf));
             }
@@ -241,26 +258,31 @@ impl CleanSet {
         out
     }
 
-    /// Parses [`CleanSet::to_bytes`]. Refused unless the last published root is the root of the
-    /// leaves.
+    /// Parses [`CleanSet::to_bytes`]. Refused if larger than [`MAX_CLEAN_SET_BYTES`] or unless
+    /// the last published root is the root of the leaves.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_CLEAN_SET_BYTES {
+            return None;
+        }
         let rest = bytes.strip_prefix(&CLEAN_SET_MAGIC)?;
         let digests = |b: &[u8], n: usize| -> Option<Vec<Digest>> {
             let (chunks, tail) = b.get(..n.checked_mul(32)?)?.as_chunks::<32>();
             debug_assert!(tail.is_empty());
             chunks.iter().map(|c| digest_from_bytes(c)).collect()
         };
-        let n_roots = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-        let roots = digests(rest.get(4..)?, n_roots)?;
-        let rest = rest.get(4 + 32 * n_roots..)?;
-        let n_leaves = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-        if rest.len() != 4 + 32 * n_leaves {
+        let n_roots = usize::try_from(u64::from_le_bytes(rest.get(..8)?.try_into().ok()?)).ok()?;
+        let roots_end = n_roots.checked_mul(32)?.checked_add(8)?;
+        let roots = digests(rest.get(8..roots_end)?, n_roots)?;
+        let rest = rest.get(roots_end..)?;
+        let n_leaves = usize::try_from(u64::from_le_bytes(rest.get(..8)?.try_into().ok()?)).ok()?;
+        let expected_len = n_leaves.checked_mul(32)?.checked_add(8)?;
+        if rest.len() != expected_len {
             return None;
         }
-        let mut tree = NoteTree::new();
+        let mut tree = NoteTree::with_depth(CLEAN_SET_DEPTH);
         let mut leaves = BTreeMap::new();
-        for leaf in digests(&rest[4..], n_leaves)? {
-            let pos = tree.append(leaf);
+        for leaf in digests(&rest[8..], n_leaves)? {
+            let pos = tree.append(leaf).ok()?;
             if leaves.insert(digest_bytes(&leaf), pos).is_some() {
                 return None;
             }
@@ -278,57 +300,17 @@ impl CleanSet {
     }
 
     /// **Carry-forward** (`docs/ZK_COMPLIANCE.md` §4 item 6): adds the outputs of `tx` to the set
-    /// when every note it spends carries a valid proof against one of this set's published roots,
-    /// bound to `tx`, and each output commitment appears exactly once in `pool` (the pool's note
-    /// commitments in order, as any node serves them), at the position that is then added.
-    ///
-    /// When `pool` is an in-era slice (`pool.len() <= 2^32`), outputs are recorded under `tx.era`.
-    /// When a spend crosses an era rollover (spending an earlier `tx.era` into a newer
-    /// `output_era`), call [`CleanSet::carry_forward_in_era`] with the explicit `output_era` and
-    /// that era's commitment slice so outputs are never misattributed to `tx.era`.
-    ///
-    /// The caller must first have the network accept this very transaction (the wallet's
-    /// `admit_innocent_payment` does), or a payer could carry forward outputs it then settles
-    /// from another payment. Adding a payment's outputs a second time adds nothing. Returns how
-    /// many outputs were added.
+    /// in the explicit `output_era` (matching [`CleanSet::carry_forward_in_era`]) so cross-era
+    /// spends never silently misattribute outputs to `tx.era`.
     pub fn carry_forward(
         &mut self,
         chain: &ChainDomain,
         tx: &PoolTx,
         poi: &PoolInnocence,
+        output_era: u32,
         pool: &[Digest],
     ) -> Result<usize, CarryError> {
-        if tx.deposit.is_some() {
-            return Err(CarryError::Innocence(
-                InnocenceError::UnscreenedPublicDeposit,
-            ));
-        }
-        verify_pool_innocence(chain, tx, poi, &self.roots).map_err(CarryError::Innocence)?;
-        if tx.era > MAX_NOTE_ERA {
-            return Err(CarryError::PositionOutOfRange);
-        }
-        let mut outputs = Vec::with_capacity(tx.outputs.len());
-        for out in &tx.outputs {
-            let mut at = pool.iter().enumerate().filter(|(_, cm)| **cm == out.cm);
-            match (at.next(), at.next()) {
-                (Some((pos, _)), None) => {
-                    let pos_u64 = u64::try_from(pos).map_err(|_| CarryError::PositionOutOfRange)?;
-                    let (note_era, note_idx) = if (pos_u64 >> 32) > 0 {
-                        let era = u32::try_from(pos_u64 >> 32)
-                            .ok()
-                            .filter(|&e| e <= MAX_NOTE_ERA && e >= tx.era)
-                            .ok_or(CarryError::PositionOutOfRange)?;
-                        (era, pos_u64 as u32)
-                    } else {
-                        (tx.era, pos_u64 as u32)
-                    };
-                    outputs.push((note_era, out.cm, note_idx));
-                }
-                (None, _) => return Err(CarryError::OutputNotInPool),
-                (Some(_), Some(_)) => return Err(CarryError::AmbiguousOutput),
-            }
-        }
-        Ok(self.add_notes_resolved(&outputs))
+        self.carry_forward_in_era(chain, tx, poi, output_era, pool)
     }
 
     /// Explicit-era [`CleanSet::carry_forward`]: records `tx`'s outputs in `output_era` at their
@@ -398,11 +380,11 @@ impl fmt::Display for CarryError {
     }
 }
 
-/// Where one spent note sits in the clean-deposit set: its leaf position and Merkle siblings.
-/// The wallet keeps these; they never leave it.
+/// Where one spent note sits in the clean-deposit set: its 64-bit leaf position and Merkle
+/// siblings. The wallet keeps these; they never leave it.
 #[derive(Clone, Debug)]
 pub struct CleanLeaf {
-    pub position: u32,
+    pub position: u64,
     pub siblings: Vec<Digest>,
 }
 
@@ -476,6 +458,9 @@ pub enum InnocenceError {
     NotThisTransaction,
     /// A proof is against a clean-deposit set the recipient does not accept.
     RootNotAccepted,
+    /// Multiple inputs proved against different `association_root`s while `require_shared_root`
+    /// was enforced.
+    MismatchedAssociationRoots,
     /// The transaction's own spend proof does not verify.
     SpendProof(VerifyError),
     /// A clean-origin proof does not verify.
@@ -495,6 +480,9 @@ impl fmt::Display for InnocenceError {
             }
             Self::NotThisTransaction => f.write_str("the proof was made for another payment"),
             Self::RootNotAccepted => f.write_str("the clean-deposit set is not one you accept"),
+            Self::MismatchedAssociationRoots => {
+                f.write_str("inputs did not share a single clean-deposit association root")
+            }
             Self::SpendProof(e) => write!(f, "the payment's spend proof is invalid: {e}"),
             Self::CleanOrigin(e) => write!(f, "the clean-origin proof is invalid: {e}"),
         }
@@ -555,12 +543,25 @@ pub fn prove_pool_innocence(
 }
 
 /// The recipient's check of a Proof of Innocence for `tx` on the network `chain`, against the
-/// clean-deposit sets it accepts. See the module documentation for what it establishes.
+/// clean-deposit sets it accepts. Enforces `require_shared_root = true` so multi-input
+/// transactions must prove against one consistent `association_root`; use
+/// [`verify_pool_innocence_with_policy`] to override.
 pub fn verify_pool_innocence(
     chain: &ChainDomain,
     tx: &PoolTx,
     poi: &PoolInnocence,
     accepted_roots: &[Digest],
+) -> Result<(), InnocenceError> {
+    verify_pool_innocence_with_policy(chain, tx, poi, accepted_roots, true)
+}
+
+/// Same as [`verify_pool_innocence`], with explicit `require_shared_root` control.
+pub fn verify_pool_innocence_with_policy(
+    chain: &ChainDomain,
+    tx: &PoolTx,
+    poi: &PoolInnocence,
+    accepted_roots: &[Digest],
+    require_shared_root: bool,
 ) -> Result<(), InnocenceError> {
     if tx.nullifiers.is_empty() || tx.legacy_sweep.is_some() {
         return Err(InnocenceError::NoShieldedInputs);
@@ -575,6 +576,7 @@ pub fn verify_pool_innocence(
         return Err(InnocenceError::WrongProofCount);
     }
     let tx_binding = tx.tx_id(chain).0;
+    let first_root = poi.proofs[0].0.association_root;
     for ((st, _), nf) in poi.proofs.iter().zip(&tx.nullifiers) {
         if st.spend_nullifier != *nf {
             return Err(InnocenceError::NullifierNotCovered);
@@ -584,6 +586,9 @@ pub fn verify_pool_innocence(
         }
         if !accepted_roots.contains(&st.association_root) {
             return Err(InnocenceError::RootNotAccepted);
+        }
+        if require_shared_root && st.association_root != first_root {
+            return Err(InnocenceError::MismatchedAssociationRoots);
         }
     }
     tx.verify_proof(chain).map_err(InnocenceError::SpendProof)?;

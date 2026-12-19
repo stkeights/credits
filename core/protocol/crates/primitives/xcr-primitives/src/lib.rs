@@ -39,7 +39,10 @@
 //! Layer 1 deliberately omits any `freeze` or `blacklist` fields on accounts so bearer
 //! sovereignty is enforced structurally at the type level.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 use core::fmt;
 
@@ -60,17 +63,25 @@ pub const TICKER: &str = "XCR";
 /// Plain-text Unicode symbol fallback (`∀` — "For All", matching the Double-Bar V geometry).
 pub const SYMBOL_FALLBACK: char = '∀';
 
-/// Base integer precision: `1 Credit (XCR) = 1,000,000 bits` (6 decimal places).
-pub const BITS_PER_CREDIT: u64 = 1_000_000;
+/// Number of base-10 fractional digits in `Amount` (`1 XCR = 10^12 bits`).
+pub const AMOUNT_DECIMALS: u32 = 12;
 
-/// Everyday sub-unit: `1 Chip (Centicredit) = 0.01 XCR = 10,000 bits`.
-pub const BITS_PER_CHIP: u64 = 10_000;
+/// Base integer precision: `1 Credit (XCR) = 1,000,000,000,000 bits` (12 decimal places).
+pub const BITS_PER_CREDIT: u128 = 1_000_000_000_000;
 
-/// Sticky instant/committee fee floor (`10 bits = 0.000010 XCR`).
+/// Everyday sub-unit: `1 Chip (Centicredit) = 0.01 XCR = 10,000,000,000 bits`.
+pub const BITS_PER_CHIP: u128 = 10_000_000_000;
+
+/// Sticky instant/committee fee floor (`10,000,000 bits = 0.000010 XCR`).
 ///
-/// Intentional vs elastic room quiet floor of `1 bit`: rooms may fall to dust under
-/// `elastic_fee_rooms`; this 10-bit premium stays signalable and must not be collapsed to 1.
-pub const MIN_BASE_FEE_BITS: u64 = 10;
+/// Intentional vs elastic room quiet floor of [`ELASTIC_FEE_FLOOR_BITS`] (`0.000001 XCR`): rooms
+/// may fall to the elastic floor under `elastic_fee_rooms`; this 10x premium stays signalable and
+/// must not be collapsed to the elastic floor.
+pub const MIN_BASE_FEE_BITS: u128 = 10_000_000;
+
+/// Elastic quiet-era fee floor (`1,000,000 bits = 0.000001 XCR`), matching the legacy 1-bit elastic
+/// floor at 6 decimal places.
+pub const ELASTIC_FEE_FLOOR_BITS: u128 = 1_000_000;
 
 /// How a node's refusal starts when a payment is turned away by the recipient's own deposit
 /// filter, so wallets can recognise it and tell the sender plainly. Reply text only; nothing
@@ -118,7 +129,7 @@ pub use transactions::*;
 pub use vault_state::*;
 
 #[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "split into `account_state` and `vault_state`")]
+#[deprecated(since = "0.5.7", note = "split into `account_state` and `vault_state`")]
 pub mod accounts {
     pub use super::account_state::*;
     pub use super::vault_state::*;
@@ -126,7 +137,7 @@ pub mod accounts {
 
 #[allow(dead_code, deprecated, unused_imports)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "split into `state_commitment` and `credchip_status`"
 )]
 pub mod commitment {
@@ -135,7 +146,7 @@ pub mod commitment {
 }
 
 #[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
+#[deprecated(since = "0.5.7", note = "renamed to `inheritance`")]
 pub mod legacy_policy {
     pub use super::inheritance::*;
 }
@@ -143,14 +154,16 @@ pub mod legacy_policy {
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS` (docs/NAMING_MIGRATION.md)"
 )]
 pub const ENDURANCE_EPOCH_DRIP_DIVISOR: u64 = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS;

@@ -34,10 +34,15 @@
 
 //! Sequential iterated-SHA-256 epoch-seed anti-grinding delay (`VdfSeedProof`).
 
+use alloc::vec::Vec;
 use xcr_crypto::domain_hash;
 use xcr_primitives::{EpochId, Hash32};
 
 pub const DEFAULT_SEED_VDF_ITERATIONS: u32 = 4_096;
+/// Mainnet target sequential VDF iteration count (`Q-03` PQ beacon).
+pub const MAINNET_SEED_VDF_ITERATIONS: u32 = 65_536;
+/// Nominal checkpoint count for [`MAINNET_SEED_VDF_ITERATIONS`] (16 segments of 4,096 steps).
+pub const MAINNET_SEED_VDF_CHECKPOINTS: u32 = 16;
 pub const SEED_VDF_CHECKPOINT_STRIDE: u32 = 512;
 
 /// Timestamp observation signed by an active validator during epoch sealing.
@@ -97,13 +102,30 @@ pub fn prove_ungrindable_epoch_seed(
     }
 }
 
+/// Combines `>= 2f + 1` committee hash-chain VRF reveals via XOR (`Q-03`).
+///
+/// Order-independent (commutative and associative). Returns `[0u8; 32]` if `reveals` is empty.
+pub fn combine_vrf_reveals(reveals: &[[u8; 32]]) -> [u8; 32] {
+    let mut acc = [0u8; 32];
+    for r in reveals {
+        for (a, b) in acc.iter_mut().zip(r.iter()) {
+            *a ^= *b;
+        }
+    }
+    acc
+}
+
 /// Verifies a [`VdfSeedProof`] against its public inputs and intermediate segment checkpoints.
+/// Rejects `proof.iterations == 0` (a zero-step proof skips the sequential delay entirely).
 pub fn verify_ungrindable_epoch_seed(
     prev_seed: &Hash32,
     quorum_cert_digest: &Hash32,
     sorted_share_root: &Hash32,
     proof: &VdfSeedProof,
 ) -> bool {
+    if proof.iterations == 0 {
+        return false;
+    }
     let expected_pre = domain_hash(
         "XCR.SEED.PRE_VDF.V1",
         &[
@@ -116,11 +138,7 @@ pub fn verify_ungrindable_epoch_seed(
     if proof.pre_delay_seed != expected_pre {
         return false;
     }
-    let expected_ckpt_count = if proof.iterations == 0 {
-        0
-    } else {
-        ((proof.iterations - 1) / SEED_VDF_CHECKPOINT_STRIDE) as usize
-    };
+    let expected_ckpt_count = ((proof.iterations - 1) / SEED_VDF_CHECKPOINT_STRIDE) as usize;
     if proof.checkpoints.len() != expected_ckpt_count {
         return false;
     }
@@ -136,6 +154,21 @@ pub fn verify_ungrindable_epoch_seed(
         }
     }
     cur == proof.output_seed
+}
+
+/// Verifies a [`VdfSeedProof`] and enforces `proof.iterations == expected_iterations` (rejecting
+/// `expected_iterations == 0`).
+pub fn verify_ungrindable_epoch_seed_exact(
+    prev_seed: &Hash32,
+    quorum_cert_digest: &Hash32,
+    sorted_share_root: &Hash32,
+    proof: &VdfSeedProof,
+    expected_iterations: u32,
+) -> bool {
+    if expected_iterations == 0 || proof.iterations != expected_iterations {
+        return false;
+    }
+    verify_ungrindable_epoch_seed(prev_seed, quorum_cert_digest, sorted_share_root, proof)
 }
 
 /// Output of a full sequential delay bound to the outgoing certificate and the sorted Share-DAG root.
@@ -219,8 +252,11 @@ mod tests {
         assert!(committed_seed_after_delay(&prev, &qc, &shares_b, &proof_a).is_none());
 
         let skipped = prove_ungrindable_epoch_seed(&prev, epoch, &qc, &shares_a, 0);
-        assert!(verify_ungrindable_epoch_seed(
+        assert!(!verify_ungrindable_epoch_seed(
             &prev, &qc, &shares_a, &skipped
+        ));
+        assert!(!verify_ungrindable_epoch_seed_exact(
+            &prev, &qc, &shares_a, &skipped, 0
         ));
         assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &skipped).is_none());
         assert_ne!(seed_a, skipped.output_seed);
@@ -233,6 +269,20 @@ mod tests {
             SEED_VDF_CHECKPOINT_STRIDE + 1,
         );
         assert!(verify_ungrindable_epoch_seed(&prev, &qc, &shares_a, &short));
+        assert!(verify_ungrindable_epoch_seed_exact(
+            &prev,
+            &qc,
+            &shares_a,
+            &short,
+            SEED_VDF_CHECKPOINT_STRIDE + 1
+        ));
+        assert!(!verify_ungrindable_epoch_seed_exact(
+            &prev,
+            &qc,
+            &shares_a,
+            &short,
+            DEFAULT_SEED_VDF_ITERATIONS
+        ));
         assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &short).is_none());
         assert_ne!(seed_a, short.output_seed);
 

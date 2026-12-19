@@ -36,6 +36,7 @@
 //! `lane_id: u32, lane_seq: u64` lets 50+ store POS registers or backend workers sharing one
 //! merchant `Spending Account` sign and settle payments concurrently out-of-order without colliding
 //! on a single sequential `nonce: u64`.
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 #[allow(clippy::too_many_arguments)]

@@ -34,11 +34,13 @@
 
 //! How an archive record is stored: a kind byte, then the fields of that kind, one line each.
 
+use alloc::vec::Vec;
 use xcr_codec::{struct_codec, wire_table};
-use xcr_contracts::wire::{Addr, Codec, Flag01, Hash, List32, Sampler, U32, U64};
+use xcr_contracts::wire::{Addr, Codec, Epoch, Flag01, Hash, List32, Sampler, U32, U64, U128};
 
 use super::{
-    ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, MAX_ARCHIVE_BATCH, SNAPSHOT_CHUNK,
+    ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, EXTENDED_SNAPSHOT_CHUNK,
+    MAX_ARCHIVE_BATCH, RetiredEraRecord, SNAPSHOT_CHUNK,
 };
 
 /// An archived account, in the bytes of [`ArchivedAccountLeaf::to_bytes`].
@@ -65,6 +67,7 @@ impl Codec<ArchivedAccountLeaf> for Leaf {
             nonce: U64.sample(s),
             daily_limit: Amt.sample(s),
             archived_at_epoch: Epoch.sample(s),
+            archive_seq: U64.sample(s),
             aux_commitment: match s.mode {
                 xcr_contracts::wire::SampleMode::Smallest => xcr_primitives::Hash32::ZERO,
                 _ => Hash.sample(s),
@@ -76,7 +79,17 @@ impl Codec<ArchivedAccountLeaf> for Leaf {
 const LEAF_BYTES: usize = super::ARCHIVED_ACCOUNT_LEAF_BYTES;
 
 struct_codec! {
-    Stub for ArchivedAccountStub { nonce_floor: U64, outstanding: U32, archived_bits: U64 }
+    Stub for ArchivedAccountStub { nonce_floor: U64, outstanding: U32, archived_bits: U128 }
+}
+
+struct_codec! {
+    RetiredEra for RetiredEraRecord {
+        era: U32,
+        frozen_note_root: Hash,
+        retired_at_epoch: U64,
+        unspent_archive_root: Hash,
+        evicted_nullifier_count: U64,
+    }
 }
 
 wire_table! {
@@ -89,6 +102,15 @@ wire_table! {
     2 => Snapshot {
         roots: List32(0..=SNAPSHOT_CHUNK, (Hash, U32)),
         stubs: List32(0..=SNAPSHOT_CHUNK, (Addr, Stub)),
+    },
+    3 => StateSnapshot {
+        root_only_min_post_archive_nonce: U64,
+        root_only_archive_epoch_waterline: Epoch,
+        dust_swept_bits: U128,
+        next_archive_seq: U64,
+        retired_era_archives: List32(0..=EXTENDED_SNAPSHOT_CHUNK, RetiredEra),
+        pq_pool_frozen_era_roots: List32(0..=EXTENDED_SNAPSHOT_CHUNK, Hash),
+        pq_pool_era_retired_at: List32(0..=EXTENDED_SNAPSHOT_CHUNK, (U32, U64)),
     },
 }
 

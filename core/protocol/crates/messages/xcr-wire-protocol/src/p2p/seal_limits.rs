@@ -35,6 +35,7 @@
 //! What one epoch seal may carry: its limits, and the reserves its contract operations spend from.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// Most contract operations one seal may put in order. Operations a seal has no room for wait
 /// for the next one.
@@ -210,7 +211,7 @@ impl SealReserves {
     pub fn encoded_len(&self) -> usize {
         4 + self.account_nonce_pins.len() * 40
             + 4
-            + self.stealth.len() * 40
+            + self.stealth.len() * 48
             + self.pool.map_or(0, |_| 40)
             + self.relay.map_or(0, |_| 44)
             + self.dag_batches.map_or(0, |_| 40)
@@ -288,11 +289,21 @@ impl SealReserves {
             MAX_SEAL_RESERVED_ACCOUNTS,
             first & !RESERVES_FLAGS_MASK,
         )?;
-        let stealth_count = take_u32(bytes, pos)?;
-        let stealth = list(bytes, pos, MAX_SEAL_RESERVED_STEALTH, stealth_count)?
-            .into_iter()
-            .map(|(address, bits)| (address, Amount::from_bits(bits)))
-            .collect();
+        let stealth_count = take_u32(bytes, pos)? as usize;
+        if stealth_count > MAX_SEAL_RESERVED_STEALTH
+            || stealth_count > bytes.get(*pos..)?.len() / 48
+        {
+            return None;
+        }
+        let mut stealth: Vec<(Address, Amount)> = Vec::with_capacity(stealth_count);
+        for _ in 0..stealth_count {
+            let address = Address::from_bytes(take32(bytes, pos)?);
+            let amount = Amount::from_bits(take_u128(bytes, pos)?);
+            if amount.is_zero() || stealth.last().is_some_and(|(last, _)| *last >= address) {
+                return None;
+            }
+            stealth.push((address, amount));
+        }
         let pool = if has_pool {
             let digest = Hash32::from_bytes(take32(bytes, pos)?);
             let spends = take_u32(bytes, pos)?;
@@ -315,6 +326,9 @@ impl SealReserves {
             let receipt_bundle_digest = Hash32::from_bytes(take32(bytes, pos)?);
             let confirm_ms = take_u64(bytes, pos)?;
             let relay_count = take_u32(bytes, pos)?;
+            if relay_count == 0 {
+                return None;
+            }
             Some(SealRelayRef {
                 receipt_bundle_digest,
                 confirm_ms,
@@ -327,7 +341,7 @@ impl SealReserves {
             let digest = Hash32::from_bytes(take32(bytes, pos)?);
             let wave_count = take_u32(bytes, pos)?;
             let op_count = take_u32(bytes, pos)?;
-            if wave_count == 0 {
+            if wave_count == 0 || op_count == 0 || op_count as usize > MAX_SEAL_OPS {
                 return None;
             }
             Some(SealDagOrderRef {
@@ -356,8 +370,18 @@ impl SealReserves {
 /// A node that catches up checks a chain of these, each certified by the committee the one
 /// before it elected, instead of trusting a peer's word for the epoch, its seed or its
 /// committee.
+/// Current [`SealHeader`] wire version (`2`).
+pub const SEAL_HEADER_VERSION_V2: u16 = 2;
+
+/// Maximum trailing extension bytes allowed inside a [`SealHeader`].
+pub const MAX_SEAL_HEADER_EXTENSIONS_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealHeader {
+    /// Header schema version (default [`SEAL_HEADER_VERSION_V2`] = `2`).
+    pub version: u16,
+    /// Target shard identifier (`0` for the primary shard).
+    pub shard_id: ShardId,
     /// The epoch the seal closes.
     pub epoch: EpochId,
     /// That epoch's seed.
@@ -366,6 +390,16 @@ pub struct SealHeader {
     pub prev_seal_id: Hash32,
     /// The time the seal carries.
     pub time_unix: u64,
+    /// Commitment to the chain domain (`(chain_id, genesis_hash)`).
+    pub chain_domain_hash: Hash32,
+    /// Post-seal state root commitment.
+    pub state_root: Hash32,
+    /// Cumulative verified PoNC work through this seal.
+    pub cumulative_ponc_work: u128,
+    /// Merkle root of epoch miner/relay payouts.
+    pub payout_root: Hash32,
+    /// Digest of the epoch relay-forwarding context.
+    pub relay_context_digest: Hash32,
     /// The seal's contents: its contract operations, their reserves, the fees it settles and
     /// the shares it pays (`xcr_epoch_kernel::seal::seal_body_digest`).
     pub body_digest: Hash32,
@@ -375,35 +409,110 @@ pub struct SealHeader {
     pub next_committee_root: Hash32,
     /// The Security Endurance Pool's balance once the seal is applied.
     pub endurance_after: Amount,
+    /// Optional trailing forward-compatible extension bytes (at most
+    /// [`MAX_SEAL_HEADER_EXTENSIONS_BYTES`]).
+    pub extensions: Vec<u8>,
+}
+
+impl Default for SealHeader {
+    fn default() -> Self {
+        Self {
+            version: SEAL_HEADER_VERSION_V2,
+            shard_id: 0,
+            epoch: EpochId(0),
+            epoch_seed: Hash32::ZERO,
+            prev_seal_id: Hash32::ZERO,
+            time_unix: 0,
+            chain_domain_hash: Hash32::ZERO,
+            state_root: Hash32::ZERO,
+            cumulative_ponc_work: 0,
+            payout_root: Hash32::ZERO,
+            relay_context_digest: Hash32::ZERO,
+            body_digest: Hash32::ZERO,
+            next_epoch_seed: Hash32::ZERO,
+            next_committee_root: Hash32::ZERO,
+            endurance_after: Amount::ZERO,
+            extensions: Vec::new(),
+        }
+    }
 }
 
 impl SealHeader {
-    /// Bytes of an encoded header.
-    pub const ENCODED_LEN: usize = 8 + 32 + 32 + 8 + 32 + 32 + 32 + 8;
+    /// Fixed V2 encoded byte length (when `extensions` is empty, including its 4-byte length prefix).
+    pub const ENCODED_LEN: usize =
+        2 + 2 + 8 + 32 + 32 + 8 + 32 + 32 + 16 + 32 + 32 + 32 + 32 + 32 + 16 + 4;
 
-    /// `epoch (8) ‖ epoch seed (32) ‖ previous seal id (32) ‖ time (8) ‖ body digest (32) ‖
-    /// next epoch seed (32) ‖ next committee root (32) ‖ endurance pool after (8)`.
+    /// Exact encoded byte length including `extensions`.
+    pub fn encoded_len(&self) -> usize {
+        Self::ENCODED_LEN + self.extensions.len()
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(self.epoch_seed.as_bytes());
         out.extend_from_slice(self.prev_seal_id.as_bytes());
         out.extend_from_slice(&self.time_unix.to_le_bytes());
+        out.extend_from_slice(self.chain_domain_hash.as_bytes());
+        out.extend_from_slice(self.state_root.as_bytes());
+        out.extend_from_slice(&self.cumulative_ponc_work.to_le_bytes());
+        out.extend_from_slice(self.payout_root.as_bytes());
+        out.extend_from_slice(self.relay_context_digest.as_bytes());
         out.extend_from_slice(self.body_digest.as_bytes());
         out.extend_from_slice(self.next_epoch_seed.as_bytes());
         out.extend_from_slice(self.next_committee_root.as_bytes());
         out.extend_from_slice(&self.endurance_after.bits().to_le_bytes());
+        let ext_len = u32::try_from(self.extensions.len())
+            .expect("SealHeader extensions length exceeds u32::MAX");
+        out.extend_from_slice(&ext_len.to_le_bytes());
+        out.extend_from_slice(&self.extensions);
     }
 
     pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let mut cur = *pos;
+        let version = take_u16(bytes, &mut cur)?;
+        if version != SEAL_HEADER_VERSION_V2 {
+            return None;
+        }
+        let shard_id = take_u16(bytes, &mut cur)?;
+        let epoch = EpochId(take_u64(bytes, &mut cur)?);
+        let epoch_seed = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let prev_seal_id = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let time_unix = take_u64(bytes, &mut cur)?;
+        let chain_domain_hash = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let state_root = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let cumulative_ponc_work = take_u128(bytes, &mut cur)?;
+        let payout_root = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let relay_context_digest = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let body_digest = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let next_epoch_seed = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let next_committee_root = Hash32::from_bytes(take32(bytes, &mut cur)?);
+        let endurance_after = Amount::from_bits(take_u128(bytes, &mut cur)?);
+        let ext_len = take_u32(bytes, &mut cur)? as usize;
+        if ext_len > MAX_SEAL_HEADER_EXTENSIONS_BYTES {
+            return None;
+        }
+        let ext_end = cur.checked_add(ext_len)?;
+        let extensions = bytes.get(cur..ext_end)?.to_vec();
+        *pos = ext_end;
         Some(Self {
-            epoch: EpochId(take_u64(bytes, pos)?),
-            epoch_seed: Hash32::from_bytes(take32(bytes, pos)?),
-            prev_seal_id: Hash32::from_bytes(take32(bytes, pos)?),
-            time_unix: take_u64(bytes, pos)?,
-            body_digest: Hash32::from_bytes(take32(bytes, pos)?),
-            next_epoch_seed: Hash32::from_bytes(take32(bytes, pos)?),
-            next_committee_root: Hash32::from_bytes(take32(bytes, pos)?),
-            endurance_after: Amount::from_bits(take_u64(bytes, pos)?),
+            version,
+            shard_id,
+            epoch,
+            epoch_seed,
+            prev_seal_id,
+            time_unix,
+            chain_domain_hash,
+            state_root,
+            cumulative_ponc_work,
+            payout_root,
+            relay_context_digest,
+            body_digest,
+            next_epoch_seed,
+            next_committee_root,
+            endurance_after,
+            extensions,
         })
     }
 }
@@ -411,16 +520,17 @@ impl SealHeader {
 /// Most contract operation ids one [`P2pMessage::RequestContractOps`] may ask for.
 pub const MAX_REQUESTED_CONTRACT_OPS: usize = MAX_SEAL_OPS;
 
-/// Most bytes the shares of one seal may take on the wire, so a seal proposal (shares,
-/// operation ids, header and a quantum-safe proposer signature) always fits one transport
-/// packet.
-pub const MAX_SEAL_SHARES_WIRE_BYTES: usize = 100 * 1024;
+/// Most bytes the shares of one seal may take on the wire (`256 KiB`), sized so 512 compact
+/// shares always fit inside one transport packet alongside operation ids, header, and a
+/// quantum-safe proposer signature.
+pub const MAX_SEAL_SHARES_WIRE_BYTES: usize = 256 * 1024;
 const _: () = assert!(
     MAX_SEAL_SHARES_WIRE_BYTES
         + 4
         + MAX_SEAL_OPS * 32
         + 8
-        + (MAX_SEAL_RESERVED_ACCOUNTS + MAX_SEAL_RESERVED_STEALTH) * 40
+        + MAX_SEAL_RESERVED_ACCOUNTS * 40
+        + MAX_SEAL_RESERVED_STEALTH * 48
         + 40
         + 44
         + 40
@@ -446,7 +556,7 @@ const _: () = assert!(
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `MAX_SEAL_RESERVED_ACCOUNTS` (docs/NAMING_MIGRATION.md)"
 )]
 pub const MAX_SEAL_RESERVED_POCKETS: usize = MAX_SEAL_RESERVED_ACCOUNTS;
@@ -492,7 +602,7 @@ mod tail_extension_tests {
             1u32,
             "no high flags set when pool/relay/dag are all None"
         );
-        assert_eq!(v1_bytes.len(), 4 + 40 + 4 + 40);
+        assert_eq!(v1_bytes.len(), 4 + 40 + 4 + 48);
 
         // Exercise all 8 combinations of (pool, relay, dag_batches).
         for has_pool in [false, true] {

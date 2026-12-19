@@ -57,7 +57,10 @@ mod orders;
 mod paychan;
 mod polls;
 mod pq_pool;
+pub use pq_pool::MAX_RECENT_PQ_POOL_ROOTS;
 mod prices;
+use alloc::vec;
+use alloc::vec::Vec;
 pub use prices::{
     MAX_ACTIVE_PRICE_FEEDS, MAX_ORACLE_AGE_SECS, MAX_REPORTERS_PER_FEED,
     ORACLE_MIN_REPORTER_BALANCE_BITS,
@@ -87,16 +90,151 @@ impl LedgerState {
         }
     }
 
-    pub fn apply_in_memory(&mut self, record: WalRecord, update_acc: bool) {
-        self.mark_state_dirty();
-        let debits = crate::account_spending::contract_debits(&self.accounts, &record);
-        let applied = self.apply_record_in_memory(record, update_acc);
-        if applied && !debits.is_empty() {
-            self.charge_contract_debits(debits, update_acc);
+    /// Drains any leaf keys recorded by `state_tree` into [`Self::epoch_mutated_keys`].
+    #[inline]
+    pub(crate) fn flush_state_tree_mutations(&mut self) {
+        self.epoch_mutated_keys
+            .extend(self.state_tree.drain_recorded_mutations());
+    }
+
+    /// Like [`Self::flush_state_tree_mutations`], also recording every leaf key newly inserted
+    /// into [`Self::epoch_mutated_keys`] so [`crate::LedgerUndoLog`] can revert it in `O(k log N)`.
+    #[inline]
+    pub(crate) fn flush_state_tree_mutations_tracking(&mut self, newly_added: &mut Vec<Hash32>) {
+        for key in self.state_tree.drain_recorded_mutations() {
+            if self.epoch_mutated_keys.insert(key) {
+                newly_added.push(key);
+            }
         }
     }
 
-    fn apply_record_in_memory(&mut self, record: WalRecord, update_acc: bool) -> bool {
+    pub fn apply_in_memory(&mut self, record: WalRecord, update_acc: bool) {
+        self.mark_state_dirty();
+        let debits = crate::account_spending::contract_debits(&self.accounts, &record);
+        let applied = self.apply_record_in_memory(record, update_acc, None);
+        if applied && !debits.is_empty() {
+            let prev_rec = update_acc.then(|| self.state_tree.set_mutation_recording(true));
+            self.charge_contract_debits(debits, update_acc);
+            if let Some(prev) = prev_rec {
+                self.state_tree.set_mutation_recording(prev);
+                self.flush_state_tree_mutations();
+            }
+        }
+    }
+
+    /// Like [`Self::apply_in_memory`], recording leaf keys newly added to
+    /// [`Self::epoch_mutated_keys`] into `newly_mutated` for `O(k)` undo rollback.
+    pub(crate) fn apply_in_memory_tracking(
+        &mut self,
+        record: WalRecord,
+        update_acc: bool,
+        newly_mutated: &mut Vec<Hash32>,
+    ) {
+        self.mark_state_dirty();
+        let debits = crate::account_spending::contract_debits(&self.accounts, &record);
+        let applied = self.apply_record_in_memory(record, update_acc, Some(newly_mutated));
+        if applied && !debits.is_empty() {
+            let prev_rec = update_acc.then(|| self.state_tree.set_mutation_recording(true));
+            self.charge_contract_debits(debits, update_acc);
+            if let Some(prev) = prev_rec {
+                self.state_tree.set_mutation_recording(prev);
+                self.flush_state_tree_mutations_tracking(newly_mutated);
+            }
+        }
+    }
+
+    /// Applies a snapshot record during explicit snapshot restoration. Unlike
+    /// [`Self::apply_in_memory`], this accepts [`WalRecord::SnapshotPqPool`].
+    pub fn apply_snapshot_record(&mut self, record: WalRecord, update_acc: bool) -> bool {
+        self.mark_state_dirty();
+        match record {
+            WalRecord::SnapshotPqPool {
+                nullifiers,
+                notes,
+                roots,
+                frontier,
+                pool_balance,
+            } => {
+                let prev_rec = update_acc.then(|| self.state_tree.set_mutation_recording(true));
+                self.apply_snapshot_pq_pool(
+                    nullifiers,
+                    notes,
+                    roots,
+                    frontier,
+                    pool_balance,
+                    update_acc,
+                );
+                if let Some(prev) = prev_rec {
+                    self.state_tree.set_mutation_recording(prev);
+                    self.flush_state_tree_mutations();
+                }
+                true
+            }
+            other => {
+                self.apply_in_memory(other, update_acc);
+                true
+            }
+        }
+    }
+
+    /// Like [`Self::apply_snapshot_record`], recording leaf keys newly added to
+    /// [`Self::epoch_mutated_keys`] into `newly_mutated` for `O(k)` undo rollback.
+    pub(crate) fn apply_snapshot_record_tracking(
+        &mut self,
+        record: WalRecord,
+        update_acc: bool,
+        newly_mutated: &mut Vec<Hash32>,
+    ) -> bool {
+        self.mark_state_dirty();
+        match record {
+            WalRecord::SnapshotPqPool {
+                nullifiers,
+                notes,
+                roots,
+                frontier,
+                pool_balance,
+            } => {
+                let prev_rec = update_acc.then(|| self.state_tree.set_mutation_recording(true));
+                self.apply_snapshot_pq_pool(
+                    nullifiers,
+                    notes,
+                    roots,
+                    frontier,
+                    pool_balance,
+                    update_acc,
+                );
+                if let Some(prev) = prev_rec {
+                    self.state_tree.set_mutation_recording(prev);
+                    self.flush_state_tree_mutations_tracking(newly_mutated);
+                }
+                true
+            }
+            other => {
+                self.apply_in_memory_tracking(other, update_acc, newly_mutated);
+                true
+            }
+        }
+    }
+
+    fn apply_record_in_memory(
+        &mut self,
+        record: WalRecord,
+        update_acc: bool,
+        newly_mutated: Option<&mut Vec<Hash32>>,
+    ) -> bool {
+        let prev_rec = update_acc.then(|| self.state_tree.set_mutation_recording(true));
+        let applied = self.apply_record_in_memory_inner(record, update_acc);
+        if let Some(prev) = prev_rec {
+            self.state_tree.set_mutation_recording(prev);
+            match newly_mutated {
+                Some(out) => self.flush_state_tree_mutations_tracking(out),
+                None => self.flush_state_tree_mutations(),
+            }
+        }
+        applied
+    }
+
+    fn apply_record_in_memory_inner(&mut self, record: WalRecord, update_acc: bool) -> bool {
         match record {
             WalRecord::OpenSeal { epoch, time_unix } => {
                 self.apply_open_seal(epoch, time_unix);
@@ -142,23 +280,20 @@ impl LedgerState {
                 fee_burned,
                 nullifier,
                 epoch,
-            } => {
-                self.apply_record_fast_finality(
-                    tx_id,
-                    sender,
-                    new_nonce,
-                    new_balance,
-                    new_daily_spent,
-                    day_index,
-                    recipient_stealth,
-                    stealth_amount,
-                    fee_burned,
-                    nullifier,
-                    epoch,
-                    update_acc,
-                );
-                true
-            }
+            } => self.apply_record_fast_finality(
+                tx_id,
+                sender,
+                new_nonce,
+                new_balance,
+                new_daily_spent,
+                day_index,
+                recipient_stealth,
+                stealth_amount,
+                fee_burned,
+                nullifier,
+                epoch,
+                update_acc,
+            ),
             WalRecord::RecordEpochSettlement {
                 epoch,
                 minted_emission,
@@ -198,6 +333,34 @@ impl LedgerState {
             }
             WalRecord::SetForwardingPhi { phi_bytes } => {
                 self.apply_set_forwarding_phi(phi_bytes, update_acc);
+                true
+            }
+            WalRecord::SnapshotPqPool { .. } => {
+                // Refused during normal replay; only accepted via `apply_snapshot_record`.
+                false
+            }
+            WalRecord::RecordPayoutRoot { .. } | WalRecord::RecordHolderTallyRoot { .. } => true,
+            WalRecord::RecordArchivedBatchRoot { batch } => {
+                self.apply_archived_batch_root_mem(batch, update_acc);
+                true
+            }
+            WalRecord::RecordExtensionEntry { entry } => {
+                self.apply_extension_entry_mem(entry, update_acc);
+                true
+            }
+            WalRecord::UpsertSwapOffer { offer } => {
+                self.apply_upsert_swap_offer_mem(offer, update_acc)
+            }
+            WalRecord::RemoveSwapOffer { offer_id } => {
+                self.apply_remove_swap_offer_mem(&offer_id, update_acc);
+                true
+            }
+            WalRecord::SetExtensionLocked {
+                extension_id,
+                asset_id,
+                amount,
+            } => {
+                self.set_extension_locked_mem(extension_id, asset_id, amount, update_acc);
                 true
             }
             WalRecord::UpsertVault {
@@ -269,10 +432,7 @@ impl LedgerState {
                 channel,
                 account_updates,
                 fee_burned,
-            } => {
-                self.apply_upsert_pay_chan(channel, account_updates, fee_burned, update_acc);
-                true
-            }
+            } => self.apply_upsert_pay_chan(channel, account_updates, fee_burned, update_acc),
             WalRecord::SettleCheck {
                 check_id,
                 account_updates,
@@ -557,20 +717,17 @@ impl LedgerState {
                 new_pool_balance,
                 account_updates,
                 fee_burned,
-            } => {
-                self.apply_upsert_pq_pool(
-                    tx_id,
-                    nullifiers,
-                    notes,
-                    roots,
-                    frontier,
-                    new_pool_balance,
-                    account_updates,
-                    fee_burned,
-                    update_acc,
-                );
-                true
-            }
+            } => self.apply_upsert_pq_pool(
+                tx_id,
+                nullifiers,
+                notes,
+                roots,
+                frontier,
+                new_pool_balance,
+                account_updates,
+                fee_burned,
+                update_acc,
+            ),
             WalRecord::UpsertLiquidityPool {
                 tx_id,
                 pool,
@@ -695,17 +852,36 @@ impl LedgerState {
                 continue;
             }
             let new_active = !ord.closed && ord.remaining_units > 0;
-            let new_locked = if !ord.closed {
-                ord.escrowed_xcr.bits() as u128
+            let new_locked = if new_active {
+                ord.escrowed_xcr.bits()
             } else {
+                if !ord.closed {
+                    debug_assert!(
+                        ord.escrowed_xcr.is_zero(),
+                        "open order with remaining_units == 0 must have escrowed_xcr == 0"
+                    );
+                }
                 0
             };
             let new_h = (update_acc && new_active).then(|| order_leaf_hash(&ord));
-            let old = self.book_orders.insert(oid, ord);
+            let new_index_key = new_active.then(|| Self::order_index_key(&ord));
+            let old = if new_active {
+                self.book_orders.insert(oid, ord)
+            } else {
+                // Prune closed / zero-remaining orders from hot RAM; `max_order_seq` is retained
+                // separately and closed orders do not enter `state_tree`.
+                self.book_orders.remove(&oid)
+            };
+            if let Some(prev) = old.as_ref().filter(|o| !o.closed && o.remaining_units > 0) {
+                self.open_order_index.remove(&Self::order_index_key(prev));
+            }
+            if let Some(key) = new_index_key {
+                self.open_order_index.insert(key, ());
+            }
             let old_locked = old
                 .as_ref()
-                .filter(|o| !o.closed)
-                .map_or(0, |o| o.escrowed_xcr.bits() as u128);
+                .filter(|o| !o.closed && o.remaining_units > 0)
+                .map_or(0, |o| o.escrowed_xcr.bits());
             self.locked_contracts_total_bits =
                 self.locked_contracts_total_bits - old_locked + new_locked;
             if ord_seq > self.max_order_seq {
@@ -726,7 +902,11 @@ impl LedgerState {
             self.state_tree.replace(old_seq_h.as_ref(), new_seq_h);
         }
         for (owner, aid, new_units) in asset_updates {
-            let old_units = self.asset_balances.insert((owner, aid), new_units);
+            let old_units = if new_units == 0 {
+                self.asset_balances.remove(&(owner, aid))
+            } else {
+                self.asset_balances.insert((owner, aid), new_units)
+            };
             if update_acc {
                 let old_h = old_units
                     .filter(|&u| u > 0)
@@ -777,25 +957,23 @@ impl LedgerState {
         fee_burned: Amount,
         update_acc: bool,
     ) {
+        let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
         for (addr, new_bal) in account_updates {
             if let Some(sp) = self.accounts.get_mut(&addr) {
                 let old_bal = sp.state.balance;
-                let old_p = account_leaf_hash(&addr, &sp.state);
+                let old_p = account_leaf_hash(&addr, &sp.public_key, &sp.state);
                 sp.state.balance = new_bal;
+                sp.state.touch(active_epoch);
                 self.accounts_total_bits =
-                    self.accounts_total_bits - (old_bal.bits() as u128) + (new_bal.bits() as u128);
+                    self.accounts_total_bits - old_bal.bits() + new_bal.bits();
                 if update_acc {
-                    let new_p = account_leaf_hash(&addr, &sp.state);
+                    let new_p = account_leaf_hash(&addr, &sp.public_key, &sp.state);
                     self.state_tree.replace(Some(&old_p), Some(new_p));
                 }
             }
         }
         if !fee_burned.is_zero() {
-            self.circulating_supply = self
-                .circulating_supply
-                .checked_sub(fee_burned)
-                .unwrap_or(Amount::ZERO);
-            self.total_burned = self.total_burned.saturating_add(fee_burned);
+            let _ = self.apply_burn(active_epoch, fee_burned);
         }
     }
 }
@@ -818,3 +996,401 @@ impl LedgerState {
     }
 }
 // xcr-rename: keep-end
+
+#[cfg(test)]
+mod ram_bounding_tests {
+    use super::*;
+    use crate::records::{StoredDrop, StoredHeldPayment, StoredPayChannel, StoredSessionState};
+    use xcr_crypto::{PublicKey, SignatureScheme};
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_order(
+        tag: u8,
+        seq: u64,
+        asset_id: Hash32,
+        is_sell_asset: bool,
+        price: u128,
+        remaining_units: u64,
+        escrowed_xcr: Amount,
+        closed: bool,
+    ) -> StoredOrder {
+        StoredOrder {
+            order_id: Hash32([tag; 32]),
+            seq_priority: seq,
+            maker: Address::from_bytes([0x10; 32]),
+            asset_id,
+            is_sell_asset,
+            remaining_units,
+            price_bits_per_unit: price,
+            escrowed_xcr,
+            closed,
+        }
+    }
+
+    #[test]
+    fn closed_orders_and_zero_asset_balances_are_pruned_with_consistent_state_root() {
+        let mut st = LedgerState::new();
+        let owner = Address::from_bytes([0x11; 32]);
+        let asset = Hash32([0xAA; 32]);
+        let oid = Hash32([0x01; 32]);
+
+        st.apply_in_memory(
+            WalRecord::UpsertOrderBook {
+                tx_id: Hash32([0x50; 32]),
+                order_updates: vec![test_order(
+                    0x01,
+                    10,
+                    asset,
+                    false,
+                    500,
+                    20,
+                    Amount::from_bits(10_000),
+                    false,
+                )],
+                asset_updates: vec![(owner, asset, 100)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(st.book_orders.contains_key(&oid));
+        assert_eq!(st.open_order_index.len(), 1);
+        assert_eq!(st.asset_balances.get(&(owner, asset)), Some(&100));
+        assert_eq!(st.locked_contracts_total_bits, 10_000);
+        let root_open = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), root_open);
+
+        // Close order and zero out asset balance: both must be pruned from hot RAM while
+        // preserving `max_order_seq` and state-root consistency.
+        st.apply_in_memory(
+            WalRecord::UpsertOrderBook {
+                tx_id: Hash32([0x51; 32]),
+                order_updates: vec![test_order(
+                    0x01,
+                    10,
+                    asset,
+                    false,
+                    500,
+                    0,
+                    Amount::ZERO,
+                    true,
+                )],
+                asset_updates: vec![(owner, asset, 0)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(!st.book_orders.contains_key(&oid));
+        assert!(st.open_order_index.is_empty());
+        assert!(!st.asset_balances.contains_key(&(owner, asset)));
+        assert_eq!(st.locked_contracts_total_bits, 0);
+        assert_eq!(st.max_order_seq, 10);
+        let root_closed = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), root_closed);
+
+        // Zeroing via `UpsertToken` also prunes `asset_balances`.
+        st.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0x52; 32]),
+                asset: None,
+                balance_updates: vec![(owner, asset, 50)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert_eq!(st.asset_balances.get(&(owner, asset)), Some(&50));
+        st.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0x53; 32]),
+                asset: None,
+                balance_updates: vec![(owner, asset, 0)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(!st.asset_balances.contains_key(&(owner, asset)));
+        let root_tok = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), root_tok);
+    }
+
+    #[test]
+    fn open_order_index_returns_best_bids_and_asks_in_price_time_order() {
+        let mut st = LedgerState::new();
+        let asset_a = Hash32([0xA1; 32]);
+        let asset_b = Hash32([0xB2; 32]);
+
+        st.apply_in_memory(
+            WalRecord::UpsertOrderBook {
+                tx_id: Hash32([0x60; 32]),
+                order_updates: vec![
+                    // Bids on asset_a: best is price 200 (seq 2 before seq 5), then price 150.
+                    test_order(
+                        0x11,
+                        5,
+                        asset_a,
+                        false,
+                        200,
+                        10,
+                        Amount::from_bits(2_000),
+                        false,
+                    ),
+                    test_order(
+                        0x12,
+                        2,
+                        asset_a,
+                        false,
+                        200,
+                        10,
+                        Amount::from_bits(2_000),
+                        false,
+                    ),
+                    test_order(
+                        0x13,
+                        1,
+                        asset_a,
+                        false,
+                        150,
+                        10,
+                        Amount::from_bits(1_500),
+                        false,
+                    ),
+                    // Asks on asset_a: best is price 210 (seq 3 before seq 7), then price 250.
+                    test_order(0x21, 7, asset_a, true, 210, 10, Amount::ZERO, false),
+                    test_order(0x22, 3, asset_a, true, 210, 10, Amount::ZERO, false),
+                    test_order(0x23, 4, asset_a, true, 250, 10, Amount::ZERO, false),
+                    // Different asset must be isolated.
+                    test_order(
+                        0x31,
+                        1,
+                        asset_b,
+                        false,
+                        999,
+                        10,
+                        Amount::from_bits(9_990),
+                        false,
+                    ),
+                    test_order(0x32, 1, asset_b, true, 1, 10, Amount::ZERO, false),
+                ],
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        let bids: Vec<Hash32> = st
+            .best_open_bids(&asset_a, 10)
+            .into_iter()
+            .map(|o| o.order_id)
+            .collect();
+        assert_eq!(
+            bids,
+            vec![Hash32([0x12; 32]), Hash32([0x11; 32]), Hash32([0x13; 32])]
+        );
+
+        let top_bid = st.best_open_bids(&asset_a, 1);
+        assert_eq!(top_bid.len(), 1);
+        assert_eq!(top_bid[0].order_id, Hash32([0x12; 32]));
+
+        let asks: Vec<Hash32> = st
+            .best_open_asks(&asset_a, 10)
+            .into_iter()
+            .map(|o| o.order_id)
+            .collect();
+        assert_eq!(
+            asks,
+            vec![Hash32([0x22; 32]), Hash32([0x21; 32]), Hash32([0x23; 32])]
+        );
+
+        // Closing the top bid and top ask removes them from the index immediately.
+        st.apply_in_memory(
+            WalRecord::UpsertOrderBook {
+                tx_id: Hash32([0x61; 32]),
+                order_updates: vec![
+                    test_order(0x12, 2, asset_a, false, 200, 0, Amount::ZERO, true),
+                    test_order(0x22, 3, asset_a, true, 210, 0, Amount::ZERO, true),
+                ],
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        let bids_after: Vec<Hash32> = st
+            .best_open_bids(&asset_a, 10)
+            .into_iter()
+            .map(|o| o.order_id)
+            .collect();
+        assert_eq!(bids_after, vec![Hash32([0x11; 32]), Hash32([0x13; 32])]);
+        let asks_after: Vec<Hash32> = st
+            .best_open_asks(&asset_a, 10)
+            .into_iter()
+            .map(|o| o.order_id)
+            .collect();
+        assert_eq!(asks_after, vec![Hash32([0x21; 32]), Hash32([0x23; 32])]);
+
+        // Recomputing state tree also rebuilds `open_order_index` identically.
+        st.open_order_index.clear();
+        st.recompute_state_tree();
+        assert_eq!(st.best_open_bids(&asset_a, 10).len(), 2);
+        assert_eq!(st.best_open_asks(&asset_a, 10).len(), 2);
+    }
+
+    #[test]
+    fn terminal_paychan_held_payment_drop_pruned_and_revoked_session_retained() {
+        let mut st = LedgerState::new();
+        let alice = Address::from_bytes([0x01; 32]);
+        let bob = Address::from_bytes([0x02; 32]);
+        let pk = PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32([0x03; 32]),
+        };
+
+        // PayChan open -> close prunes from `pay_channels` while nullifier blocks replay.
+        let cid = Hash32([0x71; 32]);
+        let ch = StoredPayChannel {
+            channel_id: cid,
+            payer: alice,
+            payer_pubkey: pk,
+            payee: bob,
+            deposit: Amount::from_bits(500),
+            expiry_unix: 2_000,
+            closed: false,
+            settled_amount: Amount::ZERO,
+        };
+        st.apply_in_memory(
+            WalRecord::UpsertPayChan {
+                channel: ch.clone(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(st.pay_channels.contains_key(&cid));
+        let mut closed_ch = ch.clone();
+        closed_ch.closed = true;
+        st.apply_in_memory(
+            WalRecord::UpsertPayChan {
+                channel: closed_ch,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(!st.pay_channels.contains_key(&cid));
+        assert!(st.spent_nullifiers.contains(&cid));
+        // Reopening a pruned closed channel must be rejected via `spent_nullifiers`.
+        assert!(!st.apply_upsert_pay_chan(ch, Vec::new(), Amount::ZERO, true));
+
+        // HeldPayment open -> close prunes from `held_payments`.
+        let hpid = Hash32([0x72; 32]);
+        let hp = StoredHeldPayment {
+            claim_id: hpid,
+            sender: alice,
+            recipient: bob,
+            amount: Amount::from_bits(300),
+            expiry_unix: 2_000,
+            closed: false,
+        };
+        st.apply_in_memory(
+            WalRecord::UpsertHeldFundsOrBurn {
+                tx_id: Hash32([0x73; 32]),
+                held_payment: Some(hp.clone()),
+                drop_entry: None,
+                auto_onboard_account: None,
+                asset_supply_update: None,
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                total_burned_delta: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(st.held_payments.contains_key(&hpid));
+        let mut closed_hp = hp;
+        closed_hp.closed = true;
+        st.apply_in_memory(
+            WalRecord::UpsertHeldFundsOrBurn {
+                tx_id: Hash32([0x74; 32]),
+                held_payment: Some(closed_hp),
+                drop_entry: None,
+                auto_onboard_account: None,
+                asset_supply_update: None,
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                total_burned_delta: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(!st.held_payments.contains_key(&hpid));
+
+        // Drop open -> exhausted (`remaining_claims == 0`) prunes from `drops`.
+        let did = Hash32([0x75; 32]);
+        let drop = StoredDrop {
+            drop_id: did,
+            creator: alice,
+            each_amount: Amount::from_bits(100),
+            remaining_claims: 2,
+            claim_key_root: Hash32([0x76; 32]),
+            expiry_unix: 2_000,
+            claimants: Vec::new(),
+        };
+        st.apply_in_memory(
+            WalRecord::UpsertHeldFundsOrBurn {
+                tx_id: Hash32([0x77; 32]),
+                held_payment: None,
+                drop_entry: Some(drop.clone()),
+                auto_onboard_account: None,
+                asset_supply_update: None,
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                total_burned_delta: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(st.drops.contains_key(&did));
+        let mut empty_drop = drop;
+        empty_drop.remaining_claims = 0;
+        st.apply_in_memory(
+            WalRecord::UpsertHeldFundsOrBurn {
+                tx_id: Hash32([0x78; 32]),
+                held_payment: None,
+                drop_entry: Some(empty_drop),
+                auto_onboard_account: None,
+                asset_supply_update: None,
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                total_burned_delta: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(!st.drops.contains_key(&did));
+
+        // Revoked session state MUST be retained so revoked limited keys cannot be un-revoked.
+        let sid = Hash32([0x79; 32]);
+        st.apply_in_memory(
+            WalRecord::UpsertSessionState {
+                tx_id: Hash32([0x7A; 32]),
+                state: StoredSessionState {
+                    session_id: sid,
+                    cumulative_spent: Amount::from_bits(40),
+                    revoked: true,
+                },
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert!(st.session_states.get(&sid).is_some_and(|s| s.revoked));
+
+        assert_eq!(st.locked_contracts_total_bits, 0);
+        let root_inc = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), root_inc);
+    }
+}

@@ -43,18 +43,21 @@ impl LedgerState {
         if let Some(rp) = drop_entry {
             let did = rp.drop_id;
             let new_locked = if rp.remaining_claims > 0 {
-                (rp.each_amount.bits() as u128) * (rp.remaining_claims as u128)
+                rp.each_amount.bits() * (rp.remaining_claims as u128)
             } else {
                 0
             };
             let new_h = (update_acc && rp.remaining_claims > 0).then(|| drop_leaf_hash(&rp));
-            let old = self.drops.insert(did, rp);
+            // Exhausted drops (`remaining_claims == 0`) do not enter `state_tree`; prune from hot RAM.
+            let old = if rp.remaining_claims == 0 {
+                self.drops.remove(&did)
+            } else {
+                self.drops.insert(did, rp)
+            };
             let old_locked = old
                 .as_ref()
                 .filter(|o| o.remaining_claims > 0)
-                .map_or(0, |o| {
-                    (o.each_amount.bits() as u128) * (o.remaining_claims as u128)
-                });
+                .map_or(0, |o| o.each_amount.bits() * (o.remaining_claims as u128));
             self.locked_contracts_total_bits =
                 self.locked_contracts_total_bits - old_locked + new_locked;
             if update_acc {

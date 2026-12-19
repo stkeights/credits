@@ -35,17 +35,23 @@
 //! Advisory polls (practice network only): open a poll, delegate voting weight, vote, and the
 //! summary query.
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::polls::{
-    check_poll_parameter, poll_create_digest, poll_delegate_digest, poll_vote_digest,
-    verify_gov_sig_in,
+    MAX_POLL_TITLE_BYTES, check_poll_parameter, poll_create_digest, poll_delegate_digest,
+    poll_vote_digest, verify_gov_sig_in,
 };
 use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_state::{LedgerState, MAX_POLL_VOTERS, StoredPoll, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, Outcome, charge_split, check_expiry_bounds,
+    debit_balance_checked, reject, unchanged,
+};
 
 /// Why a network without polls (mainnet) refuses polls, votes and vote
 /// delegation. See `docs/UPGRADES.md`.
@@ -102,16 +108,17 @@ pub fn action(
             );
             if expected != *tx_id
                 || title.is_empty()
+                || title.len() > MAX_POLL_TITLE_BYTES
                 || !verify_gov_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
             {
-                return reject(state, *tx_id, "invalid poll signature");
+                return reject(state, *tx_id, "invalid poll signature or title length");
             }
-            if *deadline_unix <= ctx.now_unix {
-                return reject(state, *tx_id, "the poll's deadline has already passed");
+            if let Err(err) = check_expiry_bounds(*deadline_unix, ctx.now_unix) {
+                return reject(state, *tx_id, err);
             }
-            let cur_bal = state.accounts[actor].state.balance;
-            let Some(new_bal) = cur_bal.checked_sub(ctx.min_fee) else {
-                return reject(state, *tx_id, "insufficient fee balance");
+            let new_bal = match debit_balance_checked(state, actor, ctx.min_fee) {
+                Ok(b) => b,
+                Err(err) => return reject(state, *tx_id, err),
             };
             let fs = charge_split(ctx.legacy_supply_floor_bps, ctx.min_fee);
             Change::receipt(
@@ -152,19 +159,23 @@ pub fn action(
             {
                 return reject(state, *tx_id, "invalid delegate sig");
             }
-            // The record moves no XCR, so the actor's balance after it is the balance now.
+            let new_bal = match debit_balance_checked(state, actor, ctx.min_fee) {
+                Ok(b) => b,
+                Err(err) => return reject(state, *tx_id, err),
+            };
+            let fs = charge_split(ctx.legacy_supply_floor_bps, ctx.min_fee);
             Change::receipt(
                 vec![WalRecord::UpsertGovOrShield {
                     tx_id: *tx_id,
                     poll: None,
                     delegate_update: Some((*actor, delegate)),
                     shield: None,
-                    account_updates: Vec::new(),
-                    fee_burned: Amount::ZERO,
+                    account_updates: vec![(*actor, new_bal)],
+                    fee_burned: fs.burned,
                 }],
-                None,
+                Some(fs),
                 *tx_id,
-                state.accounts[actor].state.balance,
+                new_bal,
                 format!(
                     "liquid delegate voting power delegated to {} (0 XCR locked)",
                     delegate.short_hex()
@@ -206,19 +217,23 @@ pub fn action(
                 0 => "NO",
                 _ => "ABSTAIN",
             };
-            // The record moves no XCR, so the actor's balance after it is the balance now.
+            let new_bal = match debit_balance_checked(state, actor, ctx.min_fee) {
+                Ok(b) => b,
+                Err(err) => return reject(state, *tx_id, err),
+            };
+            let fs = charge_split(ctx.legacy_supply_floor_bps, ctx.min_fee);
             Change::receipt(
                 vec![WalRecord::UpsertGovOrShield {
                     tx_id: *tx_id,
                     poll: Some(prop),
                     delegate_update: None,
                     shield: None,
-                    account_updates: Vec::new(),
-                    fee_burned: Amount::ZERO,
+                    account_updates: vec![(*actor, new_bal)],
+                    fee_burned: fs.burned,
                 }],
-                None,
+                Some(fs),
                 *target_id,
-                state.accounts[actor].state.balance,
+                new_bal,
                 format!("recorded `{label}` vote on poll"),
             )
         }
@@ -231,16 +246,23 @@ pub fn action(
 ///
 /// The tallies are sums, so they do not depend on the order voters are visited in; ordered
 /// maps keep this crate free of a randomly seeded hasher.
-pub fn summary(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
+pub fn summary(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::GetPollSummary = req else {
         unreachable!("dispatched by request type")
     };
+    if !ctx.polls_enabled {
+        return Outcome::Answer(NodeRpcResponse::PollSnapshot {
+            polls: Vec::new(),
+            total_delegates: 0,
+        });
+    }
     let mut distinct_delegates = BTreeSet::new();
     let mut delegate_weight_sum: BTreeMap<Address, u128> = BTreeMap::new();
-    for (&delegator, &delegate) in &state.poll_delegations {
+    for (&delegator, &delegate) in state.poll_delegations.iter().take(MAX_READ_PAGE_ITEMS * 16) {
         distinct_delegates.insert(delegate);
         if let Some(sp) = state.accounts.get(&delegator) {
-            *delegate_weight_sum.entry(delegate).or_insert(0) += sp.state.balance.bits() as u128;
+            let entry = delegate_weight_sum.entry(delegate).or_insert(0);
+            *entry = entry.saturating_add(sp.state.balance.bits());
         }
     }
     let choice_bucket = |ch: u8| -> usize {
@@ -262,9 +284,10 @@ pub fn summary(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
                 let own_w = state
                     .accounts
                     .get(&voter)
-                    .map_or(0u128, |sp| sp.state.balance.bits() as u128);
+                    .map_or(0u128, |sp| sp.state.balance.bits());
                 let del_w = delegate_weight_sum.get(&voter).copied().unwrap_or(0);
-                tallies[choice_bucket(ch)] += own_w + del_w;
+                let bucket = choice_bucket(ch);
+                tallies[bucket] = tallies[bucket].saturating_add(own_w).saturating_add(del_w);
             }
             // Direct vote overrides delegate vote (also handles self-delegation `delegate == voter`):
             for &voter in direct_map.keys() {
@@ -272,12 +295,13 @@ pub fn summary(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
                     && let Some(&delegate_ch) = direct_map.get(&delegate)
                     && let Some(sp) = state.accounts.get(&voter)
                 {
-                    tallies[choice_bucket(delegate_ch)] -= sp.state.balance.bits() as u128;
+                    let bucket = choice_bucket(delegate_ch);
+                    tallies[bucket] = tallies[bucket].saturating_sub(sp.state.balance.bits());
                 }
             }
-            let no_bits = tallies[0].min(u64::MAX as u128) as u64;
-            let yes_bits = tallies[1].min(u64::MAX as u128) as u64;
-            let abs_bits = tallies[2].min(u64::MAX as u128) as u64;
+            let no_bits = tallies[0];
+            let yes_bits = tallies[1];
+            let abs_bits = tallies[2];
             (
                 p.poll_id,
                 p.title.clone(),

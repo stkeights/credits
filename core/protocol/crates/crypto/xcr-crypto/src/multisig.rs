@@ -47,6 +47,7 @@
 //! - Unlike FROST, the policy (`k`, `n` and the member keys) becomes visible on-chain when the
 //!   account spends.
 
+use alloc::vec::Vec;
 use xcr_primitives::Hash32;
 
 use crate::{
@@ -204,7 +205,8 @@ impl MultisigPolicy {
 }
 
 /// Verifies a [`Signature::Multisig`] for the account `account_key` (called by
-/// `PublicKey::verify`).
+/// `PublicKey::verify`). Enforces **exact** `shares.len() == policy.threshold` so extra valid
+/// shares cannot be attached or stripped to malleate a signed spend.
 pub(crate) fn verify_multisig(
     account_key: &PublicKey,
     message: &[u8],
@@ -213,8 +215,7 @@ pub(crate) fn verify_multisig(
 ) -> bool {
     if account_key.scheme != SignatureScheme::HybridMultisig
         || policy.commitment() != account_key.merkle_root
-        || shares.len() < usize::from(policy.threshold)
-        || shares.len() > policy.members.len()
+        || shares.len() != usize::from(policy.threshold)
         || !shares.windows(2).all(|w| w[0].0 < w[1].0)
     {
         return false;
@@ -249,12 +250,19 @@ pub(crate) fn decode(body: &[u8]) -> Option<Signature> {
     let (policy, mut pos) = MultisigPolicy::from_bytes_prefix(body)?;
     let count = usize::from(*body.get(pos)?);
     pos += 1;
-    if count > policy.members.len() {
+    if count < usize::from(policy.threshold) || count > policy.members.len() {
         return None;
     }
     let mut shares = Vec::with_capacity(count);
+    let mut prev_index: Option<u8> = None;
     for _ in 0..count {
         let index = *body.get(pos)?;
+        if usize::from(index) >= policy.members.len()
+            || prev_index.is_some_and(|prev| index <= prev)
+        {
+            return None;
+        }
+        prev_index = Some(index);
         let len = usize::from(u16::from_le_bytes(
             body.get(pos + 1..pos + 3)?.try_into().ok()?,
         ));

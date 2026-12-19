@@ -54,9 +54,9 @@ const PAYER: [u8; 32] = [0x11; 32];
 const BOB: [u8; 32] = [0x22; 32];
 const CAROL: [u8; 32] = [0x33; 32];
 const DAVE: [u8; 32] = [0x44; 32];
-const FEE: Amount = Amount::from_bits(10);
+const FEE: Amount = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 32);
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -188,7 +188,7 @@ fn balance(l: &LedgerState, seed: &[u8; 32]) -> Amount {
 /// Everything in accounts and locked in contracts, plus fees and burns: never changes.
 fn total(l: &LedgerState) -> u128 {
     let r = l.supply_check_report();
-    r.accounts_total.bits() as u128 + r.locked_contracts_total.bits() as u128
+    r.accounts_total.bits() + r.locked_contracts_total.bits()
 }
 
 fn open_allowance(l: &mut Ledger, amount: Amount) -> OfflineAllowanceTerms {
@@ -210,8 +210,8 @@ fn pay(
         &PAYER,
         terms,
         counter,
-        xcr(start),
-        xcr(amount),
+        xcr(u128::from(start)),
+        xcr(u128::from(amount)),
         &addr(to),
         NOW + 60,
     )
@@ -284,7 +284,7 @@ fn honest_payments_settle_in_any_order_and_the_rest_comes_back() {
     assert!(accepted(&r) && mutated, "{}", message(&r));
     assert_eq!(balance(&l, &PAYER), xcr(88).checked_sub(FEE).unwrap());
     assert_eq!(l.supply_check_report().locked_contracts_total, Amount::ZERO);
-    assert_eq!(total(&l) + FEE.bits() as u128, start_total);
+    assert_eq!(total(&l) + FEE.bits(), start_total);
     let (r, mutated) = run(&mut l, &close, terms.closes_from_unix());
     assert!(accepted(&r) && !mutated, "closing twice does nothing");
     let (r, _) = run(&mut l, &claim_req(&late, None), terms.closes_from_unix());
@@ -354,8 +354,8 @@ fn a_double_spend_never_pays_out_more_than_the_allowance() {
     assert_eq!(balance(&l, &PAYER), payer_before);
     let carol_got = balance(&l, &CAROL).bits() - xcr(10).bits();
     let dave_got = balance(&l, &DAVE).bits();
-    assert_eq!(carol_got, 6_666_666);
-    assert_eq!(dave_got, 3_333_333);
+    assert_eq!(carol_got, 6_666_666_666_666);
+    assert_eq!(dave_got, 3_333_333_333_333);
     let a = &l.offline_allowances[&terms.id(&chain())];
     assert!(a.closed && a.paid_out <= a.amount);
     assert!(a.claims.iter().all(|c| c.status != CLAIM_HELD));
@@ -370,7 +370,7 @@ fn a_double_spend_never_pays_out_more_than_the_allowance() {
     // burned: no money is created.
     let paid_total = xcr(10).bits() + carol_got + dave_got;
     assert_eq!(paid_total, xcr(20).bits() - 1);
-    assert_eq!(total(&l) + FEE.bits() as u128 + 1, start_total);
+    assert_eq!(total(&l) + FEE.bits() + 1, start_total);
 }
 
 #[test]
@@ -576,5 +576,5 @@ fn close_refuses_to_burn_owed_payout_when_recipient_missing_and_onboard_sets_cur
     l.state.accounts.insert(dave_addr, saved_dave);
     let (resp, mutated) = run(&mut l, &close, terms.closes_from_unix());
     assert!(accepted(&resp) && mutated, "{}", message(&resp));
-    assert_eq!(balance(&l, &DAVE).bits(), 3_333_333);
+    assert_eq!(balance(&l, &DAVE).bits(), 3_333_333_333_333);
 }

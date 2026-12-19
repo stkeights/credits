@@ -83,9 +83,16 @@ fn lane_payment_writes_one_record_and_advances_the_lane() {
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
         let mut state = with_accounts(&[[1; 32], [2; 32]]);
-        let (sender, sender_pubkey, tx_id, signature_bytes) =
-            sign_parallel_lane_pay(&chain, &[1; 32], &recipient, 7, 0, amount, ctx.min_fee)
-                .unwrap();
+        let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
+            &chain,
+            &[1; 32],
+            &recipient,
+            7,
+            0,
+            amount,
+            crate::test_fee(&ctx),
+        )
+        .unwrap();
         let req = NodeRpcRequest::ParallelLanePay {
             tx_id,
             sender,
@@ -94,13 +101,13 @@ fn lane_payment_writes_one_record_and_advances_the_lane() {
             lane_id: 7,
             lane_seq: 0,
             amount,
-            fee: ctx.min_fee,
+            fee: crate::test_fee(&ctx),
             signature_bytes,
         };
         let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
             panic!("a valid lane payment writes");
         };
-        let split = crate::charge_split(floor, ctx.min_fee);
+        let split = crate::charge_split(floor, crate::test_fee(&ctx));
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::UpsertLaneOrBundle {

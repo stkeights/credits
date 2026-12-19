@@ -48,6 +48,10 @@
 //! apps share. The node side is `xcr_node::cancellable_sends`; the window limits per network are
 //! `xcr_consensus::CancelWindowRules`.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -58,8 +62,8 @@ pub const WINDOW_CHOICES_SECS: [u64; 5] = [600, 1_800, 3_600, 6 * 3_600, 86_400]
 pub const DEFAULT_WINDOW_SECS: u64 = 3_600;
 
 /// The default amount above which a first payment to a new recipient gets a cancel window:
-/// 100 XCR. Users can change it in Settings.
-pub const DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS: u64 = 100_000_000;
+/// 100 XCR (`100 * 10^12 bits`). Users can change it in Settings.
+pub const DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS: u128 = 100 * xcr_primitives::BITS_PER_CREDIT;
 
 /// The id of a cancellable send: what the sender signs, and the key it's stored under.
 pub fn cancellable_send_id(

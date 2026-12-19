@@ -36,6 +36,8 @@
 //! its host feeds it.
 
 use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
 
 #[derive(Clone, Debug)]
 pub(super) struct StoredVote {
@@ -112,6 +114,8 @@ pub struct SealEngine {
     pub(super) signed: BTreeMap<(u32, SealVoteKind), Option<Hash32>>,
     pub(super) signed_metadata:
         BTreeMap<(u32, SealVoteKind), (Option<u64>, Option<StateCommitment>)>,
+    pub(super) pending_reported_unix: Option<u64>,
+    pub(super) pending_wide_state_commitment: Option<StateCommitment>,
     pub(super) require_clock_samples: bool,
     pub(super) commitment_width: DigestWidth,
     pub(super) prevote_timeout_armed: BTreeSet<u32>,
@@ -175,6 +179,8 @@ impl SealEngine {
             future_rounds: BTreeMap::new(),
             signed: BTreeMap::new(),
             signed_metadata: BTreeMap::new(),
+            pending_reported_unix: None,
+            pending_wide_state_commitment: None,
             require_clock_samples: false,
             commitment_width: DigestWidth::Bits256,
             prevote_timeout_armed: BTreeSet::new(),
@@ -295,6 +301,41 @@ impl SealEngine {
                 .entry((round, kind))
                 .or_insert((reported_unix, wide_state_commitment));
         }
+    }
+
+    /// Sets the `(reported_unix, wide_state_commitment)` metadata that will be atomically recorded
+    /// into [`SealSafetyState`] *before* emitting [`SealAction::Vote`], preventing self-equivocation
+    /// if the host crashes between casting a vote and feeding it back through [`Self::on_vote`].
+    pub fn set_vote_metadata(
+        &mut self,
+        reported_unix: Option<u64>,
+        wide_state_commitment: Option<StateCommitment>,
+    ) {
+        self.pending_reported_unix = reported_unix;
+        self.pending_wide_state_commitment =
+            wide_state_commitment.filter(|c| !matches!(c, StateCommitment::V1_256(_)));
+    }
+
+    /// Atomically records this validator's vote and optional V3 metadata for `(round, kind)` before
+    /// signing or gossiping. Returns `false` if a conflicting `seal_id` was already signed for
+    /// `(round, kind)`.
+    pub fn record_own_vote(
+        &mut self,
+        round: u32,
+        kind: SealVoteKind,
+        seal_id: Option<Hash32>,
+        reported_unix: Option<u64>,
+        wide_state_commitment: Option<StateCommitment>,
+    ) -> bool {
+        let key = (round, kind);
+        if let Some(&existing) = self.signed.get(&key)
+            && existing != seal_id
+        {
+            return false;
+        }
+        self.signed.insert(key, seal_id);
+        self.record_signed_vote_metadata(round, kind, reported_unix, wide_state_commitment);
+        true
     }
 
     /// What must be on disk before a vote from this engine is gossiped.
@@ -469,6 +510,7 @@ impl SealEngine {
             || proposal.proposer != self.proposer(proposal.round)
             || proposal.valid_round.is_some_and(|vr| vr >= proposal.round)
             || proposal.round > self.round.saturating_add(MAX_PROPOSAL_ROUNDS_AHEAD)
+            || self.is_pruned_past_round(proposal.round)
         {
             return actions;
         }
@@ -499,7 +541,10 @@ impl SealEngine {
     /// it. Votes from non-members, or with a bad signature, are ignored.
     pub fn on_vote(&mut self, vote: SealVote) -> Vec<SealAction> {
         let mut actions = Vec::new();
-        if self.decided.is_some() || vote.epoch != self.committee.epoch {
+        if self.decided.is_some()
+            || vote.epoch != self.committee.epoch
+            || self.is_pruned_past_round(vote.round)
+        {
             return actions;
         }
         let key = (vote.round, vote.kind);
@@ -534,14 +579,15 @@ impl SealEngine {
             }
             return actions;
         }
-        let Some(weight) = vote.verify(&self.chain, &self.committee) else {
-            return actions;
-        };
+        // Check policy BEFORE expensive ML-DSA-65 signature verification.
         if vote.kind == SealVoteKind::Precommit
             && !vote.matches_policy(self.require_clock_samples, self.commitment_width)
         {
             return actions;
         }
+        let Some(weight) = vote.verify(&self.chain, &self.committee) else {
+            return actions;
+        };
         if vote.round > self.round && !self.admit_future_round(&vote.validator, vote.round) {
             return actions;
         }

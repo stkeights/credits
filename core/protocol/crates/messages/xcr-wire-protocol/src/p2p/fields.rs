@@ -36,16 +36,31 @@
 //! `xcr_contracts::wire`: socket addresses, peers, mining shares, instant payments, and the
 //! consensus messages, whose bytes `xcr_consensus` defines.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use alloc::boxed::Box;
+#[cfg(feature = "std")]
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "std")]
+use std::sync::{Mutex, OnceLock};
 
 use xcr_consensus::vote_batch::MAX_PROOF_DEPTH;
 use xcr_consensus::{BatchVote, MAX_SEAL_SIGNATURE_BYTES, SealPrecommit};
+use xcr_contracts::consensus_tx::{
+    EncryptedEnvelope, MAX_ENCRYPTED_CIPHERTEXT_BYTES, MODE_COMMIT_REVEAL,
+    MODE_THRESHOLD_LWE_RESERVED,
+};
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Bytes, Codec, Epoch, Hash, List32, NonEmptyBytes, Opt, Pubkey, Raw,
-    SampleMode, Sampler, Sig, Str, U8, U32, U64, Unique32, ZeroIsUnset,
+    Addr, Amt, Bundle, Bytes, Codec, Epoch, Hash, NonEmptyBytes, Opt, Pubkey, Raw, SampleMode,
+    Sampler, Sig, Str, U8, U16, U32, U64, U128, Unique32, UniqueSorted32, VarU128, ZeroIsUnset,
 };
 
 use super::*;
+use crate::peer::{
+    MAX_PEER_DESCRIPTOR_SIG_BYTES, PEER_DESCRIPTOR_VERSION_V2, decode_socket_addr_allow_loopback,
+};
 
 /// A socket address: the byte 4 and an IPv4 address, or the byte 6 and an IPv6 address, then
 /// the port.
@@ -55,7 +70,7 @@ impl Codec<SocketAddr> for SockAddr {
         encode_socket_addr(value, out);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SocketAddr> {
-        decode_socket_addr(bytes, pos)
+        decode_socket_addr_allow_loopback(bytes, pos)
     }
     fn len(&self, value: &SocketAddr) -> usize {
         match value {
@@ -63,20 +78,33 @@ impl Codec<SocketAddr> for SockAddr {
             SocketAddr::V6(_) => 19,
         }
     }
+    fn min_encoded_bytes(&self) -> usize {
+        7
+    }
     fn sample(&self, s: &mut Sampler) -> SocketAddr {
-        let port = s.next() as u16;
+        let port = ((s.next() % u64::from(u16::MAX - 1)) as u16) + 1;
         let ip = if s.next() & 1 == 0 {
-            IpAddr::V4(Ipv4Addr::from(s.next() as u32))
+            let mut o = (s.next() as u32).to_be_bytes();
+            // Avoid unspecified (0.x), loopback (127.x), multicast (224..=239).
+            if matches!(o[0], 0 | 127 | 224..=239) {
+                o[0] = 203;
+            }
+            IpAddr::V4(Ipv4Addr::from(o))
         } else {
-            IpAddr::V6(Ipv6Addr::from(
-                u128::from(s.next()) << 64 | u128::from(s.next()),
-            ))
+            let mut segs = [0u16; 8];
+            for seg in &mut segs {
+                *seg = s.next() as u16;
+            }
+            // Use 2001:db8::/32 documentation prefix to avoid unspecified/loopback/multicast/v4-mapped.
+            segs[0] = 0x2001;
+            segs[1] = 0x0db8;
+            IpAddr::V6(Ipv6Addr::from(segs))
         };
         SocketAddr::new(ip, port)
     }
 }
 
-/// A peer: its address, its X25519 key and where to reach it.
+/// A peer descriptor: version, address, static keys, socket address, metadata and signature.
 pub(super) struct Peer;
 impl Codec<PeerDescriptor> for Peer {
     fn put(&self, value: &PeerDescriptor, out: &mut Vec<u8>) {
@@ -86,19 +114,31 @@ impl Codec<PeerDescriptor> for Peer {
         PeerDescriptor::decode_from(bytes, pos)
     }
     fn len(&self, value: &PeerDescriptor) -> usize {
-        64 + SockAddr.len(&value.socket_addr)
+        value.encoded_len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        PeerDescriptor::MIN_ENCODED_LEN
     }
     fn sample(&self, s: &mut Sampler) -> PeerDescriptor {
+        let sig_len = match s.mode {
+            SampleMode::Smallest => 0,
+            SampleMode::Typical => 65,
+            SampleMode::Largest => MAX_PEER_DESCRIPTOR_SIG_BYTES,
+        };
         PeerDescriptor {
+            protocol_version: PEER_DESCRIPTOR_VERSION_V2,
             address: Addr.sample(s),
             static_x25519: Raw.sample(s),
+            static_pq_commit: Hash.sample(s),
             socket_addr: SockAddr.sample(s),
+            capabilities: U64.sample(s),
+            timestamp_unix: U64.sample(s),
+            signature: s.bytes(sig_len),
         }
     }
 }
 
-/// A list with a `u32` count and no maximum of its own: the size of a packet is its bound.
-/// Samples hold at most the given number of items.
+/// A list with a `u32` count bounded by `self.1` on both `take()` and `sample()`.
 pub(super) struct PacketBounded<C>(pub C, pub usize);
 impl<T, C: Codec<T>> Codec<Vec<T>> for PacketBounded<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
@@ -109,8 +149,8 @@ impl<T, C: Codec<T>> Codec<Vec<T>> for PacketBounded<C> {
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<T>> {
         let count = U32.take(bytes, pos)? as usize;
-        // Every item takes at least one byte, so nothing is allocated for a forged count.
-        if count > bytes.len().saturating_sub(*pos) {
+        let min_item = self.0.min_encoded_bytes().max(1);
+        if count > self.1 || count > bytes.len().saturating_sub(*pos) / min_item {
             return None;
         }
         let mut items = Vec::with_capacity(count.min(64));
@@ -128,15 +168,14 @@ impl<T, C: Codec<T>> Codec<Vec<T>> for PacketBounded<C> {
     }
 }
 
-/// Bytes with a `u32` length and no maximum of their own: the size of a packet is their
-/// bound. Samples are at most the given length.
+/// Bytes with a `u32` length bounded by `self.0` on both `take()` and `sample()`.
 pub(super) struct PacketBoundedBytes(pub usize);
 impl Codec<Vec<u8>> for PacketBoundedBytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        Bytes(usize::MAX).put(value, out);
+        push_bytes(out, value);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-        Bytes(usize::MAX).take(bytes, pos)
+        Bytes(self.0).take(bytes, pos)
     }
     fn len(&self, value: &Vec<u8>) -> usize {
         4 + value.len()
@@ -169,10 +208,10 @@ impl Codec<String> for NonEmptyStr {
 pub(super) struct GossipPayload;
 impl Codec<Vec<u8>> for GossipPayload {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        Bytes(usize::MAX).put(value, out);
+        push_bytes(out, value);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-        Bytes(usize::MAX)
+        Bytes(crate::MAX_FRAGMENTED_PACKET_BYTES)
             .take(bytes, pos)
             .filter(|payload| !matches!(payload.first(), None | Some(24 | 25)))
     }
@@ -206,7 +245,7 @@ impl Codec<ComputeShare> for Share {
         let id = Hash.sample(s);
         let epoch = EpochId(s.next());
         let author = Addr.sample(s);
-        let parents = (0..s.count(0, 8)).map(|_| Hash.sample(s)).collect();
+        let parents = UniqueSorted32(0..=8, Hash).sample(s);
         // Only CPU and proof work can name a reward address.
         let (work, may_reward) = match s.next() % 4 {
             0 => (
@@ -250,6 +289,8 @@ impl Codec<ComputeShare> for Share {
             verified_weight: s.next(),
             signal_bits: s.next() as u32,
             reward,
+            vrf_anchor: Raw.sample(s),
+            shard_id: U16.sample(s),
         }
     }
 }
@@ -318,6 +359,8 @@ impl Codec<Transaction> for FastTx {
     }
     fn sample(&self, s: &mut Sampler) -> Transaction {
         Transaction {
+            version: U16.sample(s),
+            shard_id: U16.sample(s),
             id: Hash.sample(s),
             kind: TransactionKind::FastTransfer {
                 from: Addr.sample(s),
@@ -330,6 +373,12 @@ impl Codec<Transaction> for FastTx {
                 innocence_nullifier: Opt(Hash).sample(s),
             },
             signature_bytes: Sig.sample(s),
+            extensions: Bytes(match s.mode {
+                SampleMode::Smallest => 0,
+                SampleMode::Typical => 16,
+                SampleMode::Largest => 256,
+            })
+            .sample(s),
         }
     }
 }
@@ -368,19 +417,35 @@ impl Codec<SealHeader> for Header {
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SealHeader> {
         SealHeader::decode_from(bytes, pos)
     }
-    fn len(&self, _value: &SealHeader) -> usize {
+    fn len(&self, value: &SealHeader) -> usize {
+        value.encoded_len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
         SealHeader::ENCODED_LEN
     }
     fn sample(&self, s: &mut Sampler) -> SealHeader {
+        let ext_len = match s.mode {
+            SampleMode::Smallest => 0,
+            SampleMode::Typical => 16,
+            SampleMode::Largest => 256,
+        };
         SealHeader {
+            version: SEAL_HEADER_VERSION_V2,
+            shard_id: U16.sample(s),
             epoch: EpochId(s.next()),
             epoch_seed: Hash.sample(s),
             prev_seal_id: Hash.sample(s),
             time_unix: s.next(),
+            chain_domain_hash: Hash.sample(s),
+            state_root: Hash.sample(s),
+            cumulative_ponc_work: U128.sample(s),
+            payout_root: Hash.sample(s),
+            relay_context_digest: Hash.sample(s),
             body_digest: Hash.sample(s),
             next_epoch_seed: Hash.sample(s),
             next_committee_root: Hash.sample(s),
             endurance_after: Amt.sample(s),
+            extensions: s.bytes(ext_len),
         }
     }
 }
@@ -408,6 +473,43 @@ impl Codec<SealReserves> for Reserves {
             addresses.dedup();
             addresses
         }
+        let (pool, relay, dag_batches) = match s.mode {
+            SampleMode::Smallest => (None, None, None),
+            SampleMode::Typical => (
+                Some(SealPoolListRef {
+                    digest: Hash.sample(s),
+                    spends: 2,
+                    releases: 1,
+                }),
+                Some(SealRelayRef {
+                    receipt_bundle_digest: Hash.sample(s),
+                    confirm_ms: 250,
+                    relay_count: 3,
+                }),
+                Some(SealDagOrderRef {
+                    digest: Hash.sample(s),
+                    wave_count: 2,
+                    op_count: 4,
+                }),
+            ),
+            SampleMode::Largest => (
+                Some(SealPoolListRef {
+                    digest: Hash.sample(s),
+                    spends: MAX_SEAL_POOL_SPENDS as u32,
+                    releases: MAX_SEAL_POOL_RELEASES as u32,
+                }),
+                Some(SealRelayRef {
+                    receipt_bundle_digest: Hash.sample(s),
+                    confirm_ms: s.next(),
+                    relay_count: MAX_RELAY_RECEIPTS_PER_BUNDLE as u32,
+                }),
+                Some(SealDagOrderRef {
+                    digest: Hash.sample(s),
+                    wave_count: 8,
+                    op_count: MAX_SEAL_OPS as u32,
+                }),
+            ),
+        };
         SealReserves {
             account_nonce_pins: in_order(s, MAX_SEAL_RESERVED_ACCOUNTS)
                 .into_iter()
@@ -415,13 +517,11 @@ impl Codec<SealReserves> for Reserves {
                 .collect(),
             stealth: in_order(s, MAX_SEAL_RESERVED_STEALTH)
                 .into_iter()
-                .map(|address| (address, Amt.sample(s)))
+                .map(|address| (address, Amount::from_bits(Amt.sample(s).bits().max(1))))
                 .collect(),
-            // The list's reference is covered by its own tests (`p2p::tests`); sampling it here
-            // would shift every pinned vector after it.
-            pool: None,
-            relay: None,
-            dag_batches: None,
+            pool,
+            relay,
+            dag_batches,
         }
     }
 }
@@ -435,6 +535,7 @@ impl Codec<AccountState> for Account {
         Amt.put(&value.daily_spent, out);
         Amt.put(&value.daily_limit, out);
         U64.put(&value.current_day, out);
+        Epoch.put(&value.last_touched_epoch, out);
         ZeroIsUnset.put(&value.aux_commitment, out);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<AccountState> {
@@ -444,11 +545,12 @@ impl Codec<AccountState> for Account {
             daily_spent: Amt.take(bytes, pos)?,
             daily_limit: Amt.take(bytes, pos)?,
             current_day: U64.take(bytes, pos)?,
+            last_touched_epoch: Epoch.take(bytes, pos)?,
             aux_commitment: ZeroIsUnset.take(bytes, pos)?,
         })
     }
     fn len(&self, value: &AccountState) -> usize {
-        40 + ZeroIsUnset.len(&value.aux_commitment)
+        72 + ZeroIsUnset.len(&value.aux_commitment)
     }
     fn sample(&self, s: &mut Sampler) -> AccountState {
         AccountState {
@@ -457,6 +559,7 @@ impl Codec<AccountState> for Account {
             daily_spent: Amt.sample(s),
             daily_limit: Amt.sample(s),
             current_day: s.next(),
+            last_touched_epoch: Epoch.sample(s),
             aux_commitment: ZeroIsUnset.sample(s),
         }
     }
@@ -478,22 +581,267 @@ impl Codec<SyncItem> for FramedItem {
     /// An item of any kind. A page of the largest items would be far bigger than a packet, so
     /// items are never sampled at their largest here.
     fn sample(&self, s: &mut Sampler) -> SyncItem {
-        static ITEMS: std::sync::OnceLock<[Vec<SyncItem>; 2]> = std::sync::OnceLock::new();
-        let [smallest, typical] = ITEMS.get_or_init(|| {
-            [SampleMode::Smallest, SampleMode::Typical].map(|mode| {
-                let mut items = sync_item_table::samples(mode);
-                items.push(SyncItem::Unrecognized {
-                    critical: mode == SampleMode::Typical,
-                    body: vec![200, 1, 2, 3],
-                });
-                items
-            })
-        });
-        let items = match s.mode {
-            SampleMode::Smallest => smallest,
-            _ => typical,
+        let build = |mode| {
+            let mut items = sync_item_table::samples(mode);
+            items.push(SyncItem::Unrecognized {
+                critical: mode == SampleMode::Typical,
+                body: vec![200, 1, 2, 3],
+            });
+            items
         };
+        #[cfg(feature = "std")]
+        let items: &[SyncItem] = {
+            static ITEMS: OnceLock<[Vec<SyncItem>; 2]> = OnceLock::new();
+            let [smallest, typical] =
+                ITEMS.get_or_init(|| [SampleMode::Smallest, SampleMode::Typical].map(build));
+            match s.mode {
+                SampleMode::Smallest => smallest,
+                _ => typical,
+            }
+        };
+        #[cfg(not(feature = "std"))]
+        let owned_items = build(match s.mode {
+            SampleMode::Smallest => SampleMode::Smallest,
+            _ => SampleMode::Typical,
+        });
+        #[cfg(not(feature = "std"))]
+        let items: &[SyncItem] = &owned_items;
         items[s.next() as usize % items.len()].clone()
+    }
+}
+
+fn take_bounded_framed_items(
+    bytes: &[u8],
+    pos: &mut usize,
+    max_items: usize,
+    max_bytes: usize,
+    header_bytes: usize,
+    allow_single_oversize: bool,
+) -> Option<Vec<SyncItem>> {
+    let count = U32.take(bytes, pos)? as usize;
+    if count > max_items || count > bytes.len().saturating_sub(*pos) / (SYNC_ITEM_FRAME_BYTES + 1) {
+        return None;
+    }
+    let start = *pos;
+    let mut items = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        items.push(FramedItem.take(bytes, pos)?);
+        let used = *pos - start;
+        if used > crate::MAX_FRAGMENTED_PACKET_BYTES {
+            return None;
+        }
+        let budget_exceeded = header_bytes.saturating_add(used) > max_bytes;
+        if budget_exceeded && !(allow_single_oversize && count == 1) {
+            return None;
+        }
+    }
+    Some(items)
+}
+
+fn sample_bounded_framed_items(
+    s: &mut Sampler,
+    max_items: usize,
+    max_bytes: usize,
+    header_bytes: usize,
+) -> Vec<SyncItem> {
+    let target = match s.mode {
+        SampleMode::Smallest => 0,
+        SampleMode::Typical => (1 + (s.next() as usize % 8)).min(max_items),
+        SampleMode::Largest => max_items.min(64),
+    };
+    let mut items = Vec::with_capacity(target);
+    let mut used = header_bytes;
+    while items.len() < target {
+        let item = FramedItem.sample(s);
+        let len = item.framed_len();
+        if !items.is_empty() && used.saturating_add(len) > max_bytes {
+            break;
+        }
+        used = used.saturating_add(len);
+        items.push(item);
+        if used > max_bytes {
+            break;
+        }
+    }
+    items
+}
+
+/// Items inside a [`P2pMessage::SyncChunkResponse`], enforcing [`MAX_SYNC_PAGE_ITEMS`] and
+/// [`MAX_SYNC_PAGE_BYTES`] (with single oversized items permitted on a page of their own).
+pub(super) struct SyncPageItems;
+impl Codec<Vec<SyncItem>> for SyncPageItems {
+    fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
+        U32.put(&(value.len() as u32), out);
+        for item in value {
+            FramedItem.put(item, out);
+        }
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<SyncItem>> {
+        take_bounded_framed_items(
+            bytes,
+            pos,
+            MAX_SYNC_PAGE_ITEMS,
+            MAX_SYNC_PAGE_BYTES,
+            SYNC_PAGE_HEADER_BYTES,
+            true,
+        )
+    }
+    fn len(&self, value: &Vec<SyncItem>) -> usize {
+        4 + value.iter().map(|v| v.framed_len()).sum::<usize>()
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<SyncItem> {
+        sample_bounded_framed_items(
+            s,
+            MAX_SYNC_PAGE_ITEMS,
+            MAX_SYNC_PAGE_BYTES,
+            SYNC_PAGE_HEADER_BYTES,
+        )
+    }
+}
+
+/// Items inside a [`P2pMessage::SyncRangeResponse`], enforcing [`MAX_SYNC_RANGE_ITEMS`] and
+/// [`MAX_SYNC_RANGE_BYTES`].
+pub(super) struct SyncRangeItems;
+impl Codec<Vec<SyncItem>> for SyncRangeItems {
+    fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
+        U32.put(&(value.len() as u32), out);
+        for item in value {
+            FramedItem.put(item, out);
+        }
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<SyncItem>> {
+        take_bounded_framed_items(
+            bytes,
+            pos,
+            MAX_SYNC_RANGE_ITEMS,
+            MAX_SYNC_RANGE_BYTES,
+            0,
+            false,
+        )
+    }
+    fn len(&self, value: &Vec<SyncItem>) -> usize {
+        4 + value.iter().map(|v| v.framed_len()).sum::<usize>()
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<SyncItem> {
+        sample_bounded_framed_items(s, MAX_SYNC_RANGE_ITEMS, MAX_SYNC_RANGE_BYTES, 0)
+    }
+}
+
+/// A framed [`SyncItem`] restricted to `SealLink` or `HandoverSealLink` for
+/// [`P2pMessage::SealLinkProof`].
+pub(super) struct SealLinkItem;
+impl Codec<SyncItem> for SealLinkItem {
+    fn put(&self, value: &SyncItem, out: &mut Vec<u8>) {
+        FramedItem.put(value, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SyncItem> {
+        FramedItem.take(bytes, pos).filter(|item| {
+            matches!(
+                item,
+                SyncItem::SealLink { .. } | SyncItem::HandoverSealLink { .. }
+            )
+        })
+    }
+    fn len(&self, value: &SyncItem) -> usize {
+        FramedItem.len(value)
+    }
+    fn sample(&self, s: &mut Sampler) -> SyncItem {
+        let mode = match s.mode {
+            SampleMode::Smallest => SampleMode::Smallest,
+            _ => SampleMode::Typical,
+        };
+        let mut inner = Sampler::new(s.next(), mode);
+        if s.next() & 1 == 0 {
+            SyncItem::SealLink {
+                header: Header.sample(&mut inner),
+                certificate: SealCert.sample(&mut inner),
+                next_committee: Vec::new(),
+            }
+        } else {
+            SyncItem::HandoverSealLink {
+                header: Header.sample(&mut inner),
+                handover: HandoverCert.sample(&mut inner),
+                next_committee: Vec::new(),
+            }
+        }
+    }
+}
+
+/// A `u32` restricted to an inclusive range.
+pub(super) struct RangeU32(pub core::ops::RangeInclusive<u32>);
+impl Codec<u32> for RangeU32 {
+    fn put(&self, value: &u32, out: &mut Vec<u8>) {
+        U32.put(value, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<u32> {
+        U32.take(bytes, pos).filter(|v| self.0.contains(v))
+    }
+    fn len(&self, _: &u32) -> usize {
+        4
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4
+    }
+    fn sample(&self, s: &mut Sampler) -> u32 {
+        let lo = *self.0.start();
+        let hi = *self.0.end();
+        match s.mode {
+            SampleMode::Smallest => lo,
+            SampleMode::Largest => hi,
+            SampleMode::Typical => {
+                let span = u64::from(hi - lo) + 1;
+                lo + (s.next() % span) as u32
+            }
+        }
+    }
+}
+
+/// Codec for `xcr_contracts::consensus_tx::EncryptedEnvelope` (`Q-04`).
+pub(super) struct EncryptedEnvelopeCodec;
+impl Codec<EncryptedEnvelope> for EncryptedEnvelopeCodec {
+    fn put(&self, value: &EncryptedEnvelope, out: &mut Vec<u8>) {
+        let encoded = value
+            .encode()
+            .expect("EncryptedEnvelope exceeds canonical bounds");
+        out.extend_from_slice(&encoded);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<EncryptedEnvelope> {
+        let mut cur = *pos;
+        let mode = U8.take(bytes, &mut cur)?;
+        if !EncryptedEnvelope::is_valid_mode(mode) {
+            return None;
+        }
+        let commit_hash = Hash.take(bytes, &mut cur)?;
+        let ciphertext = Bytes(MAX_ENCRYPTED_CIPHERTEXT_BYTES).take(bytes, &mut cur)?;
+        let bond_fee = Amount::from_bits(VarU128.take(bytes, &mut cur)?);
+        *pos = cur;
+        Some(EncryptedEnvelope {
+            mode,
+            commit_hash,
+            ciphertext,
+            bond_fee,
+        })
+    }
+    fn len(&self, value: &EncryptedEnvelope) -> usize {
+        1 + 32 + 4 + value.ciphertext.len() + VarU128.len(&value.bond_fee.bits())
+    }
+    fn sample(&self, s: &mut Sampler) -> EncryptedEnvelope {
+        let mode = if s.next() & 1 == 0 {
+            MODE_COMMIT_REVEAL
+        } else {
+            MODE_THRESHOLD_LWE_RESERVED
+        };
+        let ct_len = match s.mode {
+            SampleMode::Smallest => 0,
+            SampleMode::Typical => 64,
+            SampleMode::Largest => 4_096,
+        };
+        EncryptedEnvelope {
+            mode,
+            commit_hash: Hash.sample(s),
+            ciphertext: s.bytes(ct_len),
+            bond_fee: Amt.sample(s),
+        }
     }
 }
 
@@ -556,7 +904,7 @@ consensus_codec!(
             .map(|_| BatchVote {
                 validator: Addr.sample(s),
                 proof: sample_inclusion_proof(s),
-                signature: Sig.sample(s),
+                signature: sample_seal_signature(s),
             })
             .collect(),
     }
@@ -653,6 +1001,7 @@ impl Codec<SealVote> for VoteV2 {
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SealVote> {
         SealVote::decode_extended_from(bytes, pos)
+            .filter(|vote| vote.reported_unix.is_some() || vote.wide_state_commitment.is_some())
     }
     fn len(&self, value: &SealVote) -> usize {
         value.encoded_extended_len()
@@ -660,7 +1009,9 @@ impl Codec<SealVote> for VoteV2 {
     fn sample(&self, s: &mut Sampler) -> SealVote {
         let mut vote = Vote.sample(s);
         match s.mode {
-            SampleMode::Smallest => {}
+            SampleMode::Smallest => {
+                vote.reported_unix = Some(0);
+            }
             SampleMode::Typical => {
                 vote.reported_unix = Some(s.next());
                 let mut wide = [0u8; 48];
@@ -678,15 +1029,21 @@ impl Codec<SealVote> for VoteV2 {
     }
 }
 
-/// Canonical network-profile tag + 32-byte genesis hash for a [`ChainDomain`].
+/// Canonical network-profile tag + 32-byte genesis hash for a [`ChainDomain`], plus tag `0`
+/// for arbitrary custom/test chain IDs (`u8` length `1..=64` + UTF-8 bytes + `genesis_hash`).
 ///
-/// Only the three canonical [`NetworkProfile`] chain IDs (`Mainnet`, `TestnetBeta`,
-/// `LocalDevnet`) are accepted on the wire so decoding never allocates or leaks `&'static str`.
+/// Canonical chain IDs (`Mainnet`, `TestnetBeta`, `LocalDevnet`) must use tags `1..=3` and are
+/// rejected under tag `0`. Custom chain IDs decoded under tag `0` are stored in a bounded intern
+/// table (`MAX_INTERNED_CHAIN_IDS = 128`) so hostile peers cannot cause unbounded memory leaks.
 pub(super) struct ChainDomainCodec;
 impl ChainDomainCodec {
+    const CUSTOM_TAG: u8 = 0;
     const MAINNET_TAG: u8 = 1;
     const TESTNET_BETA_TAG: u8 = 2;
     const LOCAL_DEVNET_TAG: u8 = 3;
+    const MAX_CUSTOM_CHAIN_ID_BYTES: usize = 64;
+    #[cfg(feature = "std")]
+    const MAX_INTERNED_CHAIN_IDS: usize = 128;
 
     fn tag_for(chain_id: &str) -> u8 {
         if chain_id == NetworkProfile::Mainnet.chain_id() {
@@ -696,7 +1053,7 @@ impl ChainDomainCodec {
         } else if chain_id == NetworkProfile::LocalDevnet.chain_id() {
             Self::LOCAL_DEVNET_TAG
         } else {
-            0
+            Self::CUSTOM_TAG
         }
     }
 
@@ -708,19 +1065,81 @@ impl ChainDomainCodec {
             _ => None,
         }
     }
+
+    #[cfg(feature = "std")]
+    fn intern_custom(id: &str) -> Option<&'static str> {
+        if id.is_empty() || id.len() > Self::MAX_CUSTOM_CHAIN_ID_BYTES {
+            return None;
+        }
+        // Canonical chain IDs must use their dedicated tags 1..=3.
+        if Self::tag_for(id) != Self::CUSTOM_TAG {
+            return None;
+        }
+        static POOL: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+        let mut guard = POOL
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .ok()?;
+        if let Some(&existing) = guard.get(id) {
+            return Some(existing);
+        }
+        if guard.len() >= Self::MAX_INTERNED_CHAIN_IDS {
+            return None;
+        }
+        let leaked: &'static str = Box::leak(id.to_owned().into_boxed_str());
+        guard.insert(leaked);
+        Some(leaked)
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn intern_custom(_id: &str) -> Option<&'static str> {
+        // Without `std::sync::Mutex`, there is no safe global interning pool under
+        // `#![forbid(unsafe_code)]`; canonical chain IDs (tags 1..=3) remain supported.
+        None
+    }
 }
 impl Codec<ChainDomain> for ChainDomainCodec {
     fn put(&self, value: &ChainDomain, out: &mut Vec<u8>) {
-        out.push(Self::tag_for(value.chain_id));
+        let tag = Self::tag_for(value.chain_id);
+        out.push(tag);
+        if tag == Self::CUSTOM_TAG {
+            let len = u8::try_from(value.chain_id.len())
+                .expect("custom ChainDomain chain_id exceeds u8::MAX");
+            out.push(len);
+            out.extend_from_slice(value.chain_id.as_bytes());
+        }
         Hash.put(&value.genesis_hash, out);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ChainDomain> {
         let tag = U8.take(bytes, pos)?;
-        let chain_id = Self::chain_id_for(tag)?;
+        let chain_id = if tag == Self::CUSTOM_TAG {
+            let len = usize::from(U8.take(bytes, pos)?);
+            if len == 0 || len > Self::MAX_CUSTOM_CHAIN_ID_BYTES {
+                return None;
+            }
+            let end = pos.checked_add(len)?;
+            let raw = bytes.get(*pos..end)?;
+            let text = core::str::from_utf8(raw).ok()?;
+            if !text.is_ascii() {
+                return None;
+            }
+            let interned = Self::intern_custom(text)?;
+            *pos = end;
+            interned
+        } else {
+            Self::chain_id_for(tag)?
+        };
         let genesis_hash = Hash.take(bytes, pos)?;
         Some(ChainDomain::new(chain_id, genesis_hash))
     }
-    fn len(&self, _: &ChainDomain) -> usize {
+    fn len(&self, value: &ChainDomain) -> usize {
+        if Self::tag_for(value.chain_id) == Self::CUSTOM_TAG {
+            1 + 1 + value.chain_id.len() + 32
+        } else {
+            33
+        }
+    }
+    fn min_encoded_bytes(&self) -> usize {
         33
     }
     fn sample(&self, s: &mut Sampler) -> ChainDomain {
@@ -815,7 +1234,8 @@ impl Codec<DagVertex> for DagVertexCodec {
         Addr.put(&value.author, out);
         Pubkey.put(&value.public_key, out);
         Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).put(&value.parents, out);
-        List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).put(&value.shared_tx_ids, out);
+        Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).put(&value.shared_tx_ids, out);
+        U64.put(&value.timestamp_ms, out);
         let sig_bytes = value.signature.to_bytes();
         NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).put(&sig_bytes, out);
     }
@@ -827,7 +1247,8 @@ impl Codec<DagVertex> for DagVertexCodec {
         let author = Addr.take(bytes, pos)?;
         let public_key = Pubkey.take(bytes, pos)?;
         let parents = Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).take(bytes, pos)?;
-        let shared_tx_ids = List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).take(bytes, pos)?;
+        let shared_tx_ids = Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).take(bytes, pos)?;
+        let timestamp_ms = U64.take(bytes, pos)?;
         let sig_bytes = NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).take(bytes, pos)?;
         let signature = Signature::from_bytes(&sig_bytes)?;
         if !matches!(
@@ -845,6 +1266,7 @@ impl Codec<DagVertex> for DagVertexCodec {
             public_key,
             parents,
             shared_tx_ids,
+            timestamp_ms,
             signature,
         })
     }
@@ -856,7 +1278,8 @@ impl Codec<DagVertex> for DagVertexCodec {
             + Addr.len(&value.author)
             + Pubkey.len(&value.public_key)
             + Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).len(&value.parents)
-            + List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).len(&value.shared_tx_ids)
+            + Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).len(&value.shared_tx_ids)
+            + 8
             + 4
             + Self::sig_encoded_len(&value.signature)
     }
@@ -868,7 +1291,8 @@ impl Codec<DagVertex> for DagVertexCodec {
         let author = Addr.sample(s);
         let public_key = Pubkey.sample(s);
         let parents = Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).sample(s);
-        let shared_tx_ids = List32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).sample(s);
+        let shared_tx_ids = Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).sample(s);
+        let timestamp_ms = U64.sample(s);
         let signature = match s.mode {
             SampleMode::Smallest => Signature::FastSchnorr {
                 scheme: SignatureScheme::AccountSchnorr25519,
@@ -894,6 +1318,7 @@ impl Codec<DagVertex> for DagVertexCodec {
             public_key,
             parents,
             shared_tx_ids,
+            timestamp_ms,
             signature,
         }
     }

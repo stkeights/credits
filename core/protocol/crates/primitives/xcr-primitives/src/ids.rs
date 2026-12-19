@@ -35,6 +35,7 @@
 //! The 32-byte identifiers: hashes, addresses, and the epoch number.
 
 use super::*;
+use alloc::string::String;
 
 /// 256-bit cryptographic digest used across commitments, DAG vertices, and Merkle roots.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,12 +105,21 @@ impl Address {
         &self.0
     }
 
-    /// First 12 lowercase hex characters of the address (logs and abbreviated UI).
+    /// First 16 bytes (128 bits, 32 lowercase hex characters) of the address.
+    ///
+    /// UI display only — never use for indexing or uniqueness; use full 32-byte Address.
     /// User-facing copy/paste forms use `xcr_crypto::format_payable_address` /
     /// `format_node_address` so the word and checksum bind.
     pub fn short_hex(&self) -> String {
-        let mut out = String::with_capacity(12);
-        hex_encode_into(&mut out, &self.0[..6]);
+        self.short_id_128_hex()
+    }
+
+    /// First 16 bytes (128 bits, 32 lowercase hex characters; birthday bound `2^64`).
+    ///
+    /// UI display only — never use for indexing or uniqueness; use full 32-byte Address.
+    pub fn short_id_128_hex(&self) -> String {
+        let mut out = String::with_capacity(32);
+        hex_encode_into(&mut out, &self.0[..16]);
         out
     }
 
@@ -134,3 +144,6 @@ impl fmt::Display for Address {
 /// Monotonically increasing PoNC / quorum epoch index (`Genesis = EpochId(0)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EpochId(pub u64);
+
+/// Execution shard identifier (supports up to `65,536` shards; default `0`).
+pub type ShardId = u16;

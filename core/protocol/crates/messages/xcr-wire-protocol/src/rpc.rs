@@ -34,11 +34,20 @@
 
 //! Binary Client <-> Daemon RPC codec: every request and reply a node and a wallet exchange.
 //! The client that sends them over UDP is `xcr_net_link::rpc`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Mutating `NodeRpcRequest` tags and encoded wire sizes are consensus-critical
+//!   (`consensus_dispatch.rs`, `contract_op_id`, and `weight_min_fee` via `encoded_size_hint()`).
+//! - `[INTEROP-FROZEN]`: Read-only and local-admin tags (`Get*`, `InspectQuery`, `ShutdownDaemon`);
+//!   safe to add new tags, never mutate existing ones.
 
-use std::net::SocketAddr;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::net::SocketAddr;
 
 use xcr_crypto::PublicKey;
-use xcr_primitives::{Address, Amount, EpochId, Hash32, Transaction};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, Transaction};
 
 pub(crate) mod fields;
 mod offline_wire;
@@ -64,10 +73,23 @@ pub use wire::*;
 /// Unclaimed stealth outputs a node lists per page.
 pub const STEALTH_OUTPUTS_PER_PAGE: usize = 64;
 
-/// The id of a contract operation: a hash of the encoded request, exactly as it is gossiped and
-/// listed in a seal.
+/// Deprecated: the legacy id of a contract operation hashed from raw `NodeRpcRequest` bytes.
+/// Use [`consensus_tx_op_id`] over canonical `ConsensusTx` bytes instead.
+#[deprecated(
+    since = "0.5.7",
+    note = "use `consensus_tx_op_id` over canonical `ConsensusTx` bytes"
+)]
 pub fn contract_op_id(encoded_rpc: &[u8]) -> Hash32 {
     xcr_crypto::domain_hash("XCR.CONTRACT.OP.V1", &[encoded_rpc])
+}
+
+/// Canonical id of a consensus transaction carried in `P2pMessage::ConsensusTxOp`, delegating to
+/// `xcr_contracts::consensus_tx::ConsensusTx::try_tx_id` (`XCR.CONSENSUS_TX.V1`).
+///
+/// Returns `None` if `tx_bytes` is not a canonically encoded `ConsensusTx`.
+pub fn consensus_tx_op_id(chain: &ChainDomain, tx_bytes: &[u8]) -> Option<Hash32> {
+    let tx = xcr_contracts::consensus_tx::ConsensusTx::decode(tx_bytes)?;
+    tx.try_tx_id(chain).ok()
 }
 
 /// Requests sent from `xcr-cli` (or wallet SDKs) to a running `xcr-headless-node daemon`.
@@ -95,10 +117,6 @@ pub enum NodeRpcRequest {
         address: Address,
     },
     ShutdownDaemon,
-    UnlockMainnetGenesis {
-        btc_block_hash_hex: String,
-        public_headline: String,
-    },
     AnnounceStealthOutput {
         one_time_address: Address,
         ephemeral_pub: [u8; 32],
@@ -145,7 +163,7 @@ pub enum NodeRpcRequest {
     },
     /// Lists the quantum-safe pool's encrypted notes from `start_index` (one page).
     GetPqPoolNotes {
-        start_index: u32,
+        start_index: u64,
     },
     /// Asks which of these pool nullifiers are already spent.
     CheckPqNullifiers {
@@ -301,7 +319,7 @@ pub enum NodeRpcRequest {
         asset_id: Hash32,
         is_sell_asset: bool,
         asset_units: u64,
-        price_bits_per_unit: u64,
+        price_bits_per_unit: u128,
         immediate_or_cancel: bool,
         fee: Amount,
         salt: [u8; 16],
@@ -321,7 +339,7 @@ pub enum NodeRpcRequest {
         in_asset_id: Hash32,
         max_in_units: u64,
         out_asset_id: Option<Hash32>,
-        min_out_amount_or_units: u64,
+        min_out_amount_or_units: u128,
         fee: Amount,
         salt: [u8; 16],
         signature_bytes: Vec<u8>,
@@ -473,8 +491,8 @@ pub enum NodeRpcRequest {
         trader_pubkey: PublicKey,
         asset_id: Hash32,
         is_buy_asset: bool,
-        amount_in_bits_or_units: u64,
-        min_out_units_or_bits: u64,
+        amount_in_bits_or_units: u128,
+        min_out_units_or_bits: u128,
         fee: Amount,
         salt: [u8; 16],
         signature_bytes: Vec<u8>,
@@ -564,7 +582,7 @@ pub enum NodeRpcRequest {
         burner: Address,
         burner_pubkey: PublicKey,
         asset_id: Option<Hash32>,
-        amount_bits_or_units: u64,
+        amount_bits_or_units: u128,
         memo: String,
         fee: Amount,
         salt: [u8; 16],
@@ -580,7 +598,7 @@ pub enum NodeRpcRequest {
         target_id: Hash32,
         vote_choice_or_side: u8,
         units: u64,
-        price_bits: u64,
+        price_bits: u128,
         fee: Amount,
         salt: [u8; 16],
         signature_bytes: Vec<u8>,
@@ -686,19 +704,6 @@ pub enum NodeRpcRequest {
     /// [`NodeRpcResponse::Peers`].
     GetPeers {
         limit: u16,
-    },
-    /// Retired: asked for a mining job for a phone or other wallet without a node. Phones don't
-    /// mine; mining is only for nodes. Kept so tag 160 is never reused: every node answers it
-    /// with [`NodeRpcResponse::Error`].
-    GetMiningJob,
-    /// Retired: handed in a phone's earn-only work (`xcr_ponc::WorkProof::EarnOnlyCpu`), which no
-    /// network accepts. Kept so tag 161 is never reused: every node answers it with
-    /// [`NodeRpcResponse::Error`].
-    SubmitEarnOnlyShare {
-        epoch: EpochId,
-        nonce: u64,
-        signal_bits: u32,
-        author_pubkey: PublicKey,
     },
     /// Sends `amount` to `recipient` with a cancel window: the sender may cancel until
     /// `cancel_until_unix`, and the payment settles by itself a grace period later
@@ -994,6 +999,49 @@ pub enum NodeRpcRequest {
     GetLocalityBridgeStatus {
         nullifier: Hash32,
     },
+    /// Announces a canonical V3 unlinkable [`xcr_crypto::StealthOutput`] (with PQ view tag, PQ
+    /// Carrot Janus tag, and optional OVK receipt) plus optional sealed memo (`tag 241`), answered
+    /// with [`NodeRpcResponse::AckStealthAnnounce`].
+    AnnounceStealthOutputV3 {
+        /// Canonical V3 `StealthOutput::to_bytes()` payload (`STEALTH_OUTPUT_MIN_BYTES..=MAX_STEALTH_OUTPUT_V3_BYTES`).
+        output_bytes: Vec<u8>,
+        /// Optional AEAD-sealed memo (`0..=MAX_STEALTH_MEMO_V3_BYTES`).
+        encrypted_memo: Vec<u8>,
+    },
+    /// Sweeps a V3 unlinkable stealth output into `claimant_account` using a canonical
+    /// [`xcr_crypto::StealthClaim`] witness without revealing any static `spend_pub` or
+    /// `stealth_tweak` (`tag 242`), answered with [`NodeRpcResponse::StealthClaimReceipt`].
+    ClaimStealthUtxoV3 {
+        one_time_address: Address,
+        claimant_account: Address,
+        claimant_pubkey: PublicKey,
+        /// Canonical V3 `StealthClaim::to_bytes()` payload (unlinkable `2,305` B or explicit hybrid).
+        claim_bytes: Vec<u8>,
+    },
+    /// Lists the first page of unclaimed V3 stealth outputs (`tag 243`), answered with
+    /// [`NodeRpcResponse::StealthOutputsV3`].
+    GetStealthOutputsV3,
+    /// Lists the next page of unclaimed V3 stealth outputs strictly after `after` in address
+    /// order (`tag 244`), answered with [`NodeRpcResponse::StealthOutputsV3`].
+    GetStealthOutputsV3After {
+        after: Address,
+    },
+    /// Lists up to `limit` compact 35-byte shielded scan headers starting at `start_index`,
+    /// optionally filtered by `shard_hint` (`tag 245`), answered with
+    /// [`NodeRpcResponse::PqPoolCompactHeaders`].
+    GetPqPoolCompactHeaders {
+        start_index: u64,
+        shard_hint: Option<u16>,
+        limit: u16,
+    },
+    /// Lists up to `max_items` (clamped to [`MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE`]) unclaimed
+    /// stealth outputs in chronological sequence order starting at `from_seq`, optionally filtered
+    /// by `view_tag_filter` (`tag 246`), answered with [`NodeRpcResponse::StealthOutputsSince`].
+    GetStealthOutputsSince {
+        from_seq: u64,
+        view_tag_filter: Option<u8>,
+        max_items: u16,
+    },
 }
 
 /// `(mandate_id, payer, payee, max_amount_per_period, period_secs, expires_unix, undo_window_secs, deposit_bond, last_pulled_period, escrowed_pull: (pull_id, amount, pulled_at_unix), closed)`.
@@ -1014,16 +1062,15 @@ pub type RecurringMandateWireRecord = (
 /// `(send_id, sender, recipient, amount, cancel_until_unix)` of a pending cancellable send.
 pub type CancellableSendWireRecord = (Hash32, Address, Address, Amount, u64);
 
-/// Request tags that belonged to the original RingCT shielded pool, removed before mainnet
-/// genesis: 50 `ShieldDeposit`, 51 `ShieldRingTransfer` and 52 `GetShieldedNotes`. They are
-/// retired, never reused (`docs/UPGRADES.md` §8), so an old wallet's request is refused.
-///
-/// 186 `BeginLegacyClaim` and 188 `FinalizeLegacyDistribution` were unsigned and free, and
-/// did nothing the epoch seal doesn't do on every node; 189 `GetLegacyStatus` told anyone the
-/// state of any living plan. They are retired too (XCR-12).
-pub const RETIRED_REQUEST_TAGS: [u8; 6] = [50, 51, 52, 186, 188, 189];
-/// Response tags retired with the original pool: 24 `ShieldedPoolSnapshot`.
-pub const RETIRED_RESPONSE_TAGS: [u8; 1] = [24];
+/// Request tags that are retired and never reused (`docs/UPGRADES.md` §8), so any old client's
+/// request is refused on decode:
+/// - `7` `UnlockMainnetGenesis` (replaced by `190` `UnlockGenesisWithHeaders`)
+/// - `50` `ShieldDeposit`, `51` `ShieldRingTransfer`, `52` `GetShieldedNotes` (original RingCT pool)
+/// - `160` `GetMiningJob`, `161` `SubmitEarnOnlyShare` (retired phone mining)
+/// - `186` `BeginLegacyClaim`, `188` `FinalizeLegacyDistribution`, `189` `GetLegacyStatus` (XCR-12)
+pub const RETIRED_REQUEST_TAGS: [u8; 9] = [7, 50, 51, 52, 160, 161, 186, 188, 189];
+/// Response tags that are retired and never reused: `24` `ShieldedPoolSnapshot`, `95` `MiningJob`.
+pub const RETIRED_RESPONSE_TAGS: [u8; 2] = [24, 95];
 
 /// `(asset_id, ticker, reserve_xcr, reserve_asset, total_lp_shares)`.
 pub type LiquidityPoolWireRecord = (Hash32, String, Amount, u64, u64);
@@ -1032,7 +1079,7 @@ pub type LiquidityPoolWireRecord = (Hash32, String, Amount, u64, u64);
 pub type PriceFeedWireRecord = (String, u64, u32, u64);
 
 /// `(order_id, maker, asset_id, is_sell_asset, remaining_units, price_bits_per_unit, escrowed_xcr)`.
-pub type OrderWireRecord = (Hash32, Address, Hash32, bool, u64, u64, Amount);
+pub type OrderWireRecord = (Hash32, Address, Hash32, bool, u64, u128, Amount);
 
 /// `(deed_id, issuer, owner, collection, title, content_hash)`.
 pub type DeedWireRecord = (Hash32, Address, Address, String, String, Hash32);
@@ -1041,7 +1088,7 @@ pub type DeedWireRecord = (Hash32, Address, Address, String, String, Hash32);
 pub type EndorsementWireRecord = (Hash32, Address, Address, String, Hash32, u64, bool);
 
 /// `(poll_id, title, param_key, param_value, yes_bits, no_bits, abstain_bits, deadline_unix)`.
-pub type PollWireRecord = (Hash32, String, String, u64, u64, u64, u64, u64);
+pub type PollWireRecord = (Hash32, String, String, u64, u128, u128, u128, u64);
 
 /// `(asset_id, ticker, total_supply, decimals, owner_balance)`.
 pub type AssetWireRecord = (Hash32, String, u64, u8, u64);
@@ -1078,6 +1125,23 @@ pub type PayChanWireRecord = (
 pub type StealthOutputRecord = (Address, Amount, [u8; 32], u8, Vec<u8>);
 
 pub type StealthOutputRecordV2 = (Address, Amount, [u8; 32], u8, Vec<u8>, Vec<u8>);
+
+/// V3 stealth output record carrying
+/// `(one_time_address, amount, ephemeral_pub, view_tag, encrypted_memo, kem_ciphertext, janus_tag, out_ciphertext)`.
+pub type StealthOutputRecordV3 = (
+    Address,
+    Amount,
+    [u8; 32],
+    u8,
+    Vec<u8>,
+    Vec<u8>,
+    [u8; 16],
+    Vec<u8>,
+);
+
+/// Canonical stealth output wire item used by chronological sequence-indexed pagination
+/// ([`NodeRpcResponse::StealthOutputsSince`]): identical to [`StealthOutputRecordV3`].
+pub type StealthOutputWire = StealthOutputRecordV3;
 
 /// Responses returned by `xcr-headless-node daemon` in 1 UDP round-trip.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1118,6 +1182,10 @@ pub enum NodeRpcResponse {
         current_day: u64,
         /// Account `aux_commitment` / key-record commitment (`Hash32::ZERO` if none).
         key_record_commitment: Hash32,
+        /// Account's active signing public key (committed inside `xcr_state::StateLeaf`).
+        public_key: PublicKey,
+        /// Epoch the account was last touched (committed inside `xcr_state::StateLeaf`).
+        last_touched_epoch: EpochId,
         inclusion_proof_bytes: Vec<u8>,
     },
     AckShutdown,
@@ -1168,8 +1236,8 @@ pub enum NodeRpcResponse {
     },
     /// One page of the quantum-safe pool's encrypted notes, with the pool's current state.
     PqPoolNotes {
-        total_notes: u32,
-        start_index: u32,
+        total_notes: u64,
+        start_index: u64,
         pool_balance: Amount,
         root: [u8; 32],
         notes: Vec<Vec<u8>>,
@@ -1198,6 +1266,8 @@ pub enum NodeRpcResponse {
         daily_spent: Amount,
         current_day: u64,
         key_record_commitment: Hash32,
+        public_key: PublicKey,
+        last_touched_epoch: EpochId,
         epoch: EpochId,
         authenticated_root: Hash32,
         inclusion_proof_bytes: Vec<u8>,
@@ -1263,17 +1333,6 @@ pub enum NodeRpcResponse {
     /// peer protocol and wallet requests.
     Peers {
         peers: Vec<SocketAddr>,
-    },
-    /// Retired with `GetMiningJob`: the work a phone was to mine. No node sends it any more. Kept
-    /// so tag 95 is never reused.
-    MiningJob {
-        epoch: EpochId,
-        epoch_seed: Hash32,
-        min_cpu_zero_bits: u32,
-        scratchpad_words: u32,
-        rounds: u32,
-        ms_left_in_epoch: u32,
-        mining_open: bool,
     },
     /// An account's deposit filter. `active` is false when it has none, or has cleared it.
     DepositFilterRecord {
@@ -1351,7 +1410,7 @@ pub enum NodeRpcResponse {
         band_bytes: Vec<u8>,
         day: u64,
         units_today: u64,
-        fee_bits_today: u64,
+        fee_bits_today: u128,
     },
     /// The milestone pledges an address takes part in (`tag 125`): `(id, title, status,
     /// relation)`, where `status` is as in [`NodeRpcResponse::MilestonePledgeStatus`] and
@@ -1416,7 +1475,7 @@ pub enum NodeRpcResponse {
         epoch: EpochId,
         work_per_credit_micros_ema: u64,
         last_verified_work: u64,
-        last_distributed_bits: u64,
+        last_distributed_bits: u128,
     },
     /// Versioned cryptographic state commitment envelope (`CLAIM-SAFE-14`, `tag 143`).
     StateCommitmentInfo {
@@ -1427,9 +1486,9 @@ pub enum NodeRpcResponse {
     FeeMarketInfo {
         epoch: EpochId,
         elastic_active: bool,
-        fast_pay_min_fee_bits: u64,
-        contract_min_fee_bits: u64,
-        pool_min_fee_bits: u64,
+        fast_pay_min_fee_bits: u128,
+        contract_min_fee_bits: u128,
+        pool_min_fee_bits: u128,
     },
     /// Signed transport locator records published by mesh peers (`CLAIM-SAFE-07b`, `tag 145`).
     TransportLocators {
@@ -1442,5 +1501,28 @@ pub enum NodeRpcResponse {
         pending_outbox: u32,
         delivered_count: u32,
         message: String,
+    },
+    /// Page of unclaimed V3 stealth outputs carrying `janus_tag` and optional `out_ciphertext`
+    /// (`tag 147`), answering [`NodeRpcRequest::GetStealthOutputsV3`] and
+    /// [`NodeRpcRequest::GetStealthOutputsV3After`].
+    StealthOutputsV3 {
+        outputs: Vec<StealthOutputRecordV3>,
+    },
+    /// Page of compact 35-byte shielded scan headers `(view_tag, eph_pk, shard_hint)` bounded by
+    /// [`MAX_COMPACT_HEADERS_PER_REPLY`] (`tag 148`), answering
+    /// [`NodeRpcRequest::GetPqPoolCompactHeaders`].
+    PqPoolCompactHeaders {
+        total_notes: u64,
+        start_index: u64,
+        headers: Vec<(u8, [u8; 32], u16)>,
+    },
+    /// Chronologically paginated page of unclaimed stealth outputs bounded by
+    /// [`MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE`] (`tag 149`), answering
+    /// [`NodeRpcRequest::GetStealthOutputsSince`].
+    StealthOutputsSince {
+        outputs: Vec<StealthOutputWire>,
+        next_seq: u64,
+        total_seq: u64,
+        has_more: bool,
     },
 }

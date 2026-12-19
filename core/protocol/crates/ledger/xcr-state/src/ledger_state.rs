@@ -34,13 +34,16 @@
 
 //! The ledger state every node holds, and builds only by applying records.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::OnceLock;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
 
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_primitives::{Address, Amount, EpochId, Hash32, VaultState};
 
-use crate::archival::ArchivedAccountStub;
+use crate::archival::{ArchivedAccountStub, ArchivedBatchRoot, RetiredEraRecord};
 use crate::cancellable_sends::StoredCancellableSend;
 use crate::cosigner_cancel::StoredCopilot;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
@@ -53,7 +56,9 @@ use crate::records::{
     StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle,
     StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
-use crate::state_root::StateRootCacheKey;
+use crate::store::{AccountIndexRegistry, KeyBundleLru, MAX_CACHED_KEY_BUNDLES};
+
+use crate::wal_record::MAX_SWAP_OFFERS;
 
 /// Everything a node holds about the ledger: every account and contract, the totals, and the
 /// state tree behind its root. Records change it only through [`LedgerState::apply_in_memory`],
@@ -65,15 +70,16 @@ pub struct LedgerState {
     /// (`account_spending`). Not part of the state root: every seal sets it before it is used.
     pub seal_clock: Option<crate::account_spending::SealClock>,
     pub state_tree: RadixMerkleSet,
-    pub cached_state_root: OnceLock<(StateRootCacheKey, Hash32)>,
-    pub cached_state_commitment_384: OnceLock<(StateRootCacheKey, [u8; 48])>,
-    pub cached_state_commitment_512: OnceLock<(StateRootCacheKey, [u8; 64])>,
     pub accounts_total_bits: u128,
     pub stealth_utxos_total_bits: u128,
+    pub miner_balances_total_bits: u128,
     pub locked_contracts_total_bits: u128,
     pub open_script_vaults_count: u32,
     pub max_order_seq: u64,
     pub latest_epoch: EpochId,
+    /// `true` once at least one `RecordEpochSettlement` has been applied to this state, allowing
+    /// genesis epoch `0` to settle on a fresh ledger while strictly rejecting duplicate epoch `0`.
+    pub settled_any: bool,
     pub circulating_supply: Amount,
     pub total_burned: Amount,
     /// Supply floor in basis points of everything ever issued (`RuleSchedule::legacy_supply_floor_bps`).
@@ -84,13 +90,19 @@ pub struct LedgerState {
     /// pre-floor rules, so a log from before the floor still replays.
     pub legacy_supply_floor_from_epoch: u64,
     pub accounts: BTreeMap<Address, StoredAccount>,
-    /// Published hybrid key bundles (D4), keyed by account. Each one hashes to the commitment in
-    /// that account's `PublicKey`, so the state root already covers it.
+    /// Uncommitted witness-only cache of published hybrid key bundles (D4), bounded to
+    /// [`MAX_CACHED_KEY_BUNDLES`]. Consensus commits only the 32-byte `PublicKey::merkle_root`.
     pub key_bundles: BTreeMap<Address, HybridKeyBundle>,
+    /// LRU recency index keeping [`Self::key_bundles`] bounded without altering consensus state.
+    pub key_bundle_lru: KeyBundleLru,
+    /// Dense canonical `Address <-> u64` index registry for compact `AccountRef` resolution (`T-01`).
+    pub account_index: AccountIndexRegistry,
     pub stealth_utxos: BTreeMap<Address, Amount>,
     pub miner_balances: BTreeMap<Address, Amount>,
     pub vaults: BTreeMap<Address, VaultState>,
     pub htlcs: BTreeMap<Hash32, StoredHtlc>,
+    /// Active cross-chain atomic swap offers, keyed by `offer_id` (bounded to [`MAX_SWAP_OFFERS`]).
+    pub swap_offers: BTreeMap<Hash32, AtomicSwapOffer>,
     pub pay_channels: BTreeMap<Hash32, StoredPayChannel>,
     pub script_vaults: BTreeMap<Hash32, StoredScriptVault>,
     pub session_states: BTreeMap<Hash32, StoredSessionState>,
@@ -98,6 +110,12 @@ pub struct LedgerState {
     pub asset_balances: BTreeMap<(Address, Hash32), u64>,
     pub group_pledges: BTreeMap<Hash32, StoredGroupPledge>,
     pub book_orders: BTreeMap<Hash32, StoredOrder>,
+    /// Maintained `O(log N)` price-time index of active (open, `remaining_units > 0`) limit orders.
+    /// Keyed by `(asset_id, is_bid, sort_price, seq_priority, order_id)` where `sort_price` is
+    /// `u128::MAX - price_bits_per_unit` for bids (highest price first) and `price_bits_per_unit`
+    /// for asks (lowest price first), so forward range scans yield exact price-time priority
+    /// without scanning closed or other-asset orders. Query index only (not a state-root leaf).
+    pub open_order_index: BTreeMap<(Hash32, bool, u128, u64, Hash32), ()>,
     pub handles: BTreeMap<String, StoredOnchainHandle>,
     pub lane_nonces: BTreeMap<(Address, u32), u64>,
     pub deeds: BTreeMap<Hash32, StoredDeed>,
@@ -107,8 +125,14 @@ pub struct LedgerState {
     pub deposit_filters: BTreeMap<Address, StoredDepositFilter>,
     /// Quantum-safe pool: encoded encrypted notes in tree order.
     pub pq_pool_notes: Vec<Vec<u8>>,
-    /// Every note-tree root the pool has had (valid spend anchors).
+    /// Active spend-anchor roots of the quantum-safe pool: at most
+    /// [`crate::ledger_apply::MAX_RECENT_PQ_POOL_ROOTS`] rolling per-tx anchors plus permanent
+    /// frozen Era roots.
     pub pq_pool_roots: BTreeSet<Hash32>,
+    /// FIFO recency queue bounding rolling per-tx anchors in [`Self::pq_pool_roots`].
+    pub pq_pool_recent_roots: VecDeque<Hash32>,
+    /// Permanent frozen Era roots retained in [`Self::pq_pool_roots`] across rolling evictions.
+    pub pq_pool_frozen_era_roots: BTreeSet<Hash32>,
     /// Total value held by the quantum-safe pool (the turnstile).
     pub pq_pool_balance: Amount,
     /// The note tree's current frontier (encoded `xcr_stark_circuits::pool::NoteFrontier`).
@@ -122,15 +146,15 @@ pub struct LedgerState {
     pub trailing_fee_ems_bits: u128,
     /// Unreplenished balance (in bits) of cold-archived Accounts available to offset `O = min(B, M)`
     /// when `S_live < L` (`docs/SELF_REGULATION.md` `SR-07`).
-    pub unreplenished_archived_bits: u64,
+    pub unreplenished_archived_bits: u128,
     /// Verified-work-per-credit EMA in micros (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
     pub work_per_credit_micros_ema: u64,
     /// Verified work settled in the most recent epoch (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
     pub last_epoch_verified_work: u64,
     /// Bits distributed in the most recent epoch (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
-    pub last_epoch_distributed_bits: u64,
-    /// Canonical 36-byte `ForwardingPhi::to_bytes()` payload (`CLAIM-MINE-02`), `None` while unset.
-    pub forwarding_phi_bytes: Option<[u8; 36]>,
+    pub last_epoch_distributed_bits: u128,
+    /// Canonical 44-byte `ForwardingPhi::to_bytes()` payload (`CLAIM-MINE-02`), `None` while unset.
+    pub forwarding_phi_bytes: Option<[u8; 44]>,
     pub liquidity_pools: BTreeMap<Hash32, StoredLiquidityPool>,
     pub amm_lp_shares: BTreeMap<(Address, Hash32), u64>,
     pub price_feeds: BTreeMap<String, BTreeMap<Address, (u64, u64)>>,
@@ -164,7 +188,23 @@ pub struct LedgerState {
     pub archived_stubs: BTreeMap<Address, ArchivedAccountStub>,
     /// Archive roots that still have accounts to revive, with how many.
     pub archive_roots: BTreeMap<Hash32, u32>,
+    /// Root-only cold-archive batch roots (`0 B` hot stub per account, `T-02`).
+    pub archived_batch_roots: BTreeMap<Hash32, ArchivedBatchRoot>,
+    /// Global post-archive minimum nonce waterline enforced when reopening absent accounts after
+    /// `RootOnly` cold-archival so evicted accounts cannot have pre-archive fast-path txs replayed.
+    pub root_only_min_post_archive_nonce: u64,
+    /// Highest archival epoch recorded by `RootOnly` cold-archival batches.
+    pub root_only_archive_epoch_waterline: EpochId,
+    /// Cumulative dust bits swept to the Security Endurance Pool during root-only archival (`T-02`).
+    pub dust_swept_bits: u128,
+    /// Monotonic counter included in [`crate::ArchivedAccountLeaf::archive_seq`] so same-epoch
+    /// archive/revive/re-archive cycles produce distinct revival nullifiers.
+    pub next_archive_seq: u64,
     pub archived_total_bits: u128,
+    /// Registered extension rollups (`S-05`), keyed by `extension_id`.
+    pub extensions: BTreeMap<Hash32, ExtensionRegistryEntry>,
+    /// Locked turnstile balances for extension rollups (`(extension_id, asset_id) -> Amount`, `S-05`).
+    pub extension_locked: BTreeMap<(Hash32, Hash32), Amount>,
     /// Restricted keys in force, by `(owner, delegate)`: the key, its role and the id of the
     /// bind that put it in force (its bind generation, which every use signs).
     pub role_proxies: BTreeMap<(Address, Address), (PublicKey, u8, Hash32)>,
@@ -181,6 +221,22 @@ pub struct LedgerState {
     pub spent_nullifiers: crate::shared_set::SharedSet<Hash32>,
     /// Finalized transaction ids (CoW-shared on [Clone] until the next insert/remove).
     pub finalized_txs: crate::shared_set::SharedSet<Hash32>,
+    /// Epoch-ordered index of finalized transaction ids so `prune_superseded_fast_tx_ids` drops
+    /// the oldest entries first rather than the lexicographically lowest hashes.
+    pub finalized_tx_order: crate::shared_set::SharedSet<(EpochId, Hash32)>,
+    /// Per-epoch set of `state_tree` leaf keys mutated during `apply_record_in_memory`
+    /// (`Upgrade #13b`). Ephemeral (not a `state_tree` leaf); drained by
+    /// [`Self::take_epoch_state_diff_root`] at epoch boundaries.
+    pub epoch_mutated_keys: BTreeSet<Hash32>,
+    /// Per-era index of hot shielded-pool nullifiers tracked for rolling era compaction
+    /// (`Upgrade #15b`).
+    pub pq_pool_era_nullifiers: BTreeMap<u32, BTreeSet<Hash32>>,
+    /// Explicit retirement epoch recorded for each retired shielded-pool era awaiting grace-window
+    /// compaction (`Upgrade #15b`).
+    pub pq_pool_era_retired_at: BTreeMap<u32, u64>,
+    /// Permanent compact archival commitments for shielded-pool eras whose hot nullifiers have
+    /// been compacted out of `spent_nullifiers` (`Upgrade #15b`).
+    pub retired_era_archives: BTreeMap<u32, RetiredEraRecord>,
 }
 
 impl LedgerState {
@@ -189,25 +245,27 @@ impl LedgerState {
         Self {
             seal_clock: None,
             state_tree: RadixMerkleSet::new(),
-            cached_state_root: OnceLock::new(),
-            cached_state_commitment_384: OnceLock::new(),
-            cached_state_commitment_512: OnceLock::new(),
             accounts_total_bits: 0,
             stealth_utxos_total_bits: 0,
+            miner_balances_total_bits: 0,
             locked_contracts_total_bits: 0,
             open_script_vaults_count: 0,
             max_order_seq: 0,
             latest_epoch: EpochId(0),
+            settled_any: false,
             circulating_supply: Amount::ZERO,
             total_burned: Amount::ZERO,
             legacy_supply_floor_bps: 0,
             legacy_supply_floor_from_epoch: 0,
             accounts: BTreeMap::new(),
             key_bundles: BTreeMap::new(),
+            key_bundle_lru: KeyBundleLru::default(),
+            account_index: AccountIndexRegistry::new(),
             stealth_utxos: BTreeMap::new(),
             miner_balances: BTreeMap::new(),
             vaults: BTreeMap::new(),
             htlcs: BTreeMap::new(),
+            swap_offers: BTreeMap::new(),
             pay_channels: BTreeMap::new(),
             script_vaults: BTreeMap::new(),
             session_states: BTreeMap::new(),
@@ -215,6 +273,7 @@ impl LedgerState {
             asset_balances: BTreeMap::new(),
             group_pledges: BTreeMap::new(),
             book_orders: BTreeMap::new(),
+            open_order_index: BTreeMap::new(),
             handles: BTreeMap::new(),
             lane_nonces: BTreeMap::new(),
             deeds: BTreeMap::new(),
@@ -224,6 +283,8 @@ impl LedgerState {
             deposit_filters: BTreeMap::new(),
             pq_pool_notes: Vec::new(),
             pq_pool_roots: BTreeSet::new(),
+            pq_pool_recent_roots: VecDeque::new(),
+            pq_pool_frozen_era_roots: BTreeSet::new(),
             pq_pool_balance: Amount::ZERO,
             pq_pool_frontier: Vec::new(),
             pq_pool_fast: crate::PqPoolFastState::default(),
@@ -253,7 +314,14 @@ impl LedgerState {
             finalized_legacy_owners: BTreeSet::new(),
             archived_stubs: BTreeMap::new(),
             archive_roots: BTreeMap::new(),
+            archived_batch_roots: BTreeMap::new(),
+            root_only_min_post_archive_nonce: 0,
+            root_only_archive_epoch_waterline: EpochId(0),
+            dust_swept_bits: 0,
+            next_archive_seq: 0,
             archived_total_bits: 0,
+            extensions: BTreeMap::new(),
+            extension_locked: BTreeMap::new(),
             role_proxies: BTreeMap::new(),
             trade_keys: BTreeMap::new(),
             guardian_keys: BTreeMap::new(),
@@ -261,6 +329,11 @@ impl LedgerState {
             limited_key_spends: BTreeMap::new(),
             spent_nullifiers: crate::shared_set::SharedSet::new(),
             finalized_txs: crate::shared_set::SharedSet::new(),
+            finalized_tx_order: crate::shared_set::SharedSet::new(),
+            epoch_mutated_keys: BTreeSet::new(),
+            pq_pool_era_nullifiers: BTreeMap::new(),
+            pq_pool_era_retired_at: BTreeMap::new(),
+            retired_era_archives: BTreeMap::new(),
         }
     }
 }
@@ -276,7 +349,7 @@ impl LedgerState {
     #[inline]
     pub fn fee_year_leaf_of(
         trailing_fee_ems_bits: u128,
-        unreplenished_archived_bits: u64,
+        unreplenished_archived_bits: u128,
     ) -> Option<Hash32> {
         if trailing_fee_ems_bits == 0 && unreplenished_archived_bits == 0 {
             None
@@ -317,7 +390,7 @@ impl LedgerState {
     pub fn work_rate_leaf_of(
         work_per_credit_micros_ema: u64,
         last_epoch_verified_work: u64,
-        last_epoch_distributed_bits: u64,
+        last_epoch_distributed_bits: u128,
     ) -> Option<Hash32> {
         if work_per_credit_micros_ema == 0
             && last_epoch_verified_work == 0
@@ -358,7 +431,7 @@ impl LedgerState {
     }
 
     #[inline]
-    pub fn forwarding_phi_leaf_of(phi_bytes: Option<&[u8; 36]>) -> Option<Hash32> {
+    pub fn forwarding_phi_leaf_of(phi_bytes: Option<&[u8; 44]>) -> Option<Hash32> {
         phi_bytes.map(|bytes| xcr_crypto::domain_hash("XCR.STATE.FORWARDING_PHI.V1", &[bytes]))
     }
 
@@ -367,6 +440,247 @@ impl LedgerState {
         if let Some(phi_bytes) = self.forwarding_phi_bytes {
             out.push(crate::WalRecord::SetForwardingPhi { phi_bytes });
         }
+    }
+
+    /// Inserts a witness-only hybrid key bundle into the bounded LRU cache (`<= MAX_CACHED_KEY_BUNDLES`).
+    pub fn cache_key_bundle(&mut self, address: Address, bundle: HybridKeyBundle) {
+        self.key_bundles.insert(address, bundle);
+        self.key_bundle_lru.touch(address);
+        while self.key_bundles.len() > MAX_CACHED_KEY_BUNDLES {
+            if let Some(victim) = self.key_bundle_lru.pop_lru() {
+                if victim != address {
+                    self.key_bundles.remove(&victim);
+                }
+            } else {
+                // Fallback if entries were inserted directly into `key_bundles` bypassing `cache_key_bundle`.
+                if let Some(&first) = self.key_bundles.keys().find(|&&k| k != address) {
+                    self.key_bundles.remove(&first);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Removes a key bundle from the witness cache and its LRU tracker.
+    #[inline]
+    pub fn remove_cached_key_bundle(&mut self, address: &Address) -> Option<HybridKeyBundle> {
+        self.key_bundle_lru.remove(address);
+        self.key_bundles.remove(address)
+    }
+
+    /// Records `tx_id` as finalized at the active seal epoch (or `latest_epoch`) so
+    /// [`Self::prune_superseded_fast_tx_ids`] evicts the oldest entries first.
+    #[inline]
+    pub fn record_finalized_tx(&mut self, tx_id: Hash32) {
+        let epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
+        if self.finalized_txs.insert(tx_id) {
+            self.finalized_tx_order.insert((epoch, tx_id));
+        }
+    }
+
+    /// Records `tx_id` as finalized at an explicit `epoch`.
+    #[inline]
+    pub fn record_finalized_tx_at(&mut self, tx_id: Hash32, epoch: EpochId) {
+        if self.finalized_txs.insert(tx_id) {
+            self.finalized_tx_order.insert((epoch, tx_id));
+        }
+    }
+
+    /// Appends a [`crate::WalRecord::UpsertSwapOffer`] snapshot record for every active swap offer.
+    pub fn push_swap_offers_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        for offer in self.swap_offers.values() {
+            out.push(crate::WalRecord::UpsertSwapOffer {
+                offer: offer.clone(),
+            });
+        }
+    }
+
+    /// Inserts or updates a cross-chain atomic swap offer (bounded to [`MAX_SWAP_OFFERS`]),
+    /// updating `locked_contracts_total_bits` and `state_tree`. Returns `false` if inserting a new
+    /// offer would exceed capacity.
+    pub fn apply_upsert_swap_offer_mem(
+        &mut self,
+        offer: AtomicSwapOffer,
+        update_acc: bool,
+    ) -> bool {
+        let id = offer.offer_id;
+        if !self.swap_offers.contains_key(&id) && self.swap_offers.len() >= MAX_SWAP_OFFERS {
+            return false;
+        }
+        let new_bits = offer.xcr_amount.bits();
+        let new_h = update_acc.then(|| crate::state_leaves::swap_offer_leaf_hash(&offer));
+        let old = self.swap_offers.insert(id, offer);
+        let old_bits = old.as_ref().map_or(0, |prev| prev.xcr_amount.bits());
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_bits)
+            .saturating_add(new_bits);
+        if update_acc {
+            let old_h = old.as_ref().map(crate::state_leaves::swap_offer_leaf_hash);
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.mark_state_dirty();
+        true
+    }
+
+    /// Removes an active cross-chain atomic swap offer by `offer_id`, updating
+    /// `locked_contracts_total_bits` and `state_tree`.
+    pub fn apply_remove_swap_offer_mem(&mut self, offer_id: &Hash32, update_acc: bool) {
+        let old = self.swap_offers.remove(offer_id);
+        if let Some(prev) = old.as_ref() {
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(prev.xcr_amount.bits());
+            if update_acc {
+                let old_h = crate::state_leaves::swap_offer_leaf_hash(prev);
+                self.state_tree.replace(Some(&old_h), None);
+            }
+            self.mark_state_dirty();
+        }
+    }
+
+    /// Inserts or updates an extension rollup registry entry (`S-05`), updating `state_tree`.
+    pub fn apply_extension_entry_mem(&mut self, entry: ExtensionRegistryEntry, update_acc: bool) {
+        let id = entry.extension_id;
+        let new_h = update_acc.then(|| crate::state_leaves::extension_leaf_hash(&entry));
+        let old = self.extensions.insert(id, entry);
+        if update_acc {
+            let old_h = old.as_ref().map(crate::state_leaves::extension_leaf_hash);
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Sets the locked turnstile balance for `(extension_id, asset_id)` (`S-05`), updating
+    /// `state_tree` and `locked_contracts_total_bits` (for native XCR `asset_id == Hash32::ZERO`).
+    pub fn set_extension_locked_mem(
+        &mut self,
+        extension_id: Hash32,
+        asset_id: Hash32,
+        amount: Amount,
+        update_acc: bool,
+    ) {
+        let old = if amount.is_zero() {
+            self.extension_locked.remove(&(extension_id, asset_id))
+        } else {
+            self.extension_locked
+                .insert((extension_id, asset_id), amount)
+        };
+        if asset_id == Hash32::ZERO {
+            let old_bits = old.map_or(0, Amount::bits);
+            self.locked_contracts_total_bits =
+                self.locked_contracts_total_bits - old_bits + amount.bits();
+        }
+        if update_acc {
+            let old_h = old.filter(|a| !a.is_zero()).map(|a| {
+                crate::state_leaves::extension_locked_leaf_hash(&extension_id, &asset_id, a)
+            });
+            let new_h = (!amount.is_zero()).then(|| {
+                crate::state_leaves::extension_locked_leaf_hash(&extension_id, &asset_id, amount)
+            });
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Canonical price-time key for [`Self::open_order_index`].
+    #[inline]
+    pub fn order_index_key(order: &StoredOrder) -> (Hash32, bool, u128, u64, Hash32) {
+        let is_bid = !order.is_sell_asset;
+        let sort_price = if is_bid {
+            u128::MAX - order.price_bits_per_unit
+        } else {
+            order.price_bits_per_unit
+        };
+        (
+            order.asset_id,
+            is_bid,
+            sort_price,
+            order.seq_priority,
+            order.order_id,
+        )
+    }
+
+    /// Rebuilds [`Self::open_order_index`] from active entries in [`Self::book_orders`].
+    pub fn rebuild_open_order_index(&mut self) {
+        self.open_order_index.clear();
+        for order in self.book_orders.values() {
+            if !order.closed && order.remaining_units > 0 {
+                self.open_order_index
+                    .insert(Self::order_index_key(order), ());
+            }
+        }
+    }
+
+    /// Returns up to `limit` best open bids for `asset_id` in `O(log N + limit)` time,
+    /// ordered highest price first, then earliest `seq_priority`, then lowest `order_id`.
+    pub fn best_open_bids(&self, asset_id: &Hash32, limit: usize) -> Vec<&StoredOrder> {
+        self.best_open_bids_above(asset_id, 0, limit)
+    }
+
+    /// Returns up to `limit` best open bids for `asset_id` with `price >= min_price_bits`
+    /// in `O(log N + limit)` time.
+    pub fn best_open_bids_above(
+        &self,
+        asset_id: &Hash32,
+        min_price_bits: u128,
+        limit: usize,
+    ) -> Vec<&StoredOrder> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let lo = (*asset_id, true, 0u128, 0u64, Hash32::ZERO);
+        let hi = (
+            *asset_id,
+            true,
+            u128::MAX - min_price_bits,
+            u64::MAX,
+            Hash32([0xFF; 32]),
+        );
+        self.open_order_index
+            .range(lo..=hi)
+            .filter_map(|((_, _, _, _, oid), ())| {
+                self.book_orders
+                    .get(oid)
+                    .filter(|o| !o.closed && o.remaining_units > 0 && !o.is_sell_asset)
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Returns up to `limit` best open asks for `asset_id` in `O(log N + limit)` time,
+    /// ordered lowest price first, then earliest `seq_priority`, then lowest `order_id`.
+    pub fn best_open_asks(&self, asset_id: &Hash32, limit: usize) -> Vec<&StoredOrder> {
+        self.best_open_asks_below(asset_id, u128::MAX, limit)
+    }
+
+    /// Returns up to `limit` best open asks for `asset_id` with `price <= max_price_bits`
+    /// in `O(log N + limit)` time.
+    pub fn best_open_asks_below(
+        &self,
+        asset_id: &Hash32,
+        max_price_bits: u128,
+        limit: usize,
+    ) -> Vec<&StoredOrder> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let lo = (*asset_id, false, 0u128, 0u64, Hash32::ZERO);
+        let hi = (
+            *asset_id,
+            false,
+            max_price_bits,
+            u64::MAX,
+            Hash32([0xFF; 32]),
+        );
+        self.open_order_index
+            .range(lo..=hi)
+            .filter_map(|((_, _, _, _, oid), ())| {
+                self.book_orders
+                    .get(oid)
+                    .filter(|o| !o.closed && o.remaining_units > 0 && o.is_sell_asset)
+            })
+            .take(limit)
+            .collect()
     }
 }
 

@@ -38,8 +38,10 @@
 //! Request tags 130-134, response tag 80. A node without them refuses the bytes as a malformed
 //! request, which is what `docs/UPGRADES.md` §8 asks of an older node.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, Sampler, U8, U32, U64};
+#[cfg(test)]
 use xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 use xcr_primitives::{Address, Amount, Hash32};
 
@@ -49,9 +51,11 @@ use super::fields::AtMost;
 /// record is about 17 KB on the wire, so four stay well inside one 128 KiB reply.
 pub const MAX_OFFLINE_ALLOWANCE_QUERY: usize = 4;
 
-/// Largest offline payment carried by `ClaimOfflinePayment`: 167 bytes of fields plus a hybrid
-/// signature with its key bundle.
-pub const MAX_OFFLINE_PAYMENT_WIRE_BYTES: usize = 167 + HYBRID_SIGNATURE_WITH_KEY_BYTES;
+/// Largest offline payment carried by `ClaimOfflinePayment`: 199 bytes of fields (matching
+/// [`xcr_contracts::offline_allowance::MAX_OFFLINE_PAYMENT_BYTES`], including 32 extra bytes for
+/// `Amount(u128)` fields) plus a hybrid signature with its key bundle (5,558 bytes total).
+pub const MAX_OFFLINE_PAYMENT_WIRE_BYTES: usize =
+    xcr_contracts::offline_allowance::MAX_OFFLINE_PAYMENT_BYTES;
 
 /// Most payments listed for one allowance (the network records at most 200). Their count is
 /// one byte, so any more are left out when the record is sent.
@@ -163,7 +167,7 @@ impl Codec<OfflineAllowanceWire> for Allowance {
         })
     }
     fn len(&self, value: &OfflineAllowanceWire) -> usize {
-        98 + 85 * value.claims.len().min(MAX_CLAIMS_ON_WIRE)
+        114 + 101 * value.claims.len().min(MAX_CLAIMS_ON_WIRE)
     }
     fn sample(&self, s: &mut Sampler) -> OfflineAllowanceWire {
         let allowance_id = Hash.sample(s);
@@ -305,7 +309,7 @@ mod tests {
 
         // The count of payments is one byte: the first 255 are sent, the rest left out.
         let full = sent(vec![state(MAX_CLAIMS_ON_WIRE, 2)]);
-        assert_eq!(full.len(), 2 + 98 + 85 * MAX_CLAIMS_ON_WIRE);
+        assert_eq!(full.len(), 2 + 114 + 101 * MAX_CLAIMS_ON_WIRE);
         assert_eq!(sent(vec![state(300, 2)]), full);
         assert_eq!(decoded(&full), Some(vec![state(MAX_CLAIMS_ON_WIRE, 2)]));
 
@@ -315,7 +319,17 @@ mod tests {
         assert_eq!(bad_flags[2 + 32], 1);
         bad_flags[2 + 32] = 8;
         assert_eq!(decoded(&bad_flags), None);
-        let five = vec![state(0, 0); MAX_OFFLINE_ALLOWANCE_QUERY + 1];
-        assert_eq!(decoded(&sent(five)), None);
+        let mut five_raw = sent(vec![state(0, 0); MAX_OFFLINE_ALLOWANCE_QUERY]);
+        five_raw[1] = (MAX_OFFLINE_ALLOWANCE_QUERY + 1) as u8;
+        assert_eq!(decoded(&five_raw), None);
+    }
+
+    #[test]
+    fn offline_payment_wire_limit_matches_contract() {
+        assert_eq!(
+            MAX_OFFLINE_PAYMENT_WIRE_BYTES,
+            199 + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES
+        );
+        assert_eq!(MAX_OFFLINE_PAYMENT_WIRE_BYTES, 5_558);
     }
 }

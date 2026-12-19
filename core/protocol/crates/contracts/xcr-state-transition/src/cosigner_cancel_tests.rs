@@ -116,7 +116,7 @@ fn a_registration_takes_its_fee_and_a_replacement_waits() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let mut state = with_owner();
         let change = write(
             &chain,

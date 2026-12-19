@@ -36,15 +36,21 @@
 //! units to a token's pool for newly minted LP shares, or burns LP shares for the pool's coins
 //! and units in proportion. The provider pays the network's fee either way.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::amm_pools::{
-    POOL_FEE_TIER_STANDARD_BPS, isqrt_u128, pool_liquidity_digest, resolve_base_asset_and_tier,
-    verify_pool_sig_in,
+    POOL_FEE_TIER_STANDARD_BPS, isqrt_u128, mul_div_floor_u128, pool_liquidity_digest,
+    pool_liquidity_digest_v2, resolve_base_asset_and_tier, verify_pool_sig_in,
 };
-use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredLiquidityPool, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged,
+};
 
 /// Dead shares permanently locked at `Address([0u8; 32])` on first pool deposit (`STATE-06`).
 pub const MINIMUM_LIQUIDITY: u64 = 1_000;
@@ -56,8 +62,38 @@ pub fn pool_liquidity(
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
+    pool_liquidity_inner(chain, req, None, None, state, ctx)
+}
+
+/// Runs a [`NodeRpcRequest::PoolLiquidity`] signed under [`pool_liquidity_digest_v2`], enforcing
+/// `ctx.now_unix <= deadline_unix` and `out_units >= min_token_out` on LP removal.
+pub fn pool_liquidity_v2(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    min_token_out: u64,
+    deadline_unix: u64,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    pool_liquidity_inner(
+        chain,
+        req,
+        Some(min_token_out),
+        Some(deadline_unix),
+        state,
+        ctx,
+    )
+}
+
+fn pool_liquidity_inner(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    min_token_out: Option<u64>,
+    deadline_unix: Option<u64>,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
-    let min_fee = ctx.min_fee;
     let NodeRpcRequest::PoolLiquidity {
         is_remove,
         tx_id,
@@ -77,16 +113,43 @@ pub fn pool_liquidity(
         if state.spent_nullifiers.contains(tx_id) {
             return unchanged(state, *tx_id, *xcr_amount, "pool liquidity recorded");
         }
-        let expected = pool_liquidity_digest(
-            chain,
-            *is_remove,
-            provider,
-            asset_id,
-            *xcr_amount,
-            *asset_units_or_lp_shares,
-            *fee,
-            salt,
-        );
+        if let Some(deadline) = deadline_unix
+            && (ctx.now_unix == 0 || ctx.now_unix > deadline)
+        {
+            return reject(state, *tx_id, "pool liquidity deadline expired");
+        }
+        let expected: Hash32 = match (min_token_out, deadline_unix) {
+            (Some(min_tok), Some(deadline)) => pool_liquidity_digest_v2(
+                chain,
+                *is_remove,
+                provider,
+                asset_id,
+                *xcr_amount,
+                *asset_units_or_lp_shares,
+                min_tok,
+                deadline,
+                *fee,
+                salt,
+            ),
+            _ => pool_liquidity_digest(
+                chain,
+                *is_remove,
+                provider,
+                asset_id,
+                *xcr_amount,
+                *asset_units_or_lp_shares,
+                *fee,
+                salt,
+            ),
+        };
+        // Verify fee, digest, and signature BEFORE scanning `state.tokens`.
+        if expected != *tx_id
+            || require_weight_fee(req, *fee, ctx).is_err()
+            || *asset_units_or_lp_shares == 0
+            || !verify_pool_sig_in(state, provider_pubkey, provider, tx_id, signature_bytes)
+        {
+            return reject(state, *tx_id, "invalid pool liquidity signature or token");
+        }
         let resolved_tier = if state.tokens.contains_key(asset_id) {
             Some((*asset_id, POOL_FEE_TIER_STANDARD_BPS))
         } else {
@@ -95,13 +158,6 @@ pub fn pool_liquidity(
         let Some((base_asset_id, tier_bps)) = resolved_tier else {
             return reject(state, *tx_id, "invalid pool liquidity signature or token");
         };
-        if expected != *tx_id
-            || !verify_pool_sig_in(state, provider_pubkey, provider, tx_id, signature_bytes)
-            || *fee < min_fee
-            || *asset_units_or_lp_shares == 0
-        {
-            return reject(state, *tx_id, "invalid pool liquidity signature or token");
-        }
         let base_ticker = &state.tokens[&base_asset_id].ticker;
         let ticker_label = if tier_bps == POOL_FEE_TIER_STANDARD_BPS {
             base_ticker.clone()
@@ -144,7 +200,10 @@ pub fn pool_liquidity(
                 .max(MINIMUM_LIQUIDITY);
             let was_empty = pool.total_lp_shares == 0;
             let (gross_lp, minted_lp, actual_xcr_in, actual_token_in) = if was_empty {
-                let gross = isqrt_u128((xcr_amount.bits() as u128) * (add_units as u128));
+                let Some(prod) = xcr_amount.bits().checked_mul(u128::from(add_units)) else {
+                    return reject(state, *tx_id, "initial liquidity product overflow");
+                };
+                let gross = isqrt_u128(prod);
                 if gross <= min_lock {
                     return reject(
                         state,
@@ -157,27 +216,44 @@ pub fn pool_liquidity(
                 if pool.reserve_xcr.is_zero() || pool.reserve_asset == 0 {
                     return reject(state, *tx_id, "corrupt empty pool reserve");
                 }
-                let by_xcr = ((xcr_amount.bits() as u128) * (pool.total_lp_shares as u128))
-                    / (pool.reserve_xcr.bits() as u128);
-                let by_ast = ((add_units as u128) * (pool.total_lp_shares as u128))
-                    / (pool.reserve_asset as u128);
+                let Some(by_xcr) = mul_div_floor_u128(
+                    xcr_amount.bits(),
+                    u128::from(pool.total_lp_shares),
+                    pool.reserve_xcr.bits(),
+                ) else {
+                    return reject(state, *tx_id, "LP share calculation overflow");
+                };
+                let Some(by_ast) = mul_div_floor_u128(
+                    u128::from(add_units),
+                    u128::from(pool.total_lp_shares),
+                    u128::from(pool.reserve_asset),
+                ) else {
+                    return reject(state, *tx_id, "LP share calculation overflow");
+                };
                 let minted = u64::try_from(by_xcr.min(by_ast)).unwrap_or(0);
                 if minted == 0 {
                     return reject(state, *tx_id, "liquidity deposit too small for LP share");
                 }
-                let req_xcr_bits = ((minted as u128) * (pool.reserve_xcr.bits() as u128))
-                    .div_ceil(pool.total_lp_shares as u128);
-                let req_units = ((minted as u128) * (pool.reserve_asset as u128))
-                    .div_ceil(pool.total_lp_shares as u128);
-                let Ok(req_xcr_u64) = u64::try_from(req_xcr_bits) else {
+                let Some(req_xcr_bits) = mul_div_ceil_u128(
+                    u128::from(minted),
+                    pool.reserve_xcr.bits(),
+                    u128::from(pool.total_lp_shares),
+                ) else {
                     return reject(state, *tx_id, "XCR overflow");
+                };
+                let Some(req_units) = mul_div_ceil_u128(
+                    u128::from(minted),
+                    u128::from(pool.reserve_asset),
+                    u128::from(pool.total_lp_shares),
+                ) else {
+                    return reject(state, *tx_id, "token units overflow");
                 };
                 let Ok(req_units_u64) = u64::try_from(req_units) else {
                     return reject(state, *tx_id, "token units overflow");
                 };
-                if req_xcr_u64 == 0
+                if req_xcr_bits == 0
                     || req_units_u64 == 0
-                    || req_xcr_u64 > xcr_amount.bits()
+                    || req_xcr_bits > xcr_amount.bits()
                     || req_units_u64 > add_units
                 {
                     return reject(state, *tx_id, "proportional pool deposit out of bounds");
@@ -185,7 +261,7 @@ pub fn pool_liquidity(
                 (
                     minted,
                     minted,
-                    Amount::from_bits(req_xcr_u64),
+                    Amount::from_bits(req_xcr_bits),
                     req_units_u64,
                 )
             };
@@ -195,8 +271,9 @@ pub fn pool_liquidity(
             let Some(tot_debit) = actual_xcr_in.checked_add(*fee) else {
                 return reject(state, *tx_id, "XCR overflow");
             };
-            let Some(new_xcr) = cur_xcr.checked_sub(tot_debit) else {
-                return reject(state, *tx_id, "insufficient XCR balance");
+            let new_xcr = match debit_balance_checked(state, provider, tot_debit) {
+                Ok(b) => b,
+                Err(e) => return reject(state, *tx_id, e),
             };
             let Some(new_rxcr) = pool.reserve_xcr.checked_add(actual_xcr_in) else {
                 return reject(state, *tx_id, "pool XCR reserve overflow");
@@ -220,14 +297,20 @@ pub fn pool_liquidity(
                     .get(&(zero_addr, *asset_id))
                     .copied()
                     .unwrap_or(0);
-                lp_updates.push((zero_addr, *asset_id, zero_cur.saturating_add(min_lock)));
+                let Some(zero_next) = zero_cur.checked_add(min_lock) else {
+                    return reject(state, *tx_id, "LP lock balance overflow");
+                };
+                lp_updates.push((zero_addr, *asset_id, zero_next));
             }
             let provider_locked = if was_empty && min_lock > 0 && *provider == zero_addr {
                 gross_lp
             } else {
                 minted_lp
             };
-            lp_updates.push((*provider, *asset_id, cur_lp + provider_locked));
+            let Some(provider_lp_next) = cur_lp.checked_add(provider_locked) else {
+                return reject(state, *tx_id, "provider LP balance overflow");
+            };
+            lp_updates.push((*provider, *asset_id, provider_lp_next));
             records.push(WalRecord::UpsertLiquidityPool {
                 tx_id: *tx_id,
                 pool: Some(pool),
@@ -252,23 +335,49 @@ pub fn pool_liquidity(
             if cur_lp < burn_lp || pool.total_lp_shares < burn_lp || pool.total_lp_shares == 0 {
                 return reject(state, *tx_id, "insufficient LP shares");
             }
-            let out_xcr_bits = (((pool.reserve_xcr.bits() as u128) * (burn_lp as u128))
-                / (pool.total_lp_shares as u128)) as u64;
-            let out_units = (((pool.reserve_asset as u128) * (burn_lp as u128))
-                / (pool.total_lp_shares as u128)) as u64;
+            let Some(out_xcr_bits) = mul_div_floor_u128(
+                pool.reserve_xcr.bits(),
+                u128::from(burn_lp),
+                u128::from(pool.total_lp_shares),
+            ) else {
+                return reject(state, *tx_id, "pool withdrawal XCR overflow");
+            };
+            let Some(out_units_u128) = mul_div_floor_u128(
+                u128::from(pool.reserve_asset),
+                u128::from(burn_lp),
+                u128::from(pool.total_lp_shares),
+            ) else {
+                return reject(state, *tx_id, "pool withdrawal token overflow");
+            };
+            let Ok(out_units) = u64::try_from(out_units_u128) else {
+                return reject(state, *tx_id, "pool withdrawal token overflow");
+            };
             let out_xcr = Amount::from_bits(out_xcr_bits);
-            if out_xcr.is_zero() || out_xcr < *xcr_amount || out_units == 0 {
+            if out_xcr.is_zero()
+                || out_xcr < *xcr_amount
+                || out_units == 0
+                || min_token_out.is_some_and(|min_tok| out_units < min_tok)
+            {
                 return reject(
                     state,
                     *tx_id,
-                    "pool withdrawal yields zero or below min_xcr",
+                    "pool withdrawal yields zero or below minimum output",
                 );
+            }
+            if *fee > out_xcr
+                && let Some(net_debit) = fee.checked_sub(out_xcr)
+                && let Err(e) = debit_balance_checked(state, provider, net_debit)
+            {
+                return reject(state, *tx_id, e);
             }
             let Some(after_credit) = cur_xcr.checked_add(out_xcr) else {
                 return reject(state, *tx_id, "provider XCR overflow");
             };
             let Some(new_xcr) = after_credit.checked_sub(*fee) else {
                 return reject(state, *tx_id, "insufficient XCR for fee");
+            };
+            let Some(next_units) = cur_units.checked_add(out_units) else {
+                return reject(state, *tx_id, "provider token balance overflow");
             };
             let Some(reserve_left) = pool.reserve_xcr.checked_sub(out_xcr) else {
                 return reject(state, *tx_id, "pool XCR reserve too low");
@@ -283,11 +392,7 @@ pub fn pool_liquidity(
                 pool: Some(pool),
                 lp_updates: vec![(*provider, *asset_id, cur_lp - burn_lp)],
                 order_updates: Vec::new(),
-                asset_updates: vec![(
-                    *provider,
-                    base_asset_id,
-                    cur_units.saturating_add(out_units),
-                )],
+                asset_updates: vec![(*provider, base_asset_id, next_units)],
                 account_updates: vec![(*provider, new_xcr)],
                 fee_burned: fs.burned,
             });
@@ -301,6 +406,48 @@ pub fn pool_liquidity(
                     out_xcr.format_symbolic()
                 ),
             )
+        }
+    }
+}
+
+/// Computes `ceil(a * b / denom)` without intermediate `u128` overflow.
+fn mul_div_ceil_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
+    if denom == 0 {
+        return None;
+    }
+    let floor = mul_div_floor_u128(a, b, denom)?;
+    if let Some(prod) = a.checked_mul(b) {
+        if prod % denom != 0 {
+            floor.checked_add(1)
+        } else {
+            Some(floor)
+        }
+    } else {
+        // Wide check via modular remainder.
+        let (lo, hi) = xcr_contracts::amm_pools::mul_u128_wide(a, b);
+        let rem_hi = hi % denom;
+        // Compute ((rem_hi << 128) + lo) % denom using 64-bit chunks.
+        let mut r = rem_hi;
+        for shift in [64u32, 0u32] {
+            let chunk = (lo >> shift) & u128::from(u64::MAX);
+            for _ in 0..64 {
+                if r >= denom - r {
+                    r -= denom - r;
+                } else {
+                    r <<= 1;
+                }
+            }
+            let c = chunk % denom;
+            r = if r >= denom - c {
+                r - (denom - c)
+            } else {
+                r + c
+            };
+        }
+        if r != 0 {
+            floor.checked_add(1)
+        } else {
+            Some(floor)
         }
     }
 }

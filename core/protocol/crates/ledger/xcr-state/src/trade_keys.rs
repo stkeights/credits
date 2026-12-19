@@ -44,9 +44,10 @@
 //! Binding the key again replaces the band and starts the usage again. Revoking the key, or
 //! binding it to another role, is an `UpsertRestrictedKey` record, which removes the band.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::restricted_keys::{KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage};
-use xcr_contracts::wire::{Addr, Hash, Opt, Pubkey, U64};
+use xcr_contracts::wire::{Addr, Hash, Opt, Pubkey, U64, U128};
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_primitives::{Address, Amount, Hash32};
 
@@ -74,14 +75,14 @@ pub struct StoredTradeKey {
 struct_codec! {
     /// A band as a log record stores it, field by field.
     pub Band for TradeKeyBand {
-        asset_id: Hash, min_sell_price_bits: U64, max_buy_price_bits: U64,
-        max_units_per_order: Opt(U64), max_units_per_day: U64, max_fee_bits_per_order: U64,
-        max_fee_bits_per_day: U64,
+        asset_id: Hash, min_sell_price_bits: U128, max_buy_price_bits: U128,
+        max_units_per_order: Opt(U64), max_units_per_day: U64, max_fee_bits_per_order: U128,
+        max_fee_bits_per_day: U128,
     }
 }
 
 struct_codec! {
-    pub Usage for TradeKeyUsage { day: U64, units: U64, fee_bits: U64 }
+    pub Usage for TradeKeyUsage { day: U64, units: U64, fee_bits: U128 }
 }
 
 struct_codec! {

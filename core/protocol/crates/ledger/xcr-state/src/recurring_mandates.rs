@@ -40,6 +40,7 @@
 //! leaf in the state root. Closing (cancelling) a mandate releases its locked funds and removes
 //! its state-root leaf.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Codec, Flag, Hash, Opt, Pubkey, U64};
 use xcr_crypto::{PublicKey, domain_hash};
@@ -99,18 +100,18 @@ impl StoredRecurringMandate {
         if self.closed {
             0
         } else {
-            u128::from(self.deposit_bond.bits())
+            self.deposit_bond.bits()
                 + self
                     .escrowed_pull
                     .as_ref()
-                    .map_or(0u128, |p| u128::from(p.amount.bits()))
+                    .map_or(0u128, |p| p.amount.bits())
         }
     }
 
     /// Total XCR currently locked on-chain by this mandate: `0` when closed, otherwise
     /// `deposit_bond + escrowed_pull.amount`.
     pub fn locked(&self) -> Amount {
-        Amount::from_bits(self.locked_bits().min(u128::from(u64::MAX)) as u64)
+        Amount::from_bits(self.locked_bits())
     }
 
     /// Deterministic state-root leaf commitment for an open mandate (`None` when `closed`).

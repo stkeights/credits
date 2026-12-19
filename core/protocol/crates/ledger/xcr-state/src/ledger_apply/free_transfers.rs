@@ -34,6 +34,7 @@
 
 //! The free-slot update of UpsertPriceOrFreeTransfer.
 
+use alloc::vec::Vec;
 use xcr_primitives::Address;
 
 use crate::ledger_state::LedgerState;

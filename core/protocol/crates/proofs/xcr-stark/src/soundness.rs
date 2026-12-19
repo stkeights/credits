@@ -34,6 +34,10 @@
 
 //! **Proven soundness** of a STARK statement under given [`StarkParams`] (XCR-21).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Off-chain analytical soundness-bit estimation only; never invoked during
+//!   consensus verification or proof encoding, so formulas and helpers can evolve locally.
+//!
 //! [`StarkParams::conjectured_security_bits`] is the usual ethSTARK estimate
 //! `queries * log2(blowup) + grinding`, which rests on the FRI proximity-gap *conjecture* (that
 //! FRI stays sound up to the list-decoding capacity `1 - rho`). This module computes what is
@@ -82,7 +86,7 @@
 //! Query positions are drawn independently and uniformly (with replacement), which is what the
 //! `alpha^s` bound assumes; a repeated position only wastes a query, never helps a prover.
 
-use crate::{Air, Layout, StarkError, StarkParams};
+use crate::{Air, DigestMode, Layout, StarkError, StarkParams};
 
 /// `log2 |F|` for the cubic extension of Goldilocks, rounded down: `3 * log2(2^64 - 2^32 + 1)`.
 pub const CHALLENGE_FIELD_BITS: f64 = 191.99;
@@ -100,8 +104,12 @@ pub struct SoundnessReport {
     pub query_bits: f64,
     /// FRI query term alone (`-s * log2(alpha)`).
     pub query_bits_without_grinding: f64,
-    /// `-log2` of the sum of all four errors.
+    /// `-log2` of the sum of all four classical errors.
     pub proven_bits: f64,
+    /// Post-quantum proven soundness in bits: accounts for Grover halving of `grinding_bits`
+    /// (`grinding_bits / 2`) and caps at the commitment hash's BHT collision bound (`d / 3` bits:
+    /// `85.33` for SHA-256, `128.0` for SHA3-384).
+    pub quantum_proven_bits: f64,
 }
 
 fn log2_sum(bits: &[f64]) -> f64 {
@@ -112,21 +120,30 @@ fn log2_sum(bits: &[f64]) -> f64 {
 }
 
 impl StarkParams {
-    /// Proven soundness of proofs for `air` under these parameters (see the [module
-    /// docs](crate::soundness) for the formula). Errors if the parameters are invalid for `air`.
+    /// Proven soundness of proofs for `air` under these parameters using the default
+    /// [`DigestMode::Sha256`] hash collision bound.
     pub fn proven_security<A: Air>(&self, air: &A) -> Result<SoundnessReport, StarkError> {
+        self.proven_security_with_mode(air, DigestMode::Sha256)
+    }
+
+    /// Proven soundness of proofs for `air` under these parameters and commitment `mode`.
+    pub fn proven_security_with_mode<A: Air>(
+        &self,
+        air: &A,
+        mode: DigestMode,
+    ) -> Result<SoundnessReport, StarkError> {
         let lay = Layout::new(air, self)?;
-        Ok(self.proven_security_for_shape(
+        Ok(self.proven_security_for_shape_with_mode(
             lay.n,
             air.constraint_degree(),
             lay.width,
             lay.chunks,
             lay.fri_layers,
+            mode,
         ))
     }
 
-    /// The same bound from the statement's shape alone: padded trace length `n`, constraint
-    /// degree, trace width, composition chunks and committed FRI layers.
+    /// The same bound from the statement's shape alone under [`DigestMode::Sha256`].
     pub fn proven_security_for_shape(
         &self,
         n: usize,
@@ -134,6 +151,26 @@ impl StarkParams {
         width: usize,
         chunks: usize,
         fri_layers: usize,
+    ) -> SoundnessReport {
+        self.proven_security_for_shape_with_mode(
+            n,
+            constraint_degree,
+            width,
+            chunks,
+            fri_layers,
+            DigestMode::Sha256,
+        )
+    }
+
+    /// The same bound from the statement's shape alone under `mode`.
+    pub fn proven_security_for_shape_with_mode(
+        &self,
+        n: usize,
+        constraint_degree: usize,
+        width: usize,
+        chunks: usize,
+        fri_layers: usize,
+        mode: DigestMode,
     ) -> SoundnessReport {
         let f = CHALLENGE_FIELD_BITS;
         let rho = 1.0 / self.blowup as f64;
@@ -160,6 +197,11 @@ impl StarkParams {
             let query_bits_without_grinding = -(self.queries as f64) * alpha.log2();
             let query_bits = query_bits_without_grinding + f64::from(self.grinding_bits);
             let proven_bits = log2_sum(&[ali_bits, deep_bits, commit_bits, query_bits]);
+            let quantum_query_bits =
+                query_bits_without_grinding + f64::from(self.grinding_bits) * 0.5;
+            let quantum_proven_bits =
+                log2_sum(&[ali_bits, deep_bits, commit_bits, quantum_query_bits])
+                    .min(mode.bht_collision_bits());
             let r = SoundnessReport {
                 m,
                 ali_bits,
@@ -168,11 +210,78 @@ impl StarkParams {
                 query_bits,
                 query_bits_without_grinding,
                 proven_bits,
+                quantum_proven_bits,
             };
             if best.is_none_or(|b| r.proven_bits > b.proven_bits) {
                 best = Some(r);
             }
         }
         best.expect("m ranges over a non-empty set")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        PROOF_SUITE_RESERVED_M31_WHIR_V2, PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, ProofEnvelope,
+        transcript::Transcript384,
+    };
+
+    #[test]
+    fn quantum_soundness_respects_bht_cap_and_grover_grinding() {
+        let sha256 = StarkParams::DEFAULT.proven_security_for_shape(1024, 7, 16, 8, 2);
+        assert!(sha256.proven_bits > 100.0);
+        assert!((sha256.quantum_proven_bits - (256.0 / 3.0)).abs() < 1e-9);
+
+        let sha3_def = StarkParams::DEFAULT.proven_security_for_shape_with_mode(
+            1024,
+            7,
+            16,
+            8,
+            2,
+            DigestMode::Sha3_384,
+        );
+        assert!(sha3_def.quantum_proven_bits > 90.0);
+        assert!(sha3_def.quantum_proven_bits < sha3_def.proven_bits);
+
+        let sha3_pq = StarkParams::PQ_128.proven_security_for_shape_with_mode(
+            1024,
+            7,
+            16,
+            8,
+            2,
+            DigestMode::Sha3_384,
+        );
+        assert!(sha3_pq.quantum_proven_bits > sha3_def.quantum_proven_bits);
+        assert!(sha3_pq.quantum_proven_bits <= 128.0);
+    }
+
+    #[test]
+    fn proof_envelope_and_transcript384_round_trip() {
+        assert_eq!(PROOF_SUITE_GOLDILOCKS_SHA256_V1, 0x01);
+        assert_eq!(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, 0x02);
+        assert_eq!(PROOF_SUITE_RESERVED_M31_WHIR_V2, 0x03);
+        assert_eq!(PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, 0x04);
+        assert_eq!(DigestMode::Sha256.digest_bytes(), 32);
+        assert_eq!(DigestMode::Sha3_384.digest_bytes(), 48);
+
+        let env = ProofEnvelope::new(DigestMode::Sha3_384.suite_id(), vec![1, 2, 3, 4]);
+        let enc = env.encode();
+        assert_eq!(ProofEnvelope::decode(&enc), Some(env));
+        assert!(ProofEnvelope::decode(&enc[..4]).is_none());
+        assert!(ProofEnvelope::decode(&enc[..enc.len() - 1]).is_none());
+        let mut extra = enc;
+        extra.push(0);
+        assert!(ProofEnvelope::decode(&extra).is_none());
+
+        let mut p = Transcript384::new(b"test");
+        let mut v = Transcript384::new(b"test");
+        p.absorb(b"msg");
+        v.absorb(b"msg");
+        let nonce = p.grind(4);
+        assert!(v.check_pow(nonce, 4));
+        assert_eq!(p.draw_fp3(), v.draw_fp3());
     }
 }

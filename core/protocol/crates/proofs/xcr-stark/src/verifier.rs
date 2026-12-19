@@ -36,10 +36,14 @@
 
 use crate::field::{FieldElement, Fp, Fp3, batch_inverse};
 use crate::fri;
-use crate::merkle::verify_batch;
+use crate::merkle::{DigestTree, MerkleTree, MerkleTree384};
 use crate::poly::eval;
-use crate::proof::{StarkProof, query_leaves, row_bytes};
-use crate::{Air, Layout, StarkParams};
+use crate::proof::{ProofRef, StarkProof, StarkProof384, StarkProofRpo, query_leaves, row_bytes};
+use crate::rpo_merkle::{RpoMerkleTree, digest_from_bytes};
+use crate::rpo_transcript::RpoTranscript;
+use crate::transcript::{FiatShamirTranscript, Transcript, Transcript384};
+use crate::{Air, DigestMode, Layout, ProofEnvelope, StarkParams};
+use alloc::vec::Vec;
 
 /// Why a proof was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +75,154 @@ impl core::fmt::Display for VerifyError {
     }
 }
 
-/// Checks `proof` for the statement `air` under `params`.
+/// Minimum number of FRI queries accepted by [`verify`]. Prevents callers from accidentally
+/// validating proofs under toy parameter sets (e.g. `queries = 1`).
+pub const MIN_VERIFIER_QUERIES: usize = 32;
+
+/// Minimum LDE blowup factor accepted by [`verify`]. Prevents callers from accidentally
+/// validating proofs under toy parameter sets (e.g. `blowup = 2`).
+pub const MIN_VERIFIER_BLOWUP: usize = 16;
+
+pub(crate) fn check_security_floor(params: &StarkParams) -> Result<(), VerifyError> {
+    if params.queries < MIN_VERIFIER_QUERIES || params.blowup < MIN_VERIFIER_BLOWUP {
+        return Err(VerifyError::BadStatement);
+    }
+    Ok(())
+}
+
+/// Checks `proof` for the statement `air` under `params`, enforcing the minimum security floors
+/// [`MIN_VERIFIER_QUERIES`] and [`MIN_VERIFIER_BLOWUP`].
 pub fn verify<A: Air>(
     air: &A,
     proof: &StarkProof,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    check_security_floor(params)?;
+    verify_inner::<A, MerkleTree, Transcript>(air, &proof.as_ref(), params)
+}
+
+/// Checks `proof` without enforcing [`MIN_VERIFIER_QUERIES`] / [`MIN_VERIFIER_BLOWUP`].
+/// Exposed strictly for unit tests and low-parameter release probes.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_unchecked_params<A: Air>(
+    air: &A,
+    proof: &StarkProof,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    verify_inner::<A, MerkleTree, Transcript>(air, &proof.as_ref(), params)
+}
+
+/// Checks a suite `0x02` (SHA3-384) `proof` for `air` under `params`, enforcing the minimum
+/// security floors [`MIN_VERIFIER_QUERIES`] and [`MIN_VERIFIER_BLOWUP`].
+pub fn verify_384<A: Air>(
+    air: &A,
+    proof: &StarkProof384,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    check_security_floor(params)?;
+    verify_inner::<A, MerkleTree384, Transcript384>(air, &proof.as_ref(), params)
+}
+
+/// Checks a suite `0x02` (SHA3-384) `proof` without enforcing [`MIN_VERIFIER_QUERIES`] /
+/// [`MIN_VERIFIER_BLOWUP`]. Exposed strictly for unit tests and low-parameter release probes.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_384_unchecked_params<A: Air>(
+    air: &A,
+    proof: &StarkProof384,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    verify_inner::<A, MerkleTree384, Transcript384>(air, &proof.as_ref(), params)
+}
+
+pub(crate) fn check_rpo_roots(proof: &StarkProofRpo) -> Result<(), VerifyError> {
+    if digest_from_bytes(&proof.trace_root).is_none()
+        || digest_from_bytes(&proof.composition_root).is_none()
+        || proof
+            .fri_roots
+            .iter()
+            .any(|r| digest_from_bytes(r).is_none())
+    {
+        return Err(VerifyError::Malformed);
+    }
+    Ok(())
+}
+
+/// Checks a suite `0x05` (RPO-256) `proof` for `air` under `params`, enforcing the minimum
+/// security floors [`MIN_VERIFIER_QUERIES`] and [`MIN_VERIFIER_BLOWUP`].
+pub fn verify_rpo<A: Air>(
+    air: &A,
+    proof: &StarkProofRpo,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    check_security_floor(params)?;
+    check_rpo_roots(proof)?;
+    verify_inner::<A, RpoMerkleTree, RpoTranscript>(air, &proof.as_ref(), params)
+}
+
+/// Checks a suite `0x05` (RPO-256) `proof` without enforcing [`MIN_VERIFIER_QUERIES`] /
+/// [`MIN_VERIFIER_BLOWUP`]. Exposed strictly for unit tests and low-parameter release probes.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_rpo_unchecked_params<A: Air>(
+    air: &A,
+    proof: &StarkProofRpo,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    check_rpo_roots(proof)?;
+    verify_inner::<A, RpoMerkleTree, RpoTranscript>(air, &proof.as_ref(), params)
+}
+
+/// Verifies a [`ProofEnvelope`] by dispatching on `envelope.suite_id` (`0x01` SHA-256 or `0x02`
+/// SHA3-384), enforcing [`MIN_VERIFIER_QUERIES`] and [`MIN_VERIFIER_BLOWUP`].
+///
+/// Unknown or unsupported suite identifiers return [`VerifyError::BadStatement`]; corrupt or
+/// mismatched payload encodings return [`VerifyError::Malformed`].
+pub fn verify_envelope<A: Air>(
+    air: &A,
+    envelope: &ProofEnvelope,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    check_security_floor(params)?;
+    verify_envelope_inner(air, envelope, params)
+}
+
+/// Verifies a [`ProofEnvelope`] without enforcing [`MIN_VERIFIER_QUERIES`] /
+/// [`MIN_VERIFIER_BLOWUP`]. Exposed strictly for unit tests and low-parameter release probes.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_envelope_unchecked_params<A: Air>(
+    air: &A,
+    envelope: &ProofEnvelope,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    verify_envelope_inner(air, envelope, params)
+}
+
+fn verify_envelope_inner<A: Air>(
+    air: &A,
+    envelope: &ProofEnvelope,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    match DigestMode::from_suite_id(envelope.suite_id) {
+        Some(DigestMode::Sha256) => {
+            let proof = StarkProof::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            verify_inner::<A, MerkleTree, Transcript>(air, &proof.as_ref(), params)
+        }
+        Some(DigestMode::Sha3_384) => {
+            let proof =
+                StarkProof384::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            verify_inner::<A, MerkleTree384, Transcript384>(air, &proof.as_ref(), params)
+        }
+        Some(DigestMode::Rpo256) => {
+            let proof =
+                StarkProofRpo::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            verify_inner::<A, RpoMerkleTree, RpoTranscript>(air, &proof.as_ref(), params)
+        }
+        None => Err(VerifyError::BadStatement),
+    }
+}
+
+pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
+    air: &A,
+    proof: &ProofRef<'_, M::Digest>,
     params: &StarkParams,
 ) -> Result<(), VerifyError> {
     let lay = Layout::new(air, params).map_err(|_| VerifyError::BadStatement)?;
@@ -89,11 +237,11 @@ pub fn verify<A: Air>(
         return Err(VerifyError::Malformed);
     }
 
-    let mut tr = lay.transcript(air, params);
-    tr.absorb(proof.trace_root.as_bytes());
+    let mut tr = lay.init_transcript::<_, T>(air, params);
+    M::absorb_digest(proof.trace_root, &mut tr);
     let alphas: Vec<Fp3> = (0..lay.num_constraints).map(|_| tr.draw_fp3()).collect();
     let betas: Vec<Fp3> = (0..lay.boundaries.len()).map(|_| tr.draw_fp3()).collect();
-    tr.absorb(proof.composition_root.as_bytes());
+    M::absorb_digest(proof.composition_root, &mut tr);
     let z = loop {
         let z = tr.draw_fp3();
         if z.pow(n as u64) != Fp3::ONE && z.pow(lde as u64) != Fp3::from(lay.offset.pow(lde as u64))
@@ -109,41 +257,43 @@ pub fn verify<A: Air>(
         air,
         &alphas,
         &betas,
-        &proof.ood_trace,
-        &proof.ood_trace_next,
+        proof.ood_trace,
+        proof.ood_trace_next,
         z,
     );
     let z_chunk = z.pow(lay.chunk_size as u64);
-    let claimed = eval(&proof.ood_composition, z_chunk);
+    let claimed = eval(proof.ood_composition, z_chunk);
     if h != claimed {
         return Err(VerifyError::OodMismatch);
     }
-    let mut ood_bytes = Vec::new();
+    let mut ood_elems = Vec::with_capacity(
+        (proof.ood_trace.len() + proof.ood_trace_next.len() + proof.ood_composition.len()) * 3,
+    );
     for e in proof
         .ood_trace
         .iter()
-        .chain(&proof.ood_trace_next)
-        .chain(&proof.ood_composition)
+        .chain(proof.ood_trace_next)
+        .chain(proof.ood_composition)
     {
-        e.write_bytes(&mut ood_bytes);
+        ood_elems.extend_from_slice(&e.0);
     }
-    tr.absorb(&ood_bytes);
+    tr.absorb_elements(&ood_elems);
 
     let a: Vec<Fp3> = (0..w).map(|_| tr.draw_fp3()).collect();
     let a_next: Vec<Fp3> = (0..w).map(|_| tr.draw_fp3()).collect();
     let b: Vec<Fp3> = (0..lay.chunks).map(|_| tr.draw_fp3()).collect();
     let mut fri_betas = Vec::with_capacity(lay.fri_layers + 1);
-    for root in &proof.fri_roots {
+    for root in proof.fri_roots {
         fri_betas.push(tr.draw_fp3());
-        tr.absorb(root.as_bytes());
+        M::absorb_digest(root, &mut tr);
     }
     fri_betas.push(tr.draw_fp3());
-    let mut bytes = Vec::new();
+    let mut rem_elems = Vec::with_capacity(proof.fri_remainder.len() * 3);
     proof
         .fri_remainder
         .iter()
-        .for_each(|c| c.write_bytes(&mut bytes));
-    tr.absorb(&bytes);
+        .for_each(|c| rem_elems.extend_from_slice(&c.0));
+    tr.absorb_elements(&rem_elems);
     if !tr.check_pow(proof.pow_nonce, params.grinding_bits) {
         return Err(VerifyError::ProofOfWork);
     }
@@ -180,36 +330,41 @@ pub fn verify<A: Air>(
     }
 
     // Check every batched opening against its commitment.
-    let check = |root, depth: usize, idx: &[usize], values: &[u8], per_leaf: usize, proof| {
+    let check = |root: &M::Digest,
+                 depth: usize,
+                 idx: &[usize],
+                 values: &[u8],
+                 per_leaf: usize,
+                 batch_proof: &[M::Digest]| {
         values.len() == idx.len() * per_leaf
-            && verify_batch(
+            && M::verify_batch(
                 root,
                 depth,
                 &idx.iter()
                     .zip(values.chunks_exact(per_leaf.max(1)))
                     .map(|(&i, v)| (i, v))
                     .collect::<Vec<_>>(),
-                proof,
+                batch_proof,
             )
     };
     let elem_bytes = |es: &[Fp3]| row_bytes(es, &[]);
-    let trace_bytes = row_bytes(&proof.trace.values, &[]);
-    let comp_bytes = elem_bytes(&proof.composition.values);
+    let trace_bytes = row_bytes(proof.trace.values, &[]);
+    let comp_bytes = elem_bytes(proof.composition.values);
     let depth0 = half.trailing_zeros() as usize;
     if !check(
-        &proof.trace_root,
+        proof.trace_root,
         depth0,
         &leaves[0],
         &trace_bytes,
         2 * w * Fp::BYTES,
-        &proof.trace.proof,
+        proof.trace.proof,
     ) || !check(
-        &proof.composition_root,
+        proof.composition_root,
         depth0,
         &leaves[0],
         &comp_bytes,
         2 * comp_width * Fp3::BYTES,
-        &proof.composition.proof,
+        proof.composition.proof,
     ) {
         return Err(VerifyError::BadOpening);
     }
@@ -218,9 +373,9 @@ pub fn verify<A: Air>(
             &proof.fri_roots[k],
             layer_leaves[k].trailing_zeros() as usize,
             &leaves[k + 1],
-            &elem_bytes(&opening.values),
+            &elem_bytes(opening.values),
             arity * Fp3::BYTES,
-            &opening.proof,
+            opening.proof,
         ) {
             return Err(VerifyError::BadOpening);
         }
@@ -297,7 +452,7 @@ pub fn verify<A: Air>(
             pos = leaf;
         }
         let y = layer_offset * layer_root.pow(pos as u64);
-        if eval(&proof.fri_remainder, Fp3::from(y)) != value {
+        if eval(proof.fri_remainder, Fp3::from(y)) != value {
             return Err(VerifyError::FriMismatch);
         }
     }

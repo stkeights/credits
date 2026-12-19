@@ -34,6 +34,9 @@
 
 //! Network profiles, seed-node regions, and Bitcoin-anchored `VerifiableGenesisBeacon`.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
 use xcr_crypto::domain_hash;
 use xcr_primitives::{ChainDomain, EpochId, Hash32, MonetaryPhase};
 
@@ -44,61 +47,11 @@ use crate::btc_genesis::{
 
 /// Canonical Mainnet `Epoch 0` Fair-Launch unlock timestamp:
 /// **Friday, 1 January 2027 at `00:00:00 UTC` (`1,798,761,600` Unix seconds)** — New Year's Day 2027 (`∀` — "For All").
-/// Early-launch genesis: 36 hours after the freeze-pinned Bitcoin checkpoint (height 979_261).
-/// Chain ID stays `xcr-mainnet-2027`.
-pub const MAINNET_GENESIS_UNIX: u64 = 1_796_849_482;
+/// Chain ID is `xcr-mainnet-2027`.
+pub const MAINNET_GENESIS_UNIX: u64 = 1_798_761_600;
 
 /// Human-readable ISO-8601 UTC for [`MAINNET_GENESIS_UNIX`].
-pub const MAINNET_GENESIS_ISO8601: &str = "2026-12-09T20:51:22Z";
-
-/// Regions of the unprivileged initial introducer hints, in the same order as the address lists
-/// below. In Credits 4.0 there are **no seed nodes** — these are ordinary community nodes
-/// used only for optional first-contact peer introductions (`PeerBook`) when `peers.txt`, LAN,
-/// and DHT discovery have not yet populated a peer list.
-pub const SEED_NODE_REGIONS: &[&str] = &[
-    "North America (NYC-1)",
-    "Asia-Pacific (Sydney)",
-    "North America (NYC-2)",
-    "Europe (Amsterdam)",
-    "Asia-Pacific (Singapore)",
-];
-
-/// Optional initial Testnet introducer hints (port `9501`, zero consensus privilege).
-pub const TESTNET_SEED_NODES: &[&str] = &[
-    "167.172.203.11:9501",
-    "170.64.216.240:9501",
-    "167.172.162.134:9501",
-    "104.248.153.45:9501",
-    "178.128.238.106:9501",
-];
-
-/// Optional initial Mainnet introducer hints (port `9500`, zero consensus privilege).
-pub const MAINNET_SEED_NODES: &[&str] = &[
-    "167.172.203.11:9500",
-    "170.64.216.240:9500",
-    "167.172.162.134:9500",
-    "104.248.153.45:9500",
-    "178.128.238.106:9500",
-];
-
-/// Unprivileged bootstrap introducer aliases emphasizing zero-seed-validator architecture.
-pub const BOOTSTRAP_INTRODUCER_HINTS_TESTNET: &[&str] = TESTNET_SEED_NODES;
-pub const BOOTSTRAP_INTRODUCER_HINTS_MAINNET: &[&str] = MAINNET_SEED_NODES;
-
-/// Decentralized DNS seed hostnames for Testnet first-contact peer discovery (`port 9501`).
-/// Tried BEFORE hardcoded IP fallback hints so fresh installs spread across live community peers.
-pub const TESTNET_DNS_SEEDS: &[&str] = &[
-    "testnet-seed.xcr-credits.org:9501",
-    "testnet-seed.xcr-credits.net:9501",
-];
-
-/// Decentralized DNS seed hostnames for Mainnet first-contact peer discovery (`port 9500`).
-/// Tried BEFORE hardcoded IP fallback hints so fresh installs spread across live community peers.
-pub const MAINNET_DNS_SEEDS: &[&str] = &[
-    "seed.xcr-credits.org:9500",
-    "dnsseed.xcr-credits.net:9500",
-    "seed.xcr-credits.com:9500",
-];
+pub const MAINNET_GENESIS_ISO8601: &str = "2027-01-01T00:00:00Z";
 
 /// Domain-separated network profiles isolating Testnet/Devnet test coins from Mainnet `XCR`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,25 +62,6 @@ pub enum NetworkProfile {
 }
 
 impl NetworkProfile {
-    /// DNS seed hostnames for this network (tried first on cold boot); a local devnet has none.
-    pub const fn dns_seeds(self) -> &'static [&'static str] {
-        match self {
-            Self::Mainnet => MAINNET_DNS_SEEDS,
-            Self::TestnetBeta => TESTNET_DNS_SEEDS,
-            Self::LocalDevnet => &[],
-        }
-    }
-
-    /// Fallback IP introducer hints for this network (used only if DNS seeds and saved peers
-    /// yield no reachable peers); a local devnet has none.
-    pub const fn seed_nodes(self) -> &'static [&'static str] {
-        match self {
-            Self::Mainnet => MAINNET_SEED_NODES,
-            Self::TestnetBeta => TESTNET_SEED_NODES,
-            Self::LocalDevnet => &[],
-        }
-    }
-
     pub const fn chain_id(self) -> &'static str {
         match self {
             Self::Mainnet => "xcr-mainnet-2027",
@@ -177,6 +111,40 @@ impl NetworkProfile {
     /// this one, never verifies here.
     pub fn chain_domain(self) -> ChainDomain {
         ChainDomain::new(self.chain_id(), self.genesis_hash())
+    }
+
+    /// Canonical consensus epoch interval in milliseconds (`60_000` ms on Mainnet and
+    /// TestnetBeta; `1_000` ms on LocalDevnet).
+    pub const fn epoch_interval_ms(self) -> u64 {
+        match self {
+            Self::Mainnet | Self::TestnetBeta => 60_000,
+            Self::LocalDevnet => 1_000,
+        }
+    }
+
+    /// Canonical consensus epoch interval in whole seconds (`60` s on Mainnet and TestnetBeta;
+    /// `1` s on LocalDevnet).
+    pub const fn epoch_interval_secs(self) -> u64 {
+        self.epoch_interval_ms() / 1_000
+    }
+
+    /// Minimum distinct peers required to form a genesis quorum (`3` on Mainnet and TestnetBeta;
+    /// `1` on LocalDevnet so a lone development daemon can seal epochs).
+    pub const fn min_genesis_quorum_peers(self) -> usize {
+        match self {
+            Self::Mainnet | Self::TestnetBeta => 3,
+            Self::LocalDevnet => 1,
+        }
+    }
+
+    /// Whether operators or local tests may override consensus parameters such as epoch cadence,
+    /// genesis quorum size, or rule schedules (`false` on public Mainnet and TestnetBeta; `true`
+    /// on LocalDevnet).
+    pub const fn allows_operator_consensus_overrides(self) -> bool {
+        match self {
+            Self::Mainnet | Self::TestnetBeta => false,
+            Self::LocalDevnet => true,
+        }
     }
 }
 
@@ -273,7 +241,7 @@ impl VerifiableGenesisBeacon {
         rules: &BitcoinHeaderRules,
     ) -> Result<(Self, GenesisCrossing), &'static str> {
         if current_unix_secs < MAINNET_GENESIS_UNIX {
-            return Err("Mainnet Genesis window (2026-12-09T20:51:22Z) has not opened yet");
+            return Err("Mainnet Genesis window (2027-01-01T00:00:00Z) has not opened yet");
         }
         let crossing = proof.verify_from_checkpoint(
             checkpoint,
@@ -372,32 +340,40 @@ const DEVNET_REHEARSAL_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules {
     min_zero_bits: 0,
 };
 
+fn compute_devnet_rehearsal_materials() -> (BitcoinCheckpoint, BitcoinGenesisChainProof) {
+    let g = DEVNET_REHEARSAL_GENESIS_UNIX;
+    let t = |offset: i64| (g as i64 + offset) as u32;
+    let checkpoint = BitcoinCheckpoint::mine_for_test(
+        480 * crate::BITCOIN_RETARGET_INTERVAL + 500,
+        t(-86_400),
+        t(-86_400 - 500 * 600),
+        0x2000_ffff,
+        0,
+        0xD1,
+    );
+    let mut times = alloc::vec![t(-600), t(60)];
+    for i in 0..GENESIS_CROSSING_CONFIRMATIONS as i64 {
+        times.push(t(600 + 600 * i));
+    }
+    let proof = BitcoinGenesisChainProof::mine_for_test(
+        &checkpoint,
+        &DEVNET_REHEARSAL_HEADER_RULES,
+        &times,
+        0xD2,
+    );
+    (checkpoint, proof)
+}
+
+#[cfg(feature = "std")]
 fn devnet_rehearsal_materials() -> &'static (BitcoinCheckpoint, BitcoinGenesisChainProof) {
     use std::sync::OnceLock;
     static CACHE: OnceLock<(BitcoinCheckpoint, BitcoinGenesisChainProof)> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let g = DEVNET_REHEARSAL_GENESIS_UNIX;
-        let t = |offset: i64| (g as i64 + offset) as u32;
-        let checkpoint = BitcoinCheckpoint::mine_for_test(
-            480 * crate::BITCOIN_RETARGET_INTERVAL + 500,
-            t(-86_400),
-            t(-86_400 - 500 * 600),
-            0x2000_ffff,
-            0,
-            0xD1,
-        );
-        let mut times = vec![t(-600), t(60)];
-        for i in 0..GENESIS_CROSSING_CONFIRMATIONS as i64 {
-            times.push(t(600 + 600 * i));
-        }
-        let proof = BitcoinGenesisChainProof::mine_for_test(
-            &checkpoint,
-            &DEVNET_REHEARSAL_HEADER_RULES,
-            &times,
-            0xD2,
-        );
-        (checkpoint, proof)
-    })
+    CACHE.get_or_init(compute_devnet_rehearsal_materials)
+}
+
+#[cfg(not(feature = "std"))]
+fn devnet_rehearsal_materials() -> (BitcoinCheckpoint, BitcoinGenesisChainProof) {
+    compute_devnet_rehearsal_materials()
 }
 
 #[cfg(test)]
@@ -426,9 +402,33 @@ mod tests {
     }
 
     #[test]
-    fn introducer_hint_lists_line_up_with_their_regions() {
-        assert_eq!(SEED_NODE_REGIONS.len(), TESTNET_SEED_NODES.len());
-        assert_eq!(SEED_NODE_REGIONS.len(), MAINNET_SEED_NODES.len());
-        assert_eq!(MAINNET_SEED_NODES.len(), 5);
+    fn network_profile_canonical_consensus_rules_are_pinned() {
+        const {
+            assert!(NetworkProfile::Mainnet.epoch_interval_ms() == 60_000);
+            assert!(NetworkProfile::Mainnet.epoch_interval_secs() == 60);
+            assert!(NetworkProfile::Mainnet.min_genesis_quorum_peers() == 3);
+            assert!(!NetworkProfile::Mainnet.allows_operator_consensus_overrides());
+
+            assert!(NetworkProfile::TestnetBeta.epoch_interval_ms() == 60_000);
+            assert!(NetworkProfile::TestnetBeta.epoch_interval_secs() == 60);
+            assert!(NetworkProfile::TestnetBeta.min_genesis_quorum_peers() == 3);
+            assert!(!NetworkProfile::TestnetBeta.allows_operator_consensus_overrides());
+
+            assert!(NetworkProfile::LocalDevnet.epoch_interval_ms() == 1_000);
+            assert!(NetworkProfile::LocalDevnet.epoch_interval_secs() == 1);
+            assert!(NetworkProfile::LocalDevnet.min_genesis_quorum_peers() == 1);
+            assert!(NetworkProfile::LocalDevnet.allows_operator_consensus_overrides());
+        }
+
+        for (profile, ms, secs, quorum, overrides) in [
+            (NetworkProfile::Mainnet, 60_000, 60, 3, false),
+            (NetworkProfile::TestnetBeta, 60_000, 60, 3, false),
+            (NetworkProfile::LocalDevnet, 1_000, 1, 1, true),
+        ] {
+            assert_eq!(profile.epoch_interval_ms(), ms);
+            assert_eq!(profile.epoch_interval_secs(), secs);
+            assert_eq!(profile.min_genesis_quorum_peers(), quorum);
+            assert_eq!(profile.allows_operator_consensus_overrides(), overrides);
+        }
     }
 }

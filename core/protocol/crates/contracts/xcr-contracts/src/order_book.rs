@@ -42,8 +42,274 @@
 //! 3. **Fee paid in token:** someone holding no `XCR` can still send a token, by offering
 //!    `fee_token_units` of it. The offer is sold at the best resting bids to pay the network fee.
 
+use alloc::vec::Vec;
+use core::cmp::Reverse;
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+
+/// Maximum number of batch-auction orders admitted per pool per epoch.
+pub const MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH: usize = 1_024;
+
+/// Limit order submitted to a uniform-clearing-price epoch batch auction (zero front-running /
+/// sandwich MEV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchAuctionOrder {
+    pub order_id: Hash32,
+    pub owner: Address,
+    /// `true` = bid (buy units at `<= limit_price_bits`), `false` = ask (sell units at `>= limit_price_bits`).
+    pub is_bid: bool,
+    pub limit_price_bits: u128,
+    pub units: u128,
+    pub fee_bits: u128,
+}
+
+/// Deterministic fill produced by [`clear_uniform_price_batch_auction`] at the single uniform
+/// clearing price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchAuctionFill {
+    pub order_id: Hash32,
+    pub owner: Address,
+    pub is_bid: bool,
+    pub filled_units: u128,
+    pub clearing_price_bits: u128,
+}
+
+/// Output of [`clear_uniform_price_batch_auction`]: single uniform clearing price, exact matched
+/// unit volume, and canonically ordered per-order fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchAuctionClearResult {
+    pub clearing_price_bits: u128,
+    pub total_matched_units: u128,
+    pub fills: Vec<BatchAuctionFill>,
+}
+
+/// Allocates `target_units` across `side_orders` (already grouped in price-priority order, with
+/// ties broken by `order_id` ascending) via full fill on strictly better levels and deterministic
+/// pro-rata (largest-remainder, `order_id` tie-broken) allocation at the marginal price level.
+fn allocate_batch_side(
+    side_orders: &[BatchAuctionOrder],
+    target_units: u128,
+    clearing_price_bits: u128,
+    out_fills: &mut Vec<BatchAuctionFill>,
+) -> Result<(), &'static str> {
+    let mut remaining = target_units;
+    let mut i = 0usize;
+    while i < side_orders.len() && remaining > 0 {
+        let price = side_orders[i].limit_price_bits;
+        let start = i;
+        let mut level_total = 0u128;
+        while i < side_orders.len() && side_orders[i].limit_price_bits == price {
+            level_total = level_total
+                .checked_add(side_orders[i].units)
+                .ok_or("batch auction level volume overflow")?;
+            i += 1;
+        }
+        let level = &side_orders[start..i];
+        if remaining >= level_total {
+            for ord in level {
+                out_fills.push(BatchAuctionFill {
+                    order_id: ord.order_id,
+                    owner: ord.owner,
+                    is_bid: ord.is_bid,
+                    filled_units: ord.units,
+                    clearing_price_bits,
+                });
+            }
+            remaining -= level_total;
+        } else {
+            let mut shares: Vec<(usize, u128, u128)> = Vec::with_capacity(level.len());
+            let mut allocated_sum = 0u128;
+            for (idx, ord) in level.iter().enumerate() {
+                let (base, rem_num) =
+                    crate::amm_pools::mul_div_rem_u128(remaining, ord.units, level_total)
+                        .ok_or("batch auction pro-rata overflow")?;
+                allocated_sum = allocated_sum
+                    .checked_add(base)
+                    .ok_or("batch auction allocation overflow")?;
+                shares.push((idx, base, rem_num));
+            }
+            let mut leftover = remaining
+                .checked_sub(allocated_sum)
+                .ok_or("batch auction remainder underflow")?;
+            let mut order_indices: Vec<usize> = (0..level.len()).collect();
+            order_indices.sort_by(|&a, &b| {
+                Reverse(shares[a].2)
+                    .cmp(&Reverse(shares[b].2))
+                    .then_with(|| {
+                        level[a]
+                            .order_id
+                            .as_bytes()
+                            .cmp(level[b].order_id.as_bytes())
+                    })
+            });
+            for idx in order_indices {
+                if leftover == 0 {
+                    break;
+                }
+                if shares[idx].1 < level[idx].units {
+                    shares[idx].1 += 1;
+                    leftover -= 1;
+                }
+            }
+            for (idx, filled, _) in shares {
+                if filled > 0 {
+                    let ord = &level[idx];
+                    out_fills.push(BatchAuctionFill {
+                        order_id: ord.order_id,
+                        owner: ord.owner,
+                        is_bid: ord.is_bid,
+                        filled_units: filled,
+                        clearing_price_bits,
+                    });
+                }
+            }
+            remaining = 0;
+        }
+    }
+    if remaining != 0 {
+        return Err("batch auction allocation failed to match cleared volume");
+    }
+    Ok(())
+}
+
+/// Clears a pool-epoch batch auction at the exact single volume-maximizing uniform clearing price
+/// with deterministic tie-breaking (minimum order imbalance, then exact integer midpoint, then
+/// `order_id` ascending) and pro-rata fills at the marginal price level.
+///
+/// Order-permutation invariant: any permutation of `orders` produces bit-for-bit identical output,
+/// eliminating intra-epoch front-running and sandwich MEV.
+pub fn clear_uniform_price_batch_auction(
+    orders: &[BatchAuctionOrder],
+) -> Result<BatchAuctionClearResult, &'static str> {
+    if orders.len() > MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH {
+        return Err("batch auction exceeds MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH");
+    }
+    if orders.is_empty() {
+        return Ok(BatchAuctionClearResult {
+            clearing_price_bits: 0,
+            total_matched_units: 0,
+            fills: Vec::new(),
+        });
+    }
+
+    let mut canonical: Vec<BatchAuctionOrder> = orders.to_vec();
+    for ord in &canonical {
+        if ord.units == 0 || ord.limit_price_bits == 0 {
+            return Err("batch auction order units and limit_price_bits must be > 0");
+        }
+    }
+    canonical.sort_by(|a, b| a.order_id.as_bytes().cmp(b.order_id.as_bytes()));
+    if canonical.windows(2).any(|w| w[0].order_id == w[1].order_id) {
+        return Err("duplicate order_id in batch auction");
+    }
+
+    let mut bids: Vec<BatchAuctionOrder> = Vec::new();
+    let mut asks: Vec<BatchAuctionOrder> = Vec::new();
+    let mut candidate_prices: Vec<u128> = Vec::with_capacity(canonical.len());
+    let mut total_bid_check = 0u128;
+    let mut total_ask_check = 0u128;
+    for ord in canonical {
+        candidate_prices.push(ord.limit_price_bits);
+        if ord.is_bid {
+            total_bid_check = total_bid_check
+                .checked_add(ord.units)
+                .ok_or("batch auction total bid volume overflow")?;
+            bids.push(ord);
+        } else {
+            total_ask_check = total_ask_check
+                .checked_add(ord.units)
+                .ok_or("batch auction total ask volume overflow")?;
+            asks.push(ord);
+        }
+    }
+    if bids.is_empty() || asks.is_empty() {
+        return Ok(BatchAuctionClearResult {
+            clearing_price_bits: 0,
+            total_matched_units: 0,
+            fills: Vec::new(),
+        });
+    }
+
+    candidate_prices.sort_unstable();
+    candidate_prices.dedup();
+    bids.sort_by(|a, b| {
+        Reverse(a.limit_price_bits)
+            .cmp(&Reverse(b.limit_price_bits))
+            .then_with(|| a.order_id.as_bytes().cmp(b.order_id.as_bytes()))
+    });
+    asks.sort_by(|a, b| {
+        a.limit_price_bits
+            .cmp(&b.limit_price_bits)
+            .then_with(|| a.order_id.as_bytes().cmp(b.order_id.as_bytes()))
+    });
+
+    // Evaluate executable volume V(p) = min(B(p), S(p)) and imbalance |B(p) - S(p)| at each price.
+    let mut best_volume = 0u128;
+    let mut best_imbalance = u128::MAX;
+    let mut p_lo = 0u128;
+    let mut p_hi = 0u128;
+
+    for &p in &candidate_prices {
+        let mut b_vol = 0u128;
+        for b in &bids {
+            if b.limit_price_bits >= p {
+                b_vol += b.units;
+            } else {
+                break;
+            }
+        }
+        let mut s_vol = 0u128;
+        for a in &asks {
+            if a.limit_price_bits <= p {
+                s_vol += a.units;
+            } else {
+                break;
+            }
+        }
+        let matched = b_vol.min(s_vol);
+        if matched == 0 {
+            continue;
+        }
+        let imbalance = b_vol.abs_diff(s_vol);
+        if matched > best_volume || (matched == best_volume && imbalance < best_imbalance) {
+            best_volume = matched;
+            best_imbalance = imbalance;
+            p_lo = p;
+            p_hi = p;
+        } else if matched == best_volume && imbalance == best_imbalance {
+            p_hi = p;
+        }
+    }
+
+    if best_volume == 0 {
+        return Ok(BatchAuctionClearResult {
+            clearing_price_bits: 0,
+            total_matched_units: 0,
+            fills: Vec::new(),
+        });
+    }
+
+    let clearing_price_bits = p_lo + (p_hi - p_lo) / 2;
+    let eligible_bids: Vec<BatchAuctionOrder> = bids
+        .into_iter()
+        .filter(|b| b.limit_price_bits >= clearing_price_bits)
+        .collect();
+    let eligible_asks: Vec<BatchAuctionOrder> = asks
+        .into_iter()
+        .filter(|a| a.limit_price_bits <= clearing_price_bits)
+        .collect();
+
+    let mut fills = Vec::with_capacity(eligible_bids.len() + eligible_asks.len());
+    allocate_batch_side(&eligible_bids, best_volume, clearing_price_bits, &mut fills)?;
+    allocate_batch_side(&eligible_asks, best_volume, clearing_price_bits, &mut fills)?;
+    fills.sort_by(|a, b| a.order_id.as_bytes().cmp(b.order_id.as_bytes()));
+
+    Ok(BatchAuctionClearResult {
+        clearing_price_bits,
+        total_matched_units: best_volume,
+        fills,
+    })
+}
 
 /// Signed Layer-1 limit order on the `(asset_id / XCR)` native orderbook.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,8 +321,8 @@ pub struct LimitOrder {
     /// `true` = Ask (selling `asset_units` for `XCR`), `false` = Bid (buying `asset_units` with `XCR`).
     pub is_sell_asset: bool,
     pub asset_units: u64,
-    /// Price per `1` asset unit expressed in `XCR` bits (`1 XCR = 1_000_000 bits`).
-    pub price_bits_per_unit: u64,
+    /// Price per `1` asset unit expressed in `XCR` bits (`1 XCR = 1_000_000_000_000 bits`).
+    pub price_bits_per_unit: u128,
     pub immediate_or_cancel: bool,
     pub fee: Amount,
     pub salt: [u8; 16],
@@ -71,7 +337,7 @@ impl LimitOrder {
         asset_id: &Hash32,
         is_sell_asset: bool,
         asset_units: u64,
-        price_bits_per_unit: u64,
+        price_bits_per_unit: u128,
         immediate_or_cancel: bool,
         fee: Amount,
         salt: &[u8; 16],
@@ -93,9 +359,8 @@ impl LimitOrder {
     }
 
     /// Computes exact total `XCR` bits required for `units * price_bits_per_unit` using `u128` overflow checks.
-    pub fn checked_quote_bits(units: u64, price_bits_per_unit: u64) -> Option<u64> {
-        let prod = (units as u128).checked_mul(price_bits_per_unit as u128)?;
-        u64::try_from(prod).ok()
+    pub fn checked_quote_bits(units: u64, price_bits_per_unit: u128) -> Option<u128> {
+        u128::from(units).checked_mul(price_bits_per_unit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -105,7 +370,7 @@ impl LimitOrder {
         asset_id: Hash32,
         is_sell_asset: bool,
         asset_units: u64,
-        price_bits_per_unit: u64,
+        price_bits_per_unit: u128,
         immediate_or_cancel: bool,
         fee: Amount,
         salt: [u8; 16],
@@ -114,7 +379,7 @@ impl LimitOrder {
             return Err("asset_units and price_bits_per_unit must be > 0");
         }
         if Self::checked_quote_bits(asset_units, price_bits_per_unit).is_none() {
-            return Err("order quote overflows u64 XCR bits");
+            return Err("order quote overflows u128 XCR bits");
         }
         let mut kp = crate::keys::account_keypair(master_seed);
         let maker = kp.address();
@@ -232,5 +497,135 @@ mod tests {
         .unwrap();
         assert!(ord.verify(&crate::TEST_CHAIN));
         assert_eq!(LimitOrder::checked_quote_bits(100, 25_000), Some(2_500_000));
+
+        // Prices and quotes above u64::MAX succeed in u128 without truncation.
+        let wide_price = u128::from(u64::MAX) + 1_000;
+        let wide_ord = LimitOrder::sign_new(
+            &crate::TEST_CHAIN,
+            &[0x11; 32],
+            asset,
+            false,
+            10,
+            wide_price,
+            false,
+            Amount::from_bits(500),
+            [2u8; 16],
+        )
+        .unwrap();
+        assert!(wide_ord.verify(&crate::TEST_CHAIN));
+        assert_eq!(
+            LimitOrder::checked_quote_bits(10, wide_price),
+            Some(10 * wide_price)
+        );
+        assert_eq!(LimitOrder::checked_quote_bits(2, u128::MAX), None);
+    }
+
+    #[test]
+    fn uniform_price_batch_auction_clears_deterministically_and_enforces_cap() {
+        let mk = |id_byte: u8, is_bid: bool, price: u128, units: u128| BatchAuctionOrder {
+            order_id: Hash32([id_byte; 32]),
+            owner: Address::from_bytes([id_byte; 32]),
+            is_bid,
+            limit_price_bits: price,
+            units,
+            fee_bits: 10,
+        };
+
+        // 1. Midpoint clearing when bid & ask cross with equal volume:
+        let cross = [mk(1, true, 120, 50), mk(2, false, 100, 50)];
+        let res_cross = clear_uniform_price_batch_auction(&cross).unwrap();
+        assert_eq!(res_cross.clearing_price_bits, 110);
+        assert_eq!(res_cross.total_matched_units, 50);
+        assert_eq!(res_cross.fills.len(), 2);
+        assert!(res_cross.fills.iter().all(|f| f.clearing_price_bits == 110));
+
+        // 2. Pro-rata allocation at marginal price + full fills on strictly better prices:
+        //    Bids: 10 @ 120 (strict), 6 @ 100 (marginal), 4 @ 100 (marginal)
+        //    Asks: 15 @ 100
+        //    Clearing price = 100, total matched = 15 (strict bid gets 10; marginal bids split 5 as 3 & 2).
+        let book = [
+            mk(0x01, true, 120, 10),
+            mk(0x02, true, 100, 6),
+            mk(0x03, true, 100, 4),
+            mk(0x04, false, 100, 15),
+            mk(0x05, true, 90, 20),   // below clearing -> unfilled
+            mk(0x06, false, 110, 20), // above clearing -> unfilled
+        ];
+        let baseline = clear_uniform_price_batch_auction(&book).unwrap();
+        assert_eq!(baseline.clearing_price_bits, 100);
+        assert_eq!(baseline.total_matched_units, 15);
+        assert_eq!(baseline.fills.len(), 4);
+        assert_eq!(baseline.fills[0].filled_units, 10); // 0x01
+        assert_eq!(baseline.fills[1].filled_units, 3); // 0x02 (60% of 5)
+        assert_eq!(baseline.fills[2].filled_units, 2); // 0x03 (40% of 5)
+        assert_eq!(baseline.fills[3].filled_units, 15); // 0x04
+        let bid_sum: u128 = baseline
+            .fills
+            .iter()
+            .filter(|f| f.is_bid)
+            .map(|f| f.filled_units)
+            .sum();
+        let ask_sum: u128 = baseline
+            .fills
+            .iter()
+            .filter(|f| !f.is_bid)
+            .map(|f| f.filled_units)
+            .sum();
+        assert_eq!(bid_sum, baseline.total_matched_units);
+        assert_eq!(ask_sum, baseline.total_matched_units);
+
+        // 3. Permutation invariance: reversing / rotating / shuffling input order produces bit-identical fills!
+        let mut perm1 = book;
+        perm1.reverse();
+        assert_eq!(clear_uniform_price_batch_auction(&perm1).unwrap(), baseline);
+        let perm2 = [book[3], book[5], book[2], book[0], book[4], book[1]];
+        assert_eq!(clear_uniform_price_batch_auction(&perm2).unwrap(), baseline);
+        let perm3 = [book[2], book[1], book[4], book[3], book[5], book[0]];
+        assert_eq!(clear_uniform_price_batch_auction(&perm3).unwrap(), baseline);
+
+        // 4. Non-crossing book clears 0 units cleanly.
+        let no_cross = [mk(10, true, 99, 10), mk(11, false, 100, 10)];
+        let empty_res = clear_uniform_price_batch_auction(&no_cross).unwrap();
+        assert_eq!(empty_res.total_matched_units, 0);
+        assert_eq!(empty_res.clearing_price_bits, 0);
+        assert!(empty_res.fills.is_empty());
+
+        // 5. Enforce 1,024-order per-pool-epoch cap (1,024 succeeds, 1,025 rejects).
+        let mut max_orders = Vec::with_capacity(MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH);
+        for i in 0..MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH {
+            let mut id = [0u8; 32];
+            id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            max_orders.push(BatchAuctionOrder {
+                order_id: Hash32(id),
+                owner: Address::from_bytes(id),
+                is_bid: i % 2 == 0,
+                limit_price_bits: 1_000,
+                units: 2,
+                fee_bits: 1,
+            });
+        }
+        let max_res = clear_uniform_price_batch_auction(&max_orders).unwrap();
+        assert_eq!(max_res.clearing_price_bits, 1_000);
+        assert_eq!(
+            max_res.total_matched_units,
+            (MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH as u128 / 2) * 2
+        );
+
+        let mut too_many = max_orders;
+        too_many.push(BatchAuctionOrder {
+            order_id: Hash32([0xff; 32]),
+            owner: Address::from_bytes([0xff; 32]),
+            is_bid: true,
+            limit_price_bits: 1_000,
+            units: 1,
+            fee_bits: 1,
+        });
+        assert!(clear_uniform_price_batch_auction(&too_many).is_err());
+
+        // Duplicate order_id rejected.
+        assert!(
+            clear_uniform_price_batch_auction(&[mk(1, true, 100, 10), mk(1, false, 100, 10)])
+                .is_err()
+        );
     }
 }

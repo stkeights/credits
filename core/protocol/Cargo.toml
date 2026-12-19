@@ -20,9 +20,10 @@ members = [
 [workspace.package]
 version = "0.5.7"
 edition = "2024"
+rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-protocol"
-# Never published to crates.io. The node crates in core/ link these by path.
+# Never published to crates.io. Downstream repos (e.g. xcr-core) pin a git commit in Cargo.lock.
 publish = false
 
 [workspace.lints.rust]

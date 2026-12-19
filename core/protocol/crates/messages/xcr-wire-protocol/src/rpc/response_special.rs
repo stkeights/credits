@@ -37,6 +37,7 @@
 
 use super::NodeRpcResponse;
 use super::wire::MAX_PEERS_IN_REPLY;
+use alloc::vec::Vec;
 use xcr_contracts::wire::{Addr, Amt, Codec, Epoch, Hash, U16, U32, U64};
 
 const TELEMETRY_TAG: u8 = 11;
@@ -44,8 +45,8 @@ const PEERS_TAG: u8 = 100;
 
 pub(crate) fn response_size_hint(resp: &NodeRpcResponse) -> usize {
     match resp {
-        NodeRpcResponse::NetworkTelemetry { .. } => 109,
-        NodeRpcResponse::Peers { peers } => 3 + 19 * peers.len(),
+        NodeRpcResponse::NetworkTelemetry { .. } => 125,
+        NodeRpcResponse::Peers { peers } => 3 + 19 * peers.len().min(MAX_PEERS_IN_REPLY),
         _ => 0,
     }
 }
@@ -124,7 +125,7 @@ pub(crate) fn decode_response(tag: u8, bytes: &[u8]) -> Option<NodeRpcResponse> 
             }
             let mut peers = Vec::with_capacity(n);
             for _ in 0..n {
-                peers.push(crate::peer::decode_socket_addr(bytes, pos)?);
+                peers.push(crate::peer::decode_socket_addr_allow_loopback(bytes, pos)?);
             }
             NodeRpcResponse::Peers { peers }
         }

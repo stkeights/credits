@@ -34,6 +34,7 @@
 
 //! SetKeyRecord, UpsertGuardianKey, UpsertTradeKey, and UpsertRestrictedKey.
 
+use alloc::vec::Vec;
 use xcr_contracts::key_rotation::KeyRecord;
 use xcr_crypto::PublicKey;
 use xcr_primitives::{Address, Amount, Hash32};

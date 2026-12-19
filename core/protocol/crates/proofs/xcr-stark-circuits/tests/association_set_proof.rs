@@ -66,9 +66,9 @@ fn payment() -> Payment {
     let mut inputs = Vec::new();
     for (i, value) in [700u64, 500].into_iter().enumerate() {
         let (_, decoy) = create_note(&bob.address(), 9, b"", &[0x80 + i as u8; 32]).unwrap();
-        clean_notes.push((decoy.cm, pool_tree.append(decoy.cm)));
+        clean_notes.push((decoy.cm, pool_tree.append(decoy.cm).unwrap() as u32));
         let (note, enc) = create_note(&alice.address(), value, b"", &[0x90 + i as u8; 32]).unwrap();
-        let position = pool_tree.append(enc.cm);
+        let position = pool_tree.append(enc.cm).unwrap() as u32;
         clean_notes.push((enc.cm, position));
         inputs.push(SpendInput {
             note,
@@ -79,7 +79,7 @@ fn payment() -> Payment {
         });
     }
     for input in &mut inputs {
-        input.path = pool_tree.path(input.position).unwrap();
+        input.path = pool_tree.path(u64::from(input.position)).unwrap();
     }
     let clean = CleanSet::from_notes(&clean_notes);
     let leaves = inputs
@@ -185,14 +185,14 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
 
     // Alice holds a tiny 1-bit clean shielded note in the pool and in the published CleanSet:
     let (clean_note, clean_enc) = create_note(&alice.address(), 1, b"", &[0xc3; 32]).unwrap();
-    let pos = pool_tree.append(clean_enc.cm);
+    let pos = pool_tree.append(clean_enc.cm).unwrap() as u32;
     let mut clean = CleanSet::from_notes(&[(clean_enc.cm, pos)]);
     let leaf = clean.leaf(&clean_enc.cm, pos).unwrap();
 
     let input = SpendInput {
         note: clean_note.clone(),
         position: pos,
-        path: pool_tree.path(pos).unwrap(),
+        path: pool_tree.path(u64::from(pos)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };
@@ -264,7 +264,7 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
     );
     let pool_with_mixed = vec![clean_enc.cm, out_cm];
     assert_eq!(
-        clean.carry_forward(&CHAIN, &mixed_tx, &crafted_poi, &pool_with_mixed),
+        clean.carry_forward(&CHAIN, &mixed_tx, &crafted_poi, 0, &pool_with_mixed),
         Err(CarryError::Innocence(
             InnocenceError::UnscreenedPublicDeposit
         ))
@@ -278,7 +278,7 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
     let era1_leaf = era1_set.leaf_in_era(&clean_enc.cm, 1, pos).unwrap();
     let (era1_note, era1_enc) = create_note(&alice.address(), 500, b"", &[0xc9; 32]).unwrap();
     let mut era1_tree = NoteTree::new();
-    let era1_pos = era1_tree.append(era1_enc.cm);
+    let era1_pos = era1_tree.append(era1_enc.cm).unwrap() as u32;
     let mut era1_clean = CleanSet::new();
     era1_clean.add_notes_in_era(1, &[(era1_enc.cm, era1_pos)]);
     let era1_clean_leaf = era1_clean.leaf_in_era(&era1_enc.cm, 1, era1_pos).unwrap();
@@ -286,7 +286,7 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
     let era1_in = SpendInput {
         note: era1_note,
         position: era1_pos,
-        path: era1_tree.path(era1_pos).unwrap(),
+        path: era1_tree.path(u64::from(era1_pos)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };
@@ -315,7 +315,7 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
     .unwrap();
     let era1_pool = vec![era1_enc.cm, era1_out_cm];
     assert_eq!(
-        era1_clean.carry_forward(&CHAIN, &era1_tx, &era1_poi, &era1_pool),
+        era1_clean.carry_forward(&CHAIN, &era1_tx, &era1_poi, 1, &era1_pool),
         Ok(1)
     );
     assert!(era1_clean.contains_in_era(&era1_out_cm, 1, 1));

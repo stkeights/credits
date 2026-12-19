@@ -35,13 +35,15 @@
 //!
 //! A `LegacySplitPolicy` with stealth-blinded destinations and fixed-size `512`-byte
 //! quantum-encrypted personal notes.
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::{
     Keypair, PublicKey, StealthKeypair, StealthMetaAddress, StealthOutput, chain_domain_hash,
     derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_primitives::{
-    Address, Amount, ChainDomain, EpochId, Hash32, LEGACY_NOTE_PLAIN_BYTES,
+    Address, Amount, ChainDomain, EpochId, Hash32, KEM_ALG_ML_KEM_768, LEGACY_NOTE_PLAIN_BYTES,
     LEGACY_NOTE_SEALED_BYTES, LegacyAllocation, LegacySplitPolicy,
 };
 /// Maximum UTF-8 bytes of personal message text inside the `512`-byte zero-padded block (`2` bytes
@@ -123,7 +125,11 @@ pub fn seal_legacy_note_512(
     out
 }
 
-/// Decrypts and authenticates a `540`-byte `sealed_note` using the output's stealth `memo_key`.
+/// Decrypts and authenticates a `540`-byte `sealed_note` produced by [`seal_legacy_note_512`]
+/// using the output's stealth `memo_key`.
+///
+/// Only valid for notes created with [`seal_legacy_note_512`]; for stealth-blinded allocations
+/// produced by [`build_stealth_legacy_allocation`], use [`open_stealth_allocation_note`].
 /// Returns `Some("")` if the owner left no message, `Some(text)` if a message was attached, or
 /// `None` if `memo_key` / `tag` does not match.
 pub fn open_legacy_note_512(
@@ -149,6 +155,84 @@ pub fn open_legacy_note_512(
     String::from_utf8(buf[2..2 + len].to_vec()).ok()
 }
 
+const STEALTH_JANUS_TAG_BYTES: usize = 16;
+const STEALTH_NOTE_PLAIN_BYTES: usize = LEGACY_NOTE_PLAIN_BYTES - STEALTH_JANUS_TAG_BYTES;
+/// Maximum UTF-8 byte length of a personal note packed inside a stealth allocation's `sealed_note`.
+pub const STEALTH_NOTE_MAX_TEXT_BYTES: usize = STEALTH_NOTE_PLAIN_BYTES - 2;
+
+/// Packs the 16-byte V3 PQ Carrot `janus_tag` into `sealed_note[0..16]` and seals up to `494`
+/// UTF-8 bytes of personal note (padded to `496` bytes + 12B nonce + 16B Poly1305 tag = `524` B)
+/// into `sealed_note[16..540]`, preserving the fixed 540-byte `LegacyAllocation::sealed_note`
+/// wire slot.
+fn seal_stealth_allocation_note(
+    janus_tag: &[u8; STEALTH_JANUS_TAG_BYTES],
+    memo_key: &[u8; 32],
+    destination: &Address,
+    nonce_entropy: &[u8; 32],
+    message: &str,
+) -> [u8; LEGACY_NOTE_SEALED_BYTES] {
+    let trimmed = message.trim();
+    let mut end = trimmed.len().min(STEALTH_NOTE_MAX_TEXT_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let msg_bytes = &trimmed.as_bytes()[..end];
+
+    let mut plain = [0u8; STEALTH_NOTE_PLAIN_BYTES];
+    plain[..2].copy_from_slice(&(end as u16).to_le_bytes());
+    plain[2..2 + end].copy_from_slice(msg_bytes);
+
+    let nonce_hash = domain_hash(
+        "XCR.LEGACY.NOTE_NONCE.V2",
+        &[nonce_entropy, destination.as_bytes(), janus_tag],
+    )
+    .0;
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_hash[..12]);
+
+    let key = legacy_note_key(memo_key, destination);
+    let mut aad = [0u8; 48];
+    aad[..32].copy_from_slice(destination.as_bytes());
+    aad[32..48].copy_from_slice(janus_tag);
+    let tag = seal_in_place(&key, &nonce, &aad, &mut plain);
+
+    let mut out = [0u8; LEGACY_NOTE_SEALED_BYTES];
+    out[..16].copy_from_slice(janus_tag);
+    out[16..28].copy_from_slice(&nonce);
+    out[28..28 + STEALTH_NOTE_PLAIN_BYTES].copy_from_slice(&plain);
+    out[28 + STEALTH_NOTE_PLAIN_BYTES..].copy_from_slice(&tag);
+    out
+}
+
+/// Decrypts and authenticates a `540`-byte stealth allocation `sealed_note` (prefixed by its
+/// 16-byte V3 PQ Carrot `janus_tag`) produced by [`build_stealth_legacy_allocation`].
+pub fn open_stealth_allocation_note(
+    memo_key: &[u8; 32],
+    destination: &Address,
+    sealed_note: &[u8; LEGACY_NOTE_SEALED_BYTES],
+) -> Option<String> {
+    let janus_tag = &sealed_note[..16];
+    let nonce: [u8; 12] = sealed_note[16..28].try_into().ok()?;
+    let mut buf = [0u8; STEALTH_NOTE_PLAIN_BYTES];
+    buf.copy_from_slice(&sealed_note[28..28 + STEALTH_NOTE_PLAIN_BYTES]);
+    let tag: [u8; 16] = sealed_note[28 + STEALTH_NOTE_PLAIN_BYTES..]
+        .try_into()
+        .ok()?;
+
+    let key = legacy_note_key(memo_key, destination);
+    let mut aad = [0u8; 48];
+    aad[..32].copy_from_slice(destination.as_bytes());
+    aad[32..48].copy_from_slice(janus_tag);
+    if !open_in_place(&key, &nonce, &aad, &mut buf, &tag) {
+        return None;
+    }
+    let len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    if len > STEALTH_NOTE_MAX_TEXT_BYTES || buf[2 + len..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    String::from_utf8(buf[2..2 + len].to_vec()).ok()
+}
+
 /// Builds a **stealth-blinded** [`LegacyAllocation`] from a recipient's `StealthMetaAddress`
 /// (`address/private:`), hiding who the recipient is on-chain while encrypting `personal_note`
 /// exclusively for them via ML-KEM-768 + X25519.
@@ -162,11 +246,17 @@ pub fn build_stealth_legacy_allocation(
         return None;
     }
     let (out, _stealth_tweak, memo_key) = derive_stealth_output_with_memo_key(recipient, entropy)?;
-    let sealed_note =
-        seal_legacy_note_512(&memo_key, &out.one_time_address, entropy, personal_note);
+    let sealed_note = seal_stealth_allocation_note(
+        &out.janus_tag,
+        &memo_key,
+        &out.one_time_address,
+        entropy,
+        personal_note,
+    );
     Some(LegacyAllocation {
         destination: out.one_time_address,
         share_bps,
+        kem_alg: KEM_ALG_ML_KEM_768,
         ephemeral_pub: out.ephemeral_pub,
         view_tag: out.view_tag,
         kem_ciphertext: out.kem_ciphertext,
@@ -186,6 +276,7 @@ pub fn build_direct_legacy_allocation(
     Some(LegacyAllocation {
         destination,
         share_bps,
+        kem_alg: 0,
         ephemeral_pub: [0u8; 32],
         view_tag: 0,
         kem_ciphertext: Vec::new(),
@@ -219,19 +310,23 @@ pub fn scan_finalized_legacy_allocation(
     if alloc.kem_ciphertext.is_empty() {
         return None;
     }
+    let janus_tag: [u8; 16] = alloc.sealed_note[..16].try_into().ok()?;
     let candidate = StealthOutput {
         one_time_address: alloc.destination,
         ephemeral_pub: alloc.ephemeral_pub,
         view_tag: alloc.view_tag,
+        janus_tag,
+        out_ciphertext: Vec::new(),
         kem_ciphertext: alloc.kem_ciphertext.clone(),
     };
     let (stealth_tweak, memo_key) = stealth_kp.scan_and_open_with_memo_key(&candidate)?;
-    let note =
-        open_legacy_note_512(&memo_key, &alloc.destination, &alloc.sealed_note).unwrap_or_default();
+    let note = open_stealth_allocation_note(&memo_key, &alloc.destination, &alloc.sealed_note)
+        .unwrap_or_default();
     Some((alloc.destination, alloc.share_bps, stealth_tweak, note))
 }
 pub fn policy_commitment_hash(policy: &LegacySplitPolicy) -> Hash32 {
-    let mut raw = Vec::with_capacity(64 + policy.allocations.len() * 620);
+    let mut raw = Vec::with_capacity(65 + policy.allocations.len() * 621);
+    raw.push(policy.version);
     raw.extend_from_slice(policy.owner.as_bytes());
     raw.extend_from_slice(&policy.inactivity_epochs.to_le_bytes());
     raw.extend_from_slice(&policy.grace_epochs.to_le_bytes());
@@ -241,13 +336,14 @@ pub fn policy_commitment_hash(policy: &LegacySplitPolicy) -> Hash32 {
     for a in &policy.allocations {
         raw.extend_from_slice(a.destination.as_bytes());
         raw.extend_from_slice(&a.share_bps.to_le_bytes());
+        raw.push(a.kem_alg);
         raw.extend_from_slice(&a.ephemeral_pub);
         raw.push(a.view_tag);
         raw.extend_from_slice(&(a.kem_ciphertext.len() as u32).to_le_bytes());
         raw.extend_from_slice(&a.kem_ciphertext);
         raw.extend_from_slice(&a.sealed_note);
     }
-    domain_hash("XCR.LEGACY.POLICY_HASH.V1", &[&raw])
+    domain_hash("XCR.LEGACY.POLICY_HASH.V2", &[&raw])
 }
 
 pub fn legacy_set_policy_digest(
@@ -445,6 +541,10 @@ mod tests {
         // `stealth_tweak` is published when the output is claimed; it must not open the note (XCR-07).
         assert_eq!(
             open_legacy_note_512(&stealth_tweak, &a.destination, &a.sealed_note),
+            None
+        );
+        assert_eq!(
+            open_stealth_allocation_note(&stealth_tweak, &a.destination, &a.sealed_note),
             None
         );
     }

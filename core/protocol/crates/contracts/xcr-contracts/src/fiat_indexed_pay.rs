@@ -35,6 +35,7 @@
 //! Fiat-indexed invoice settlement digests and signatures (`local_currency_pay_digest`,
 //! `sign_local_currency_payment`).
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -64,6 +65,41 @@ pub fn local_currency_pay_digest(
             salt,
         ],
     )
+}
+
+/// V3 local-currency payment digest binding `deadline_unix` and `max_fee`.
+#[allow(clippy::too_many_arguments)]
+pub fn local_currency_pay_digest_v2(
+    chain: &ChainDomain,
+    payer: &Address,
+    recipient: &Address,
+    feed_id: &str,
+    fiat_cents: u64,
+    max_xcr_spend: Amount,
+    max_fee: Amount,
+    deadline_unix: u64,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.PRICE.LOCAL_CURRENCY_PAY.V3",
+        chain,
+        &[
+            payer.as_bytes(),
+            recipient.as_bytes(),
+            feed_id.as_bytes(),
+            &fiat_cents.to_le_bytes(),
+            &max_xcr_spend.bits().to_le_bytes(),
+            &max_fee.bits().to_le_bytes(),
+            &deadline_unix.to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
+/// Returns `true` when `now_unix` is on or before `deadline_unix`.
+#[inline]
+pub const fn local_currency_pay_deadline_ok(deadline_unix: u64, now_unix: u64) -> bool {
+    now_unix <= deadline_unix
 }
 
 #[allow(clippy::too_many_arguments)]

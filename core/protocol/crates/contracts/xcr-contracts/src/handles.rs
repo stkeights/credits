@@ -40,6 +40,10 @@
 //! - Anti-squatting fee is **100% protocol-routed** (`85%` PoNC miners + `15%` permanent burn; `0%` company cut).
 //! - Maps `@name.xcr` -> `(owner_account, owner_pubkey, stealth_meta_uri)` with `1-RTT` key rotation/transfer.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -95,16 +99,64 @@ pub fn registration_fee_for_handle_at_epoch(
         return base;
     }
     let density_mult = 1u128 + ((active_handle_count / 100_000).min(16) as u128);
-    let mut bits = (base.bits() as u128).saturating_mul(density_mult);
+    let mut bits = base.bits().saturating_mul(density_mult);
     if normalized.len() <= 4 && epoch < launch_dutch_epochs {
         let remaining = (launch_dutch_epochs - epoch) as u128;
-        let dutch_extra = (base.bits() as u128)
-            .saturating_mul(49)
-            .saturating_mul(remaining)
+        let dutch_extra = base.bits().saturating_mul(49).saturating_mul(remaining)
             / (launch_dutch_epochs as u128);
         bits = bits.saturating_add(dutch_extra);
     }
-    Amount::from_bits(bits.min(u64::MAX as u128) as u64)
+    Amount::from_bits(bits)
+}
+
+/// Validates and normalizes a hierarchical sub-handle `label.parent.xcr` (e.g. `pay.alice.xcr`,
+/// `U-03`). `parent` must be a valid canonical handle (`3..=24` chars) and `label` must be
+/// `1..=24` chars (`a-z`, `0-9`, `_`, `-`, with no leading or trailing `'-'`).
+pub fn validate_sub_handle(parent: &str, label: &str) -> Option<String> {
+    let norm_parent = normalize_xcr_handle(parent)?;
+    let norm_label = label.trim().to_ascii_lowercase();
+    if !(1..=24).contains(&norm_label.len())
+        || norm_label.starts_with('-')
+        || norm_label.ends_with('-')
+        || !norm_label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(format!("{norm_label}.{norm_parent}.xcr"))
+}
+
+/// Blinded commitment for 2-phase commit-reveal handle registration (`U-03`), bound to `chain`.
+pub fn handle_commitment(
+    chain: &ChainDomain,
+    normalized_name: &str,
+    owner: &Address,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.HANDLE.COMMITMENT.V1",
+        chain,
+        &[normalized_name.as_bytes(), owner.as_bytes(), salt],
+    )
+}
+
+/// Phase-1 commit digest signed by `actor` in 2-phase handle registration (`U-03`).
+pub fn handle_commit_digest(
+    chain: &ChainDomain,
+    commitment: &Hash32,
+    actor: &Address,
+    fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.HANDLE.COMMIT.V1",
+        chain,
+        &[
+            commitment.as_bytes(),
+            actor.as_bytes(),
+            &fee.bits().to_le_bytes(),
+        ],
+    )
 }
 
 pub fn handle_register_digest(
@@ -113,15 +165,17 @@ pub fn handle_register_digest(
     owner: &Address,
     stealth_uri: &str,
     fee: Amount,
+    salt: &[u8; 16],
 ) -> Hash32 {
     chain_domain_hash(
-        "XCR.HANDLE.REGISTER.V2",
+        "XCR.HANDLE.REGISTER.V3",
         chain,
         &[
             normalized_name.as_bytes(),
             owner.as_bytes(),
             stealth_uri.as_bytes(),
             &fee.bits().to_le_bytes(),
+            salt,
         ],
     )
 }
@@ -143,7 +197,30 @@ pub fn sign_handle_register(
     let fee = registration_fee_for_handle(&name);
     let mut kp = crate::keys::account_keypair(master_seed);
     let owner = kp.address();
-    let tx_id = handle_register_digest(chain, &name, &owner, stealth_uri, fee);
+    let tx_id = handle_register_digest(chain, &name, &owner, stealth_uri, fee, &[0u8; 16]);
+    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    Ok((name, owner, kp.public_key(), fee, tx_id, signature_bytes))
+}
+
+/// Signs a handle registration with an explicit `salt` (required when re-registering a previously
+/// released handle).
+pub fn sign_handle_register_with_salt(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    raw_handle: &str,
+    stealth_uri: &str,
+    salt: [u8; 16],
+) -> Result<SignedHandleRegistration, &'static str> {
+    let Some(name) = normalize_xcr_handle(raw_handle) else {
+        return Err("handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)");
+    };
+    if stealth_uri.len() > xcr_crypto::STEALTH_URI_MAX_LEN {
+        return Err("stealth URI exceeds STEALTH_URI_MAX_LEN");
+    }
+    let fee = registration_fee_for_handle(&name);
+    let mut kp = crate::keys::account_keypair(master_seed);
+    let owner = kp.address();
+    let tx_id = handle_register_digest(chain, &name, &owner, stealth_uri, fee, &salt);
     let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
     Ok((name, owner, kp.public_key(), fee, tx_id, signature_bytes))
 }

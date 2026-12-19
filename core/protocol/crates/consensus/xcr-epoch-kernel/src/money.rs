@@ -60,21 +60,25 @@ pub fn epoch_emission(epoch: EpochId) -> Amount {
 /// every epoch from 0 to `epoch`, in bits. Exact, in closed form, for every epoch.
 pub fn issuance_cap(epoch: EpochId) -> u128 {
     let epochs = u128::from(epoch.0) + 1;
-    let mut total = epochs * u128::from(TAIL_EPOCH_EMISSION_BITS);
-    let bonus = u128::from(INITIAL_EPOCH_EMISSION_BITS - TAIL_EPOCH_EMISSION_BITS);
+    let mut total = epochs.saturating_mul(TAIL_EPOCH_EMISSION_BITS);
+    let bonus = INITIAL_EPOCH_EMISSION_BITS - TAIL_EPOCH_EMISSION_BITS;
     let period = u128::from(HALVING_EPOCHS);
-    // `phase1_epoch_emission` caps the halvings at 63; the bonus is zero long before.
-    for k in 0..64u32 {
+    // `phase1_epoch_emission` caps the halvings at 127; the bonus reaches zero well before.
+    for k in 0..128u32 {
         let start = u128::from(k) * period;
         if start >= epochs {
             break;
         }
-        let in_period = if k == 63 {
+        let shifted = bonus >> k;
+        if shifted == 0 {
+            break;
+        }
+        let in_period = if k == 127 {
             epochs - start
         } else {
             (epochs - start).min(period)
         };
-        total += in_period * (bonus >> k);
+        total = total.saturating_add(in_period.saturating_mul(shifted));
     }
     total
 }
@@ -86,12 +90,25 @@ pub struct IssuedBefore {
     pub issued_bits: u128,
     /// The epoch of the last settlement the ledger applied (`latest_epoch`).
     pub latest_epoch: EpochId,
+    /// Whether at least one settlement has been applied. Distinguishes a fresh, empty ledger from
+    /// one that already settled Epoch 0 with `0` bits minted.
+    pub settled_any: bool,
 }
 
 impl IssuedBefore {
-    /// A ledger that has settled nothing yet: nothing issued, at epoch 0.
+    /// Constructs an [`IssuedBefore`] for a ledger that has already settled through
+    /// `latest_epoch`.
+    pub const fn settled(issued_bits: u128, latest_epoch: EpochId) -> Self {
+        Self {
+            issued_bits,
+            latest_epoch,
+            settled_any: true,
+        }
+    }
+
+    /// A ledger that has settled nothing yet.
     pub const fn is_empty(&self) -> bool {
-        self.issued_bits == 0 && self.latest_epoch.0 == 0
+        !self.settled_any && self.issued_bits == 0 && self.latest_epoch.0 == 0
     }
 }
 
@@ -101,8 +118,8 @@ pub enum MoneyRuleBroken {
     /// A settlement mints more than its epoch's emission.
     MintsMoreThanEmission {
         epoch: EpochId,
-        minted_bits: u64,
-        emission_bits: u64,
+        minted_bits: u128,
+        emission_bits: u128,
     },
     /// A settlement mints for an epoch at or before one the ledger already settled.
     MintsTwice {
@@ -153,7 +170,7 @@ impl fmt::Display for MoneyRuleBroken {
     }
 }
 
-impl std::error::Error for MoneyRuleBroken {}
+impl core::error::Error for MoneyRuleBroken {}
 
 /// Checks a settlement for `epoch` that mints `minted` on a ledger holding `before`: at most the
 /// epoch's emission, never for an epoch already settled, and on Mainnet never above the
@@ -184,7 +201,7 @@ pub fn check_settlement_mint(
     }
     check_issued_within_schedule(
         network,
-        before.issued_bits.saturating_add(u128::from(minted.bits())),
+        before.issued_bits.saturating_add(minted.bits()),
         epoch,
     )
 }
@@ -197,7 +214,7 @@ pub fn check_restated_issuance(
     epoch: EpochId,
     minted: Amount,
 ) -> Result<(), MoneyRuleBroken> {
-    check_issued_within_schedule(network, u128::from(minted.bits()), epoch)
+    check_issued_within_schedule(network, minted.bits(), epoch)
 }
 
 /// Checks that `issued_bits` (circulating plus burned) is no more than the schedule allows once
@@ -227,9 +244,7 @@ mod tests {
     use super::*;
 
     fn summed_cap(epoch: u64) -> u128 {
-        (0..=epoch)
-            .map(|e| u128::from(epoch_emission(EpochId(e)).bits()))
-            .sum()
+        (0..=epoch).map(|e| epoch_emission(EpochId(e)).bits()).sum()
     }
 
     #[test]
@@ -239,10 +254,12 @@ mod tests {
         ] {
             assert_eq!(issuance_cap(EpochId(e)), summed_cap(e), "epoch {e}");
         }
+        assert_eq!(INITIAL_EPOCH_EMISSION_BITS, 100_000_000_000_000);
+        assert_eq!(TAIL_EPOCH_EMISSION_BITS, 5_000_000_000_000);
         // A year of 1-minute epochs: 52.56 M XCR in year 1 (WHITEPAPER §5.3).
         assert_eq!(
             issuance_cap(EpochId(HALVING_EPOCHS - 1)),
-            u128::from(epoch_emission(EpochId(0)).bits()) * u128::from(HALVING_EPOCHS)
+            epoch_emission(EpochId(0)).bits() * u128::from(HALVING_EPOCHS)
         );
         // Far in the future only the tail is left, and nothing overflows.
         let far = EpochId(u64::MAX);
@@ -250,7 +267,7 @@ mod tests {
         assert_eq!(
             issuance_cap(EpochId(70 * HALVING_EPOCHS))
                 - issuance_cap(EpochId(70 * HALVING_EPOCHS - 1)),
-            u128::from(TAIL_EPOCH_EMISSION_BITS)
+            TAIL_EPOCH_EMISSION_BITS
         );
     }
 
@@ -266,10 +283,7 @@ mod tests {
             NetworkProfile::LocalDevnet,
         ] {
             // The epoch's emission, once, is fine; a bit more is not.
-            let after_four = IssuedBefore {
-                issued_bits: issuance_cap(EpochId(4)),
-                latest_epoch: EpochId(4),
-            };
+            let after_four = IssuedBefore::settled(issuance_cap(EpochId(4)), EpochId(4));
             assert_eq!(
                 check_settlement_mint(network, after_four, e5, emission),
                 Ok(())
@@ -284,10 +298,7 @@ mod tests {
                 Err(MoneyRuleBroken::MintsMoreThanEmission { .. })
             ));
             // Minting again for an epoch already settled is refused.
-            let after_five = IssuedBefore {
-                issued_bits: issuance_cap(e5),
-                latest_epoch: e5,
-            };
+            let after_five = IssuedBefore::settled(issuance_cap(e5), e5);
             assert!(matches!(
                 check_settlement_mint(network, after_five, e5, emission),
                 Err(MoneyRuleBroken::MintsTwice { .. })
@@ -306,13 +317,24 @@ mod tests {
                 check_settlement_mint(network, empty, EpochId(0), epoch_emission(EpochId(0))),
                 Ok(())
             );
+            // Settling Epoch 0 with 0 bits minted must NOT look empty; re-minting Epoch 0 fails.
+            let settled_zero_e0 = IssuedBefore {
+                issued_bits: 0,
+                latest_epoch: EpochId(0),
+                settled_any: true,
+            };
+            assert!(!settled_zero_e0.is_empty());
+            assert!(matches!(
+                check_settlement_mint(network, settled_zero_e0, EpochId(0), Amount::from_bits(1)),
+                Err(MoneyRuleBroken::MintsTwice {
+                    epoch: EpochId(0),
+                    latest_epoch: EpochId(0),
+                })
+            ));
         }
         // On Mainnet nothing may exist beyond the schedule, even from settlements that are each
         // within their epoch's emission.
-        let overfull = IssuedBefore {
-            issued_bits: issuance_cap(EpochId(4)) + 1,
-            latest_epoch: EpochId(4),
-        };
+        let overfull = IssuedBefore::settled(issuance_cap(EpochId(4)) + 1, EpochId(4));
         assert!(matches!(
             check_settlement_mint(NetworkProfile::Mainnet, overfull, e5, emission),
             Err(MoneyRuleBroken::AboveSchedule { .. })
@@ -338,7 +360,7 @@ mod tests {
     #[test]
     fn a_restated_ledger_is_held_to_the_schedule() {
         let e9 = EpochId(9);
-        let all = Amount::from_bits(u64::try_from(issuance_cap(e9)).unwrap());
+        let all = Amount::from_bits(issuance_cap(e9));
         for network in [NetworkProfile::Mainnet, NetworkProfile::TestnetBeta] {
             assert_eq!(check_restated_issuance(network, e9, all), Ok(()));
         }

@@ -107,10 +107,15 @@ fn a_cash_opens_the_payees_account_and_splits_the_fee() {
     };
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
+        let expected_fee = crate::weight_min_fee(&req, &ctx);
+        assert!(
+            expected_fee > ctx.min_fee,
+            "hybrid-signed cheque must charge weight-scaled fee above flat min_fee"
+        );
         let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
             panic!("a valid cash writes");
         };
-        let split = crate::charge_split(floor, ctx.min_fee);
+        let split = crate::charge_split(floor, expected_fee);
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::SettleCheck {
@@ -132,7 +137,7 @@ fn a_cash_opens_the_payees_account_and_splits_the_fee() {
                 account_keypair(&DRAWER).address(),
                 Amount::from_credits(46)
                     .unwrap()
-                    .checked_sub(ctx.min_fee)
+                    .checked_sub(expected_fee)
                     .unwrap()
             )]
         );
@@ -158,7 +163,8 @@ fn a_cancel_writes_the_check_then_its_marker() {
     let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
         panic!("a valid cancel writes");
     };
-    assert_eq!(change.fees, vec![crate::charge_split(5_000, ctx.min_fee)]);
+    let expected_fee = crate::weight_min_fee(&req, &ctx);
+    assert_eq!(change.fees, vec![crate::charge_split(5_000, expected_fee)]);
     let [
         WalRecord::SettleCheck { check_id, .. },
         WalRecord::RecordSpentNullifiers { nullifiers },

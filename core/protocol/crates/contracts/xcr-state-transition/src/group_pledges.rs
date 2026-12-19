@@ -36,7 +36,11 @@
 //! finalize it (paid to the beneficiary once the goal is met, or refunded to every backer once
 //! the deadline has passed without it).
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::group_pledges::{
     group_pledge_create_digest, group_pledge_deadline_ok, group_pledge_join_digest,
@@ -48,7 +52,10 @@ use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredGroupPledge, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// `CreateGroupPledge`: records a new pledge; the creator pays the fee.
 pub fn create(
@@ -122,18 +129,12 @@ pub fn create(
             "a group pledge's deadline must be in the future and at most a year away",
         );
     }
-    if *fee < ctx.min_fee {
-        return reject(state, *group_pledge_id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *group_pledge_id, "fee below weight-scaled minimum");
     }
-    let Some(c_bal) = state.accounts.get(creator).map(|p| p.state.balance) else {
-        return reject(state, *group_pledge_id, "creator Pocket not found");
-    };
-    let Some(new_c_bal) = c_bal.checked_sub(*fee) else {
-        return reject(
-            state,
-            *group_pledge_id,
-            "insufficient creator balance for the fee",
-        );
+    let new_c_bal = match debit_balance_checked(state, creator, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *group_pledge_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
@@ -204,27 +205,34 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let expected = group_pledge_join_digest(chain, group_pledge_id, backer, *amount, *fee, salt);
     let sig_ok = Signature::from_bytes(signature_bytes)
         .is_some_and(|s| backer_pubkey.verify(expected.as_bytes(), &s));
+    let already_backed = camp.pledges.iter().any(|(b, _)| b == backer);
     if camp.status != 0
         || !may_act(state, backer, backer_pubkey)
         || expected != *pledge_id
-        || !sig_ok
         || amount.is_zero()
-        || *fee < ctx.min_fee
-        || camp.pledges.len() >= 500
+        || require_weight_fee(req, *fee, ctx).is_err()
+        || (!already_backed && camp.pledges.len() >= 500)
+        || !sig_ok
     {
         return reject(state, *pledge_id, "invalid contribution to a group pledge");
     }
     let Some(tot) = amount.checked_add(*fee) else {
         return reject(state, *pledge_id, "overflow");
     };
-    let Some(b_bal) = state.accounts.get(backer).map(|p| p.state.balance) else {
-        return reject(state, *pledge_id, "backer Pocket not found");
-    };
-    let Some(new_b_bal) = b_bal.checked_sub(tot) else {
-        return reject(state, *pledge_id, "insufficient backer balance");
+    let new_b_bal = match debit_balance_checked(state, backer, tot) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *pledge_id, err),
     };
     let mut camp = camp.clone();
-    camp.pledges.push((*backer, *amount));
+    // Deduplicate/merge duplicate backer entries to stop 500x 1-bit cap-filling griefing.
+    if let Some(slot) = camp.pledges.iter_mut().find(|(b, _)| b == backer) {
+        let Some(merged) = slot.1.checked_add(*amount) else {
+            return reject(state, *pledge_id, "backer pledge total overflow");
+        };
+        slot.1 = merged;
+    } else {
+        camp.pledges.push((*backer, *amount));
+    }
     let Some(total_now) = group_pledge_total(&camp.pledges) else {
         return reject(state, *pledge_id, "the pledged total would overflow");
     };
@@ -277,6 +285,8 @@ pub fn finalize(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome
     );
     if total_pledged >= camp.goal_amount {
         let beneficiary = camp.beneficiary;
+        let fee = ctx.min_fee.min(total_pledged);
+        let payout = total_pledged.checked_sub(fee).unwrap_or(Amount::ZERO);
         let mut p_map: BTreeMap<Address, Amount> = BTreeMap::new();
         let mut stub_map = BTreeMap::new();
         if crate::staged_ledger::credit_account_or_archived(
@@ -284,7 +294,7 @@ pub fn finalize(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome
             &mut p_map,
             &mut stub_map,
             &beneficiary,
-            total_pledged,
+            payout,
         )
         .is_err()
         {
@@ -294,25 +304,30 @@ pub fn finalize(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome
                 "the beneficiary has no Pocket to be paid into",
             );
         }
+        let fs = (!fee.is_zero()).then(|| charge_split(ctx.legacy_supply_floor_bps, fee));
         let mut camp = camp.clone();
         camp.status = 1;
         let message = format!(
             "group pledge `{}` FUNDED! Released {} to beneficiary",
             camp.title,
-            total_pledged.format_symbolic()
+            payout.format_symbolic()
         );
         let mut records = vec![WalRecord::UpsertGroupPledge {
             tx_id: fin_tx,
             group_pledge: camp,
             account_updates: p_map.into_iter().collect(),
-            fee_burned: Amount::ZERO,
+            fee_burned: fs.map_or(Amount::ZERO, |s| s.burned),
         }];
         records.extend(crate::staged_ledger::archive_stub_record(stub_map));
-        Change::receipt(records, None, *group_pledge_id, total_pledged, message)
+        Change::receipt(records, fs, *group_pledge_id, payout, message)
     } else if ctx.now_unix >= camp.deadline_unix {
+        let mut camp = camp.clone();
+        let batch_len = camp.pledges.len().min(MAX_SWEEP_ITEMS_PER_SEAL);
+        let batch: Vec<(Address, Amount)> = camp.pledges.drain(..batch_len).collect();
         let mut refund_map: BTreeMap<Address, Amount> = BTreeMap::new();
         let mut stub_map = BTreeMap::new();
-        for (backer, amt) in &camp.pledges {
+        let mut refunded_total = Amount::ZERO;
+        for (backer, amt) in &batch {
             if crate::staged_ledger::credit_account_or_archived(
                 state,
                 &mut refund_map,
@@ -327,24 +342,43 @@ pub fn finalize(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome
                     *group_pledge_id,
                     "a backer has no Pocket to be refunded into",
                 );
+            }
+            let Some(next) = refunded_total.checked_add(*amt) else {
+                return reject(state, *group_pledge_id, "refund total overflow");
             };
+            refunded_total = next;
         }
         let updates: Vec<_> = refund_map.into_iter().collect();
-        let mut camp = camp.clone();
-        camp.status = 2;
+        let done = camp.pledges.is_empty();
+        if done {
+            camp.status = 2;
+        }
+        let batch_tx = if done {
+            fin_tx
+        } else {
+            xcr_crypto::domain_hash(
+                "XCR.GROUP_PLEDGE.FINALIZE_BATCH.V1",
+                &[
+                    group_pledge_id.as_bytes(),
+                    &(camp.pledges.len() as u64).to_le_bytes(),
+                ],
+            )
+        };
         let message = format!(
-            "group pledge `{}` missed goal — refunded 100% ({}) to all backers",
+            "group pledge `{}` missed goal — refunded {} ({} batch; {} remaining)",
             camp.title,
-            total_pledged.format_symbolic()
+            refunded_total.format_symbolic(),
+            batch_len,
+            camp.pledges.len()
         );
         let mut records = vec![WalRecord::UpsertGroupPledge {
-            tx_id: fin_tx,
+            tx_id: batch_tx,
             group_pledge: camp,
             account_updates: updates,
             fee_burned: Amount::ZERO,
         }];
         records.extend(crate::staged_ledger::archive_stub_record(stub_map));
-        Change::receipt(records, None, *group_pledge_id, total_pledged, message)
+        Change::receipt(records, None, *group_pledge_id, refunded_total, message)
     } else {
         reject(
             state,

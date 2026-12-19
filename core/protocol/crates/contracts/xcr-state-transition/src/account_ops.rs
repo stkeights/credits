@@ -52,17 +52,24 @@
 //! through [`crate::execute`]: a registration needs the network (for the starting grant), and
 //! a claim at a seal needs how much of the output that seal reserved for it.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::key_rotation::may_act;
-use xcr_crypto::{domain_hash, verify_stealth_claim};
+use xcr_crypto::{
+    MAX_SEALED_STEALTH_MEMO_BYTES, StealthClaim, StealthOutput, domain_hash, verify_stealth_claim,
+};
 use xcr_primitives::{AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
+use crate::staged_ledger::auto_onboard_account;
 use crate::{Change, Ctx, Outcome, Reply, charge_split};
 
 /// The most a new test-network account may start with, in whole XCR.
-pub const MAX_TESTNET_STARTING_GRANT_XCR: u64 = 25;
+pub const MAX_TESTNET_STARTING_GRANT_XCR: u128 = 25;
 
 /// The starting balance a node grants a newly registered account.
 ///
@@ -153,6 +160,7 @@ pub fn register(
     }
     let mut account = AccountState::new(grant, *daily_limit);
     account.current_day = ctx.now_unix / 86_400;
+    account.touch(state.seal_clock().map_or(state.latest_epoch, |c| c.epoch));
     let nonce = match state.archived_stubs.get(&address) {
         Some(stub) if account.nonce < stub.nonce_floor => stub.nonce_floor,
         _ => account.nonce,
@@ -184,8 +192,29 @@ fn claim_refused(state: &LedgerState, msg: &str) -> Outcome {
     })
 }
 
-/// Runs a [`NodeRpcRequest::ClaimStealthUtxo`]: moves the stealth output into the claimant's
-/// Account, less the base fee, if the claim proves ownership of the output.
+/// Validates a [`NodeRpcRequest::AnnounceStealthOutputV3`] payload (canonical V3 unlinkable
+/// [`StealthOutput`] encoding and sealed memo size bound) and returns
+/// [`NodeRpcResponse::AckStealthAnnounce`] when well-formed.
+pub fn announce_stealth_v3(req: &NodeRpcRequest) -> Outcome {
+    let NodeRpcRequest::AnnounceStealthOutputV3 {
+        output_bytes,
+        encrypted_memo,
+    } = req
+    else {
+        return error("not a V3 stealth announcement");
+    };
+    if encrypted_memo.len() > MAX_SEALED_STEALTH_MEMO_BYTES {
+        return error("rejected: stealth memo exceeds maximum length");
+    }
+    if StealthOutput::from_bytes(output_bytes).is_none() {
+        return error("rejected: invalid V3 stealth output encoding");
+    }
+    Outcome::Answer(NodeRpcResponse::AckStealthAnnounce)
+}
+
+/// Runs a [`NodeRpcRequest::ClaimStealthUtxo`] or [`NodeRpcRequest::ClaimStealthUtxoV3`]: moves
+/// the stealth output into the claimant's Account, less the base fee, if the claim proves ownership
+/// of the output.
 ///
 /// `take` is how much of the output to claim: `None` for all this ledger holds (used only to
 /// check a claim before it is sent on), and at a seal the amount the seal reserved. An instant
@@ -201,18 +230,33 @@ pub fn claim_stealth(
     ctx: &Ctx,
     take: Option<Amount>,
 ) -> Outcome {
-    let NodeRpcRequest::ClaimStealthUtxo {
-        one_time_address,
-        claimant_account,
-        claimant_pubkey,
-        spend_pub,
-        stealth_tweak,
-        claim_signature,
-    } = req
-    else {
-        return error("not a stealth claim");
+    let (one_time_address, claimant_account, claimant_pubkey, claim_signature) = match req {
+        NodeRpcRequest::ClaimStealthUtxo {
+            one_time_address,
+            claimant_account,
+            claimant_pubkey,
+            spend_pub: _,
+            stealth_tweak: _,
+            claim_signature,
+        } => (
+            *one_time_address,
+            *claimant_account,
+            claimant_pubkey,
+            claim_signature.as_slice(),
+        ),
+        NodeRpcRequest::ClaimStealthUtxoV3 {
+            one_time_address,
+            claimant_account,
+            claimant_pubkey,
+            claim_bytes,
+        } => (
+            *one_time_address,
+            *claimant_account,
+            claimant_pubkey,
+            claim_bytes.as_slice(),
+        ),
+        _ => return error("not a stealth claim"),
     };
-    let (one_time_address, claimant_account) = (*one_time_address, *claimant_account);
     if !may_act(state, &claimant_account, claimant_pubkey) {
         return claim_refused(state, "claimant pubkey does not match pocket address");
     }
@@ -231,14 +275,10 @@ pub fn claim_stealth(
     if utxo_opt.is_none() && state.spent_nullifiers.contains(&base_nullifier) {
         return claim_refused(state, "stealth output already claimed");
     }
-    if !verify_stealth_claim(
-        chain,
-        &one_time_address,
-        &claimant_account,
-        spend_pub,
-        stealth_tweak,
-        claim_signature,
-    ) {
+    let Some(claim) = StealthClaim::from_bytes(claim_signature) else {
+        return claim_refused(state, "invalid hybrid stealth ownership proof");
+    };
+    if !verify_stealth_claim(chain, &one_time_address, &claimant_account, &claim) {
         return claim_refused(state, "invalid hybrid stealth ownership proof");
     }
     let fee = ctx.min_fee;
@@ -293,17 +333,26 @@ pub fn claim_stealth(
             return claim_refused(state, "stealth output already claimed");
         }
     };
-    let mut records = Vec::with_capacity(3);
+    let mut records = Vec::with_capacity(4);
     let mut next_state = match state.accounts.get(&claimant_account) {
         Some(held) => held.state.clone(),
         None => {
-            let mut st = AccountState::new(Amount::ZERO, DEFAULT_ACCOUNT_DAILY_LIMIT);
+            let (mut st, clear_rec) = match auto_onboard_account(
+                state,
+                &claimant_account,
+                Amount::ZERO,
+                DEFAULT_ACCOUNT_DAILY_LIMIT,
+            ) {
+                Ok(v) => v,
+                Err(e) => return claim_refused(state, e),
+            };
             st.current_day = ctx.now_unix / 86_400;
             records.push(WalRecord::UpsertAccount {
                 address: claimant_account,
                 public_key: *claimant_pubkey,
                 state: st.clone(),
             });
+            records.extend(clear_rec);
             st
         }
     };

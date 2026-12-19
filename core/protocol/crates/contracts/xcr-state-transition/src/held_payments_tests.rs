@@ -52,7 +52,7 @@ const NOW: u64 = 1_900_000_000;
 const ALICE: [u8; 32] = [0xA1; 32];
 const CAROL: [u8; 32] = [0xC4; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -112,7 +112,7 @@ fn hold(
         &recipient,
         amount,
         expiry_unix,
-        ctx.min_fee,
+        crate::test_fee(ctx),
         [salt; 16],
     )
     .unwrap();
@@ -125,7 +125,7 @@ fn hold(
             recipient,
             amount,
             expiry_unix,
-            fee: ctx.min_fee,
+            fee: crate::test_fee(ctx),
             salt: [salt; 16],
             signature_bytes,
         },

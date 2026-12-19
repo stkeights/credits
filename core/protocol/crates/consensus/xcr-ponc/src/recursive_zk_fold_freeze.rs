@@ -40,6 +40,8 @@
 
 use crate::share::MIN_ZK_ZERO_BITS;
 use crate::zk_fold_vm::{execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash};
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_primitives::{Address, EpochId, Hash32};
 
 /// Active fold-context domain (must match [`crate::zk_fold_context_hash`]).

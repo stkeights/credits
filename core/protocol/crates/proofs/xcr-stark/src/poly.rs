@@ -38,6 +38,8 @@
 
 pub use crate::field::TWO_ADIC_ROOTS;
 use crate::field::{FieldElement, Fp};
+use alloc::vec;
+use alloc::vec::Vec;
 
 fn bit_reverse<E>(a: &mut [E]) {
     let n = a.len();

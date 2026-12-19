@@ -98,13 +98,13 @@ fn asymmetric_wots_merkle_signature_and_tamper_rejection() {
     let fast_dec = Signature::from_bytes(&fast_sig.to_bytes()).unwrap();
     assert!(fast_pk.verify(msg, &fast_dec));
 
-    // Hash-based 2,469-byte WOTS+/Merkle Vault guardian signature:
+    // Hash-based 2,501-byte WOTS+/Merkle Vault guardian signature (includes 32B `pub_seed`):
     let mut pq_kp = Keypair::from_seed(SignatureScheme::WotsPlusMerkle, [0x43; 32]);
     let mut store = EphemeralLeafStore::default();
     let pq_pk = pq_kp.public_key();
     let pq_sig = pq_kp.sign_one_time(msg, &mut store).unwrap();
     assert_eq!(pq_sig.to_bytes().len(), WOTS_SIGNATURE_BYTES);
-    assert_eq!(WOTS_SIGNATURE_BYTES, 2_469);
+    assert_eq!(WOTS_SIGNATURE_BYTES, 2_501);
     assert!(pq_pk.verify(msg, &pq_sig));
     assert!(!pq_pk.verify(b"FastTransfer: 250.000000 XCR", &pq_sig));
     let pq_dec = Signature::from_bytes(&pq_sig.to_bytes()).unwrap();
@@ -173,9 +173,10 @@ fn wots_one_time_keys_are_never_reused_across_restarts_and_clones() {
     let s2 = rebuilt.sign_one_time(b"recovery #3", &mut store).unwrap();
     assert_eq!(leaf_of(&s2), 2);
 
-    // Clones sharing a store never collide either.
-    let mut clone = rebuilt.clone();
-    let s3 = clone.sign_one_time(b"recovery #4", &mut store).unwrap();
+    // Stateful WOTS+ keypairs refuse `try_clone()` so their leaf counter cannot be duplicated.
+    assert!(rebuilt.try_clone().is_none());
+    let mut second = Keypair::from_seed(SignatureScheme::WotsPlusMerkle, seed);
+    let s3 = second.sign_one_time(b"recovery #4", &mut store).unwrap();
     let s4 = rebuilt.sign_one_time(b"recovery #5", &mut store).unwrap();
     assert_eq!((leaf_of(&s3), leaf_of(&s4)), (3, 4));
 
@@ -243,6 +244,7 @@ fn wots_refuses_to_sign_on_stale_failed_or_exhausted_store() {
     // Out-of-range leaf indexes never verify.
     let Signature::PqWots {
         scheme,
+        pub_seed,
         chains,
         auth_path,
         ..
@@ -253,6 +255,7 @@ fn wots_refuses_to_sign_on_stale_failed_or_exhausted_store() {
     let bogus = Signature::PqWots {
         scheme,
         leaf_index: WOTS_MAX_SIGNATURES,
+        pub_seed,
         chains,
         auth_path,
     };
@@ -299,41 +302,37 @@ fn a_view_key_finds_what_the_full_keys_find_and_claims_nothing() {
     assert_eq!(view.meta_address(), bob.meta_address());
     assert_eq!(view.spend_pub(), bob.meta_address().spend_pub);
 
-    // It travels as 128 bytes and comes back the same keys.
+    // It travels as 160 bytes and comes back the same keys.
     let bytes = view.to_bytes();
     assert_eq!(bytes.len(), STEALTH_VIEW_KEY_BYTES);
     let back = StealthViewKey::from_bytes(&bytes).unwrap();
     assert_eq!(back.meta_address(), bob.meta_address());
-    assert!(StealthViewKey::from_bytes(&bytes[..127]).is_none());
+    assert!(StealthViewKey::from_bytes(&bytes[..STEALTH_VIEW_KEY_BYTES - 1]).is_none());
 
     let carol = StealthKeypair::from_seed(&[0x22; 32]);
     let chain = crate::TEST_CHAIN;
     for i in 0..6u8 {
         let to = if i % 2 == 0 { &bob } else { &carol };
-        let (out, stealth_tweak, memo_key) =
+        let (out, shared_secret, memo_key) =
             derive_stealth_output_with_memo_key(&to.meta_address(), &[i; 32]).unwrap();
         let found = back.scan_and_open_with_memo_key(&out);
         assert_eq!(found, bob.scan_and_open_with_memo_key(&out));
         if i % 2 == 0 {
-            assert_eq!(found, Some((stealth_tweak, memo_key)));
+            assert_eq!(found, Some((shared_secret, memo_key)));
             // The witness it learns is not a claim: only the spend key signs one.
             let account = Address([0x44; 32]);
-            let forged = carol.sign_claim(&chain, &out.one_time_address, &account);
+            let forged = carol.sign_claim(&chain, &out.one_time_address, &account, &shared_secret);
             assert!(!verify_stealth_claim(
                 &chain,
                 &out.one_time_address,
                 &account,
-                &view.spend_pub(),
-                &stealth_tweak,
                 &forged
             ));
-            let real = bob.sign_claim(&chain, &out.one_time_address, &account);
+            let real = bob.sign_claim(&chain, &out.one_time_address, &account, &shared_secret);
             assert!(verify_stealth_claim(
                 &chain,
                 &out.one_time_address,
                 &account,
-                &view.spend_pub(),
-                &stealth_tweak,
                 &real
             ));
         } else {
@@ -396,10 +395,13 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     let mut bad = meta.to_bytes();
     bad[32..34].copy_from_slice(&[0xff, 0xff]);
     assert!(StealthMetaAddress::from_bytes(&bad).is_none());
+    // Low-order X25519 scan_pub is rejected.
+    let mut bad_scan = meta.to_bytes();
+    bad_scan[..32].fill(0);
+    assert!(StealthMetaAddress::from_bytes(&bad_scan).is_none());
 
-    let (out, stealth_tweak) = derive_stealth_output(&meta, &[0x01; 32]).unwrap();
-    // Tampering with either half of the key exchange breaks the match: a quantum attacker who
-    // recovers the X25519 secret still lacks the ML-KEM secret, and vice versa.
+    let (out, ss) = derive_stealth_output(&meta, &[0x01; 32]).unwrap();
+    // Tampering with either half of the key exchange breaks the match.
     let mut kem_tampered = out.clone();
     kem_tampered.kem_ciphertext[3] ^= 1;
     assert!(bob.scan_and_open(&kem_tampered).is_none());
@@ -407,70 +409,133 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     dh_tampered.ephemeral_pub = x25519_basepoint(&[0x55; 32]);
     assert!(bob.scan_and_open(&dh_tampered).is_none());
 
-    // Claims need the hybrid spend key.
+    // Default V3 claim is unlinkable (never contains `spend_pub`) and requires both Schnorr + WOTS+.
     let account = Address([0x77; 32]);
-    let sig = bob.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &account);
-    assert_eq!(sig.len(), HYBRID_SIGNATURE_WITH_KEY_BYTES);
+    let claim = bob.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &account, &ss);
+    let claim_bytes = claim.to_bytes();
+    assert_eq!(claim_bytes.len(), crate::STEALTH_UNLINKABLE_CLAIM_BYTES);
+    assert!(!claim_bytes.windows(32).any(|w| w == meta.spend_pub));
+    assert_eq!(
+        crate::StealthClaim::from_bytes(&claim_bytes).as_ref(),
+        Some(&claim)
+    );
     assert!(verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
         &account,
-        &meta.spend_pub,
-        &stealth_tweak,
-        &sig
+        &claim
     ));
-    // ...for this account and output only.
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
         &Address([0x78; 32]),
-        &meta.spend_pub,
-        &stealth_tweak,
-        &sig
+        &claim
     ));
-    let (other, other_stealth_tweak) = derive_stealth_output(&meta, &[0x02; 32]).unwrap();
+    let (other, other_ss) = derive_stealth_output(&meta, &[0x02; 32]).unwrap();
+    let other_claim = bob.sign_claim(
+        &crate::TEST_CHAIN,
+        &other.one_time_address,
+        &account,
+        &other_ss,
+    );
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &other.one_time_address,
         &account,
-        &meta.spend_pub,
-        &other_stealth_tweak,
-        &sig
+        &claim
     ));
-    // The sender knows stealth_tweak but not the spend key: another key's signature fails.
+    // Two claims for the same recipient share neither `ot_schnorr_pk` nor `pq_wots_root`.
+    if let (
+        crate::StealthClaim::Unlinkable {
+            ot_schnorr_pk: pk1,
+            pq_wots_root: r1,
+            ..
+        },
+        crate::StealthClaim::Unlinkable {
+            ot_schnorr_pk: pk2,
+            pq_wots_root: r2,
+            ..
+        },
+    ) = (&claim, &other_claim)
+    {
+        assert_ne!(pk1, pk2);
+        assert_ne!(r1, r2);
+    } else {
+        panic!("expected unlinkable claims");
+    }
+    // Sender knows `ss` but not `spend_schnorr_sk`: another key's signature fails.
     let mallory = StealthKeypair::from_seed(&[0x32; 32]);
-    let forged = mallory.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &account);
+    let forged = mallory.sign_claim(&crate::TEST_CHAIN, &out.one_time_address, &account, &ss);
     assert!(!verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
         &account,
-        &meta.spend_pub,
-        &stealth_tweak,
         &forged
     ));
-    // A corrupted ML-DSA half alone is enough to reject (byte 100 is inside the ML-DSA-65
-    // signature, which follows the scheme byte and the 64-byte Schnorr half)...
-    let mut half = sig.clone();
-    half[100] ^= 1;
-    assert!(!verify_stealth_claim(
+    // Explicit PqHybridWithSpendKey mode also works and rejects corrupted ML-DSA / Schnorr halves.
+    let hybrid_claim =
+        bob.sign_claim_with_spend_key(&crate::TEST_CHAIN, &out.one_time_address, &account, &ss);
+    let hc_bytes = hybrid_claim.to_bytes();
+    assert_eq!(
+        crate::StealthClaim::from_bytes(&hc_bytes).as_ref(),
+        Some(&hybrid_claim)
+    );
+    assert!(verify_stealth_claim(
         &crate::TEST_CHAIN,
         &out.one_time_address,
         &account,
-        &meta.spend_pub,
-        &stealth_tweak,
-        &half
+        &hybrid_claim
     ));
-    // ...and so is a corrupted Schnorr half with the ML-DSA half intact.
-    let mut half = sig.clone();
-    half[1 + 33] ^= 1;
-    assert!(!verify_stealth_claim(
-        &crate::TEST_CHAIN,
-        &out.one_time_address,
-        &account,
-        &meta.spend_pub,
-        &stealth_tweak,
-        &half
-    ));
+    if let crate::StealthClaim::PqHybridWithSpendKey {
+        spend_pub,
+        tweak_scalar,
+        pq_wots_root,
+        hybrid_signature,
+    } = hybrid_claim
+    {
+        assert_eq!(hybrid_signature.len(), HYBRID_SIGNATURE_WITH_KEY_BYTES);
+        let mut bad_ml = hybrid_signature.clone();
+        bad_ml[100] ^= 1;
+        assert!(!verify_stealth_claim(
+            &crate::TEST_CHAIN,
+            &out.one_time_address,
+            &account,
+            &crate::StealthClaim::PqHybridWithSpendKey {
+                spend_pub,
+                tweak_scalar,
+                pq_wots_root,
+                hybrid_signature: bad_ml,
+            }
+        ));
+        let mut bad_s = hybrid_signature;
+        bad_s[1 + 33] ^= 1;
+        assert!(!verify_stealth_claim(
+            &crate::TEST_CHAIN,
+            &out.one_time_address,
+            &account,
+            &crate::StealthClaim::PqHybridWithSpendKey {
+                spend_pub,
+                tweak_scalar,
+                pq_wots_root,
+                hybrid_signature: bad_s,
+            }
+        ));
+    }
+    // OVK outgoing receipt round-trip.
+    let ovk = [0xee; 32];
+    let (out_ovk, _, _) =
+        crate::derive_stealth_output_with_ovk(&meta, &[0x03; 32], Some((&ovk, b"invoice-42")))
+            .unwrap();
+    assert_eq!(
+        crate::open_outgoing_receipt(
+            &ovk,
+            &out_ovk.one_time_address,
+            &out_ovk.ephemeral_pub,
+            &out_ovk.out_ciphertext
+        )
+        .as_deref(),
+        Some(&b"invoice-42"[..])
+    );
 }
 
 #[test]
@@ -490,16 +555,20 @@ fn sha256_streaming_and_wots_chain_match_reference() {
         assert_eq!(one_shot, chunked.finalize());
     }
 
+    let pub_seed = [0x33u8; 32];
     let start = [0x9du8; 32];
     let mut expected = start;
     for step in 3u8..(3 + 11) {
         expected = domain_hash(
-            "XCR.WOTS.STEP.V1",
-            &[&expected, &7u32.to_le_bytes(), &[42u8, step]],
+            "XCR.WOTS.STEP.V2",
+            &[&pub_seed, &expected, &7u32.to_le_bytes(), &[42u8, step]],
         )
         .0;
     }
-    assert_eq!(wots_chain_advance(&start, 3, 11, 7, 42), expected);
+    assert_eq!(
+        wots_chain_advance(&pub_seed, &start, 3, 11, 7, 42),
+        expected
+    );
 }
 
 #[test]

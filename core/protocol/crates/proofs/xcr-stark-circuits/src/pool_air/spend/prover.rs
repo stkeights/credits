@@ -37,6 +37,8 @@
 //! and does not need this file to agree on the result.
 
 use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// One input note and the secrets to spend it.
 /// Secret fields (`ask`, `nk`) are redacted in `Debug` output and zeroized on `Drop`.
@@ -78,7 +80,7 @@ pub fn spend_trace(
     spend_trace_in_era(0, root, inputs, outputs, binding)
 }
 
-/// [`spend_trace`] for inputs in note-tree era `era` (`root` is a root of that era).
+/// [`spend_trace`] for native `XCR` inputs in note-tree era `era` (`root` is a root of that era).
 pub fn spend_trace_in_era(
     era: u32,
     root: Digest,
@@ -86,7 +88,37 @@ pub fn spend_trace_in_era(
     outputs: &[Note],
     binding: [u8; 32],
 ) -> Result<(SpendAir, Vec<Vec<Fp>>), StarkError> {
+    spend_trace_in_era_for_asset(era, Hash32(NATIVE_ASSET_ID), root, inputs, outputs, binding)
+}
+
+/// Builds the statement and trace for a single-asset PQ-MASP spend in note-tree era `era` for
+/// `asset_id` (`Hash32::ZERO` = native `XCR`). Every input and output note must carry `asset_id`
+/// and the standard script root.
+pub fn spend_trace_in_era_for_asset(
+    era: u32,
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+) -> Result<(SpendAir, Vec<Vec<Fp>>), StarkError> {
     let bad = StarkError::InvalidTrace;
+    if outputs.iter().any(|o| o.script_root != DEFAULT_SCRIPT_ROOT)
+        || inputs
+            .iter()
+            .any(|i| i.note.script_root != DEFAULT_SCRIPT_ROOT)
+    {
+        return Err(bad(
+            "custom script_root requires Phase-2 scripted spend AIR",
+        ));
+    }
+    if outputs.iter().any(|o| o.asset_id != asset_id.0)
+        || inputs.iter().any(|i| i.note.asset_id != asset_id.0)
+    {
+        return Err(bad(
+            "input/output asset_id must match spend statement asset_id",
+        ));
+    }
     if outputs.iter().any(|o| o.value > MAX_NOTE_VALUE) {
         return Err(bad("output value too large"));
     }
@@ -115,6 +147,7 @@ pub fn spend_trace_in_era(
     let statement = SpendStatement {
         root,
         era,
+        asset_id,
         nullifiers,
         commitments: outputs.iter().map(Note::commitment).collect(),
         value_balance: i64::try_from(balance).map_err(|_| bad("balance out of range"))?,
@@ -171,6 +204,12 @@ fn build_trace(
                 );
                 acc -= Fp::new(n.value);
             }
+            Kind::AssetBindIn(_) | Kind::AssetBindOut(_) => {
+                let ad = air
+                    .asset_digest
+                    .expect("AssetBind only scheduled when asset_id != ZERO");
+                set(&digest, &ad, 0, Fp::new(ASSET_CM_DOMAIN));
+            }
             Kind::Ak(i) => {
                 nk = inputs[i].nk;
                 pos = Fp::ZERO;
@@ -219,7 +258,12 @@ fn build_trace(
                 rpo::apply_round(&mut s, r);
             }
         }
-        if matches!(kind, Kind::Ak(_) | Kind::Cm(_)) {
+        let load_cmr = if air.has_asset() {
+            matches!(kind, Kind::Ak(_) | Kind::AssetBindIn(_))
+        } else {
+            matches!(kind, Kind::Ak(_) | Kind::Cm(_))
+        };
+        if load_cmr {
             cmr = rpo::digest_of(&s);
         }
         if let Kind::Out(o) = *kind {
@@ -262,6 +306,105 @@ pub fn prove_spend_in_era(
     Ok((air.statement, proof))
 }
 
+/// [`prove_spend_in_era`] for an arbitrary L1 `asset_id` (`Hash32::ZERO` = native `XCR`).
+pub fn prove_spend_asset_in_era(
+    era: u32,
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof), StarkError> {
+    let (air, trace) = spend_trace_in_era_for_asset(era, asset_id, root, inputs, outputs, binding)?;
+    let proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
+    Ok((air.statement, proof))
+}
+
+/// Proves a spend using suite `0x02` (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`) and
+/// [`StarkParams::PQ_128`] (128-bit quantum BHT collision resistance).
+pub fn prove_spend_pq128(
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof384), StarkError> {
+    prove_spend_pq128_in_era(0, root, inputs, outputs, binding, seed)
+}
+
+/// [`prove_spend_pq128`] for inputs in note-tree era `era` (`root` is a root of that era).
+pub fn prove_spend_pq128_in_era(
+    era: u32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof384), StarkError> {
+    prove_spend_pq128_asset_in_era(
+        era,
+        Hash32(NATIVE_ASSET_ID),
+        root,
+        inputs,
+        outputs,
+        binding,
+        seed,
+    )
+}
+
+/// Proves a PQ-MASP spend for arbitrary L1 `asset_id` using suite `0x02`
+/// (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`, [`StarkParams::PQ_128`]).
+pub fn prove_spend_pq128_asset(
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof384), StarkError> {
+    prove_spend_pq128_asset_in_era(0, asset_id, root, inputs, outputs, binding, seed)
+}
+
+/// [`prove_spend_pq128_asset`] for inputs in note-tree era `era`.
+pub fn prove_spend_pq128_asset_in_era(
+    era: u32,
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof384), StarkError> {
+    let (air, trace) = spend_trace_in_era_for_asset(era, asset_id, root, inputs, outputs, binding)?;
+    let proof = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
+    Ok((air.statement, proof))
+}
+
+/// Proves a spend into a versioned [`ProofEnvelope`] for `suite_id` (`0x01` with
+/// [`StarkParams::DEFAULT`] or `0x02` with [`StarkParams::PQ_128`]).
+pub fn prove_spend_envelope_in_era(
+    era: u32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+    suite_id: u8,
+) -> Result<(SpendStatement, ProofEnvelope), StarkError> {
+    match suite_id {
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
+            let (st, proof) = prove_spend_in_era(era, root, inputs, outputs, binding, seed)?;
+            Ok((st, ProofEnvelope::from_stark_proof(&proof)))
+        }
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+            let (st, proof) = prove_spend_pq128_in_era(era, root, inputs, outputs, binding, seed)?;
+            Ok((st, ProofEnvelope::from_stark_proof_384(&proof)))
+        }
+        _ => Err(StarkError::InvalidParams("unsupported spend proof suite")),
+    }
+}
+
 #[cfg(test)]
 mod cheating {
     use super::*;
@@ -273,6 +416,8 @@ mod cheating {
             value,
             r: [Fp::new(tag), Fp::new(tag + 1), Fp::new(tag + 2)],
             memo: Vec::new(),
+            asset_id: crate::pool::NATIVE_ASSET_ID,
+            script_root: crate::pool::DEFAULT_SCRIPT_ROOT,
         }
     }
 
@@ -285,14 +430,14 @@ mod cheating {
     fn world() -> World {
         let alice = SpendingKey::from_seed(&[0xA1; 32]);
         let mut tree = NoteTree::new();
-        tree.append([Fp::new(77); 4]);
+        tree.append([Fp::new(77); 4]).unwrap();
         let n = note(alice.owner(), 100, 10);
-        let position = tree.append(n.commitment());
-        tree.append([Fp::new(78); 4]);
+        let position = tree.append(n.commitment()).unwrap() as u32;
+        tree.append([Fp::new(78); 4]).unwrap();
         let input = SpendInput {
             note: n,
             position,
-            path: tree.path(position).unwrap(),
+            path: tree.path(u64::from(position)).unwrap(),
             ask: alice.ask,
             nk: alice.nk,
         };
@@ -324,6 +469,7 @@ mod cheating {
         SpendStatement {
             root: w.tree.root(),
             era: 0,
+            asset_id: Hash32::ZERO,
             nullifiers: vec![nullifier(
                 &w.input.note.commitment(),
                 &w.alice.nk,
@@ -627,5 +773,149 @@ mod cheating {
                 s[..4].copy_from_slice(&leaf0);
             }
         }));
+    }
+
+    #[test]
+    fn multi_asset_spend_binds_asset_id_and_refuses_cross_asset_forgery() {
+        let alice = SpendingKey::from_seed(&[0xE1; 32]);
+        let asset_a = Hash32([0xAA; 32]);
+        let asset_b = Hash32([0xBB; 32]);
+
+        let mut tree = NoteTree::new();
+        let note_a = Note::new_asset(
+            1_000,
+            alice.owner(),
+            [Fp::new(11), Fp::new(12), Fp::new(13)],
+            asset_a,
+            Vec::new(),
+        );
+        let pos_a = tree.append(note_a.commitment()).unwrap() as u32;
+        let note_xcr = note(alice.owner(), 1_000, 21);
+        let pos_xcr = tree.append(note_xcr.commitment()).unwrap() as u32;
+
+        let input_a = SpendInput {
+            note: note_a.clone(),
+            position: pos_a,
+            path: tree.path(u64::from(pos_a)).unwrap(),
+            ask: alice.ask,
+            nk: alice.nk,
+        };
+        let input_xcr = SpendInput {
+            note: note_xcr.clone(),
+            position: pos_xcr,
+            path: tree.path(u64::from(pos_xcr)).unwrap(),
+            ask: alice.ask,
+            nk: alice.nk,
+        };
+
+        // 1. Honest Asset A spend proves and verifies under PQ-128 (suite 0x02).
+        let out_a = Note::new_asset(
+            990,
+            alice.owner(),
+            [Fp::new(31), Fp::new(32), Fp::new(33)],
+            asset_a,
+            Vec::new(),
+        );
+        let (st_a, proof_a) = prove_spend_pq128_asset(
+            asset_a,
+            tree.root(),
+            std::slice::from_ref(&input_a),
+            std::slice::from_ref(&out_a),
+            [0x44; 32],
+            [0x55; 32],
+        )
+        .expect("honest multi-asset PQ-128 spend proves");
+        assert_eq!(st_a.asset_id, asset_a);
+        assert_eq!(st_a.value_balance, 10);
+        assert_eq!(verify_spend_pq128(&st_a, &proof_a), Ok(()));
+
+        // Relabelling the verified proof's statement to Asset B or native XCR fails verification!
+        let mut st_relabel_b = st_a.clone();
+        st_relabel_b.asset_id = asset_b;
+        assert!(verify_spend_pq128(&st_relabel_b, &proof_a).is_err());
+        let mut st_relabel_xcr = st_a;
+        st_relabel_xcr.asset_id = Hash32::ZERO;
+        assert!(verify_spend_pq128(&st_relabel_xcr, &proof_a).is_err());
+
+        // 2. Cheating prover tries to burn Asset A (1000) to mint Asset B (990) by bypassing
+        //    prover witness checks and directly building traces under Asset B, Asset A, and XCR.
+        let out_b = Note::new_asset(
+            990,
+            alice.owner(),
+            [Fp::new(41), Fp::new(42), Fp::new(43)],
+            asset_b,
+            Vec::new(),
+        );
+        for claimed_asset in [asset_b, asset_a, Hash32::ZERO] {
+            let forged_st = SpendStatement {
+                root: tree.root(),
+                era: 0,
+                asset_id: claimed_asset,
+                nullifiers: vec![nullifier(&note_a.commitment(), &alice.nk, pos_a)],
+                commitments: vec![out_b.commitment()],
+                value_balance: 10,
+                binding: [0x44; 32],
+            };
+            refused(try_prove(
+                forged_st,
+                std::slice::from_ref(&input_a),
+                std::slice::from_ref(&out_b),
+            ));
+        }
+
+        // 3. Even tampering AssetBindIn to inject Asset A's digest while proving under Asset B is
+        //    stopped by the K_ASSET transition constraint!
+        let forged_st = SpendStatement {
+            root: tree.root(),
+            era: 0,
+            asset_id: asset_b,
+            nullifiers: vec![nullifier(&note_a.commitment(), &alice.nk, pos_a)],
+            commitments: vec![out_b.commitment()],
+            value_balance: 10,
+            binding: [0x44; 32],
+        };
+        let ad_a = asset_digest(&asset_a);
+        refused(try_tampered(
+            forged_st,
+            std::slice::from_ref(&input_a),
+            std::slice::from_ref(&out_b),
+            &mut |k, s, _| {
+                if k == Kind::AssetBindIn(0) {
+                    s[4..8].copy_from_slice(&ad_a);
+                }
+            },
+        ));
+
+        // 4. Burning native XCR to mint Asset B (and burning Asset A to mint native XCR) is refused!
+        let forged_xcr_to_b = SpendStatement {
+            root: tree.root(),
+            era: 0,
+            asset_id: asset_b,
+            nullifiers: vec![nullifier(&note_xcr.commitment(), &alice.nk, pos_xcr)],
+            commitments: vec![out_b.commitment()],
+            value_balance: 10,
+            binding: [0x44; 32],
+        };
+        refused(try_prove(
+            forged_xcr_to_b,
+            std::slice::from_ref(&input_xcr),
+            std::slice::from_ref(&out_b),
+        ));
+
+        let out_xcr = note(alice.owner(), 990, 51);
+        let forged_a_to_xcr = SpendStatement {
+            root: tree.root(),
+            era: 0,
+            asset_id: Hash32::ZERO,
+            nullifiers: vec![nullifier(&note_a.commitment(), &alice.nk, pos_a)],
+            commitments: vec![out_xcr.commitment()],
+            value_balance: 10,
+            binding: [0x44; 32],
+        };
+        refused(try_prove(
+            forged_a_to_xcr,
+            std::slice::from_ref(&input_a),
+            std::slice::from_ref(&out_xcr),
+        ));
     }
 }

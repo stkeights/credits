@@ -3,16 +3,14 @@
 //!
 //! It does not hash the message tables. Those bytes are already pinned.
 
-use std::net::SocketAddr;
+use core::net::SocketAddr;
 
 use xcr_primitives::{Address, Hash32};
 
-use crate::frame::{ChannelTag, WIRE_VERSION, WireFrame};
-use crate::p2p::{MAX_REQUESTED_CONTRACT_OPS, P2pHandshakePacket, P2pMessage};
+use crate::frame::{ChannelTag, MAX_WIRE_VERSION, MIN_WIRE_VERSION, WireFrame};
+use crate::p2p::{MAX_REQUESTED_CONTRACT_OPS, P2pHandshakePacket, P2pMessage, RETIRED_P2P_TAGS};
 use crate::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
-use crate::rpc::{
-    NodeRpcRequest, NodeRpcResponse, RETIRED_REQUEST_TAGS, RETIRED_RESPONSE_TAGS, contract_op_id,
-};
+use crate::rpc::{NodeRpcRequest, NodeRpcResponse, RETIRED_REQUEST_TAGS, RETIRED_RESPONSE_TAGS};
 
 /// The wire format's pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {
@@ -21,8 +19,13 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     p2p_decisions()?;
     handshake_decisions()?;
     socket_decisions()?;
-    let again = contract_op_id(b"release-probe");
-    if again != contract_op_id(b"release-probe") || again == contract_op_id(b"other") {
+    #[allow(deprecated)]
+    let again = crate::rpc::contract_op_id(b"release-probe");
+    #[allow(deprecated)]
+    let again2 = crate::rpc::contract_op_id(b"release-probe");
+    #[allow(deprecated)]
+    let other = crate::rpc::contract_op_id(b"other");
+    if again != again2 || again == other {
         return fail("contract op id was not stable, or ignored its bytes");
     }
     Ok(vec![
@@ -97,17 +100,23 @@ fn frame_decisions() -> Result<(), String> {
     )?;
 
     let mut version = bytes.clone();
-    version[4] = WIRE_VERSION.wrapping_add(1);
+    version[4] = MAX_WIRE_VERSION.wrapping_add(1);
     resign(&mut version);
     check(
         "accepted a frame of the next version",
         WireFrame::decode(&version).is_none(),
     )?;
-    version[4] = 0;
+    version[4] = MIN_WIRE_VERSION.wrapping_sub(1);
     resign(&mut version);
     check(
         "accepted a frame of version 0",
         WireFrame::decode(&version).is_none(),
+    )?;
+    version[4] = MIN_WIRE_VERSION;
+    resign(&mut version);
+    check(
+        "refused a frame of MIN_WIRE_VERSION",
+        WireFrame::decode(&version) == Some(small.clone()),
     )?;
 
     let mut channel = bytes.clone();
@@ -269,12 +278,12 @@ fn rpc_decisions() -> Result<(), String> {
         "refused a query of 160 bytes",
         NodeRpcRequest::decode(&at_text.encode()) == Some(at_text),
     )?;
-    let past_text = NodeRpcRequest::InspectQuery {
-        query: "a".repeat(161),
-    };
+    let mut past_text = vec![14u8];
+    past_text.extend_from_slice(&161u32.to_le_bytes());
+    past_text.extend(core::iter::repeat_n(b'a', 161));
     check(
         "accepted a query of 161 bytes",
-        NodeRpcRequest::decode(&past_text.encode()).is_none(),
+        NodeRpcRequest::decode(&past_text).is_none(),
     )?;
     let mut bad_utf8 = NodeRpcRequest::InspectQuery {
         query: "a".to_owned(),
@@ -298,12 +307,11 @@ fn rpc_decisions() -> Result<(), String> {
         "accepted an offer whose length prefix was left after its byte was dropped",
         NodeRpcRequest::decode(&one_bytes[..one_bytes.len() - 1]).is_none(),
     )?;
-    let empty_offer = NodeRpcRequest::PostSwapOffer {
-        offer_bytes: Vec::new(),
-    };
+    let mut empty_offer = vec![23u8];
+    empty_offer.extend_from_slice(&0u32.to_le_bytes());
     check(
         "accepted an empty offer",
-        NodeRpcRequest::decode(&empty_offer.encode()).is_none(),
+        NodeRpcRequest::decode(&empty_offer).is_none(),
     )?;
     let max_offer_len = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::MAX_RAW_LEN;
     let at_offer = NodeRpcRequest::PostSwapOffer {
@@ -313,12 +321,12 @@ fn rpc_decisions() -> Result<(), String> {
         "refused an offer at AtomicSwapOffer::MAX_RAW_LEN",
         NodeRpcRequest::decode(&at_offer.encode()) == Some(at_offer),
     )?;
-    let past_offer = NodeRpcRequest::PostSwapOffer {
-        offer_bytes: vec![1; max_offer_len + 1],
-    };
+    let mut past_offer = vec![23u8];
+    past_offer.extend_from_slice(&((max_offer_len + 1) as u32).to_le_bytes());
+    past_offer.extend(core::iter::repeat_n(1u8, max_offer_len + 1));
     check(
         "accepted an offer past AtomicSwapOffer::MAX_RAW_LEN",
-        NodeRpcRequest::decode(&past_offer.encode()).is_none(),
+        NodeRpcRequest::decode(&past_offer).is_none(),
     )?;
 
     let error = NodeRpcResponse::Error(String::new());
@@ -418,7 +426,7 @@ fn p2p_decisions() -> Result<(), String> {
         P2pMessage::decode(&trailed).is_none(),
     )?;
 
-    for tag in [0u8, 6, 12, 18, 20, 28, 29, 30, 255] {
+    for tag in [0u8, 255].into_iter().chain(RETIRED_P2P_TAGS) {
         let mut body = vec![tag];
         body.extend_from_slice(&[0u8; 64]);
         check(
@@ -465,9 +473,11 @@ fn p2p_decisions() -> Result<(), String> {
     let at = P2pMessage::CommitSummary {
         recent_tx_ids: ids(64),
     };
-    let past = P2pMessage::CommitSummary {
-        recent_tx_ids: ids(65),
-    };
+    let mut past = vec![13u8];
+    past.extend_from_slice(&65u32.to_le_bytes());
+    for id in ids(65) {
+        past.extend_from_slice(id.as_bytes());
+    }
     check(
         "an empty commit summary did not round-trip",
         P2pMessage::decode(&none.encode()) == Some(none),
@@ -487,17 +497,20 @@ fn p2p_decisions() -> Result<(), String> {
     )?;
     check(
         "accepted a commit summary of 65 ids",
-        P2pMessage::decode(&past.encode()).is_none(),
+        P2pMessage::decode(&past).is_none(),
     )?;
 
     let ops_one = P2pMessage::RequestContractOps { ids: ids(1) };
     let ops_at = P2pMessage::RequestContractOps {
         ids: ids(MAX_REQUESTED_CONTRACT_OPS),
     };
-    let ops_past = P2pMessage::RequestContractOps {
-        ids: ids(MAX_REQUESTED_CONTRACT_OPS + 1),
-    };
-    let ops_none = P2pMessage::RequestContractOps { ids: Vec::new() };
+    let mut ops_past = vec![46u8];
+    ops_past.extend_from_slice(&((MAX_REQUESTED_CONTRACT_OPS + 1) as u32).to_le_bytes());
+    for id in ids(MAX_REQUESTED_CONTRACT_OPS + 1) {
+        ops_past.extend_from_slice(id.as_bytes());
+    }
+    let mut ops_none = vec![46u8];
+    ops_none.extend_from_slice(&0u32.to_le_bytes());
     let mut dup = ids(1);
     dup.push(dup[0]);
     let ops_dup = P2pMessage::RequestContractOps { ids: dup };
@@ -511,11 +524,11 @@ fn p2p_decisions() -> Result<(), String> {
     )?;
     check(
         "accepted a request for one contract-op id past the maximum",
-        P2pMessage::decode(&ops_past.encode()).is_none(),
+        P2pMessage::decode(&ops_past).is_none(),
     )?;
     check(
         "accepted a request for no contract-op ids",
-        P2pMessage::decode(&ops_none.encode()).is_none(),
+        P2pMessage::decode(&ops_none).is_none(),
     )?;
     check(
         "accepted a request that names one contract-op id twice",
@@ -578,8 +591,8 @@ fn p2p_decisions() -> Result<(), String> {
         P2pMessage::decode(&genesis_bytes) == Some(genesis),
     )?;
     check(
-        "a genesis seal fee is not the 8 bytes after the time",
-        genesis_bytes.len() == 1 + 8 + 8 + 4 && genesis_bytes[9..17].iter().all(|byte| *byte == 0),
+        "a genesis seal fee is not the 16 bytes after the time",
+        genesis_bytes.len() == 1 + 8 + 16 + 4 && genesis_bytes[9..25].iter().all(|byte| *byte == 0),
     )?;
     let mut fee = genesis_bytes.clone();
     fee[9] = 1;
@@ -672,11 +685,7 @@ fn socket_decisions() -> Result<(), String> {
         decode_socket_addr(&[5, 0, 0, 0, 0, 0, 0], &mut 0).is_none(),
     )?;
 
-    let peer = PeerDescriptor {
-        address: Address::from_bytes([0x07; 32]),
-        static_x25519: [0x08; 32],
-        socket_addr: v4,
-    };
+    let peer = PeerDescriptor::new(Address::from_bytes([0x07; 32]), [0x08; 32], v4);
     let mut buf = Vec::new();
     peer.encode_into(&mut buf);
     let mut pos = 0;

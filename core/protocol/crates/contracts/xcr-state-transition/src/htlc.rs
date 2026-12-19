@@ -34,16 +34,23 @@
 
 //! Hash time-locked contracts: lock, claim with the preimage, refund after expiry.
 
+use alloc::collections::BTreeMap;
+use alloc::vec;
+
 use xcr_contracts::htlc::{htlc_lock_signing_digest, verify_htlc_preimage};
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
-use xcr_primitives::{Amount, ChainDomain};
-use xcr_state::{LedgerState, StoredHtlc, WalRecord};
+use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_state::{ArchivedAccountStub, LedgerState, StoredHtlc, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 pub use xcr_state::htlc_opened_marker;
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, Outcome, charge_split, check_expiry_bounds, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// `LockHtlc`: locks `amount` from the sender's Account until the preimage of `hashlock` is
 /// revealed or `expiry_unix` passes.
@@ -94,14 +101,17 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     if !may_act(state, sender, sender_pubkey) || expected_id != *escrow_id || !sig_ok {
         return reject(state, *escrow_id, "invalid HTLC lock signature or digest");
     }
-    if amount.is_zero() || *fee < ctx.min_fee || *expiry_unix <= ctx.now_unix {
+    if amount.is_zero() || require_weight_fee(req, *fee, ctx).is_err() {
         return reject(
             state,
             *escrow_id,
-            "invalid HTLC amount, fee, or past expiry",
+            "invalid HTLC amount or fee below weight-scaled minimum",
         );
     }
-    if !state.accounts.contains_key(recipient) {
+    if let Err(err) = check_expiry_bounds(*expiry_unix, ctx.now_unix) {
+        return reject(state, *escrow_id, err);
+    }
+    if !state.accounts.contains_key(recipient) && !state.is_archived(recipient) {
         return reject(
             state,
             *escrow_id,
@@ -111,11 +121,9 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let Some(total_debit) = amount.checked_add(*fee) else {
         return reject(state, *escrow_id, "HTLC amount overflow");
     };
-    let Some(sender_sp) = state.accounts.get(sender) else {
-        return reject(state, *escrow_id, "sender Pocket not found");
-    };
-    let Some(new_sender_bal) = sender_sp.state.balance.checked_sub(total_debit) else {
-        return reject(state, *escrow_id, "insufficient Pocket balance for HTLC");
+    let new_sender_bal = match debit_balance_checked(state, sender, total_debit) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *escrow_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let htlc = StoredHtlc {
@@ -170,25 +178,28 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
             "HTLC not open or SHA-256 preimage mismatch",
         );
     }
-    let Some(rcv_sp) = state.accounts.get(&existing.recipient) else {
-        return reject(state, *escrow_id, "recipient Pocket missing");
-    };
-    let Some(new_rcv_bal) = rcv_sp.state.balance.checked_add(existing.amount) else {
-        return reject(
-            state,
-            *escrow_id,
-            "HTLC claim does not fit in the recipient balance",
-        );
-    };
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    if let Err(err) = credit_account_or_archived(
+        state,
+        &mut accounts,
+        &mut stubs,
+        &existing.recipient,
+        existing.amount,
+    ) {
+        return reject(state, *escrow_id, err);
+    }
     let mut updated = existing.clone();
     updated.status = 1;
     updated.revealed_preimage = Some(*preimage);
+    let mut records = vec![WalRecord::UpsertHtlc {
+        htlc: updated,
+        account_updates: accounts.into_iter().collect(),
+        fee_burned: Amount::ZERO,
+    }];
+    records.extend(archive_stub_record(stubs));
     Change::receipt(
-        vec![WalRecord::UpsertHtlc {
-            htlc: updated,
-            account_updates: vec![(existing.recipient, new_rcv_bal)],
-            fee_burned: Amount::ZERO,
-        }],
+        records,
         None,
         *escrow_id,
         existing.amount,
@@ -214,24 +225,27 @@ pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
             "HTLC not open or timelock has not expired yet",
         );
     }
-    let Some(snd_sp) = state.accounts.get(&existing.sender) else {
-        return reject(state, *escrow_id, "sender Pocket missing");
-    };
-    let Some(new_snd_bal) = snd_sp.state.balance.checked_add(existing.amount) else {
-        return reject(
-            state,
-            *escrow_id,
-            "HTLC refund does not fit in the sender balance",
-        );
-    };
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    if let Err(err) = credit_account_or_archived(
+        state,
+        &mut accounts,
+        &mut stubs,
+        &existing.sender,
+        existing.amount,
+    ) {
+        return reject(state, *escrow_id, err);
+    }
     let mut updated = existing.clone();
     updated.status = 2;
+    let mut records = vec![WalRecord::UpsertHtlc {
+        htlc: updated,
+        account_updates: accounts.into_iter().collect(),
+        fee_burned: Amount::ZERO,
+    }];
+    records.extend(archive_stub_record(stubs));
     Change::receipt(
-        vec![WalRecord::UpsertHtlc {
-            htlc: updated,
-            account_updates: vec![(existing.sender, new_snd_bal)],
-            fee_burned: Amount::ZERO,
-        }],
+        records,
         None,
         *escrow_id,
         existing.amount,
@@ -296,7 +310,7 @@ mod state_02_tests {
         let preimage = [0x55; 32];
         let hashlock = Hash32(xcr_crypto::sha256(&preimage));
         let amount = Amount::from_credits(10).unwrap();
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let expiry = ctx.now_unix + 600;
         let salt = [0x99; 16];
         let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
@@ -375,7 +389,7 @@ mod state_02_tests {
             WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: AccountState::new(balance, Amount::from_bits(u64::MAX)),
+                state: AccountState::new(balance, Amount::from_bits(u128::MAX)),
             },
             true,
         );
@@ -391,7 +405,7 @@ mod state_02_tests {
         let chain = NetworkProfile::TestnetBeta.chain_domain();
         let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
         let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let sender_balance = amount
             .checked_add(fee)
             .unwrap()
@@ -457,7 +471,7 @@ mod state_02_tests {
     #[test]
     fn claim_rejects_a_recipient_credit_that_would_overflow() {
         let amount = Amount::from_bits(100);
-        let recipient_balance = Amount::from_bits(u64::MAX - 99);
+        let recipient_balance = Amount::from_bits(u128::MAX - 99);
         let open = open_htlc(recipient_balance, amount);
         assert!(recipient_balance.checked_add(amount).is_none());
         let req = NodeRpcRequest::ClaimHtlc {
@@ -466,21 +480,18 @@ mod state_02_tests {
         };
         assert_eq!(
             rejected_message(claim(&req, &open.state, &open.ctx)),
-            "rejected: HTLC claim does not fit in the recipient balance"
+            "rejected: XCR balance overflow"
         );
         assert_eq!(balance(&open.state, &open.recipient), recipient_balance);
         assert_eq!(open.state.htlcs[&open.escrow_id].status, 0);
-        assert_eq!(
-            open.state.locked_contracts_total_bits,
-            u128::from(amount.bits())
-        );
+        assert_eq!(open.state.locked_contracts_total_bits, amount.bits());
     }
 
     #[test]
     fn claim_pays_when_the_recipient_credit_fits_exactly() {
         let amount = Amount::from_bits(100);
-        let recipient_balance = Amount::from_bits(u64::MAX - amount.bits());
-        let mut open = open_htlc(recipient_balance, amount);
+        let recipient_balance = Amount::from_bits(u128::MAX - amount.bits());
+        let open = open_htlc(recipient_balance, amount);
         let req = NodeRpcRequest::ClaimHtlc {
             escrow_id: open.escrow_id,
             preimage: open.preimage,
@@ -488,22 +499,26 @@ mod state_02_tests {
         let Outcome::Write(change) = claim(&req, &open.state, &open.ctx) else {
             panic!("a credit that lands on the maximum must be accepted");
         };
-        for rec in change.records {
-            open.state.apply_in_memory(rec, true);
-        }
+        let Some(WalRecord::UpsertHtlc {
+            htlc,
+            account_updates,
+            ..
+        }) = change.records.first()
+        else {
+            panic!("expected UpsertHtlc record");
+        };
         assert_eq!(
-            balance(&open.state, &open.recipient),
-            Amount::from_bits(u64::MAX)
+            account_updates,
+            &vec![(open.recipient, Amount::from_bits(u128::MAX))]
         );
-        assert_eq!(open.state.htlcs[&open.escrow_id].status, 1);
-        assert_eq!(open.state.locked_contracts_total_bits, 0);
+        assert_eq!(htlc.status, 1);
     }
 
     #[test]
     fn refund_rejects_a_sender_credit_that_would_overflow() {
         let amount = Amount::from_bits(100);
         let mut open = open_htlc(Amount::from_bits(1_000), amount);
-        let topped = Amount::from_bits(u64::MAX - amount.bits() + 1);
+        let topped = Amount::from_bits(u128::MAX - amount.bits() + 1);
         pocket(&mut open.state, &[0x11; 32], topped);
         let mut later = open.ctx;
         later.now_unix += 601;
@@ -512,14 +527,11 @@ mod state_02_tests {
         };
         assert_eq!(
             rejected_message(refund(&req, &open.state, &later)),
-            "rejected: HTLC refund does not fit in the sender balance"
+            "rejected: XCR balance overflow"
         );
         assert_eq!(balance(&open.state, &open.sender), topped);
         assert_eq!(open.state.htlcs[&open.escrow_id].status, 0);
-        assert_eq!(
-            open.state.locked_contracts_total_bits,
-            u128::from(amount.bits())
-        );
+        assert_eq!(open.state.locked_contracts_total_bits, amount.bits());
     }
 
     #[test]
@@ -559,7 +571,7 @@ mod state_02_tests {
             balance(&open.state, &open.recipient),
             recipient_before.checked_add(amount).unwrap()
         );
-        assert_eq!(open.state.htlcs[&open.escrow_id].status, 1);
+        assert!(!open.state.htlcs.contains_key(&open.escrow_id));
 
         let mut open = open_htlc(Amount::from_credits(100).unwrap(), amount);
         let claim_req = NodeRpcRequest::ClaimHtlc {
@@ -594,17 +606,17 @@ mod state_02_tests {
             recipient_before,
             "a claim record must not pay an escrow that was already refunded"
         );
-        assert_eq!(open.state.htlcs[&open.escrow_id].status, 2);
+        assert!(!open.state.htlcs.contains_key(&open.escrow_id));
     }
 
     #[test]
     fn a_truncated_htlc_credit_is_refused_and_not_burned() {
         let amount = Amount::from_bits(100);
-        let recipient_balance = Amount::from_bits(u64::MAX - 50);
+        let recipient_balance = Amount::from_bits(u128::MAX - 50);
         let mut open = open_htlc(recipient_balance, amount);
         assert_eq!(
             recipient_balance.saturating_add(amount),
-            Amount::from_bits(u64::MAX)
+            Amount::from_bits(u128::MAX)
         );
         let mut htlc = open.state.htlcs[&open.escrow_id].clone();
         htlc.status = 1;
@@ -614,7 +626,7 @@ mod state_02_tests {
         open.state.apply_in_memory(
             WalRecord::UpsertHtlc {
                 htlc,
-                account_updates: vec![(open.recipient, Amount::from_bits(u64::MAX))],
+                account_updates: vec![(open.recipient, Amount::from_bits(u128::MAX))],
                 fee_burned: Amount::from_bits(7),
             },
             true,

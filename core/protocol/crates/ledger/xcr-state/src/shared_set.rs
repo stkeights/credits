@@ -36,9 +36,9 @@
 //! the first mutation (`Arc::make_mut`). Used for spent nullifiers and finalized transaction ids
 //! so seal-path atomic staging does not pay `O(|set|)` per operation.
 
-use std::collections::BTreeSet;
-use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
+use core::ops::{Deref, DerefMut};
 
 /// A [`BTreeSet`] that clones in `O(1)` by sharing an [`Arc`], and copies the set on the first
 /// mutable borrow through [`DerefMut`].
@@ -110,7 +110,7 @@ impl<T: Eq> Eq for SharedSet<T> {}
 
 impl<'a, T> IntoIterator for &'a SharedSet<T> {
     type Item = &'a T;
-    type IntoIter = std::collections::btree_set::Iter<'a, T>;
+    type IntoIter = alloc::collections::btree_set::Iter<'a, T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {

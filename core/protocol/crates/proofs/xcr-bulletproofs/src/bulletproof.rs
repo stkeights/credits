@@ -35,6 +35,10 @@
 //! **Logarithmic Inner-Product Bulletproofs (`BulletproofRange64`)** over Curve25519
 //! (Bünz, Bootle, Boneh, Poelstra, Wuille, Maxwell — IEEE S&P 2018).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Verifier equations, Fiat-Shamir transcript, and 672-byte proof encoding.
+//! - `[SAFE-LOCAL]`: Prover-side optimizations and the lazy-initialized generator table cache.
+//!
 //! Compresses a full **64-bit** zero-knowledge range proof (`v in [0, 2^64)`) from `8,192 B`
 //! (`O(n)` bit commitments) down to **672 bytes** (`O(log2 n)` = 6 recursive Inner-Product folding
 //! rounds: `4` header points + `3` polynomial scalars + `12` `L/R` points + `2` final scalars).
@@ -43,7 +47,12 @@
 //! Montgomery batch scalar inversion, zero-inversion complement folding (`s_i^-1 == s_{(n-1)^i}`),
 //! and single-pass Straus shared-doubling Multi-Scalar Multiplication.
 
-use std::hint::black_box;
+#[cfg(not(feature = "std"))]
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::hint::black_box;
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 use xcr_crypto::{EdwardsPoint, PrecomputedPointTable, Scalar, domain_hash};
@@ -157,33 +166,42 @@ struct BulletproofGenerators {
     u_table: PrecomputedPointTable,
 }
 
+#[cfg(feature = "std")]
 static BP_GENS: OnceLock<BulletproofGenerators> = OnceLock::new();
 
+fn compute_bp_generators() -> BulletproofGenerators {
+    let id_tbl = PrecomputedPointTable([EdwardsPoint::identity(); 16]);
+    let mut g_vec = [EdwardsPoint::identity(); MAX_BP_BITS];
+    let mut neg_h_vec = [EdwardsPoint::identity(); MAX_BP_BITS];
+    let mut g_tables = [id_tbl; MAX_BP_BITS];
+    let mut h_tables = [id_tbl; MAX_BP_BITS];
+    for i in 0..MAX_BP_BITS {
+        let g_i = hash_to_prime_point("XCR.BP.G_VEC.V1", i as u32);
+        let h_i = hash_to_prime_point("XCR.BP.H_VEC.V1", i as u32);
+        g_vec[i] = g_i;
+        neg_h_vec[i] = -h_i;
+        g_tables[i] = PrecomputedPointTable::new(&g_i);
+        h_tables[i] = PrecomputedPointTable::new(&h_i);
+    }
+    let u_ipa = hash_to_prime_point("XCR.BP.U_IPA.V1", 0);
+    let u_table = PrecomputedPointTable::new(&u_ipa);
+    BulletproofGenerators {
+        g_vec,
+        neg_h_vec,
+        g_tables,
+        h_tables,
+        u_table,
+    }
+}
+
+#[cfg(feature = "std")]
 fn bp_generators() -> &'static BulletproofGenerators {
-    BP_GENS.get_or_init(|| {
-        let id_tbl = PrecomputedPointTable([EdwardsPoint::identity(); 16]);
-        let mut g_vec = [EdwardsPoint::identity(); MAX_BP_BITS];
-        let mut neg_h_vec = [EdwardsPoint::identity(); MAX_BP_BITS];
-        let mut g_tables = [id_tbl; MAX_BP_BITS];
-        let mut h_tables = [id_tbl; MAX_BP_BITS];
-        for i in 0..MAX_BP_BITS {
-            let g_i = hash_to_prime_point("XCR.BP.G_VEC.V1", i as u32);
-            let h_i = hash_to_prime_point("XCR.BP.H_VEC.V1", i as u32);
-            g_vec[i] = g_i;
-            neg_h_vec[i] = -h_i;
-            g_tables[i] = PrecomputedPointTable::new(&g_i);
-            h_tables[i] = PrecomputedPointTable::new(&h_i);
-        }
-        let u_ipa = hash_to_prime_point("XCR.BP.U_IPA.V1", 0);
-        let u_table = PrecomputedPointTable::new(&u_ipa);
-        BulletproofGenerators {
-            g_vec,
-            neg_h_vec,
-            g_tables,
-            h_tables,
-            u_table,
-        }
-    })
+    BP_GENS.get_or_init(compute_bp_generators)
+}
+
+#[cfg(not(feature = "std"))]
+fn bp_generators() -> Box<BulletproofGenerators> {
+    Box::new(compute_bp_generators())
 }
 
 fn hash_to_prime_point(domain: &str, index: u32) -> EdwardsPoint {
@@ -329,7 +347,11 @@ impl InnerProductProof {
         if self.l_vec.len() != rounds || self.r_vec.len() != rounds {
             return false;
         }
-        if !u_pt.is_torsion_free() || !p_pt.is_torsion_free() {
+        if !u_pt.is_torsion_free()
+            || !p_pt.is_torsion_free()
+            || !g.iter().all(EdwardsPoint::is_torsion_free)
+            || !h.iter().all(EdwardsPoint::is_torsion_free)
+        {
             return false;
         }
         if Scalar::from_canonical_bytes(&self.a.0).is_none()
@@ -498,8 +520,8 @@ fn prove_ipa_deferred(
         let (a_l, a_r) = a[..m].split_at(half);
         let (b_l, b_r) = b[..m].split_at(half);
 
-        let c_l = inner_product(a_l, b_r);
-        let c_r = inner_product(a_r, b_l);
+        let mut c_l = inner_product(a_l, b_r);
+        let mut c_r = inner_product(a_r, b_l);
 
         let mut l_fixed: [(Scalar, &PrecomputedPointTable); 1 + MAX_BP_BITS] =
             [(Scalar::ZERO, &gens.u_table); 1 + MAX_BP_BITS];
@@ -524,6 +546,14 @@ fn prove_ipa_deferred(
         let term_count = 1 + bit_width;
         let l_pt = EdwardsPoint::vartime_multiscalar_mul_with_tables(&l_fixed[..term_count], &[]);
         let r_pt = EdwardsPoint::vartime_multiscalar_mul_with_tables(&r_fixed[..term_count], &[]);
+        zeroize_scalar(&mut c_l);
+        zeroize_scalar(&mut c_r);
+        for (s, _) in &mut l_fixed[..term_count] {
+            zeroize_scalar(s);
+        }
+        for (s, _) in &mut r_fixed[..term_count] {
+            zeroize_scalar(s);
+        }
         let lr_bytes = EdwardsPoint::batch_to_bytes(&[l_pt, r_pt]);
         let l_bytes = lr_bytes[0];
         let r_bytes = lr_bytes[1];
@@ -606,13 +636,18 @@ impl BulletproofRange64 {
         if !bit_width.is_power_of_two() || !(8..=MAX_BP_BITS).contains(&bit_width) {
             return None;
         }
-        let val = amount.bits();
+        let val = u64::try_from(amount.bits()).ok()?;
         if bit_width < 64 && (val >> bit_width) != 0 {
             return None;
         }
 
         let gens = bp_generators();
+        #[cfg(feature = "std")]
         let b_blind_table = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let b_blind_table_owned = PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let b_blind_table = &b_blind_table_owned;
 
         let v_commit = PedersenCommitment(EdwardsPoint::commit_pedersen_ct(val, &secrets.gamma));
         let v_bytes = v_commit.to_bytes();
@@ -777,7 +812,10 @@ impl BulletproofRange64 {
 
         let y_inv = y.invert().expect("non-zero y");
         let ipa = prove_ipa_deferred(
+            #[cfg(feature = "std")]
             gens,
+            #[cfg(not(feature = "std"))]
+            &gens,
             bit_width,
             w_chal,
             y_inv,
@@ -836,8 +874,18 @@ impl BulletproofRange64 {
         }
 
         let gens = bp_generators();
+        #[cfg(feature = "std")]
         let b_val_table = EdwardsPoint::basepoint_table();
+        #[cfg(not(feature = "std"))]
+        let b_val_table_owned = PrecomputedPointTable::new(&EdwardsPoint::basepoint_b());
+        #[cfg(not(feature = "std"))]
+        let b_val_table = &b_val_table_owned;
+        #[cfg(feature = "std")]
         let b_blind_table = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let b_blind_table_owned = PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let b_blind_table = &b_blind_table_owned;
         let v_bytes = v_commit.to_bytes();
         let one = Scalar::from_u64(1);
 
@@ -1008,8 +1056,18 @@ impl BulletproofRange64 {
         }
         let rounds = bit_width.trailing_zeros() as usize;
         let gens = bp_generators();
+        #[cfg(feature = "std")]
         let b_val_table = EdwardsPoint::basepoint_table();
+        #[cfg(not(feature = "std"))]
+        let b_val_table_owned = PrecomputedPointTable::new(&EdwardsPoint::basepoint_b());
+        #[cfg(not(feature = "std"))]
+        let b_val_table = &b_val_table_owned;
+        #[cfg(feature = "std")]
         let b_blind_table = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let b_blind_table_owned = PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let b_blind_table = &b_blind_table_owned;
         let one = Scalar::from_u64(1);
         let sum_two = sum_two_pows(bit_width);
         let width_byte = [bit_width as u8];
@@ -1421,10 +1479,20 @@ mod tests {
         bit_width: usize,
         entropy_seed: &[u8; 32],
     ) -> (PedersenCommitment, Vec<u8>) {
-        let val = amount.bits();
+        let val = u64::try_from(amount.bits()).expect("reference proof fits in u64");
         let gens = bp_generators();
+        #[cfg(feature = "std")]
         let b_val_table = EdwardsPoint::basepoint_table();
+        #[cfg(not(feature = "std"))]
+        let b_val_table_owned = PrecomputedPointTable::new(&EdwardsPoint::basepoint_b());
+        #[cfg(not(feature = "std"))]
+        let b_val_table = &b_val_table_owned;
+        #[cfg(feature = "std")]
         let b_blind_table = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let b_blind_table_owned = PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let b_blind_table = &b_blind_table_owned;
         let v_pt =
             b_val_table.mul_ct(&Scalar::from_u64(val)) + b_blind_table.mul_ct(&gamma_blinding);
         let v_commit = PedersenCommitment(v_pt);
@@ -1634,11 +1702,19 @@ mod tests {
 
         // Also check edge cases (0 and u64::MAX on 64-bit, plus 8-bit width):
         for (val, width) in [(0u64, 64usize), (u64::MAX, 64usize), (255u64, 8usize)] {
-            let (c_fast, p_fast) =
-                BulletproofRange64::prove(Amount::from_bits(val), blind, width, &[0x3c; 32])
-                    .unwrap();
-            let (c_ref, w_ref) =
-                legacy_prove_reference(Amount::from_bits(val), blind, width, &[0x3c; 32]);
+            let (c_fast, p_fast) = BulletproofRange64::prove(
+                Amount::from_bits(u128::from(val)),
+                blind,
+                width,
+                &[0x3c; 32],
+            )
+            .unwrap();
+            let (c_ref, w_ref) = legacy_prove_reference(
+                Amount::from_bits(u128::from(val)),
+                blind,
+                width,
+                &[0x3c; 32],
+            );
             assert_eq!(c_fast.to_bytes(), c_ref.to_bytes());
             assert_eq!(p_fast.to_bytes(), w_ref);
             assert!(p_fast.verify(&c_fast, width));
@@ -1734,13 +1810,18 @@ mod tests {
         // `seed` until Fiat-Shamir `z` is even AND `-z^2` is even (annihilating `order2` in
         // `(-z^2) * malleated` inside `poly_check`!):
         let val = 500_000u64;
-        let amount = Amount::from_bits(val);
+        let amount = Amount::from_bits(u128::from(val));
         let gamma = Scalar::hash_from_parts("TEST.TORSION.GAMMA", &[b"g1"]);
         let base_commit = PedersenCommitment::commit(amount, gamma);
         let malleated_commit = PedersenCommitment(base_commit.0 + order2);
         let v_bytes = malleated_commit.to_bytes();
         let gens = bp_generators();
+        #[cfg(feature = "std")]
         let b_blind_table = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let b_blind_table_owned = PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let b_blind_table = &b_blind_table_owned;
         let one = Scalar::from_u64(1);
         let neg_one = -one;
         let bit_width = 64usize;

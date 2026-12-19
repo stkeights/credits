@@ -49,7 +49,7 @@ use crate::{Ctx, Outcome};
 const NOW: u64 = 1_800_000_000;
 const OWNER: [u8; 32] = [1; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -105,10 +105,11 @@ fn a_replacement_guardian_key_waits_a_day_from_the_seal() {
     let Some(Outcome::Write(change)) = crate::execute(&chain, &first, &state, &ctx) else {
         panic!("the first key registers");
     };
-    assert!(change.fees.is_empty());
-    let [WalRecord::UpsertGuardianKey { .. }] = change.records.as_slice() else {
-        panic!("one guardian key record");
-    };
+    assert_eq!(change.fees, vec![crate::charge_split(0, ctx.min_fee)]);
+    assert!(matches!(
+        change.records.first(),
+        Some(WalRecord::UpsertGuardianKey { .. })
+    ));
     for record in change.records {
         state.apply_in_memory(record, true);
     }

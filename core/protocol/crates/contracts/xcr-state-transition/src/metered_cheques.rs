@@ -61,15 +61,23 @@
 //! stays uncashed (it may be tried again before it expires). If the drawer cancelled first,
 //! the cheque is dead.
 
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use xcr_contracts::cheques::cheque_cancelled_marker;
 use xcr_contracts::metered_cheques::{
     MeterReading, MeteredCash, MeteredCheque, check_metered_cancel_in, check_metered_cash_in,
 };
-use xcr_primitives::{Amount, ChainDomain};
-use xcr_state::{LedgerState, WalRecord};
+use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_state::{ArchivedAccountStub, LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject};
 
 /// `CashOrCancelMeteredCheck`: the payee cashes the cheque up to the meter's signed reading,
 /// or the drawer cancels it.
@@ -119,16 +127,9 @@ pub fn cash_or_cancel(
         }
         // A cancel writes state like any other operation, so the drawer pays the network's
         // minimum fee, taken by the one record it writes.
-        let Some(drawer_after) = state
-            .accounts
-            .get(&chk.drawer)
-            .and_then(|p| p.state.balance.checked_sub(min_fee))
-        else {
-            return reject(
-                state,
-                id,
-                "the drawer's Pocket cannot pay the fee to cancel",
-            );
+        let drawer_after = match debit_balance_checked(state, &chk.drawer, min_fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, id, err),
         };
         let split = charge_split(ctx.legacy_supply_floor_bps, min_fee);
         return Change::receipt(
@@ -186,49 +187,52 @@ pub fn cash_or_cancel(
     let Some(total_debit) = amount.checked_add(min_fee) else {
         return reject(state, id, "the amount is too large");
     };
-    let Some(drawer_balance) = state.accounts.get(&chk.drawer).map(|p| p.state.balance) else {
-        return reject(state, id, "the Pocket this cheque draws on does not exist");
-    };
     let mut updates = Vec::with_capacity(2);
+    let mut extra_records = Vec::new();
     if chk.drawer == chk.payee {
         // A cheque to oneself moves nothing: only the fee is taken.
-        let Some(after_fee) = drawer_balance.checked_sub(min_fee) else {
-            return reject(state, id, "the drawer's Pocket does not hold the fee");
+        let after_fee = match debit_balance_checked(state, &chk.drawer, min_fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, id, err),
         };
         updates.push((chk.drawer, after_fee));
     } else {
-        let Some(drawer_after) = drawer_balance.checked_sub(total_debit) else {
-            return reject(
-                state,
-                id,
-                "the cheque bounced: the drawer's Pocket does not hold the amount and the fee",
-            );
-        };
-        // Money leaving the drawer must have an Account to land in: a credit to a missing Account
-        // would vanish.
-        let Some(payee_balance) = state.accounts.get(&chk.payee).map(|p| p.state.balance) else {
+        if !state.accounts.contains_key(&chk.payee) && !state.is_archived(&chk.payee) {
             return reject(
                 state,
                 id,
                 "the payee has no Pocket to be paid into (open one, then cash again)",
             );
+        }
+        if let Err(err) = state.check_deposit_filter_allowed(&chk.drawer, &chk.payee, amount) {
+            return reject(state, id, err);
+        }
+        let drawer_after = match debit_balance_checked(state, &chk.drawer, total_debit) {
+            Ok(b) => b,
+            Err(err) => return reject(state, id, err),
         };
-        let Some(payee_after) = payee_balance.checked_add(amount) else {
-            return reject(state, id, "the payee's Pocket cannot hold that much");
-        };
-        // The drawer's debit comes first in the one record this cash writes: the seal that
-        // runs it must have reserved the drawer's Account.
+        let mut accs: BTreeMap<Address, Amount> = BTreeMap::new();
+        let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+        if let Err(err) =
+            credit_account_or_archived(state, &mut accs, &mut stubs, &chk.payee, amount)
+        {
+            return reject(state, id, err);
+        }
+        // The drawer's debit comes first in the one record this cash writes.
         updates.push((chk.drawer, drawer_after));
-        updates.push((chk.payee, payee_after));
+        updates.extend(accs);
+        extra_records.extend(archive_stub_record(stubs));
     }
     let split = charge_split(ctx.legacy_supply_floor_bps, min_fee);
+    let mut records = vec![WalRecord::SettleCheck {
+        check_id: id,
+        account_updates: updates,
+        fee_burned: split.burned,
+        auto_onboard_account: None,
+    }];
+    records.extend(extra_records);
     Change::receipt(
-        vec![WalRecord::SettleCheck {
-            check_id: id,
-            account_updates: updates,
-            fee_burned: split.burned,
-            auto_onboard_account: None,
-        }],
+        records,
         Some(split),
         id,
         amount,

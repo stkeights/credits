@@ -35,6 +35,7 @@
 //! What a transaction's signature covers: the digest of its kind, bound to one network.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// The digest a Layer-1 transaction's sender signs, which is also its id. It commits to the
 /// network and its genesis (`chain`), so a payment signed for the practice network, or for an

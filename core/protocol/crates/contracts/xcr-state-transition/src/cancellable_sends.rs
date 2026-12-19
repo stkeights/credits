@@ -64,7 +64,11 @@
 //! Nobody can hold, freeze or redirect a send: there is no other key, role or vote that
 //! touches it. After the window it is final.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_consensus::ProtocolRules;
 use xcr_contracts::cancellable_sends::{
@@ -74,12 +78,16 @@ use xcr_contracts::cosigner_cancel::effective_copilot;
 use xcr_contracts::held_payments::verify_gift_or_burn_sig_in;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{
-    CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, LedgerState,
-    StoredCancellableSend, WalRecord,
+    ArchivedAccountStub, CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED,
+    LedgerState, StoredCancellableSend, WalRecord,
 };
 use xcr_wire_protocol::rpc::{MAX_CANCELLABLE_SENDS_REPLY, NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// `CreateCancellableSend`: takes the amount and the fee from the sender and holds the amount
 /// until the send is cancelled or settles.
@@ -123,24 +131,28 @@ pub fn create(
     if amount.is_zero() {
         return reject(state, id, "a cancellable send must move more than 0 XCR");
     }
-    if *fee < ctx.min_fee {
-        return reject(state, id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, id, "fee below weight-scaled minimum");
     }
     if sender == recipient {
         return reject(state, id, "sender and recipient are the same");
     }
     // The deadline is checked against the seal's time, allowing the grace for clock
-    // differences. A peer only checks the upper limit: time only moves forward, so a send this
-    // node accepted is never too long for a peer that sees it later, while a peer that sees it
-    // late would wrongly find it too short.
+    // differences.
     let w = ctx.cancel_window;
-    if *cancel_until_unix > now_unix.saturating_add(w.max_secs + w.settle_grace_secs) {
+    if w.settle_grace_secs >= w.min_secs {
+        return reject(state, id, "invalid cancel window rules");
+    }
+    let Some(max_with_grace) = w.max_secs.checked_add(w.settle_grace_secs) else {
+        return reject(state, id, "cancel window overflow");
+    };
+    if *cancel_until_unix > now_unix.saturating_add(max_with_grace) {
         return reject(state, id, "cancel window longer than this network allows");
     }
     if cancel_until_unix.saturating_add(w.settle_grace_secs) < now_unix.saturating_add(w.min_secs) {
         return reject(state, id, "cancel window shorter than this network allows");
     }
-    if !state.accounts.contains_key(recipient) {
+    if !state.accounts.contains_key(recipient) && !state.is_archived(recipient) {
         return reject(
             state,
             id,
@@ -153,11 +165,9 @@ pub fn create(
     let Some(total) = amount.checked_add(*fee) else {
         return reject(state, id, "amount overflow");
     };
-    let Some(balance) = state.accounts.get(sender).map(|p| p.state.balance) else {
-        return reject(state, id, "sender Pocket not found");
-    };
-    let Some(new_balance) = balance.checked_sub(total) else {
-        return reject(state, id, "insufficient balance");
+    let new_balance = match debit_balance_checked(state, sender, total) {
+        Ok(b) => b,
+        Err(err) => return reject(state, id, err),
     };
 
     // The co-pilot the sender has at this seal's time is fixed on the send: a co-pilot
@@ -272,19 +282,19 @@ pub(crate) fn refund_to_sender(
     let sender = send.sender;
     let amount = send.amount;
     let cancel_id = cancellable_send_cancel_id(chain, &send_id, &sender);
-    let Some(balance) = state.accounts.get(&sender).map(|p| p.state.balance) else {
-        return reject(state, send_id, "sender Pocket not found");
-    };
-    let Some(refunded) = balance.checked_add(amount) else {
-        return reject(state, send_id, "amount overflow");
-    };
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    if let Err(err) = credit_account_or_archived(state, &mut accounts, &mut stubs, &sender, amount)
+    {
+        return reject(state, send_id, err);
+    }
     let mut records = vec![WalRecord::UpsertCancellableSend {
         tx_id: cancel_id,
         send: StoredCancellableSend {
             status: CANCELLABLE_CANCELLED,
             ..send.clone()
         },
-        account_updates: vec![(sender, refunded)],
+        account_updates: accounts.into_iter().collect(),
         fee_burned: Amount::ZERO,
     }];
     if let Some(id) = also_spent {
@@ -292,6 +302,7 @@ pub(crate) fn refund_to_sender(
             nullifiers: vec![id],
         });
     }
+    records.extend(archive_stub_record(stubs));
     Change::receipt(records, None, send_id, amount, message)
 }
 
@@ -304,36 +315,39 @@ pub(crate) fn refund_to_sender(
 /// of two sends due at one seal is credited both, exactly as if each record were written before
 /// the next send is looked at.
 pub fn settle_due(state: &LedgerState, settle_grace_secs: u64, now_unix: u64) -> Vec<WalRecord> {
-    // Balances the records already returned set, over the state's own.
     let mut written: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
     let mut records = Vec::new();
-    for send_id in state.cancellable_sends_due(now_unix, settle_grace_secs) {
+    for send_id in state
+        .cancellable_sends_due(now_unix, settle_grace_secs)
+        .into_iter()
+        .take(MAX_SWEEP_ITEMS_PER_SEAL)
+    {
         let Some(send) = state.cancellable_sends.get(&send_id) else {
             continue;
         };
-        let Some(balance) = state.accounts.get(&send.recipient).map(|p| {
-            written
-                .get(&send.recipient)
-                .copied()
-                .unwrap_or(p.state.balance)
-        }) else {
-            continue;
-        };
-        let Some(credited) = balance.checked_add(send.amount) else {
-            continue;
-        };
         let recipient = send.recipient;
-        written.insert(recipient, credited);
+        let prev_bal = written.get(&recipient).copied();
+        if credit_account_or_archived(state, &mut written, &mut stubs, &recipient, send.amount)
+            .is_err()
+        {
+            continue;
+        }
+        let account_updates = match written.get(&recipient).copied() {
+            Some(credited) if Some(credited) != prev_bal => vec![(recipient, credited)],
+            _ => Vec::new(),
+        };
         records.push(WalRecord::UpsertCancellableSend {
             tx_id: cancellable_send_settle_id(&send_id),
             send: StoredCancellableSend {
                 status: CANCELLABLE_SETTLED,
                 ..send.clone()
             },
-            account_updates: vec![(recipient, credited)],
+            account_updates,
             fee_burned: Amount::ZERO,
         });
     }
+    records.extend(archive_stub_record(stubs));
     records
 }
 

@@ -37,22 +37,24 @@
 //! This file holds the records those messages carry and the layout of each. The messages
 //! themselves are lines of `rpc/request_table.rs` and `rpc/response_table.rs`.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Codec, Epoch, Flag01, Hash, List8, Opt, Pubkey, Raw, Sampler, Sig, U8, U16,
-    U64,
+    Addr, Amt, Bytes, Codec, Epoch, Flag01, Hash, List8, NonEmptyBytes, Opt, Pubkey, Raw,
+    SampleMode, Sampler, Sig, U8, U16, U64,
 };
 use xcr_crypto::PublicKey;
 use xcr_primitives::{
-    Address, Amount, EpochId, Hash32, LEGACY_KEM_CT_BYTES, LEGACY_NOTE_SEALED_BYTES,
-    LegacyAllocation, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
+    Address, Amount, EpochId, Hash32, KEM_ALG_ML_KEM_768, KEM_ALG_ML_KEM_1024, LEGACY_BPS_TOTAL,
+    LEGACY_KEM_CT_BYTES, LEGACY_KEM_CT_ML_KEM_1024_BYTES, LEGACY_NOTE_SEALED_BYTES,
+    LEGACY_POLICY_VERSION_V1, LegacyAllocation, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
 };
 
 use crate::rpc::fields::AtMost;
 use crate::rpc_vault::MAX_VAULT_OR_LEGACY_SIG_BYTES;
 
 /// A signature on a legacy cancel: the owner's, a guardian's WOTS+ signature or a multisig.
-const VAULT_SIG: Bytes = Bytes(MAX_VAULT_OR_LEGACY_SIG_BYTES);
+const VAULT_SIG: NonEmptyBytes = NonEmptyBytes(MAX_VAULT_OR_LEGACY_SIG_BYTES);
 
 /// Maximum finalized legacy entries returned per `FinalizedLegacyPage`.
 pub const MAX_FINALIZED_LEGACY_PAGE: usize = 16;
@@ -66,7 +68,14 @@ const _: () = assert!(
         + 32
         + 1
         + MAX_LEGACY_RECIPIENTS
-            * (32 + 2 + 32 + 1 + 4 + LEGACY_KEM_CT_BYTES + LEGACY_NOTE_SEALED_BYTES)
+            * (32
+                + 2
+                + 1
+                + 32
+                + 1
+                + 4
+                + LEGACY_KEM_CT_ML_KEM_1024_BYTES
+                + LEGACY_NOTE_SEALED_BYTES)
         <= MAX_FINALIZED_LEGACY_PAGE_BYTES
 );
 const _: () = assert!(MAX_FINALIZED_LEGACY_PAGE_BYTES + 1024 <= crate::MAX_FRAGMENTED_PACKET_BYTES);
@@ -162,43 +171,161 @@ impl Codec<u16> for ShareBps {
     }
 }
 
-/// A recipient's ML-KEM ciphertext with a `u32` length: absent (empty) for a direct
-/// recipient, otherwise exactly [`LEGACY_KEM_CT_BYTES`].
-struct OptionalKem;
-impl Codec<Vec<u8>> for OptionalKem {
-    fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        Bytes(LEGACY_KEM_CT_BYTES).put(value, out);
+/// One recipient of a legacy split, including `kem_alg` and validating ciphertext length.
+pub(crate) struct Allocation;
+impl Codec<LegacyAllocation> for Allocation {
+    fn put(&self, value: &LegacyAllocation, out: &mut Vec<u8>) {
+        Addr.put(&value.destination, out);
+        ShareBps.put(&value.share_bps, out);
+        U8.put(&value.kem_alg, out);
+        Raw.put(&value.ephemeral_pub, out);
+        U8.put(&value.view_tag, out);
+        let len = u32::try_from(value.kem_ciphertext.len())
+            .expect("LegacyAllocation kem_ciphertext exceeds u32::MAX");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&value.kem_ciphertext);
+        Raw.put(&value.sealed_note, out);
     }
-    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-        Bytes(LEGACY_KEM_CT_BYTES)
-            .take(bytes, pos)
-            .filter(|ct| ct.is_empty() || ct.len() == LEGACY_KEM_CT_BYTES)
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<LegacyAllocation> {
+        let destination = Addr.take(bytes, pos)?;
+        let share_bps = ShareBps.take(bytes, pos)?;
+        let kem_alg = U8.take(bytes, pos)?;
+        let ephemeral_pub = Raw.take(bytes, pos)?;
+        let view_tag = U8.take(bytes, pos)?;
+        let kem_ciphertext = Bytes(LEGACY_KEM_CT_ML_KEM_1024_BYTES).take(bytes, pos)?;
+        if kem_ciphertext.is_empty() {
+            if !matches!(kem_alg, 0 | KEM_ALG_ML_KEM_768 | KEM_ALG_ML_KEM_1024) {
+                return None;
+            }
+        } else {
+            let expected = match kem_alg {
+                KEM_ALG_ML_KEM_768 => LEGACY_KEM_CT_BYTES,
+                KEM_ALG_ML_KEM_1024 => LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+                _ => return None,
+            };
+            if kem_ciphertext.len() != expected {
+                return None;
+            }
+        }
+        let sealed_note = Raw.take(bytes, pos)?;
+        Some(LegacyAllocation {
+            destination,
+            share_bps,
+            kem_alg,
+            ephemeral_pub,
+            view_tag,
+            kem_ciphertext,
+            sealed_note,
+        })
     }
-    fn len(&self, value: &Vec<u8>) -> usize {
-        4 + value.len()
+    fn len(&self, value: &LegacyAllocation) -> usize {
+        32 + 2 + 1 + 32 + 1 + 4 + value.kem_ciphertext.len() + LEGACY_NOTE_SEALED_BYTES
     }
-    fn sample(&self, s: &mut Sampler) -> Vec<u8> {
-        let len = s.length(0, LEGACY_KEM_CT_BYTES);
-        s.bytes(if len == 0 { 0 } else { LEGACY_KEM_CT_BYTES })
+    fn min_encoded_bytes(&self) -> usize {
+        32 + 2 + 1 + 32 + 1 + 4 + LEGACY_NOTE_SEALED_BYTES
     }
-}
-
-struct_codec! {
-    /// One recipient of a legacy split.
-    pub(crate) Allocation for LegacyAllocation {
-        destination: Addr, share_bps: ShareBps, ephemeral_pub: Raw, view_tag: U8,
-        kem_ciphertext: OptionalKem, sealed_note: Raw,
+    fn sample(&self, s: &mut Sampler) -> LegacyAllocation {
+        let (kem_alg, kem_ciphertext) = match s.mode {
+            SampleMode::Smallest => (KEM_ALG_ML_KEM_768, Vec::new()),
+            SampleMode::Typical => {
+                if s.next() & 1 == 0 {
+                    (KEM_ALG_ML_KEM_768, Vec::new())
+                } else {
+                    (KEM_ALG_ML_KEM_768, s.bytes(LEGACY_KEM_CT_BYTES))
+                }
+            }
+            SampleMode::Largest => (
+                KEM_ALG_ML_KEM_1024,
+                s.bytes(LEGACY_KEM_CT_ML_KEM_1024_BYTES),
+            ),
+        };
+        LegacyAllocation {
+            destination: Addr.sample(s),
+            share_bps: ShareBps.sample(s),
+            kem_alg,
+            ephemeral_pub: Raw.sample(s),
+            view_tag: U8.sample(s),
+            kem_ciphertext,
+            sealed_note: Raw.sample(s),
+        }
     }
 }
 
 /// The recipients of one split: 1 to [`MAX_LEGACY_RECIPIENTS`].
 const ALLOCATIONS: List8<Allocation> = List8(1..=MAX_LEGACY_RECIPIENTS, Allocation);
 
-struct_codec! {
-    /// A legacy split plan.
-    pub(crate) Policy for LegacySplitPolicy {
-        owner: Addr, inactivity_epochs: U64, grace_epochs: U64, deeds_recipient_index: U8,
-        pool_owner_commitment: Hash, allocations: ALLOCATIONS,
+/// A legacy split plan, including `version` and enforcing `sum(share_bps) == 10_000` and
+/// `deeds_recipient_index < allocations.len()` on decode.
+pub(crate) struct Policy;
+impl Codec<LegacySplitPolicy> for Policy {
+    fn put(&self, value: &LegacySplitPolicy, out: &mut Vec<u8>) {
+        U8.put(&value.version, out);
+        Addr.put(&value.owner, out);
+        U64.put(&value.inactivity_epochs, out);
+        U64.put(&value.grace_epochs, out);
+        U8.put(&value.deeds_recipient_index, out);
+        Hash.put(&value.pool_owner_commitment, out);
+        let count = u8::try_from(value.allocations.len())
+            .expect("LegacySplitPolicy allocations exceed u8::MAX");
+        U8.put(&count, out);
+        for alloc in &value.allocations {
+            Allocation.put(alloc, out);
+        }
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<LegacySplitPolicy> {
+        let version = U8.take(bytes, pos)?;
+        if version != LEGACY_POLICY_VERSION_V1 {
+            return None;
+        }
+        let owner = Addr.take(bytes, pos)?;
+        let inactivity_epochs = U64.take(bytes, pos)?;
+        let grace_epochs = U64.take(bytes, pos)?;
+        let deeds_recipient_index = U8.take(bytes, pos)?;
+        let pool_owner_commitment = Hash.take(bytes, pos)?;
+        let allocations = ALLOCATIONS.take(bytes, pos)?;
+        if usize::from(deeds_recipient_index) >= allocations.len() {
+            return None;
+        }
+        let sum: u32 = allocations.iter().map(|a| u32::from(a.share_bps)).sum();
+        if sum != u32::from(LEGACY_BPS_TOTAL) {
+            return None;
+        }
+        Some(LegacySplitPolicy {
+            version,
+            owner,
+            allocations,
+            inactivity_epochs,
+            grace_epochs,
+            deeds_recipient_index,
+            pool_owner_commitment,
+        })
+    }
+    fn len(&self, value: &LegacySplitPolicy) -> usize {
+        1 + 32 + 8 + 8 + 1 + 32 + ALLOCATIONS.len(&value.allocations)
+    }
+    fn sample(&self, s: &mut Sampler) -> LegacySplitPolicy {
+        let count = match s.mode {
+            SampleMode::Smallest => 1,
+            SampleMode::Typical => (1 + (s.next() as usize % 4)).min(MAX_LEGACY_RECIPIENTS),
+            SampleMode::Largest => MAX_LEGACY_RECIPIENTS,
+        };
+        let mut allocations: Vec<LegacyAllocation> =
+            (0..count).map(|_| Allocation.sample(s)).collect();
+        let base = LEGACY_BPS_TOTAL / count as u16;
+        let rem = LEGACY_BPS_TOTAL - base * count as u16;
+        for alloc in &mut allocations {
+            alloc.share_bps = base;
+        }
+        allocations[0].share_bps += rem;
+        LegacySplitPolicy {
+            version: LEGACY_POLICY_VERSION_V1,
+            owner: Addr.sample(s),
+            inactivity_epochs: U64.sample(s),
+            grace_epochs: U64.sample(s),
+            deeds_recipient_index: (s.next() as usize % count) as u8,
+            pool_owner_commitment: Hash.sample(s),
+            allocations,
+        }
     }
 }
 
@@ -262,7 +389,7 @@ impl FinalizedLegacyEntryWire {
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `ProofOfLifeWire` (docs/NAMING_MIGRATION.md)"
 )]
 pub type HeartbeatPingWire = ProofOfLifeWire;

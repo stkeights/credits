@@ -34,6 +34,7 @@
 
 //! UpsertSessionState, UpsertLimitedKeyLimits, and LimitedKeySpendNote.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
@@ -50,6 +51,9 @@ impl LedgerState {
         fee_burned: Amount,
         update_acc: bool,
     ) {
+        // NOTE: Revoked `StoredSessionState` entries MUST stay in `self.session_states`:
+        // `state_root.rs` commits every session state (including `revoked == true`), and removing
+        // a revoked session would cause a missing lookup to default back to `revoked: false`.
         let new_h = update_acc.then(|| session_state_leaf_hash(&state));
         let old = self.session_states.insert(state.session_id, state);
         if update_acc {

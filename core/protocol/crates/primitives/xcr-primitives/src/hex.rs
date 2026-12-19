@@ -34,6 +34,9 @@
 
 //! Hex text for hashes and addresses.
 
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
 
 const HEX_DECODE_LUT: [u8; 256] = {

@@ -53,41 +53,66 @@
 //! on its own. A payment that empties the wallet is itself activity, certified at a known epoch,
 //! so nodes that have applied it and nodes that have not yet both keep the handle.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_primitives::Address;
 
 use crate::LedgerState;
+use crate::records::StoredOnchainHandle;
 
 /// Seconds in a nominal epoch, for comparing an Account's last spending day with epoch counts.
 const EPOCH_SECS: u64 = 60;
 
-/// Dust balance ceiling (`0.01 XCR` = `10,000 bits`): a handle whose owner wallet holds at most
-/// this dust amount and shows zero signed activity for `dust_max_dormancy_epochs` (`25 years`)
-/// is freed (`docs/SELF_REGULATION.md` §3.4 `SR-12`), preventing `1-bit` dust from locking handles
-/// for a millennium while wallets holding `> 0.01 XCR` keep their handles forever.
-pub const DUST_HANDLE_BALANCE_CEILING_BITS: u64 = 10_000;
+/// Default maximum abandoned handles returned in a single scan pass.
+pub const DEFAULT_MAX_ABANDONED_HANDLES_BATCH: usize = 1_024;
+
+/// Dust balance ceiling (`0.01 XCR` = `BITS_PER_CHIP` = `10^10 bits`): a handle whose owner wallet
+/// holds at most this dust amount and shows zero signed activity for `dust_max_dormancy_epochs`
+/// (`25 years`) is freed (`docs/SELF_REGULATION.md` §3.4 `SR-12`), preventing dust from locking
+/// handles for a millennium while wallets holding `> 0.01 XCR` keep their handles forever.
+pub const DUST_HANDLE_BALANCE_CEILING_BITS: u128 = xcr_primitives::BITS_PER_CHIP;
 
 impl LedgerState {
     /// Total XCR (in bits) held across `owner`'s Account, Savings Vault (including pending
-    /// withdrawals), and cold-archived Account stubs.
+    /// withdrawals), miner balance, open HTLCs, open payment channels, active order-book bids,
+    /// and cold-archived Account stubs.
     pub fn wallet_xcr_bits(&self, owner: &Address) -> u128 {
-        let account = self
+        let mut total = self
             .accounts
             .get(owner)
-            .map_or(0u128, |p| p.state.balance.bits() as u128);
-        let vault = self.vaults.get(owner).map_or(0u128, |v| {
-            (v.balance.bits() as u128)
-                + v.pending
-                    .iter()
-                    .fold(0u128, |acc, w| acc + w.amount.bits() as u128)
-        });
-        let archived = self
-            .archived_stubs
-            .get(owner)
-            .map_or(0u128, |s| s.archived_bits as u128);
-        account + vault + archived
+            .map_or(0u128, |p| p.state.balance.bits());
+        if let Some(v) = self.vaults.get(owner) {
+            total = total.saturating_add(v.balance.bits());
+            for w in &v.pending {
+                total = total.saturating_add(w.amount.bits());
+            }
+        }
+        if let Some(s) = self.archived_stubs.get(owner) {
+            total = total.saturating_add(s.archived_bits);
+        }
+        if let Some(m) = self.miner_balances.get(owner) {
+            total = total.saturating_add(m.bits());
+        }
+        for h in self.htlcs.values() {
+            if h.status == 0 && &h.sender == owner {
+                total = total.saturating_add(h.amount.bits());
+            }
+        }
+        for ch in self.pay_channels.values() {
+            if !ch.closed && &ch.payer == owner {
+                total = total.saturating_add(ch.deposit.bits());
+            }
+        }
+        for o in self.book_orders.values() {
+            if !o.closed && o.remaining_units > 0 && &o.maker == owner {
+                total = total.saturating_add(o.escrowed_xcr.bits());
+            }
+        }
+        total
     }
 
-    /// Whether `owner` holds any XCR in its Account, Savings Vault, or cold-archived stub.
+    /// Whether `owner` holds any XCR across its Account, Vault, miner balance, open contracts, or
+    /// cold-archived stub.
     pub fn wallet_holds_xcr(&self, owner: &Address) -> bool {
         self.wallet_xcr_bits(owner) > 0
     }
@@ -118,13 +143,28 @@ impl LedgerState {
         let Some(handle) = self.handles.get(name) else {
             return false;
         };
+        self.handle_entry_is_abandoned_with_dust(
+            handle,
+            epoch,
+            seal_time_unix,
+            inactive_epochs,
+            dust_max_dormancy_epochs,
+        )
+    }
+
+    fn handle_entry_is_abandoned_with_dust(
+        &self,
+        handle: &StoredOnchainHandle,
+        epoch: u64,
+        seal_time_unix: u64,
+        inactive_epochs: u64,
+        dust_max_dormancy_epochs: u64,
+    ) -> bool {
         let owner = handle.owner;
         let held_bits = self.wallet_xcr_bits(&owner);
         let required_inactive = if held_bits == 0 {
             inactive_epochs
-        } else if dust_max_dormancy_epochs > 0
-            && held_bits <= DUST_HANDLE_BALANCE_CEILING_BITS as u128
-        {
+        } else if dust_max_dormancy_epochs > 0 && held_bits <= DUST_HANDLE_BALANCE_CEILING_BITS {
             dust_max_dormancy_epochs.max(inactive_epochs)
         } else {
             return false;
@@ -145,19 +185,25 @@ impl LedgerState {
             >= last_spend_ends_unix.saturating_add(required_inactive.saturating_mul(EPOCH_SECS))
     }
 
-    /// Every handle due to be freed at a seal of `epoch` carrying `seal_time_unix`
-    /// ([`Self::handle_is_abandoned`]), in name order.
+    /// Up to [`DEFAULT_MAX_ABANDONED_HANDLES_BATCH`] handles due to be freed at a seal of `epoch`
+    /// carrying `seal_time_unix` ([`Self::handle_is_abandoned`]), in name order.
     pub fn abandoned_handles(
         &self,
         epoch: u64,
         seal_time_unix: u64,
         inactive_epochs: u64,
     ) -> Vec<String> {
-        self.abandoned_handles_with_dust(epoch, seal_time_unix, inactive_epochs, 0)
+        self.abandoned_handles_with_dust(
+            epoch,
+            seal_time_unix,
+            inactive_epochs,
+            0,
+            DEFAULT_MAX_ABANDONED_HANDLES_BATCH,
+        )
     }
 
-    /// Every handle due to be freed at a seal of `epoch` carrying `seal_time_unix` under both
-    /// empty-wallet dormancy (`inactive_epochs`) and dust-wallet dormancy
+    /// Up to `max_batch` handles due to be freed at a seal of `epoch` carrying `seal_time_unix`
+    /// under both empty-wallet dormancy (`inactive_epochs`) and dust-wallet dormancy
     /// (`dust_max_dormancy_epochs`, `SR-12`), in name order.
     pub fn abandoned_handles_with_dust(
         &self,
@@ -165,19 +211,24 @@ impl LedgerState {
         seal_time_unix: u64,
         inactive_epochs: u64,
         dust_max_dormancy_epochs: u64,
+        max_batch: usize,
     ) -> Vec<String> {
+        if max_batch == 0 {
+            return Vec::new();
+        }
         self.handles
             .values()
             .filter(|h| epoch >= h.owner_since_epoch.saturating_add(inactive_epochs))
             .filter(|h| {
-                self.handle_is_abandoned_with_dust(
-                    &h.name,
+                self.handle_entry_is_abandoned_with_dust(
+                    h,
                     epoch,
                     seal_time_unix,
                     inactive_epochs,
                     dust_max_dormancy_epochs,
                 )
             })
+            .take(max_batch)
             .map(|h| h.name.clone())
             .collect()
     }

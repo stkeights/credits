@@ -62,6 +62,9 @@
 //! the payee can cash the last total it holds and no more. A cheque is cashed once: the payee
 //! cashes when the service is over, not after every reading.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_codec::hex::{hex_decode, hex_encode};
 use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -216,7 +219,7 @@ pub struct MeteredCheque {
 impl MeteredCheque {
     pub const PREFIX: &'static str = "xcrmeter1_";
     /// Length of the fixed body before the drawer's signature.
-    pub const BODY_LEN: usize = 32 + 32 + 33 + 32 + 8 + 8 + 33 + 16; // 194 bytes
+    pub const BODY_LEN: usize = 32 + 32 + 33 + 32 + 16 + 8 + 33 + 16; // 202 bytes
     /// Largest encoded cheque (a hybrid drawer signature with its key bundle).
     pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
@@ -364,8 +367,11 @@ impl MeteredCheque {
         let u64_at = |at: usize| -> Option<u64> {
             Some(u64::from_le_bytes(raw.get(at..at + 8)?.try_into().ok()?))
         };
+        let u128_at = |at: usize| -> Option<u128> {
+            Some(u128::from_le_bytes(raw.get(at..at + 16)?.try_into().ok()?))
+        };
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&raw[178..194]);
+        salt.copy_from_slice(&raw[186..202]);
         Some(Self {
             check_id: Hash32::from_bytes(hash_at(0)?),
             drawer: Address::from_bytes(hash_at(32)?),
@@ -374,11 +380,11 @@ impl MeteredCheque {
                 merkle_root: Hash32::from_bytes(hash_at(65)?),
             },
             payee: Address::from_bytes(hash_at(97)?),
-            max_amount: Amount::from_bits(u64_at(129)?),
-            expiry_unix: u64_at(137)?,
+            max_amount: Amount::from_bits(u128_at(129)?),
+            expiry_unix: u64_at(145)?,
             meter_pubkey: PublicKey {
-                scheme: SignatureScheme::from_u8(raw[145])?,
-                merkle_root: Hash32::from_bytes(hash_at(146)?),
+                scheme: SignatureScheme::from_u8(raw[153])?,
+                merkle_root: Hash32::from_bytes(hash_at(154)?),
             },
             salt,
             drawer_sig: raw[Self::BODY_LEN..].to_vec(),
@@ -454,6 +460,41 @@ pub fn metered_cancel_digest(chain: &ChainDomain, check_id: &Hash32) -> Hash32 {
     chain_domain_hash(CANCEL_DOMAIN, chain, &[check_id.as_bytes()])
 }
 
+/// The digest the payee signs to cash a metered cheque, binding `max_fee`.
+#[inline]
+pub fn metered_cash_digest_with_fee(
+    chain: &ChainDomain,
+    check_id: &Hash32,
+    amount_taken: Amount,
+    reading_cumulative_amount: Amount,
+    max_fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.METERED_CHECK.CASH_FEE.V1",
+        chain,
+        &[
+            check_id.as_bytes(),
+            &amount_taken.bits().to_le_bytes(),
+            &reading_cumulative_amount.bits().to_le_bytes(),
+            &max_fee.bits().to_le_bytes(),
+        ],
+    )
+}
+
+/// The digest the drawer signs to cancel a metered cheque, binding `max_fee`.
+#[inline]
+pub fn metered_cancel_digest_with_fee(
+    chain: &ChainDomain,
+    check_id: &Hash32,
+    max_fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.METERED_CHECK.CANCEL_FEE.V1",
+        chain,
+        &[check_id.as_bytes(), &max_fee.bits().to_le_bytes()],
+    )
+}
+
 /// A reading (`xcrreading1_<hex>`): the meter key's signature on a running total for one
 /// cheque. Readings only go up; the payee keeps the latest and may drop the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,7 +508,7 @@ pub struct MeterReading {
 impl MeterReading {
     pub const PREFIX: &'static str = "xcrreading1_";
     /// Length of the fixed body before the meter key's signature.
-    pub const BODY_LEN: usize = 32 + 8;
+    pub const BODY_LEN: usize = 32 + 16;
     /// Largest encoded reading (a hybrid signature with its key bundle).
     pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
@@ -540,7 +581,7 @@ impl MeterReading {
         }
         Some(Self {
             check_id: Hash32::from_bytes(raw[0..32].try_into().ok()?),
-            cumulative_amount: Amount::from_bits(u64::from_le_bytes(raw[32..40].try_into().ok()?)),
+            cumulative_amount: Amount::from_bits(u128::from_le_bytes(raw[32..48].try_into().ok()?)),
             meter_sig: raw[Self::BODY_LEN..].to_vec(),
         })
     }
@@ -728,13 +769,13 @@ pub fn sign_metered_cancel(
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `MeteredChequeError` (docs/NAMING_MIGRATION.md)"
 )]
 pub type MeteredCheckError = MeteredChequeError;
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `MeteredCheque` (docs/NAMING_MIGRATION.md)"
 )]
 pub type MeteredCheck = MeteredCheque;
@@ -753,7 +794,7 @@ mod tests {
     const EXPIRY: u64 = 1_900_000_000;
 
     fn xcr(credits: u64) -> Amount {
-        Amount::from_credits(credits).unwrap()
+        Amount::from_credits(u128::from(credits)).unwrap()
     }
 
     fn bob_address() -> Address {

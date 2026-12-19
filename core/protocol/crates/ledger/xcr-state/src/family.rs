@@ -41,7 +41,8 @@
 //!   keeps for queries: it is **not** part of the state root, and each node stamps the time
 //!   it saw the payment. At most [`MAX_SPENDS_KEPT_PER_KEY`] per key are kept.
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Hash, U32, U64};

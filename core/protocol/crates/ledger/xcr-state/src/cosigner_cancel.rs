@@ -44,6 +44,7 @@
 //! `effective_copilot` for the key in force at a seal's time, so every node gets the same
 //! answer from the same record.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::cosigner_cancel::{CopilotChange, CopilotRecord};
 use xcr_contracts::wire::{Addr, Opt, Pubkey, U64};

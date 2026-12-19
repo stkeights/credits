@@ -34,7 +34,8 @@
 
 //! The oracle-report update of UpsertPriceOrFreeTransfer.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
 
 use xcr_contracts::free_transfers::FREE_TRANSFER_MIN_BALANCE_BITS;
 use xcr_primitives::Address;
@@ -42,9 +43,9 @@ use xcr_primitives::Address;
 use crate::ledger_state::LedgerState;
 use crate::state_leaves::price_feed_leaf_hash;
 
-/// Minimum live Account balance (`1.000000 XCR`) a price-feed reporter must continue holding
+/// Minimum live Account balance (`1 XCR`) a price-feed reporter must continue holding
 /// for its report to count in the trimmed median or hold a reporter slot.
-pub const ORACLE_MIN_REPORTER_BALANCE_BITS: u64 = FREE_TRANSFER_MIN_BALANCE_BITS;
+pub const ORACLE_MIN_REPORTER_BALANCE_BITS: u128 = FREE_TRANSFER_MIN_BALANCE_BITS;
 /// Maximum age (`24 hours`) before a price-feed report is considered stale.
 pub const MAX_ORACLE_AGE_SECS: u64 = 86_400;
 /// Maximum distinct active price feeds tracked on-chain before stale feeds may be evicted.
@@ -106,25 +107,37 @@ impl LedgerState {
         if let Some((feed, rep, price, ts)) = oracle_report {
             if !self.price_feeds.contains_key(&feed)
                 && self.price_feeds.len() >= MAX_ACTIVE_PRICE_FEEDS
-                && let Some(stale_feed) = self.evictable_oracle_feed(ts)
-                && let Some(evicted_reps) = self.price_feeds.remove(&stale_feed)
-                && update_acc
             {
-                for (r, (old_p, old_ts)) in evicted_reps {
-                    self.state_tree
-                        .remove(&price_feed_leaf_hash(&stale_feed, &r, old_p, old_ts));
+                let Some(stale_feed) = self.evictable_oracle_feed(ts) else {
+                    return; // Hard cap: all feeds are active/fresh.
+                };
+                if let Some(evicted_reps) = self.price_feeds.remove(&stale_feed)
+                    && update_acc
+                {
+                    for (r, (old_p, old_ts)) in evicted_reps {
+                        self.state_tree.remove(&price_feed_leaf_hash(
+                            &stale_feed,
+                            &r,
+                            old_p,
+                            old_ts,
+                        ));
+                    }
                 }
             }
             if let Some(reps) = self.price_feeds.get(&feed)
                 && !reps.contains_key(&rep)
                 && reps.len() >= MAX_REPORTERS_PER_FEED
-                && let Some(victim) = self.evictable_oracle_reporter(&feed, ts)
-                && let Some(reps_mut) = self.price_feeds.get_mut(&feed)
-                && let Some((old_p, old_ts)) = reps_mut.remove(&victim)
-                && update_acc
             {
-                self.state_tree
-                    .remove(&price_feed_leaf_hash(&feed, &victim, old_p, old_ts));
+                let Some(victim) = self.evictable_oracle_reporter(&feed, ts) else {
+                    return; // Hard cap: all reporters on this feed are active/fresh.
+                };
+                if let Some(reps_mut) = self.price_feeds.get_mut(&feed)
+                    && let Some((old_p, old_ts)) = reps_mut.remove(&victim)
+                    && update_acc
+                {
+                    self.state_tree
+                        .remove(&price_feed_leaf_hash(&feed, &victim, old_p, old_ts));
+                }
             }
             let new_h = update_acc.then(|| price_feed_leaf_hash(&feed, &rep, price, ts));
             let old_entry = if let Some(reps) = self.price_feeds.get_mut(&feed) {

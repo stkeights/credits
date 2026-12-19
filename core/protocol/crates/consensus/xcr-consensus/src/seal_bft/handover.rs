@@ -50,6 +50,7 @@
 
 use super::messages::{take_array, take_signature, take_u16, take_u64};
 use super::*;
+use alloc::vec::Vec;
 
 const HANDOVER_TAG: &str = "XCR.CONSENSUS.SEAL_HANDOVER.V1";
 
@@ -100,17 +101,43 @@ impl HandoverVote {
     /// The signer's weight if it is a member of `committee`, the committee the seal of
     /// `from_epoch` elected, and signed this vote.
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
+        self.verify_cached(chain, committee, None)
+    }
+
+    /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    pub fn verify_cached(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> Option<u64> {
         if committee.epoch.0 != self.from_epoch.0.checked_add(1)?
             || self.to_epoch <= self.from_epoch
         {
             return None;
         }
-        verify_member_signature(
+        verify_member_signature_cached(
             committee,
             &self.validator,
             &self.signing_message(chain),
             &self.signature,
+            cache,
         )
+    }
+
+    /// [`Self::verify`] additionally enforcing `to_epoch - from_epoch == checkpoint_interval`.
+    pub fn verify_with_interval(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        checkpoint_interval: u64,
+    ) -> Option<u64> {
+        if checkpoint_interval == 0
+            || self.to_epoch.0.checked_sub(self.from_epoch.0) != Some(checkpoint_interval)
+        {
+            return None;
+        }
+        self.verify(chain, committee)
     }
 
     /// `from epoch (8) ‖ from seal id (32) ‖ to epoch (8) ‖ to seal id (32) ‖ validator (32) ‖
@@ -213,6 +240,16 @@ impl HandoverCertificate {
     /// comes from a distinct member of it and verifies, and the signers' weight reaches
     /// [`QuorumCommittee::quorum_threshold`].
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
+        self.verify_cached(chain, committee, None)
+    }
+
+    /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    pub fn verify_cached(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> bool {
         if self.from_epoch.0.checked_add(1) != Some(committee.epoch.0)
             || self.to_epoch <= self.from_epoch
             || self.signatures.is_empty()
@@ -233,13 +270,33 @@ impl HandoverCertificate {
             if !seen.insert(signed.validator) {
                 return false;
             }
-            match verify_member_signature(committee, &signed.validator, &message, &signed.signature)
-            {
+            match verify_member_signature_cached(
+                committee,
+                &signed.validator,
+                &message,
+                &signed.signature,
+                cache,
+            ) {
                 Some(w) => weight += u128::from(w),
                 None => return false,
             }
         }
         weight >= u128::from(committee.quorum_threshold())
+    }
+
+    /// [`Self::verify`] additionally enforcing `to_epoch - from_epoch == checkpoint_interval`.
+    pub fn verify_with_interval(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        checkpoint_interval: u64,
+    ) -> bool {
+        if checkpoint_interval == 0
+            || self.to_epoch.0.checked_sub(self.from_epoch.0) != Some(checkpoint_interval)
+        {
+            return false;
+        }
+        self.verify(chain, committee)
     }
 
     /// The members of `committee` whose handover signatures verify against their keys in it,

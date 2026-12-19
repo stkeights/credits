@@ -37,6 +37,7 @@
 //! [`StoredGuardianKey`] is an account's registered vault guardian key. It is part of
 //! the state root.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Hash, U32, U64};
 use xcr_crypto::domain_hash;

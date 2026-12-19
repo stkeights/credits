@@ -94,53 +94,24 @@ mod telemetry_wire_tests {
     }
 }
 
-/// The retired phone-mining messages still decode, so a node can refuse them by name.
+/// The retired phone-mining messages are rejected on decode.
 mod retired_mining_wire_tests {
     use super::*;
 
     #[test]
-    fn mining_job_and_share_submission_round_trip() {
-        let req = NodeRpcRequest::GetMiningJob;
-        let bytes = req.encode();
-        assert_eq!(bytes, vec![160]);
-        assert_eq!(bytes.len(), req.encoded_size_hint());
-        assert_eq!(NodeRpcRequest::decode(&bytes), Some(req));
-
-        let pk = PublicKey {
-            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
-            merkle_root: Hash32([9; 32]),
-        };
-        let req = NodeRpcRequest::SubmitEarnOnlyShare {
-            epoch: EpochId(1_440),
-            nonce: 0xdead_beef,
-            signal_bits: 0,
-            author_pubkey: pk,
-        };
-        let bytes = req.encode();
-        assert_eq!(bytes[0], 161);
-        assert_eq!(bytes.len(), req.encoded_size_hint());
-        assert_eq!(NodeRpcRequest::decode(&bytes), Some(req));
-        // Trailing bytes are refused, as for every request.
-        let mut long = bytes.clone();
-        long.push(0);
-        assert!(NodeRpcRequest::decode(&long).is_none());
-
-        let resp = NodeRpcResponse::MiningJob {
-            epoch: EpochId(1_440),
-            epoch_seed: Hash32([3; 32]),
-            min_cpu_zero_bits: 8,
-            scratchpad_words: 262_144,
-            rounds: 4_096,
-            ms_left_in_epoch: 41_000,
-            mining_open: true,
-        };
-        let bytes = resp.encode();
-        assert_eq!(bytes[0], 95);
-        assert_eq!(bytes.len(), resp.encoded_size_hint());
-        assert_eq!(NodeRpcResponse::decode(&bytes), Some(resp));
-        let mut bad = bytes.clone();
-        *bad.last_mut().unwrap() = 2;
-        assert!(NodeRpcResponse::decode(&bad).is_none());
+    fn mining_job_and_share_submission_are_rejected() {
+        for tag in [7u8, 160, 161] {
+            assert!(RETIRED_REQUEST_TAGS.contains(&tag));
+            assert_eq!(NodeRpcRequest::decode(&[tag]), None);
+            let mut body = vec![tag];
+            body.extend_from_slice(&[0u8; 64]);
+            assert_eq!(NodeRpcRequest::decode(&body), None);
+        }
+        assert!(RETIRED_RESPONSE_TAGS.contains(&95));
+        assert_eq!(NodeRpcResponse::decode(&[95]), None);
+        let mut resp_body = vec![95u8];
+        resp_body.extend_from_slice(&[0u8; 64]);
+        assert_eq!(NodeRpcResponse::decode(&resp_body), None);
     }
 }
 
@@ -203,11 +174,12 @@ mod limited_key_grant_size_tests {
     #[test]
     fn a_grant_signed_by_a_hybrid_wallet_fits_on_the_wire() {
         let req = spend_with_grant_len(MAX_LIMITED_KEY_GRANT_BYTES);
-        assert_eq!(NodeRpcRequest::decode(&req.encode()), Some(req));
-        let too_big = spend_with_grant_len(MAX_LIMITED_KEY_GRANT_BYTES + 1);
-        let mut out = Vec::new();
-        too_big.encode_into(&mut out);
-        assert!(NodeRpcRequest::decode(&out).is_none());
+        let valid = req.encode();
+        assert_eq!(NodeRpcRequest::decode(&valid), Some(req));
+        let mut too_big = vec![27u8, 0];
+        too_big.extend_from_slice(&((MAX_LIMITED_KEY_GRANT_BYTES + 1) as u32).to_le_bytes());
+        too_big.extend(std::iter::repeat_n(7u8, MAX_LIMITED_KEY_GRANT_BYTES + 1));
+        assert!(NodeRpcRequest::decode(&too_big).is_none());
     }
 }
 
@@ -341,7 +313,7 @@ mod v1_fast_pay_wire_tests {
         let mk_out = |i: u8| StealthTransferOutput {
             to_stealth: Address::from_bytes([0x40 + i; 32]),
             stealth_view_tag: i,
-            amount: Amount::from_bits(2_500 * u64::from(i)),
+            amount: Amount::from_bits(2_500 * u128::from(i)),
         };
 
         let (plain_val, plain_commit) =
@@ -427,11 +399,7 @@ mod v1_fast_pay_wire_tests {
             let id = tx_signing_digest(&chain, &kind);
             let value_commitment = custom_val.unwrap_or_else(|| plain_wire_value_commitment(&id));
             let req = NodeRpcRequest::SubmitBulletproofFastPay {
-                tx: Transaction {
-                    id,
-                    kind,
-                    signature_bytes: vec![0x6b; sig_len],
-                },
+                tx: Transaction::new(id, kind, vec![0x6b; sig_len]),
                 value_commitment,
                 bulletproof_672: Vec::new(),
             };
@@ -473,32 +441,32 @@ mod v1_fast_pay_wire_tests {
 
         // Explicit non-canonical malleability checks on RPC FAST_PAY_TAG (offset +1 vs raw fast_tx):
         let cancel_req = NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction {
-                id: Hash32::from_bytes([1; 32]),
-                kind: TransactionKind::BatchFastTransfer {
+            tx: Transaction::new(
+                Hash32::from_bytes([1; 32]),
+                TransactionKind::BatchFastTransfer {
                     from: sender,
                     outputs: Vec::new(),
                     fee: Amount::from_bits(20),
                     nonce: 1,
                     expires_epoch: EpochId(99),
                 },
-                signature_bytes: vec![3; 65],
-            },
+                vec![3; 65],
+            ),
             value_commitment: [4; 32],
             bulletproof_672: Vec::new(),
         };
         let cancel_bytes = cancel_req.encode();
-        assert_eq!(cancel_bytes[1 + 153], 2);
-        assert_eq!(cancel_bytes[1 + 154], 0);
+        assert_eq!(cancel_bytes[1 + 169], 2);
+        assert_eq!(cancel_bytes[1 + 170], 0);
 
         // Non-zero padding in hash_d[8..32] rejected:
-        for pad_idx in (1 + 121 + 8)..(1 + 153) {
+        for pad_idx in (1 + 137 + 8)..(1 + 169) {
             let mut dirty = cancel_bytes.clone();
             dirty[pad_idx] = 0xff;
             assert_eq!(NodeRpcRequest::decode(&dirty), None);
         }
-        // Dirty word2_addr / byte_a / u64_a when count == 0 rejected:
-        for dirty_idx in [1 + 64, 1 + 95, 1 + 96, 1 + 97, 1 + 104] {
+        // Dirty word2_addr / byte_a / u128_a when count == 0 rejected:
+        for dirty_idx in [1 + 64, 1 + 95, 1 + 96, 1 + 97, 1 + 112] {
             let mut dirty = cancel_bytes.clone();
             dirty[dirty_idx] = 1;
             assert_eq!(NodeRpcRequest::decode(&dirty), None);
@@ -652,17 +620,15 @@ mod stage1_rpc_wire_tests {
 
         // SubmitLocalityBridgeCommit rejects empty or oversized target_locator_bytes.
         for bad_len in [0, MAX_LOCALITY_TARGET_LOCATOR_BYTES + 1] {
-            let bad = NodeRpcRequest::SubmitLocalityBridgeCommit {
-                source_zone_id: 1,
-                target_zone_id: 2,
-                source_epoch: EpochId(1),
-                burned_on_source: Amount::from_bits(1),
-                claimable_on_target: Amount::from_bits(1),
-                stark_state_root: Hash32::ZERO,
-                target_locator_bytes: vec![1; bad_len],
-            };
-            let mut raw = Vec::new();
-            bad.encode_into(&mut raw);
+            let mut raw = vec![239u8];
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&2u32.to_le_bytes());
+            raw.extend_from_slice(&1u64.to_le_bytes());
+            raw.extend_from_slice(&1u128.to_le_bytes());
+            raw.extend_from_slice(&1u128.to_le_bytes());
+            raw.extend_from_slice(&[0u8; 32]);
+            raw.extend_from_slice(&(bad_len as u32).to_le_bytes());
+            raw.extend(std::iter::repeat_n(1u8, bad_len));
             assert_eq!(NodeRpcRequest::decode(&raw), None);
         }
 
@@ -724,47 +690,323 @@ mod stage1_rpc_wire_tests {
 
         // StateCommitmentInfo rejects empty or >128 bytes.
         for bad_len in [0, MAX_STATE_COMMITMENT_WIRE_BYTES + 1] {
-            let mut raw = Vec::new();
-            NodeRpcResponse::StateCommitmentInfo {
-                epoch: EpochId(1),
-                commitment_bytes: vec![1; bad_len],
-            }
-            .encode_into(&mut raw);
+            let mut raw = vec![143u8];
+            raw.extend_from_slice(&1u64.to_le_bytes());
+            raw.extend_from_slice(&(bad_len as u32).to_le_bytes());
+            raw.extend(std::iter::repeat_n(1u8, bad_len));
             assert_eq!(NodeRpcResponse::decode(&raw), None);
         }
 
         // TransportLocators rejects >32 records, empty record, or >2048B record.
-        let mut too_many = Vec::new();
-        NodeRpcResponse::TransportLocators {
-            records: vec![vec![1]; MAX_TRANSPORT_LOCATORS_REPLY + 1],
+        let mut too_many = vec![145u8, (MAX_TRANSPORT_LOCATORS_REPLY + 1) as u8];
+        for _ in 0..=MAX_TRANSPORT_LOCATORS_REPLY {
+            too_many.extend_from_slice(&1u32.to_le_bytes());
+            too_many.push(1);
         }
-        .encode_into(&mut too_many);
         assert_eq!(NodeRpcResponse::decode(&too_many), None);
 
-        let mut empty_rec = Vec::new();
-        NodeRpcResponse::TransportLocators {
-            records: vec![Vec::new()],
-        }
-        .encode_into(&mut empty_rec);
+        let mut empty_rec = vec![145u8, 1];
+        empty_rec.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(NodeRpcResponse::decode(&empty_rec), None);
 
-        let mut over_rec = Vec::new();
-        NodeRpcResponse::TransportLocators {
-            records: vec![vec![1; MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1]],
-        }
-        .encode_into(&mut over_rec);
+        let mut over_rec = vec![145u8, 1];
+        over_rec
+            .extend_from_slice(&((MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1) as u32).to_le_bytes());
+        over_rec.extend(std::iter::repeat_n(
+            1u8,
+            MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1,
+        ));
         assert_eq!(NodeRpcResponse::decode(&over_rec), None);
 
         // LocalityBridgeStatus rejects message > 256 bytes.
-        let mut over_msg = Vec::new();
-        NodeRpcResponse::LocalityBridgeStatus {
-            accepted: false,
-            nullifier: Hash32::ZERO,
-            pending_outbox: 0,
-            delivered_count: 0,
-            message: "x".repeat(MAX_LOCALITY_STATUS_MESSAGE_BYTES + 1),
-        }
-        .encode_into(&mut over_msg);
+        let mut over_msg = vec![146u8, 0];
+        over_msg.extend_from_slice(&[0u8; 32 + 4 + 4]);
+        over_msg.extend_from_slice(&((MAX_LOCALITY_STATUS_MESSAGE_BYTES + 1) as u32).to_le_bytes());
+        over_msg.extend(std::iter::repeat_n(
+            b'x',
+            MAX_LOCALITY_STATUS_MESSAGE_BYTES + 1,
+        ));
         assert_eq!(NodeRpcResponse::decode(&over_msg), None);
+    }
+
+    #[test]
+    fn widened_u128_money_price_fee_and_u64_pool_pagination_round_trip() {
+        let pk = PublicKey {
+            scheme: SignatureScheme::AccountSchnorr25519,
+            merkle_root: Hash32([0x55; 32]),
+        };
+        let big_u128: u128 = u128::from(u64::MAX) + 123_456_789_012_345;
+        let big_index: u64 = u64::from(u32::MAX) + 999_999;
+
+        let reqs = [
+            NodeRpcRequest::GetPqPoolNotes {
+                start_index: big_index,
+            },
+            NodeRpcRequest::PlaceOrder {
+                order_id: Hash32([1; 32]),
+                maker: Address([2; 32]),
+                maker_pubkey: pk,
+                asset_id: Hash32([3; 32]),
+                is_sell_asset: false,
+                asset_units: 10,
+                price_bits_per_unit: big_u128,
+                immediate_or_cancel: false,
+                fee: Amount::from_bits(big_u128),
+                salt: [4; 16],
+                signature_bytes: vec![5; 65],
+            },
+            NodeRpcRequest::ConvertingPayment {
+                tx_id: Hash32([1; 32]),
+                payer: Address([2; 32]),
+                payer_pubkey: pk,
+                recipient: Address([3; 32]),
+                in_asset_id: Hash32([4; 32]),
+                max_in_units: 50,
+                out_asset_id: None,
+                min_out_amount_or_units: big_u128,
+                fee: Amount::from_bits(10),
+                salt: [5; 16],
+                signature_bytes: vec![6; 65],
+            },
+            NodeRpcRequest::BestPriceSwap {
+                tx_id: Hash32([1; 32]),
+                trader: Address([2; 32]),
+                trader_pubkey: pk,
+                asset_id: Hash32([3; 32]),
+                is_buy_asset: true,
+                amount_in_bits_or_units: big_u128,
+                min_out_units_or_bits: big_u128 + 1,
+                fee: Amount::from_bits(10),
+                salt: [4; 16],
+                signature_bytes: vec![5; 65],
+            },
+            NodeRpcRequest::BurnWithReceipt {
+                burn_id: Hash32([1; 32]),
+                burner: Address([2; 32]),
+                burner_pubkey: pk,
+                asset_id: None,
+                amount_bits_or_units: big_u128,
+                memo: "era1-burn".to_owned(),
+                fee: Amount::from_bits(10),
+                salt: [3; 16],
+                signature_bytes: vec![4; 65],
+            },
+            NodeRpcRequest::BindOrUseRestrictedKey {
+                is_execute: true,
+                tx_id: Hash32([1; 32]),
+                owner: Address([2; 32]),
+                actor_pubkey: pk,
+                proxy_pubkey: pk,
+                role: 2,
+                target_id: Hash32([3; 32]),
+                vote_choice_or_side: 1,
+                units: 7,
+                price_bits: big_u128,
+                fee: Amount::from_bits(10),
+                salt: [4; 16],
+                signature_bytes: vec![5; 65],
+            },
+        ];
+        for req in reqs {
+            let bytes = req.encode();
+            assert_eq!(bytes.len(), req.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&bytes), Some(req));
+        }
+
+        let resps = [
+            NodeRpcResponse::PqPoolNotes {
+                total_notes: big_index + 50,
+                start_index: big_index,
+                pool_balance: Amount::from_bits(big_u128),
+                root: [9; 32],
+                notes: vec![vec![1, 2, 3]],
+            },
+            NodeRpcResponse::OrderBookSnapshot {
+                orders: vec![(
+                    Hash32([1; 32]),
+                    Address([2; 32]),
+                    Hash32([3; 32]),
+                    true,
+                    10,
+                    big_u128,
+                    Amount::from_bits(big_u128),
+                )],
+            },
+            NodeRpcResponse::RestrictedKeyInfo {
+                found: true,
+                role: 2,
+                proxy_pubkey: Some(pk),
+                bind_id: Hash32([4; 32]),
+                band_bytes: Vec::new(),
+                day: 20_000,
+                units_today: 5,
+                fee_bits_today: big_u128,
+            },
+            NodeRpcResponse::WorkCreditRate {
+                epoch: EpochId(99),
+                work_per_credit_micros_ema: 1_000_000,
+                last_verified_work: 500_000,
+                last_distributed_bits: big_u128,
+            },
+            NodeRpcResponse::FeeMarketInfo {
+                epoch: EpochId(99),
+                elastic_active: true,
+                fast_pay_min_fee_bits: big_u128,
+                contract_min_fee_bits: big_u128 + 1,
+                pool_min_fee_bits: big_u128 + 2,
+            },
+        ];
+        for resp in resps {
+            let bytes = resp.encode();
+            assert_eq!(bytes.len(), resp.encoded_size_hint());
+            assert_eq!(NodeRpcResponse::decode(&bytes), Some(resp));
+        }
+    }
+}
+
+mod compact_shielded_headers_wire_tests {
+    use super::*;
+    use crate::wire_test_kit::{
+        XorShift, assert_never_panics, hostile_variants, length_bombs, mutations,
+    };
+
+    #[test]
+    fn compact_headers_request_and_response_round_trip_bounds_and_hostile_fuzz() {
+        let reqs = [
+            (
+                NodeRpcRequest::GetPqPoolCompactHeaders {
+                    start_index: 0,
+                    shard_hint: None,
+                    limit: 0,
+                },
+                12usize,
+            ),
+            (
+                NodeRpcRequest::GetPqPoolCompactHeaders {
+                    start_index: u64::from(u32::MAX) + 77_777,
+                    shard_hint: Some(0x1234),
+                    limit: MAX_COMPACT_HEADERS_PER_REPLY as u16,
+                },
+                14usize,
+            ),
+            (
+                NodeRpcRequest::GetPqPoolCompactHeaders {
+                    start_index: u64::MAX,
+                    shard_hint: Some(u16::MAX),
+                    limit: u16::MAX,
+                },
+                14usize,
+            ),
+        ];
+
+        let mut rng = XorShift::new(0x434f_4d50_4143);
+        for (req, expected_len) in reqs {
+            let bytes = req.encode();
+            assert_eq!(bytes[0], 245);
+            assert_eq!(bytes.len(), expected_len);
+            assert_eq!(bytes.len(), req.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&bytes), Some(req.clone()));
+
+            // Truncation and trailing bytes rejected.
+            assert!(NodeRpcRequest::decode(&bytes[..bytes.len() - 1]).is_none());
+            let mut trailed = bytes.clone();
+            trailed.push(0);
+            assert!(NodeRpcRequest::decode(&trailed).is_none());
+
+            // Must also work cleanly inside `WithCookie` and `WithAdminToken`.
+            let cookie = NodeRpcRequest::WithCookie {
+                cookie: [1, 2, 3, 4, 5, 6, 7, 8],
+                inner: Box::new(req.clone()),
+            };
+            assert_eq!(NodeRpcRequest::decode(&cookie.encode()), Some(cookie));
+            let admin = NodeRpcRequest::WithAdminToken {
+                token: [0xaa; 32],
+                inner: Box::new(req),
+            };
+            assert_eq!(NodeRpcRequest::decode(&admin.encode()), Some(admin));
+
+            for m in mutations(&bytes) {
+                if let Some(accepted) = NodeRpcRequest::decode(&m) {
+                    assert_eq!(accepted.encode(), m, "non-canonical compact header request");
+                }
+            }
+            let hostile = hostile_variants(&mut rng, &bytes, 300).chain(length_bombs(&bytes));
+            assert_never_panics("GetPqPoolCompactHeaders", hostile, NodeRpcRequest::decode);
+        }
+
+        // Invalid Option<u16> discriminant (`2..=255`) for `shard_hint` must be rejected.
+        for bad_opt in [2u8, 3, 0x7f, 0xff] {
+            let mut bad = vec![245u8];
+            bad.extend_from_slice(&0u64.to_le_bytes());
+            bad.push(bad_opt);
+            bad.extend_from_slice(&16u16.to_le_bytes());
+            assert_eq!(NodeRpcRequest::decode(&bad), None);
+        }
+
+        // Response round-trip: empty, typical, and exact MAX_COMPACT_HEADERS_PER_REPLY (4,096).
+        let mk_header = |i: usize| -> (u8, [u8; 32], u16) {
+            let mut pk = [0u8; 32];
+            pk[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            pk[31] = (i.wrapping_mul(37) & 0xff) as u8;
+            ((i & 0xff) as u8, pk, (i % 1024) as u16)
+        };
+        let resps = [
+            NodeRpcResponse::PqPoolCompactHeaders {
+                total_notes: 0,
+                start_index: 0,
+                headers: Vec::new(),
+            },
+            NodeRpcResponse::PqPoolCompactHeaders {
+                total_notes: u64::from(u32::MAX) + 123_456,
+                start_index: u64::from(u32::MAX) + 123_400,
+                headers: (0..5).map(mk_header).collect(),
+            },
+            NodeRpcResponse::PqPoolCompactHeaders {
+                total_notes: 100_000,
+                start_index: 4_096,
+                headers: (0..MAX_COMPACT_HEADERS_PER_REPLY).map(mk_header).collect(),
+            },
+        ];
+
+        for resp in resps {
+            let header_count = match &resp {
+                NodeRpcResponse::PqPoolCompactHeaders { headers, .. } => headers.len(),
+                _ => unreachable!(),
+            };
+            let bytes = resp.encode();
+            assert_eq!(bytes[0], 148);
+            // Exact wire size: tag(1) + total_notes(8) + start_index(8) + count(2) + 35 * len.
+            assert_eq!(bytes.len(), 1 + 8 + 8 + 2 + header_count * 35);
+            assert_eq!(bytes.len(), resp.encoded_size_hint());
+            assert!(bytes.len() <= crate::MAX_FRAGMENTED_PACKET_BYTES);
+            assert_eq!(NodeRpcResponse::decode(&bytes), Some(resp));
+
+            assert!(NodeRpcResponse::decode(&bytes[..bytes.len() - 1]).is_none());
+            let mut trailed = bytes.clone();
+            trailed.push(0);
+            assert!(NodeRpcResponse::decode(&trailed).is_none());
+
+            let rounds = if header_count > 64 { 40 } else { 300 };
+            let hostile = hostile_variants(&mut rng, &bytes, rounds).chain(length_bombs(&bytes));
+            assert_never_panics("PqPoolCompactHeaders", hostile, NodeRpcResponse::decode);
+        }
+
+        // Declared header count above MAX_COMPACT_HEADERS_PER_REPLY (4,097) is rejected even with
+        // full backing bytes, and huge forged count in a tiny packet never allocates or panics.
+        let mut over = vec![148u8];
+        over.extend_from_slice(&5_000u64.to_le_bytes());
+        over.extend_from_slice(&0u64.to_le_bytes());
+        over.extend_from_slice(&((MAX_COMPACT_HEADERS_PER_REPLY + 1) as u16).to_le_bytes());
+        over.extend(std::iter::repeat_n(
+            0u8,
+            (MAX_COMPACT_HEADERS_PER_REPLY + 1) * 35,
+        ));
+        assert_eq!(NodeRpcResponse::decode(&over), None);
+
+        let mut bomb = vec![148u8];
+        bomb.extend_from_slice(&u64::MAX.to_le_bytes());
+        bomb.extend_from_slice(&0u64.to_le_bytes());
+        bomb.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(NodeRpcResponse::decode(&bomb), None);
     }
 }

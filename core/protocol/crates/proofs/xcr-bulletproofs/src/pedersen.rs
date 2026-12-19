@@ -54,13 +54,29 @@ impl BlindedCommitment {
     }
 }
 
+/// Converts a `u128` amount (in bits) into a canonical Curve25519 scalar (`2^128 < l`).
+#[inline]
+pub(crate) const fn scalar_from_u128(v: u128) -> Scalar {
+    let mut out = [0u8; 32];
+    let b = v.to_le_bytes();
+    let mut i = 0;
+    while i < 16 {
+        out[i] = b[i];
+        i += 1;
+    }
+    Scalar(out)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PedersenCommitment(pub EdwardsPoint);
 
 impl PedersenCommitment {
     #[inline]
     pub fn commit(amount: Amount, blinding: Scalar) -> Self {
-        Self(EdwardsPoint::commit_pedersen_ct(amount.bits(), &blinding))
+        let mut val_scalar = scalar_from_u128(amount.bits());
+        let pt = EdwardsPoint::mul_double_ct(&val_scalar, &blinding);
+        xcr_crypto::zeroize_bytes(&mut val_scalar.0);
+        Self(pt)
     }
 
     #[inline]

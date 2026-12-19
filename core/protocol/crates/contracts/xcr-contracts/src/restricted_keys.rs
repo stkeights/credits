@@ -71,8 +71,147 @@
 //! far below `B`) is as dangerous as no band, up to the daily caps: the owner must move the band
 //! or revoke the key. Units count against the day when the order is placed, filled or not.
 
-use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
+use alloc::vec::Vec;
+use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+
+/// Maximum number of [`AgentQuotaPolicy`] entries bound to a single owner account (`Stage-2 #17`).
+pub const MAX_AGENT_POLICIES_PER_ACCOUNT: usize = 16;
+
+/// Maximum number of explicit recipient addresses allowed in [`AgentQuotaPolicy::allowed_recipients`].
+pub const MAX_AGENT_ALLOWLIST: usize = 16;
+
+/// Autonomous AI-agent spend-guardrail policy bound to an owner account (`Stage-2 #17`).
+///
+/// Enforces immediate owner kill-switch (`revoked_by_owner`), per-transaction cap
+/// (`max_bits_per_tx`), per-epoch cumulative cap (`max_bits_per_epoch`), and an optional
+/// recipient allowlist (`allowed_recipients`; when non-empty, only listed recipients are allowed;
+/// capped at [`MAX_AGENT_ALLOWLIST`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentQuotaPolicy {
+    pub agent_key: PublicKey,
+    pub max_bits_per_epoch: u128,
+    pub max_bits_per_tx: u128,
+    pub allowed_recipients: Vec<Address>,
+    pub revoked_by_owner: bool,
+}
+
+impl AgentQuotaPolicy {
+    /// Immediately trips the owner kill-switch, blocking all future agent spends.
+    #[inline]
+    pub const fn revoke(&mut self) {
+        self.revoked_by_owner = true;
+    }
+
+    /// Validates structural bounds (`max_bits_per_tx > 0`, `max_bits_per_tx <= max_bits_per_epoch`,
+    /// `allowed_recipients.len() <= MAX_AGENT_ALLOWLIST`).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_bits_per_tx == 0 || self.max_bits_per_epoch == 0 {
+            return Err("agent quota caps must be > 0");
+        }
+        if self.max_bits_per_tx > self.max_bits_per_epoch {
+            return Err("agent per-tx cap cannot exceed per-epoch cap");
+        }
+        if self.allowed_recipients.len() > MAX_AGENT_ALLOWLIST {
+            return Err("agent allowlist exceeds MAX_AGENT_ALLOWLIST");
+        }
+        Ok(())
+    }
+
+    /// Checks whether an AI agent may spend `amount_bits` to `recipient` given `epoch_spent_bits`
+    /// already consumed in the current epoch, returning the updated cumulative epoch spend on
+    /// success.
+    ///
+    /// Enforces:
+    /// 1. Immediate owner kill-switch (`revoked_by_owner`).
+    /// 2. Policy structural validity (`validate()`).
+    /// 3. Positive spend amount (`amount_bits > 0`).
+    /// 4. Recipient allowlist membership (when `allowed_recipients` is non-empty).
+    /// 5. Per-transaction cap (`amount_bits <= max_bits_per_tx`).
+    /// 6. Checked per-epoch cumulative cap (`epoch_spent_bits + amount_bits <= max_bits_per_epoch`).
+    pub fn check_spend(
+        &self,
+        amount_bits: u128,
+        epoch_spent_bits: u128,
+        recipient: &Address,
+    ) -> Result<u128, &'static str> {
+        if self.revoked_by_owner {
+            return Err("agent quota policy revoked by owner");
+        }
+        self.validate()?;
+        if amount_bits == 0 {
+            return Err("agent spend amount must be > 0");
+        }
+        if !self.allowed_recipients.is_empty() && !self.allowed_recipients.contains(recipient) {
+            return Err("recipient not in agent allowlist");
+        }
+        if amount_bits > self.max_bits_per_tx {
+            return Err("agent spend exceeds per-tx cap");
+        }
+        let new_epoch_spent = epoch_spent_bits
+            .checked_add(amount_bits)
+            .ok_or("agent epoch spend overflow")?;
+        if new_epoch_spent > self.max_bits_per_epoch {
+            return Err("agent spend exceeds per-epoch cap");
+        }
+        Ok(new_epoch_spent)
+    }
+
+    /// Canonical encoding:
+    /// `scheme(1) || key_root(32) || max_bits_per_epoch(16) || max_bits_per_tx(16) || revoked(1) || allowlist_len(1) || allowlist(32 * len)`.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(67 + self.allowed_recipients.len() * 32);
+        out.push(self.agent_key.scheme as u8);
+        out.extend_from_slice(self.agent_key.merkle_root.as_bytes());
+        out.extend_from_slice(&self.max_bits_per_epoch.to_le_bytes());
+        out.extend_from_slice(&self.max_bits_per_tx.to_le_bytes());
+        out.push(u8::from(self.revoked_by_owner));
+        out.push(self.allowed_recipients.len() as u8);
+        for addr in &self.allowed_recipients {
+            out.extend_from_slice(addr.as_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decodes a canonical [`AgentQuotaPolicy`], rejecting unknown schemes, invalid flags,
+    /// oversized allowlists, or trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 67 {
+            return None;
+        }
+        let scheme = SignatureScheme::from_u8(bytes[0])?;
+        let merkle_root = Hash32::from_bytes(bytes[1..33].try_into().ok()?);
+        let max_bits_per_epoch = u128::from_le_bytes(bytes[33..49].try_into().ok()?);
+        let max_bits_per_tx = u128::from_le_bytes(bytes[49..65].try_into().ok()?);
+        let revoked_by_owner = match bytes[65] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let n = usize::from(bytes[66]);
+        if n > MAX_AGENT_ALLOWLIST || bytes.len() != 67 + n * 32 {
+            return None;
+        }
+        let mut allowed_recipients = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = 67 + i * 32;
+            allowed_recipients.push(Address::from_bytes(bytes[off..off + 32].try_into().ok()?));
+        }
+        let policy = Self {
+            agent_key: PublicKey {
+                scheme,
+                merkle_root,
+            },
+            max_bits_per_epoch,
+            max_bits_per_tx,
+            allowed_recipients,
+            revoked_by_owner,
+        };
+        policy.validate().ok()?;
+        Some(policy)
+    }
+}
 
 pub const KEY_ROLE_REVOKE: u8 = 0;
 pub const KEY_ROLE_POLL_ONLY: u8 = 1;
@@ -122,7 +261,7 @@ pub fn restricted_key_use_digest(
     target_id: &Hash32,
     vote_choice_or_side: u8,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     salt: &[u8; 16],
 ) -> Hash32 {
     chain_domain_hash(
@@ -155,18 +294,18 @@ pub struct TradeKeyBand {
     /// The one token the key may trade.
     pub asset_id: Hash32,
     /// The key may not sell a unit for less than this many bits. Above zero.
-    pub min_sell_price_bits: u64,
+    pub min_sell_price_bits: u128,
     /// The key may not buy a unit for more than this many bits. Never above
     /// `min_sell_price_bits`. Zero means the key cannot buy at all.
-    pub max_buy_price_bits: u64,
+    pub max_buy_price_bits: u128,
     /// The most units in one order, if the owner sets one.
     pub max_units_per_order: Option<u64>,
     /// The most units, bought and sold together, in orders placed in one day.
     pub max_units_per_day: u64,
     /// The highest network fee the key may attach to one order.
-    pub max_fee_bits_per_order: u64,
+    pub max_fee_bits_per_order: u128,
     /// The most network fees the key may spend in one day.
-    pub max_fee_bits_per_day: u64,
+    pub max_fee_bits_per_day: u128,
 }
 
 /// Why a band is refused when the owner binds it.
@@ -206,8 +345,8 @@ impl core::fmt::Display for TradeKeyBandError {
 }
 
 impl TradeKeyBand {
-    /// Bytes of an encoded band.
-    pub const ENCODED_LEN: usize = 32 + 8 + 8 + 9 + 8 + 8 + 8;
+    /// Bytes of an encoded band (`32 + 16 + 16 + 9 + 8 + 16 + 16 = 113`).
+    pub const ENCODED_LEN: usize = 32 + 16 + 16 + 9 + 8 + 16 + 16;
 
     /// Whether an owner may bind this band.
     pub const fn validate(&self) -> Result<(), TradeKeyBandError> {
@@ -242,15 +381,15 @@ impl TradeKeyBand {
     pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
         let mut out = [0u8; Self::ENCODED_LEN];
         out[0..32].copy_from_slice(self.asset_id.as_bytes());
-        out[32..40].copy_from_slice(&self.min_sell_price_bits.to_le_bytes());
-        out[40..48].copy_from_slice(&self.max_buy_price_bits.to_le_bytes());
+        out[32..48].copy_from_slice(&self.min_sell_price_bits.to_le_bytes());
+        out[48..64].copy_from_slice(&self.max_buy_price_bits.to_le_bytes());
         if let Some(per_order) = self.max_units_per_order {
-            out[48] = 1;
-            out[49..57].copy_from_slice(&per_order.to_le_bytes());
+            out[64] = 1;
+            out[65..73].copy_from_slice(&per_order.to_le_bytes());
         }
-        out[57..65].copy_from_slice(&self.max_units_per_day.to_le_bytes());
-        out[65..73].copy_from_slice(&self.max_fee_bits_per_order.to_le_bytes());
-        out[73..81].copy_from_slice(&self.max_fee_bits_per_day.to_le_bytes());
+        out[73..81].copy_from_slice(&self.max_units_per_day.to_le_bytes());
+        out[81..97].copy_from_slice(&self.max_fee_bits_per_order.to_le_bytes());
+        out[97..113].copy_from_slice(&self.max_fee_bits_per_day.to_le_bytes());
         out
     }
 
@@ -261,20 +400,23 @@ impl TradeKeyBand {
         let u64_at = |at: usize| -> Option<u64> {
             Some(u64::from_le_bytes(raw.get(at..at + 8)?.try_into().ok()?))
         };
-        let per_order = u64_at(49)?;
-        let max_units_per_order = match raw[48] {
+        let u128_at = |at: usize| -> Option<u128> {
+            Some(u128::from_le_bytes(raw.get(at..at + 16)?.try_into().ok()?))
+        };
+        let per_order = u64_at(65)?;
+        let max_units_per_order = match raw[64] {
             0 if per_order == 0 => None,
             1 => Some(per_order),
             _ => return None,
         };
         Some(Self {
             asset_id: Hash32::from_bytes(raw[0..32].try_into().ok()?),
-            min_sell_price_bits: u64_at(32)?,
-            max_buy_price_bits: u64_at(40)?,
+            min_sell_price_bits: u128_at(32)?,
+            max_buy_price_bits: u128_at(48)?,
             max_units_per_order,
-            max_units_per_day: u64_at(57)?,
-            max_fee_bits_per_order: u64_at(65)?,
-            max_fee_bits_per_day: u64_at(73)?,
+            max_units_per_day: u64_at(73)?,
+            max_fee_bits_per_order: u128_at(81)?,
+            max_fee_bits_per_day: u128_at(97)?,
         })
     }
 }
@@ -420,7 +562,7 @@ pub struct TradeKeyUsage {
     /// Units in orders placed that day, bought and sold together.
     pub units: u64,
     /// Fees attached to orders placed that day, in bits.
-    pub fee_bits: u64,
+    pub fee_bits: u128,
 }
 
 impl TradeKeyUsage {
@@ -438,17 +580,17 @@ pub enum TradeKeyOrderError {
     WrongAsset,
     /// Zero units or a zero price.
     EmptyOrder,
-    /// `units * price_bits` does not fit in 64 bits.
+    /// `units * price_bits` does not fit in 128 bits.
     QuoteOverflow,
     /// A sell below the band's lowest sell price.
     SellBelowBand {
-        price_bits: u64,
-        min_sell_price_bits: u64,
+        price_bits: u128,
+        min_sell_price_bits: u128,
     },
     /// A buy above the band's highest buy price.
     BuyAboveBand {
-        price_bits: u64,
-        max_buy_price_bits: u64,
+        price_bits: u128,
+        max_buy_price_bits: u128,
     },
     /// More units than the band allows in one order.
     OrderTooLarge {
@@ -463,14 +605,14 @@ pub enum TradeKeyOrderError {
     },
     /// A fee above the band's highest fee for one order.
     FeeTooHigh {
-        fee_bits: u64,
-        max_fee_bits_per_order: u64,
+        fee_bits: u128,
+        max_fee_bits_per_order: u128,
     },
     /// The fee would take the day's fees past the band's daily cap.
     DailyFeesExceeded {
-        used: u64,
-        fee_bits: u64,
-        max_fee_bits_per_day: u64,
+        used: u128,
+        fee_bits: u128,
+        max_fee_bits_per_day: u128,
     },
 }
 
@@ -545,7 +687,7 @@ pub fn check_trade_key_order(
     target_id: &Hash32,
     is_sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
 ) -> Result<(), TradeKeyOrderError> {
     if *target_id != band.asset_id {
         return Err(TradeKeyOrderError::WrongAsset);
@@ -594,7 +736,7 @@ pub fn check_trade_key_order_with_caps(
     target_id: &Hash32,
     is_sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     fee: Amount,
     seal_time_unix: u64,
 ) -> Result<TradeKeyUsage, TradeKeyOrderError> {
@@ -663,8 +805,8 @@ mod tests {
         u: &TradeKeyUsage,
         is_sell: bool,
         units: u64,
-        price: u64,
-        fee: u64,
+        price: u128,
+        fee: u128,
         t: u64,
     ) -> Result<TradeKeyUsage, TradeKeyOrderError> {
         check_trade_key_order_with_caps(
@@ -704,13 +846,13 @@ mod tests {
             Err(TradeKeyBandError::BuyAboveSell)
         );
         assert_eq!(
-            bad(&|b| b.max_buy_price_bits = u64::MAX),
+            bad(&|b| b.max_buy_price_bits = u128::MAX),
             Err(TradeKeyBandError::BuyAboveSell)
         );
         // Equal edges are the tightest band that still lets the key do both.
         assert_eq!(bad(&|b| b.max_buy_price_bits = 1_100), Ok(()));
         assert_eq!(bad(&|b| b.max_buy_price_bits = 0), Ok(()));
-        assert_eq!(bad(&|b| b.min_sell_price_bits = u64::MAX), Ok(()));
+        assert_eq!(bad(&|b| b.min_sell_price_bits = u128::MAX), Ok(()));
         assert_eq!(
             bad(&|b| b.max_units_per_order = Some(0)),
             Err(TradeKeyBandError::ZeroUnitsPerOrder)
@@ -743,7 +885,7 @@ mod tests {
     fn band_encoding_is_canonical() {
         let b = band();
         let raw = b.encode();
-        assert_eq!(raw.len(), 81);
+        assert_eq!(raw.len(), 113);
         assert_eq!(TradeKeyBand::decode(&raw), Some(b));
         let mut none = b;
         none.max_units_per_order = None;
@@ -754,15 +896,15 @@ mod tests {
         zero.max_units_per_order = Some(0);
         assert_ne!(zero.encode(), none.encode());
         // Wrong lengths, a flag that is not 0 or 1, and bytes behind a 0 flag are refused.
-        assert!(TradeKeyBand::decode(&raw[..80]).is_none());
+        assert!(TradeKeyBand::decode(&raw[..112]).is_none());
         let mut long = raw.to_vec();
         long.push(0);
         assert!(TradeKeyBand::decode(&long).is_none());
         let mut flag = raw;
-        flag[48] = 2;
+        flag[64] = 2;
         assert!(TradeKeyBand::decode(&flag).is_none());
         let mut junk = none.encode();
-        junk[50] = 1;
+        junk[66] = 1;
         assert!(TradeKeyBand::decode(&junk).is_none());
     }
 
@@ -962,7 +1104,7 @@ mod tests {
         let a = asset();
         assert_eq!(check_trade_key_order(&b, &a, true, 10, 1_100), Ok(()));
         assert_eq!(
-            check_trade_key_order(&b, &a, true, 10, u64::MAX / 10),
+            check_trade_key_order(&b, &a, true, 10, u128::MAX / 10),
             Ok(())
         );
         assert_eq!(check_trade_key_order(&b, &a, false, 10, 900), Ok(()));
@@ -1006,11 +1148,11 @@ mod tests {
             })
         );
         assert_eq!(
-            check_trade_key_order(&b, &a, true, 3, u64::MAX / 2),
+            check_trade_key_order(&b, &a, true, 3, u128::MAX / 2),
             Err(TradeKeyOrderError::QuoteOverflow)
         );
         assert_eq!(
-            check_trade_key_order(&b, &a, true, u64::MAX, u64::MAX),
+            check_trade_key_order(&b, &a, true, u64::MAX, u128::MAX),
             Err(TradeKeyOrderError::QuoteOverflow)
         );
         // A band with buying off refuses every buy, whatever the price.
@@ -1084,18 +1226,18 @@ mod tests {
                 max_fee_bits_per_order: 1_000
             })
         );
-        assert!(place(&b, &TradeKeyUsage::NONE, true, 1, 1_100, u64::MAX, T0).is_err());
+        assert!(place(&b, &TradeKeyUsage::NONE, true, 1, 1_100, u128::MAX, T0).is_err());
 
         // Counters at the top of the range: adding must fail, not wrap to a small number.
         let mut huge = b;
         huge.max_units_per_order = None;
         huge.max_units_per_day = u64::MAX;
-        huge.max_fee_bits_per_order = u64::MAX;
-        huge.max_fee_bits_per_day = u64::MAX;
+        huge.max_fee_bits_per_order = u128::MAX;
+        huge.max_fee_bits_per_day = u128::MAX;
         let full = TradeKeyUsage {
             day: 20_000,
             units: u64::MAX - 1,
-            fee_bits: u64::MAX - 1,
+            fee_bits: u128::MAX - 1,
         };
         assert!(matches!(
             place(&huge, &full, false, 2, 1, 0, T0),
@@ -1110,7 +1252,7 @@ mod tests {
             Ok(TradeKeyUsage {
                 day: 20_000,
                 units: u64::MAX,
-                fee_bits: u64::MAX
+                fee_bits: u128::MAX
             })
         );
         // The per-order checks still come first under the caps.
@@ -1160,7 +1302,7 @@ mod tests {
             // Worst case for this price: every allowed unit on the losing side.
             let per_unit =
                 (real_price.saturating_sub(1_100)).max(900u128.saturating_sub(real_price));
-            let bound = 120 * per_unit + u128::from(b.max_fee_bits_per_day);
+            let bound = 120 * per_unit + b.max_fee_bits_per_day;
             let mut one_way = TradeKeyUsage::NONE;
             let losing_sell = real_price > 1_100;
             let mut loss: u128 = 0;
@@ -1179,7 +1321,7 @@ mod tests {
                 loss += 10 * per_unit;
             }
             assert!(loss + one_way_fees <= bound, "price {real_price}");
-            assert!(fees <= u128::from(b.max_fee_bits_per_day));
+            assert!(fees <= b.max_fee_bits_per_day);
             // Any price better for the thief than the edge is refused on both sides.
             assert!(place(&b, &TradeKeyUsage::NONE, true, 10, 1_099, 100, T0).is_err());
             assert!(place(&b, &TradeKeyUsage::NONE, false, 10, 901, 100, T0).is_err());
@@ -1246,5 +1388,71 @@ mod tests {
             restricted_key_signing_digest(&crate::TEST_CHAIN, &bind2, fee),
             bind2
         );
+    }
+
+    #[test]
+    fn agent_quota_policy_enforces_kill_switch_caps_and_allowlist() {
+        let agent_pk = crate::keys::account_keypair(&[0x55; 32]).public_key();
+        let api_provider = Address::from_bytes([0x11; 32]);
+        let compute_vendor = Address::from_bytes([0x22; 32]);
+        let attacker = Address::from_bytes([0x99; 32]);
+
+        let mut policy = AgentQuotaPolicy {
+            agent_key: agent_pk,
+            max_bits_per_epoch: 1_000,
+            max_bits_per_tx: 400,
+            allowed_recipients: alloc::vec![api_provider, compute_vendor],
+            revoked_by_owner: false,
+        };
+        assert_eq!(MAX_AGENT_POLICIES_PER_ACCOUNT, 16);
+        assert_eq!(MAX_AGENT_ALLOWLIST, 16);
+
+        // Canonical encode/decode roundtrip.
+        let raw = policy.encode().unwrap();
+        assert_eq!(AgentQuotaPolicy::decode(&raw), Some(policy.clone()));
+
+        // Valid spends accumulate cleanly up to epoch cap.
+        let s1 = policy.check_spend(400, 0, &api_provider).unwrap();
+        assert_eq!(s1, 400);
+        let s2 = policy.check_spend(400, s1, &compute_vendor).unwrap();
+        assert_eq!(s2, 800);
+        let s3 = policy.check_spend(200, s2, &api_provider).unwrap();
+        assert_eq!(s3, 1_000);
+
+        // Per-epoch cap exceeded (and overflow checked).
+        assert!(policy.check_spend(1, s3, &api_provider).is_err());
+        assert!(policy.check_spend(1, u128::MAX, &api_provider).is_err());
+
+        // Per-tx cap exceeded.
+        assert!(policy.check_spend(401, 0, &api_provider).is_err());
+
+        // Zero amount rejected.
+        assert!(policy.check_spend(0, 0, &api_provider).is_err());
+
+        // Non-allowlisted recipient rejected.
+        assert!(policy.check_spend(10, 0, &attacker).is_err());
+
+        // Immediate owner kill-switch blocks even valid allowlisted spends.
+        policy.revoke();
+        assert!(policy.revoked_by_owner);
+        assert!(policy.check_spend(10, 0, &api_provider).is_err());
+
+        // Empty allowlist permits any recipient while still enforcing caps.
+        let open_policy = AgentQuotaPolicy {
+            allowed_recipients: Vec::new(),
+            revoked_by_owner: false,
+            ..policy.clone()
+        };
+        assert_eq!(open_policy.check_spend(100, 0, &attacker), Ok(100));
+
+        // Oversized allowlist (> 16) rejected.
+        let over_allowlist = AgentQuotaPolicy {
+            allowed_recipients: (0..=MAX_AGENT_ALLOWLIST)
+                .map(|i| Address::from_bytes([i as u8; 32]))
+                .collect(),
+            revoked_by_owner: false,
+            ..policy
+        };
+        assert!(over_allowlist.check_spend(10, 0, &api_provider).is_err());
     }
 }

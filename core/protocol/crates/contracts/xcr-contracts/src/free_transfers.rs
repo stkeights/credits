@@ -42,15 +42,68 @@
 //! - Everyday person-to-person payments cost nothing.
 //! - Bots and automated traders pay normal fees once their 3 free transfers are used.
 
-use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use alloc::vec::Vec;
+use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, ChainDomain, Hash32};
 
 /// Number of free transfers per UTC day for funded Accounts.
 pub const FREE_TRANSFERS_PER_DAY: u8 = 3;
 
-/// The `Spending Account` balance (`1.000000 XCR`) a free transfer must leave behind, so that
-/// fee-free transfers need money that stays put and cannot be farmed by empty Accounts.
-pub const FREE_TRANSFER_MIN_BALANCE_BITS: u64 = 1_000_000;
+/// The `Spending Account` balance (`1.000000000000 XCR`) a free transfer must leave behind, so
+/// that fee-free transfers need money that stays put and cannot be farmed by empty Accounts.
+pub const FREE_TRANSFER_MIN_BALANCE_BITS: u128 = BITS_PER_CREDIT;
+
+/// Maximum share of blockspace reserved for fee-free transfers (`500 bps = 5%`, `F-04`).
+pub const FREE_TRANSFER_LANE_CAP_BPS: u16 = 500;
+
+/// Checks an optional anti-spam proof-of-work nonce for a free transfer (`F-04`).
+#[inline]
+pub fn free_transfer_pow_ok(tx_id: &Hash32, nonce: u64, min_zero_bits: u32) -> bool {
+    domain_hash(
+        "XCR.FREE_TRANSFER.POW.V1",
+        &[tx_id.as_bytes(), &nonce.to_le_bytes()],
+    )
+    .leading_zeros()
+        >= min_zero_bits
+}
+
+/// Checks an optional PoW nonce: succeeds when `min_zero_bits == 0` or `pow_nonce` satisfies
+/// [`free_transfer_pow_ok`].
+#[inline]
+pub fn free_transfer_opt_pow_ok(
+    tx_id: &Hash32,
+    pow_nonce: Option<u64>,
+    min_zero_bits: u32,
+) -> bool {
+    if min_zero_bits == 0 {
+        return true;
+    }
+    pow_nonce.is_some_and(|n| free_transfer_pow_ok(tx_id, n, min_zero_bits))
+}
+
+/// Deterministic `0..=7` priority bucket derived from `balance` (in bits) and `age_epochs`
+/// (`F-04`, zero floating point). Higher buckets receive priority in the free-transfer lane.
+pub const fn balance_age_bucket(balance: u128, age_epochs: u64) -> u8 {
+    let whole_xcr = balance / BITS_PER_CREDIT;
+    let score = whole_xcr.saturating_mul(age_epochs as u128);
+    if score == 0 {
+        0
+    } else if score < 1_000 {
+        1
+    } else if score < 10_000 {
+        2
+    } else if score < 100_000 {
+        3
+    } else if score < 1_000_000 {
+        4
+    } else if score < 10_000_000 {
+        5
+    } else if score < 100_000_000 {
+        6
+    } else {
+        7
+    }
+}
 
 pub fn free_transfer_digest(
     chain: &ChainDomain,

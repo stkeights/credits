@@ -35,6 +35,7 @@
 //! Borromean 2-ring bit-decomposition non-interactive zero-knowledge range proofs (`BitOrProof`,
 //! `RangeProof64`).
 
+use alloc::vec::Vec;
 use xcr_crypto::{EdwardsPoint, Scalar};
 use xcr_primitives::Amount;
 
@@ -77,7 +78,7 @@ impl RangeProof64 {
         if !(1..=64).contains(&bit_width) {
             return None;
         }
-        let val = amount.bits();
+        let val = u64::try_from(amount.bits()).ok()?;
         if bit_width < 64 && (val >> bit_width) != 0 {
             return None;
         }
@@ -200,7 +201,13 @@ impl RangeProof64 {
         }
 
         let b_gen = EdwardsPoint::basepoint_b();
+        #[cfg(feature = "std")]
         let h_tbl = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let h_tbl_owned =
+            xcr_crypto::PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let h_tbl = &h_tbl_owned;
         let total_bytes = commitment.to_bytes();
 
         let mut ci_pts = [EdwardsPoint::identity(); 64];
@@ -282,7 +289,7 @@ mod tests {
         if !(1..=64).contains(&bit_width) {
             return None;
         }
-        let val = amount.bits();
+        let val = u64::try_from(amount.bits()).ok()?;
         if bit_width < 64 && (val >> bit_width) != 0 {
             return None;
         }
@@ -367,34 +374,46 @@ mod tests {
     #[test]
     fn confidential_pedersen_range_proof_and_homomorphic_conservation() {
         let in_blind = Scalar::hash_from_parts("TEST", &[b"in-note-1"]);
-        let in_amt = Amount::from_credits(50).unwrap(); // 50,000,000 bits (< 2^32)
+        // With 12 decimals (1 XCR = 10^12 bits), 50 XCR = 50_000_000_000_000 bits (< 2^64).
+        let in_amt = Amount::from_credits(50).unwrap();
 
         // Assert 100% bit-for-bit proof equivalence against legacy implementation:
-        let (c_new, p_new) = RangeProof64::prove(in_amt, in_blind, 32, &[0x42; 32]).unwrap();
-        let (c_old, p_old) = legacy_range_prove(in_amt, in_blind, 32, &[0x42; 32]).unwrap();
+        let (c_new, p_new) = RangeProof64::prove(in_amt, in_blind, 64, &[0x42; 32]).unwrap();
+        let (c_old, p_old) = legacy_range_prove(in_amt, in_blind, 64, &[0x42; 32]).unwrap();
         assert_eq!(c_new.to_bytes(), c_old.to_bytes());
         assert_eq!(p_new, p_old);
         assert!(p_new.verify(&c_new));
 
+        // Amounts >= 2^64 are cleanly rejected by RangeProof64:
+        assert!(
+            RangeProof64::prove(
+                Amount::from_bits(u128::from(u64::MAX) + 1),
+                in_blind,
+                64,
+                &[0x42; 32]
+            )
+            .is_none()
+        );
+
         let out_recipient = Amount::from_chips(1_995).unwrap(); // 19.95 XCR
-        let fee = Amount::from_bits(50_000); // 0.05 XCR
+        let fee = Amount::from_chips(5).unwrap(); // 0.05 XCR
         let out_change = in_amt
             .checked_sub(out_recipient)
             .unwrap()
             .checked_sub(fee)
             .unwrap();
 
-        // Use 32-bit range width for fast CI test + verify 64-bit boundary rejection:
+        // Use 64-bit range width to cover 12-decimal XCR amounts:
         let mut proof = ConfidentialTransferProof::create(
             &[(in_amt, in_blind)],
-            &[(out_recipient, 32), (out_change, 32)],
+            &[(out_recipient, 64), (out_change, 64)],
             fee,
             &[0xab; 32],
         )
         .expect("balanced confidential transfer");
         assert!(proof.verify());
 
-        // Tamper public fee by 1 bit (`0.000001 XCR`): homomorphic excess equation MUST fail!
+        // Tamper public fee by 1 bit (`10^-12 XCR`): homomorphic excess equation MUST fail!
         proof.public_fee = Amount::from_bits(fee.bits() - 1);
         assert!(!proof.verify());
     }

@@ -34,6 +34,7 @@
 
 //! UpsertPayChan.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount};
 
 use crate::ledger_state::LedgerState;
@@ -47,19 +48,29 @@ impl LedgerState {
         account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
-    ) {
+    ) -> bool {
         let cid = channel.channel_id;
-        let new_locked = if !channel.closed {
-            channel.deposit.bits() as u128
+        if let Some(old) = self.pay_channels.get(&cid) {
+            if old.closed {
+                return false;
+            }
+        } else if self.spent_nullifiers.contains(&cid) {
+            return false;
+        }
+        let closing = channel.closed;
+        let new_locked = if !closing { channel.deposit.bits() } else { 0 };
+        let new_h = (update_acc && !closing).then(|| paychan_leaf_hash(&channel));
+        // Closed channels are omitted from `state_tree` and replay-guarded by `cid` in
+        // `spent_nullifiers`, so prune them from hot RAM on close.
+        let old = if closing {
+            self.pay_channels.remove(&cid)
         } else {
-            0
+            self.pay_channels.insert(cid, channel)
         };
-        let new_h = (update_acc && !channel.closed).then(|| paychan_leaf_hash(&channel));
-        let old = self.pay_channels.insert(cid, channel);
         let old_locked = old
             .as_ref()
             .filter(|o| !o.closed)
-            .map_or(0, |o| o.deposit.bits() as u128);
+            .map_or(0, |o| o.deposit.bits());
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_locked + new_locked;
         if update_acc {
@@ -67,6 +78,10 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
-        self.finalized_txs.insert(cid);
+        if closing {
+            self.insert_nullifier_mem(cid, update_acc);
+        }
+        self.record_finalized_tx(cid);
+        true
     }
 }

@@ -34,14 +34,18 @@
 
 //! Bundles of operations that apply together or not at all.
 
+use alloc::format;
+use alloc::vec;
 use xcr_contracts::bundles::{BundleOp, bundle_digest, decode_bundle_ops, verify_bundle_sig_in};
-use xcr_contracts::order_book::LimitOrder;
 use xcr_primitives::{Amount, ChainDomain};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::staged_ledger::StagedLedger;
-use crate::{Change, Ctx, Outcome, already_done, charge_split, reject};
+use crate::staged_ledger::{StagedLedger, checked_quote_bits_u128};
+use crate::{
+    Change, Ctx, Outcome, already_done, charge_split, debit_balance_checked, reject,
+    require_weight_fee,
+};
 
 /// `ExecuteBundle`: runs a signed list of transfers and trades on a scratch view of the ledger
 /// and writes their combined effect as one `UpsertLaneOrBundle` record, or nothing if any op
@@ -73,7 +77,7 @@ pub fn bundle(
     };
     let expected = bundle_digest(chain, sender, ops_bytes, *max_xcr_debit, *fee, salt);
     if expected != *batch_id
-        || *fee < ctx.min_fee
+        || require_weight_fee(req, *fee, ctx).is_err()
         || !verify_bundle_sig_in(state, sender_pubkey, sender, batch_id, signature_bytes)
     {
         return reject(state, *batch_id, "invalid Bundle signature");
@@ -90,7 +94,7 @@ pub fn bundle(
     for op in &ops {
         match op {
             BundleOp::TransferXcr { to, amount } => {
-                if amount.is_zero() || !stage.account_exists(to) {
+                if amount.is_zero() || (!stage.account_exists(to) && !state.is_archived(to)) {
                     return reject(state, *batch_id, "reverted: invalid TransferXcr op");
                 }
                 if let Err(e) = state.check_deposit_filter_allowed(sender, to, *amount) {
@@ -114,24 +118,27 @@ pub fn bundle(
                 if let Err(e) = stage.debit_asset(sender, asset_id, *units) {
                     return reject(state, *batch_id, e);
                 }
-                stage.credit_asset(to, asset_id, *units);
+                if let Err(e) = stage.credit_asset(to, asset_id, *units) {
+                    return reject(state, *batch_id, e);
+                }
             }
             BundleOp::BuyToken {
                 asset_id,
                 units,
                 max_price_bits,
             } => {
-                let Some(budget) = LimitOrder::checked_quote_bits(*units, *max_price_bits) else {
+                let max_price = u128::from(*max_price_bits);
+                let Some(budget) = checked_quote_bits_u128(*units, max_price) else {
                     return reject(state, *batch_id, "reverted: quote overflow");
                 };
                 if let Err(e) = stage.debit_xcr(sender, Amount::from_bits(budget)) {
                     return reject(state, *batch_id, e);
                 }
-                let (bought, spent) =
-                    match stage.buy_from_asks(asset_id, *units, *max_price_bits, budget) {
-                        Ok(v) => v,
-                        Err(e) => return reject(state, *batch_id, e),
-                    };
+                let (bought, spent) = match stage.buy_from_asks(asset_id, *units, max_price, budget)
+                {
+                    Ok(v) => v,
+                    Err(e) => return reject(state, *batch_id, e),
+                };
                 if bought < *units {
                     return reject(
                         state,
@@ -139,7 +146,9 @@ pub fn bundle(
                         "reverted: insufficient ask liquidity for exact bundle buy",
                     );
                 }
-                stage.credit_asset(sender, asset_id, bought);
+                if let Err(e) = stage.credit_asset(sender, asset_id, bought) {
+                    return reject(state, *batch_id, e);
+                }
                 if let Err(e) = stage.credit_xcr(sender, Amount::from_bits(budget - spent)) {
                     return reject(state, *batch_id, e);
                 }
@@ -152,11 +161,11 @@ pub fn bundle(
                 if let Err(e) = stage.debit_asset(sender, asset_id, *units) {
                     return reject(state, *batch_id, e);
                 }
-                let (sold, proceeds) = match stage.sell_into_bids(asset_id, *units, *min_price_bits)
-                {
-                    Ok(v) => v,
-                    Err(e) => return reject(state, *batch_id, e),
-                };
+                let (sold, proceeds) =
+                    match stage.sell_into_bids(asset_id, *units, u128::from(*min_price_bits)) {
+                        Ok(v) => v,
+                        Err(e) => return reject(state, *batch_id, e),
+                    };
                 if sold < *units {
                     return reject(
                         state,
@@ -179,6 +188,12 @@ pub fn bundle(
             *batch_id,
             "reverted by Post-Condition Guard: net XCR debit exceeded max_xcr_debit",
         );
+    }
+
+    if !net_debit.is_zero()
+        && let Err(e) = debit_balance_checked(state, sender, net_debit)
+    {
+        return reject(state, *batch_id, e);
     }
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);

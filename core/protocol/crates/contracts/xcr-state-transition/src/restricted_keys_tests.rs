@@ -53,7 +53,7 @@ const NOW: u64 = 1_900_000_000;
 const ALICE: [u8; 32] = [0xA1; 32];
 const HELPER: [u8; 32] = [0x4E; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -130,7 +130,7 @@ fn bind(chain: &ChainDomain, role: u8, fee: Amount) -> NodeRpcRequest {
 fn a_poll_only_bind_is_in_force_and_a_trade_only_one_needs_its_limits() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ALICE], xcr(10));
 
     let trade = run(

@@ -66,7 +66,7 @@ fn hybrid_transfer(from: Address, nonce: u64) -> (TransactionKind, Hash32) {
         to_stealth: Address::from_bytes([0x88; 32]),
         stealth_view_tag: 0x1a,
         amount: Amount::from_credits(1).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(10 * xcr_primitives::MIN_BASE_FEE_BITS),
         nonce,
         commitment: Hash32::from_bytes([0x55; 32]),
         innocence_nullifier: None,
@@ -97,11 +97,7 @@ fn two_of_three_multisig_account_spends_with_two_member_signatures() {
         .iter_mut()
         .map(|m| policy.sign_share(m, id.as_bytes()).unwrap())
         .collect();
-    let tx = |sig: Signature| Transaction {
-        id,
-        kind: kind.clone(),
-        signature_bytes: sig.to_bytes(),
-    };
+    let tx = |sig: Signature| Transaction::new(id, kind.clone(), sig.to_bytes());
 
     // One member alone can't spend, even by faking the share count.
     let lone = Signature::Multisig {
@@ -131,10 +127,8 @@ fn hybrid_account_publishes_its_key_bundle_on_first_spend_then_omits_it() {
             Amount::from_credits(50).unwrap(),
         ),
     );
-    let tx = |kind: &TransactionKind, id: Hash32, sig: Signature| Transaction {
-        id,
-        kind: kind.clone(),
-        signature_bytes: sig.to_bytes(),
+    let tx = |kind: &TransactionKind, id: Hash32, sig: Signature| {
+        Transaction::new(id, kind.clone(), sig.to_bytes())
     };
 
     // First spend without the bundle: refused with a clear, retryable error.
@@ -212,11 +206,7 @@ fn quorum_weight_comes_only_from_verified_signatures() {
     );
     let tx_for = |alice: &mut Keypair, nonce| {
         let (kind, id) = hybrid_transfer(alice_addr, nonce);
-        Transaction {
-            id,
-            kind,
-            signature_bytes: alice.sign(id.as_bytes()).to_bytes(),
-        }
+        Transaction::new(id, kind, alice.sign(id.as_bytes()).to_bytes())
     };
 
     // Honest quorum: the certificate verifies independently of the engine.
@@ -265,6 +255,7 @@ fn settlement_and_directory(n: u32) -> (EpochSettlement, Vec<(Address, PublicKey
     directory.sort_by_key(|d| d.0);
     let settlement = EpochSettlement {
         epoch: EpochId(1),
+        vesting_epoch: EpochId(1 + xcr_ponc::DEFAULT_REWARD_VESTING_EPOCHS),
         minted_emission: Amount::ZERO,
         worker_fee_pool: Amount::ZERO,
         endurance_drip: Amount::ZERO,
@@ -392,27 +383,23 @@ fn fast_path_1rtt_settles_and_blocks_double_spend_equivocation() {
         to_stealth: Address::from_bytes([0x88; 32]),
         stealth_view_tag: 0x1a,
         amount: Amount::from_credits(10).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(100_000_000),
         nonce: 0,
         commitment: Hash32::from_bytes([0x55; 32]),
         innocence_nullifier: None,
     };
     let id_legit = tx_signing_digest(&CHAIN, &kind_legit);
     let sig_legit = alice_kp.sign(id_legit.as_bytes()).to_bytes();
-    let tx_legit = Transaction {
-        id: id_legit,
-        kind: kind_legit,
-        signature_bytes: sig_legit,
-    };
+    let tx_legit = Transaction::new(id_legit, kind_legit, sig_legit);
 
     let mut signers = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
     let cert = engine
         .execute_1rtt_transfer(&tx_legit, &mut signers, 1)
         .unwrap();
     assert_eq!(cert.estimated_latency_ms, 185);
-    assert_eq!(cert.fee_split.worker_reward.bits(), 700);
-    assert_eq!(cert.fee_split.endurance_deposit.bits(), 150);
-    assert_eq!(cert.fee_split.burned.bits(), 150);
+    assert_eq!(cert.fee_split.worker_reward.bits(), 70_000_000);
+    assert_eq!(cert.fee_split.endurance_deposit.bits(), 15_000_000);
+    assert_eq!(cert.fee_split.burned.bits(), 15_000_000);
 
     // Attempt equivocating double-spend at nonce 0 to a different recipient:
     let kind_double = TransactionKind::FastTransfer {
@@ -420,18 +407,14 @@ fn fast_path_1rtt_settles_and_blocks_double_spend_equivocation() {
         to_stealth: Address::from_bytes([0x99; 32]),
         stealth_view_tag: 0x2b,
         amount: Amount::from_credits(10).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(100_000_000),
         nonce: 0,
         commitment: Hash32::from_bytes([0x66; 32]),
         innocence_nullifier: None,
     };
     let id_double = tx_signing_digest(&CHAIN, &kind_double);
     let sig_double = alice_kp.sign(id_double.as_bytes()).to_bytes();
-    let tx_double = Transaction {
-        id: id_double,
-        kind: kind_double,
-        signature_bytes: sig_double,
-    };
+    let tx_double = Transaction::new(id_double, kind_double, sig_double);
     assert!(matches!(
         engine.execute_1rtt_transfer(&tx_double, &mut signers, 1),
         Err(ConsensusError::EquivocationDetected { .. })
@@ -466,17 +449,17 @@ fn fast_path_prechecks_prevent_lock_poisoning_and_forged_equivocation() {
         to_stealth: Address::from_bytes([0x11; 32]),
         stealth_view_tag: 1,
         amount: Amount::from_credits(50).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(10 * xcr_primitives::MIN_BASE_FEE_BITS),
         nonce: 0,
         commitment: Hash32::from_bytes([0x21; 32]),
         innocence_nullifier: None,
     };
     let over_id = tx_signing_digest(&CHAIN, &over_kind);
-    let over_tx = Transaction {
-        id: over_id,
-        kind: over_kind,
-        signature_bytes: alice.sign(over_id.as_bytes()).to_bytes(),
-    };
+    let over_tx = Transaction::new(
+        over_id,
+        over_kind,
+        alice.sign(over_id.as_bytes()).to_bytes(),
+    );
     assert!(matches!(
         engine.execute_1rtt_transfer(&over_tx, &mut signers, 1),
         Err(ConsensusError::AccountFailure(_))
@@ -488,17 +471,17 @@ fn fast_path_prechecks_prevent_lock_poisoning_and_forged_equivocation() {
         to_stealth: Address::from_bytes([0x12; 32]),
         stealth_view_tag: 2,
         amount: Amount::from_credits(1).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(10 * xcr_primitives::MIN_BASE_FEE_BITS),
         nonce: 5,
         commitment: Hash32::from_bytes([0x22; 32]),
         innocence_nullifier: None,
     };
     let future_id = tx_signing_digest(&CHAIN, &future_kind);
-    let future_tx = Transaction {
-        id: future_id,
-        kind: future_kind,
-        signature_bytes: alice.sign(future_id.as_bytes()).to_bytes(),
-    };
+    let future_tx = Transaction::new(
+        future_id,
+        future_kind,
+        alice.sign(future_id.as_bytes()).to_bytes(),
+    );
     assert!(matches!(
         engine.execute_1rtt_transfer(&future_tx, &mut signers, 1),
         Err(ConsensusError::AccountFailure(_))
@@ -506,11 +489,7 @@ fn fast_path_prechecks_prevent_lock_poisoning_and_forged_equivocation() {
 
     // 3. Honest tx at `(alice, 0)` still succeeds cleanly because lock was not poisoned:
     let (ok_kind, ok_id) = hybrid_transfer(alice_addr, 0);
-    let ok_tx = Transaction {
-        id: ok_id,
-        kind: ok_kind,
-        signature_bytes: alice.sign(ok_id.as_bytes()).to_bytes(),
-    };
+    let ok_tx = Transaction::new(ok_id, ok_kind, alice.sign(ok_id.as_bytes()).to_bytes());
     engine
         .execute_1rtt_transfer(&ok_tx, &mut signers, 1)
         .unwrap();
@@ -522,17 +501,17 @@ fn fast_path_prechecks_prevent_lock_poisoning_and_forged_equivocation() {
         to_stealth: Address::from_bytes([0x99; 32]),
         stealth_view_tag: 9,
         amount: Amount::from_credits(1).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(10 * xcr_primitives::MIN_BASE_FEE_BITS),
         nonce: 0,
         commitment: Hash32::from_bytes([0x77; 32]),
         innocence_nullifier: None,
     };
     let forge_id = tx_signing_digest(&CHAIN, &forge_kind);
-    let forge_tx = Transaction {
-        id: forge_id,
-        kind: forge_kind,
-        signature_bytes: mallory.sign(forge_id.as_bytes()).to_bytes(),
-    };
+    let forge_tx = Transaction::new(
+        forge_id,
+        forge_kind,
+        mallory.sign(forge_id.as_bytes()).to_bytes(),
+    );
     assert_eq!(
         engine.execute_1rtt_transfer(&forge_tx, &mut signers, 1),
         Err(ConsensusError::InvalidClientSignature)
@@ -567,17 +546,13 @@ fn engine_and_payment_signed_for(
         to_stealth: Address::from_bytes([0x31; 32]),
         stealth_view_tag: 3,
         amount: Amount::from_credits(1).unwrap(),
-        fee: Amount::from_bits(1_000),
+        fee: Amount::from_bits(10 * xcr_primitives::MIN_BASE_FEE_BITS),
         nonce: 0,
         commitment: Hash32::from_bytes([0x41; 32]),
         innocence_nullifier: None,
     };
     let id = tx_signing_digest(&signed_for, &kind);
-    let tx = Transaction {
-        id,
-        kind,
-        signature_bytes: kp.sign(id.as_bytes()).to_bytes(),
-    };
+    let tx = Transaction::new(id, kind, kp.sign(id.as_bytes()).to_bytes());
     (engine, signers, tx)
 }
 
@@ -741,7 +716,8 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
             vec![Hash32::from_bytes([tag; 32])],
         )
         .unwrap();
-        assert!(!dag.insert_vertex(equiv));
+        // Mysticeti-C liveness: conflicting vertices are stored keyed by id and flagged in equivocators.
+        assert!(dag.insert_vertex(equiv));
     }
     assert!(dag.equivocators().contains(&(1, kps[0].address())));
 
@@ -789,7 +765,7 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
         vec![Hash32::from_bytes([0xee; 32])],
     )
     .unwrap();
-    assert!(!dag.insert_vertex(late_r2_equiv));
+    assert!(dag.insert_vertex(late_r2_equiv));
     assert!(dag.equivocators().contains(&(2, kps[1].address())));
     let late_r0_equiv = DagVertex::sign(
         chain,
@@ -800,7 +776,7 @@ fn bft_dag_deduplicates_round_authors_and_domain_frames_vertex_slices() {
         vec![Hash32::from_bytes([0xef; 32])],
     )
     .unwrap();
-    assert!(!dag.insert_vertex(late_r0_equiv));
+    assert!(dag.insert_vertex(late_r0_equiv));
     assert!(dag.equivocators().contains(&(0, kps[0].address())));
     assert!(
         dag.is_committed_3round(&anchor.id),
@@ -848,6 +824,7 @@ fn elect_from_shares_skips_authors_without_work_and_caps_multi_whale_weights_bel
     // Two-whale settlement (`[5_000, 5_000, 100, 100]`) must still cap EVERY member at `<= total / 3`:
     let two_whales = EpochSettlement {
         epoch: EpochId(4),
+        vesting_epoch: EpochId(4 + xcr_ponc::DEFAULT_REWARD_VESTING_EPOCHS),
         minted_emission: Amount::ZERO,
         worker_fee_pool: Amount::ZERO,
         endurance_drip: Amount::ZERO,
@@ -894,8 +871,28 @@ fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto()
     };
     assert!(QuorumCommittee::try_new(EpochId(1), vec![m1_max.clone(), m2_max.clone()]).is_none());
     let saturated = QuorumCommittee::new(EpochId(1), vec![m1_max, m2_max]);
-    assert_eq!(saturated.total_weight(), u64::MAX);
-    assert_eq!(saturated.quorum_threshold(), u64::MAX);
+    let scaled_sum: u128 = saturated
+        .members()
+        .iter()
+        .map(|m| u128::from(m.weight))
+        .sum();
+    assert!(scaled_sum <= u128::from(u64::MAX));
+    assert_eq!(u128::from(saturated.total_weight()), scaled_sum);
+    assert!(saturated.quorum_threshold() < u64::MAX);
+    assert_eq!(
+        u128::from(saturated.quorum_threshold()),
+        saturated.quorum_threshold_u128()
+    );
+    assert_eq!(
+        u128::from(saturated.optimistic_quorum_threshold()),
+        saturated.optimistic_quorum_threshold_u128()
+    );
+    assert!(
+        saturated
+            .members()
+            .iter()
+            .all(|m| m.weight < saturated.quorum_threshold())
+    );
 
     let w_a = u64::MAX / 2 + 100;
     let w_b = u64::MAX / 2 - 100;
@@ -958,7 +955,7 @@ fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto()
             Amount::from_credits(10).unwrap(),
         ),
     );
-    let make_tx = |kp: &mut Keypair, fee_bits: u64| {
+    let make_tx = |kp: &mut Keypair, fee_bits: u128| {
         let kind = TransactionKind::FastTransfer {
             from: sender_addr,
             to_stealth: Address::from_bytes([0x88; 32]),
@@ -971,21 +968,17 @@ fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto()
         };
         let id = tx_signing_digest(&chain, &kind);
         let sig = kp.sign(id.as_bytes()).to_bytes();
-        Transaction {
-            id,
-            kind,
-            signature_bytes: sig,
-        }
+        Transaction::new(id, kind, sig)
     };
-    let tx_low = make_tx(&mut sender, 100);
-    let mut one_signer = vec![(v1.address(), v1.clone())];
+    let tx_low = make_tx(&mut sender, 100 * xcr_primitives::MIN_BASE_FEE_BITS);
+    let mut one_signer = vec![(v1.address(), v1.try_clone().expect("Ed25519 clones"))];
     assert!(matches!(
         fp.execute_1rtt_transfer(&tx_low, &mut one_signer, 1),
         Err(ConsensusError::InsufficientQuorumWeight { .. })
     ));
     // Base fee rises; sender signs a fee-bumped replacement at nonce 0 and succeeds!
     fp.fee_controller.on_window_utilization(10_000);
-    let tx_bumped = make_tx(&mut sender, 200);
+    let tx_bumped = make_tx(&mut sender, 200 * xcr_primitives::MIN_BASE_FEE_BITS);
     let mut full_signers = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
     assert!(
         fp.execute_1rtt_transfer(&tx_bumped, &mut full_signers, 1)
@@ -1014,9 +1007,10 @@ fn cons06_12_13_committee_u128_quorum_fastpath_retry_and_governance_decay_veto()
         .unwrap();
     // M-2: Empty snapshot pool (0) is rejected, and once initialized at 1_000_000 a later signal
     // naming a different pool_value_at_snapshot (e.g. u128::MAX) cannot overwrite the frozen bar!
-    assert!(!vetoed.record_holder_signal(2, [0xa0; 32], 150_000, false, 0));
-    assert!(vetoed.record_holder_signal(2, [0xaa; 32], 150_000, false, 1_000_000));
-    assert!(!vetoed.record_holder_signal(2, [0xbb; 32], 1, true, u128::MAX));
+    assert!(!vetoed.record_holder_signal(2, [0xa0; 32], 150_000, false, 0, 1_000_000));
+    assert!(!vetoed.record_holder_signal(2, [0xa1; 32], 150_000, false, 0, 0));
+    assert!(vetoed.record_holder_signal(2, [0xaa; 32], 150_000, false, 1_000_000, 1_000_000));
+    assert!(!vetoed.record_holder_signal(2, [0xbb; 32], 1, true, u128::MAX, 1_000_000));
     vetoed.record_epoch_share_signals(
         EpochId(20),
         &[(1_000, (2 << SIGNAL_VERSION_SHIFT) | (1 << 5))],

@@ -42,6 +42,7 @@
 //! To add a record, add its variant to [`WalRecord`], a new tag, and one line here; extend
 //! `is_known_wal_tag` to cover the tag and add a sample to `wal_samples`.
 
+use alloc::vec::Vec;
 use xcr_codec::payload_table;
 use xcr_contracts::wire::{
     Addr, Amt, Bundle, Epoch, Hash, Opt, Pubkey, Raw, U8, U16, U32, U64, U128,
@@ -69,8 +70,9 @@ use crate::trade_keys::TradeKey;
 use crate::wal_fields::{ACCOUNTS, ANY, ASSETS, Blob16, Counted16, Counted32, Many, Text8};
 use crate::wal_record::*;
 use crate::wal_structs::{
-    Account, Deed, DepositFilter, DropEntry, Endorsement, Handle, HeldPayment, Htlc, LiquidityPool,
-    ORDERS, PayChan, Pledge, Poll, ScriptVault, Session, Token, Vault,
+    Account, ArchivedBatchRootCodec, Deed, DepositFilter, DropEntry, Endorsement, ExtensionEntry,
+    Handle, HeldPayment, Htlc, LiquidityPool, ORDERS, PayChan, Pledge, Poll, ScriptVault, Session,
+    SwapOffer, Token, Vault,
 };
 
 payload_table! {
@@ -102,7 +104,7 @@ payload_table! {
     },
     TAG_SET_TRAILING_FEE_EMS => SetTrailingFeeEms {
         trailing_fee_ems_bits: U128,
-        unreplenished_archived_bits: U64,
+        unreplenished_archived_bits: U128,
     },
     TAG_RECORD_EPOCH_SETTLEMENT => RecordEpochSettlement {
         epoch: Epoch, minted_emission: Amt, worker_fees: Amt, burned_fees: Amt,
@@ -221,10 +223,35 @@ payload_table! {
     TAG_SET_WORK_RATE => SetWorkRate {
         work_per_credit_micros_ema: U64,
         last_verified_work: U64,
-        last_distributed_bits: U64,
+        last_distributed_bits: U128,
     },
     TAG_SET_FORWARDING_PHI => SetForwardingPhi {
         phi_bytes: Raw,
+    },
+    TAG_SNAPSHOT_PQ_POOL => SnapshotPqPool {
+        nullifiers: Many(Hash), notes: Counted16(ANY, Blob16(MAX_PQ_NOTE_BYTES)),
+        roots: Counted32(ANY, Hash), frontier: Blob16(ANY), pool_balance: Amt,
+    },
+    TAG_RECORD_PAYOUT_ROOT => RecordPayoutRoot {
+        payouts_root: Hash, payout_count: U64, total_bits: U128, epoch: Epoch,
+    },
+    TAG_RECORD_ARCHIVED_BATCH_ROOT => RecordArchivedBatchRoot {
+        batch: ArchivedBatchRootCodec,
+    },
+    TAG_RECORD_EXTENSION_ENTRY => RecordExtensionEntry {
+        entry: ExtensionEntry,
+    },
+    TAG_RECORD_HOLDER_TALLY_ROOT => RecordHolderTallyRoot {
+        root: Hash, row_count: U64, nullifier_count: U64, epoch: Epoch,
+    },
+    TAG_UPSERT_SWAP_OFFER => UpsertSwapOffer {
+        offer: SwapOffer,
+    },
+    TAG_REMOVE_SWAP_OFFER => RemoveSwapOffer {
+        offer_id: Hash,
+    },
+    TAG_SET_EXTENSION_LOCKED => SetExtensionLocked {
+        extension_id: Hash, asset_id: Hash, amount: Amt,
     },
 }
 

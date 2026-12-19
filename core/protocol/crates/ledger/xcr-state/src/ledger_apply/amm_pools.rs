@@ -34,6 +34,7 @@
 
 //! UpsertLiquidityPool.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
@@ -56,10 +57,10 @@ impl LedgerState {
         if let Some(p) = pool {
             let new_active =
                 p.total_lp_shares > 0 || !p.reserve_xcr.is_zero() || p.reserve_asset > 0;
-            let new_locked = p.reserve_xcr.bits() as u128;
+            let new_locked = p.reserve_xcr.bits();
             let new_h = (update_acc && new_active).then(|| amm_pool_leaf_hash(&p));
             let old = self.liquidity_pools.insert(p.asset_id, p);
-            let old_locked = old.as_ref().map_or(0, |o| o.reserve_xcr.bits() as u128);
+            let old_locked = old.as_ref().map_or(0, |o| o.reserve_xcr.bits());
             self.locked_contracts_total_bits =
                 self.locked_contracts_total_bits - old_locked + new_locked;
             if update_acc {
@@ -73,7 +74,11 @@ impl LedgerState {
             }
         }
         for (owner, aid, new_shares) in lp_updates {
-            let old_s = self.amm_lp_shares.insert((owner, aid), new_shares);
+            let old_s = if new_shares == 0 {
+                self.amm_lp_shares.remove(&(owner, aid))
+            } else {
+                self.amm_lp_shares.insert((owner, aid), new_shares)
+            };
             if update_acc {
                 let old_h = old_s
                     .filter(|&s| s > 0)

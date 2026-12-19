@@ -35,14 +35,22 @@
 //! The `XCR1` frame every packet's payload travels in, and the relay receipt that credits an
 //! edge node for carrying them.
 
-use xcr_crypto::{domain_hash, sha256};
-use xcr_primitives::{Address, EpochId, Hash32};
+use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
+use xcr_crypto::{chain_domain_hash, domain_hash, sha256};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 /// 4-byte wire protocol magic (`"XCR1"`).
 pub const WIRE_MAGIC: [u8; 4] = *b"XCR1";
 
-/// Protocol wire version.
-pub const WIRE_VERSION: u8 = 1;
+/// Minimum supported wire version for envelope negotiation.
+pub const MIN_WIRE_VERSION: u8 = 1;
+
+/// Maximum supported wire version for envelope negotiation.
+pub const MAX_WIRE_VERSION: u8 = 2;
+
+/// Protocol wire version emitted by encoders.
+pub const WIRE_VERSION: u8 = MAX_WIRE_VERSION;
 
 /// Multiplexed QUIC stream message categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,17 +93,40 @@ pub struct WireFrame {
 }
 
 impl WireFrame {
-    pub fn encode_raw_into(channel: ChannelTag, payload: &[u8], out: &mut Vec<u8>) {
+    /// Checked encoder returning [`WireError`] when `payload` exceeds
+    /// [`crate::MAX_FRAGMENTED_PACKET_BYTES`] or `u32::MAX`. Leaves `out` unchanged on error.
+    pub fn try_encode_raw_into(
+        channel: ChannelTag,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        let max = crate::MAX_FRAGMENTED_PACKET_BYTES.min(u32::MAX as usize);
+        if payload.len() > max {
+            return Err(WireError::LengthOverflow {
+                len: payload.len(),
+                max,
+            });
+        }
+        let len_u32 = u32::try_from(payload.len()).map_err(|_| WireError::LengthOverflow {
+            len: payload.len(),
+            max: u32::MAX as usize,
+        })?;
         let start = out.len();
         out.reserve(18 + payload.len());
         out.extend_from_slice(&WIRE_MAGIC);
         out.push(WIRE_VERSION);
         out.push(channel as u8);
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&len_u32.to_le_bytes());
         out.extend_from_slice(payload);
         // 8-byte SHA-256 integrity checksum (not a cryptographic MAC).
         let checksum = sha256(&out[start..]);
         out.extend_from_slice(&checksum[..8]);
+        Ok(())
+    }
+
+    pub fn encode_raw_into(channel: ChannelTag, payload: &[u8], out: &mut Vec<u8>) {
+        Self::try_encode_raw_into(channel, payload, out)
+            .expect("WireFrame payload exceeds MAX_FRAGMENTED_PACKET_BYTES");
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -105,12 +136,18 @@ impl WireFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 18 || bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION {
+        if bytes.len() < 18
+            || bytes[0..4] != WIRE_MAGIC
+            || !(MIN_WIRE_VERSION..=MAX_WIRE_VERSION).contains(&bytes[4])
+        {
             return None;
         }
         let channel = ChannelTag::from_u8(bytes[5])?;
         let payload_len =
             usize::try_from(u32::from_le_bytes(bytes[6..10].try_into().ok()?)).ok()?;
+        if payload_len > crate::MAX_FRAGMENTED_PACKET_BYTES {
+            return None;
+        }
         // Checked: on a 32-bit target a declared length near `u32::MAX` would overflow.
         if Some(bytes.len()) != payload_len.checked_add(10 + 8) {
             return None;
@@ -137,8 +174,18 @@ pub struct RelayReceipt {
 }
 
 impl RelayReceipt {
+    #[deprecated(
+        since = "0.5.7",
+        note = "use `RelayReceipt::new_in_domain` to bind `ChainDomain`"
+    )]
     pub fn new(epoch: EpochId, relay_node: Address, packet_hashes: &[Hash32]) -> Self {
-        let mut raw = Vec::with_capacity(packet_hashes.len() * 32);
+        let cap = packet_hashes
+            .len()
+            .checked_mul(32)
+            .expect("RelayReceipt packet_hashes byte length overflow");
+        let relayed_packets =
+            u32::try_from(packet_hashes.len()).expect("RelayReceipt packet count exceeds u32::MAX");
+        let mut raw = Vec::with_capacity(cap);
         for h in packet_hashes {
             raw.extend_from_slice(h.as_bytes());
         }
@@ -149,7 +196,37 @@ impl RelayReceipt {
         Self {
             epoch,
             relay_node,
-            relayed_packets: packet_hashes.len() as u32,
+            relayed_packets,
+            receipt_root,
+        }
+    }
+
+    /// Creates a chain-domain-bound relay receipt (`XCR.NET.RELAY_RECEIPT.V2`).
+    pub fn new_in_domain(
+        chain: &ChainDomain,
+        epoch: EpochId,
+        relay_node: Address,
+        packet_hashes: &[Hash32],
+    ) -> Self {
+        let cap = packet_hashes
+            .len()
+            .checked_mul(32)
+            .expect("RelayReceipt packet_hashes byte length overflow");
+        let relayed_packets =
+            u32::try_from(packet_hashes.len()).expect("RelayReceipt packet count exceeds u32::MAX");
+        let mut raw = Vec::with_capacity(cap);
+        for h in packet_hashes {
+            raw.extend_from_slice(h.as_bytes());
+        }
+        let receipt_root = chain_domain_hash(
+            "XCR.NET.RELAY_RECEIPT.V2",
+            chain,
+            &[&epoch.0.to_le_bytes(), relay_node.as_bytes(), &raw],
+        );
+        Self {
+            epoch,
+            relay_node,
+            relayed_packets,
             receipt_root,
         }
     }

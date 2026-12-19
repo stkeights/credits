@@ -43,29 +43,90 @@
 //! sealed like `xcr-contracts`: it reads no file, socket, clock or random generator. The node
 //! engine (`xcr-node`) passes in the clock and what the node has seen, and applies the answer.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod bft_dag_order;
 pub mod consensus_edges_freeze;
 pub mod constitution;
 pub mod epoch;
+pub mod genesis_unlock;
+pub mod light_client_verifier;
 pub mod money;
+pub mod relay_bundle;
 pub mod seal;
 pub mod seal_apply_order;
+pub mod seal_apply_plan;
 pub mod seal_chain;
 pub mod seal_shares;
+pub mod snapshot_commitment;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
+#[cfg(any(test, feature = "release-suite"))]
 mod seal_chain_tests;
 
+pub use bft_dag_order::{
+    BFT_DAG_ORDER_DOMAIN, DagOrderRefCheck, MAX_DAG_ROUNDS_PER_EPOCH, MAX_DAG_WAVES_PER_EPOCH,
+    check_seal_dag_order_ref, compute_dag_order_ref, flatten_certified_ops,
+    is_valid_dag_order_ref_bounds, judge_seal_dag_order_pure, verify_certified_op_order,
+    verify_certified_wave,
+};
 pub use consensus_edges_freeze::{
     fee_seen_exceeds, fee_seen_required_floor, pin_vector as consensus_edges_pin_vector,
     quorum_threshold as consensus_edge_quorum_threshold,
 };
+pub use constitution::{
+    POOL_TURNSTILE_PROBE_BALANCE_BITS, POOL_TURNSTILE_PROBE_TX_ID, pool_turnstile_guard_lines,
+    pool_turnstile_guard_refuses, verify_pool_turnstile_guards,
+};
 pub use epoch::{
     MAX_UPWARD_EPOCH_STEP_Q8, derive_epoch_difficulty_bounded_q8,
-    prolonged_silence_elapsed_intervals,
+    new_share_dag_with_bounded_history, prolonged_silence_elapsed_intervals,
 };
+pub use light_client_verifier::{
+    LIGHT_GENESIS_SEAL_V1_DOMAIN, LIGHT_GENESIS_SEAL_V2_DOMAIN, LightClientError,
+    LightClientVerifier, genesis_seal_v1, genesis_seal_v2,
+};
+pub use relay_bundle::{
+    MAX_LOCAL_RELAY_BUNDLE_RECEIPTS, MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES, RelayBundleVerifyError,
+    SEAL_RELAY_BUNDLE_DOMAIN, SEAL_VOTE_RELAY_DOMAIN, build_relay_seal_context,
+    build_seal_relay_ref, collect_receipts_for_commitments, compute_seal_relay_bundle_digest,
+    judge_seal_relay_commitments, median_confirm_ms, min_distinct_relay_peers, relay_packet_digest,
+    seal_vote_relay_digest, seal_vote_relay_digest_parts, select_publishable_bundle,
+    verify_relay_receipt_bundle,
+};
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
+pub use seal::{
+    GENESIS_TURN_STAGGER_MAX_SLOTS, GENESIS_TURN_STAGGER_SECS, KNOWN_WORK_GRACE_MAX_SECS,
+    SealHeaderContext, genesis_turn_delay_secs, judge_seal_with_ops_and_unsettled_fees,
+    known_work_grace_ms, seal_fee_floor_for_ops, seal_header_v2_with_relay_context,
+};
 pub use seal_apply_order::{
-    SEAL_APPLY_ORDER, SealApplyContext, SealApplyStep, run_seal_apply_order,
+    DUE_CONTRACT_SWEEP_ORDER, DueContractSweepStep, POST_SEAL_HYGIENE_ORDER, PostSealHygieneStep,
+    SEAL_APPLY_ORDER, SealApplyContext, SealApplyStep, run_due_contract_sweep_order,
+    run_post_seal_hygiene_order, run_seal_apply_order,
+};
+pub use seal_apply_plan::{
+    CLOSED_CONTRACT_PRUNE_GRACE_SECS, DAILY_ARCHIVAL_BATCH, DAILY_ARCHIVAL_BATCH_SIZE,
+    DAILY_ARCHIVAL_INTERVAL, DAILY_ARCHIVAL_INTERVAL_EPOCHS, DailyArchivalPlan, SealApplyPlanError,
+    advance_consensus_clock, build_daily_archival_plan, build_seal_wal_records,
+    holder_tally_record, install_persisted_holder_tally, install_persisted_signal_tally,
+    issued_before_seal, proven_miners_of, reconstruct_consensus_clock,
+    reserved_accounts_from_reserves, reward_upserts, seal_compute_by_author, signal_tally_record,
+    supply_before_seal,
+};
+pub use snapshot_commitment::{
+    MAX_STATE_DIFF_PROOF_DEPTH, MultiWidthSnapshotDigest, SNAPSHOT_ITEMS_V1_DOMAIN,
+    SNAPSHOT_ITEMS_V2_DOMAIN, SNAPSHOT_ROOT_V1_DOMAIN, SNAPSHOT_ROOT_V2_DOMAIN,
+    SNAPSHOT_WITH_DIFF_V1_DOMAIN, STATE_DIFF_LEAF_DOMAIN, STATE_DIFF_NODE_DOMAIN,
+    STATE_DIFF_ROOT_DOMAIN, SnapshotDigest, SnapshotItemsDigest, StateDiffInclusionProof,
+    attested_snapshot_commitment, attested_snapshot_root, bundle_address, commitment_root_prefix,
+    compute_state_diff_root, digest_seal_snapshot, digest_seal_snapshot_for_width,
+    digest_seal_snapshot_with_diff_root, digest_sync_items, item_link, link_item,
+    prove_state_diff_inclusion, snapshot_contract_anchor, validate_synced_account_keys,
+    validate_synced_accounts_with_records, verify_state_diff_inclusion,
 };

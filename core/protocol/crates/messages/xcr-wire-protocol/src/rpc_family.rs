@@ -35,6 +35,7 @@
 //! Wire encodings for scoped session/family key adjustments and spending records
 //! (`LimitedKeyAdjustWire`, `FamilyAccountWire`).
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Bytes, Flag01, Hash, List8, Opt, Pubkey, Sig, U32, U64};
 use xcr_crypto::PublicKey;
@@ -94,13 +95,13 @@ struct_codec! {
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `MAX_FAMILY_ACCOUNT_SPENDS` (docs/NAMING_MIGRATION.md)"
 )]
 pub const MAX_FAMILY_POCKET_SPENDS: usize = MAX_FAMILY_ACCOUNT_SPENDS;
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `FamilyAccountWire` (docs/NAMING_MIGRATION.md)"
 )]
 pub type FamilyPocketWire = FamilyAccountWire;
@@ -199,7 +200,7 @@ mod tests {
         assert!(NodeRpcRequest::decode(&big).is_none());
 
         let mut many = vec![76u8];
-        many.extend_from_slice(&[0; 32 + 8 + 1]);
+        many.extend_from_slice(&[0; 32 + 16 + 1]);
         many.push(0);
         many.push((MAX_FAMILY_ACCOUNT_SPENDS + 1) as u8);
         many.extend(std::iter::repeat_n(

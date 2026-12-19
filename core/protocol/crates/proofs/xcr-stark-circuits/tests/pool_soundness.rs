@@ -55,11 +55,11 @@ fn transfer() -> PoolTx {
     let bob = SpendingKey::from_seed(&[0x62; 32]);
     let mut tree = NoteTree::new();
     let (note, enc) = create_note(&alice.address(), 1_000, b"", &[1; 32]).unwrap();
-    let pos = tree.append(enc.cm);
+    let pos = tree.append(enc.cm).unwrap() as u32;
     let input = SpendInput {
         note,
         position: pos,
-        path: tree.path(pos).unwrap(),
+        path: tree.path(u64::from(pos)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };
@@ -170,11 +170,11 @@ fn every_public_field_of_a_legacy_sweep_is_bound_to_its_proof() {
     let key = owner.legacy_sweep_key();
     let mut tree = NoteTree::new();
     let (_, enc) = create_note(&owner.address(), 2_000, b"", &[0x12; 32]).unwrap();
-    let pos = tree.append(enc.cm);
+    let pos = tree.append(enc.cm).unwrap() as u32;
     let input = LegacySweepInput {
         note: key.fvk.incoming.decrypt(&enc).unwrap(),
         position: pos,
-        path: tree.path(pos).unwrap(),
+        path: tree.path(u64::from(pos)).unwrap(),
         ak: key.ak,
         nk: key.fvk.nk,
         lsk: key.lsk,
@@ -462,7 +462,7 @@ fn a_legacy_sweep_at_its_value_limit_verifies_and_one_bit_more_does_not() {
         .iter()
         .map(|&s| {
             let (_, enc) = create_note(&owner.address(), MAX_NOTE_VALUE, b"", &[s; 32]).unwrap();
-            let pos = tree.append(enc.cm);
+            let pos = tree.append(enc.cm).unwrap() as u32;
             (enc, pos)
         })
         .collect::<Vec<_>>()
@@ -470,7 +470,7 @@ fn a_legacy_sweep_at_its_value_limit_verifies_and_one_bit_more_does_not() {
         .map(|(enc, pos)| LegacySweepInput {
             note: key.fvk.incoming.decrypt(&enc).unwrap(),
             position: pos,
-            path: tree.path(pos).unwrap(),
+            path: tree.path(u64::from(pos)).unwrap(),
             ak: key.ak,
             nk: key.fvk.nk,
             lsk: key.lsk,
@@ -525,11 +525,11 @@ fn the_same_note_gives_the_same_nullifier_in_every_transaction() {
     let alice = SpendingKey::from_seed(&[0x91; 32]);
     let mut tree = NoteTree::new();
     let (_, enc) = create_note(&alice.address(), 500, b"", &[0x92; 32]).unwrap();
-    let pos = tree.append(enc.cm);
+    let pos = tree.append(enc.cm).unwrap() as u32;
     let input = SpendInput {
         note: alice.incoming_viewing_key().decrypt(&enc).unwrap(),
         position: pos,
-        path: tree.path(pos).unwrap(),
+        path: tree.path(u64::from(pos)).unwrap(),
         ask: alice.ask,
         nk: alice.nk,
     };

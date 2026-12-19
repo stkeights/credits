@@ -243,3 +243,34 @@ fn rpo_public_inputs_length_is_committed() {
     assert_ne!(prefix.public.len(), step_count.public.len());
     assert_ne!(challenge(&prefix, &p), challenge(&step_count, &p));
 }
+
+#[test]
+fn transcript_384_binds_statement_and_separates_from_sha256() {
+    let p = params();
+    let air = statement("circuit", b"public");
+    let layout = Layout::new(&air, &p).expect("layout");
+    let mut t256 = layout.transcript(&air, &p);
+    let mut t384 = layout.transcript_384(&air, &p);
+    t256.absorb(&[0x11; 32]);
+    t384.absorb(&[0x11; 48]);
+    assert_ne!(t256.draw_fp3(), t384.draw_fp3());
+
+    let other = statement("circuit", b"publid");
+    let other_layout = Layout::new(&other, &p).expect("other layout");
+    let mut t384_other = other_layout.transcript_384(&other, &p);
+    t384_other.absorb(&[0x11; 48]);
+    let mut t384_again = layout.transcript_384(&air, &p);
+    t384_again.absorb(&[0x11; 48]);
+    assert_ne!(t384_again.draw_fp3(), t384_other.draw_fp3());
+
+    // Length-prefixed split separation holds on SHA3-384 transcript as well.
+    let split_a = statement("ab", b"c");
+    let split_b = statement("a", b"bc");
+    let mut ta = Layout::new(&split_a, &p)
+        .unwrap()
+        .transcript_384(&split_a, &p);
+    let mut tb = Layout::new(&split_b, &p)
+        .unwrap()
+        .transcript_384(&split_b, &p);
+    assert_ne!(ta.draw_fp3(), tb.draw_fp3());
+}

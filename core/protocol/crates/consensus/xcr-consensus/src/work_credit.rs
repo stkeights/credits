@@ -5,38 +5,42 @@
 //! one epoch. It is a measure. It does not move credits between people, and it does not mint
 //! a coin.
 
-use xcr_primitives::{Amount, BITS_PER_CREDIT};
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, EpochId, Hash32};
 
 /// Fixed-point unit `1.000000`.
 pub const MICRO_SCALE: u64 = 1_000_000;
 
-/// Credits paid and work units for one observation, packed as 16 bytes so a ledger record
-/// can store the rate later. Not a WAL tag.
+/// Credits paid (in 12-decimal bits) and verified work units for one observation, packed as 32
+/// bytes (`u128` each) so values exceeding `u64::MAX` (~18.45M XCR) never truncate. Not a WAL tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkCreditRecord {
-    pub credits_paid: u64,
-    pub work_units: u64,
+    pub credits_paid: u128,
+    pub work_units: u128,
 }
 
 impl WorkCreditRecord {
-    pub const ENCODED_LEN: usize = 16;
+    pub const ENCODED_LEN: usize = 32;
 
-    /// Little-endian `credits_paid` then little-endian `work_units`.
+    /// Little-endian `credits_paid` (`16` bytes) then little-endian `work_units` (`16` bytes).
     pub const fn to_bytes(self) -> [u8; Self::ENCODED_LEN] {
         let credits = self.credits_paid.to_le_bytes();
         let work = self.work_units.to_le_bytes();
-        [
-            credits[0], credits[1], credits[2], credits[3], credits[4], credits[5], credits[6],
-            credits[7], work[0], work[1], work[2], work[3], work[4], work[5], work[6], work[7],
-        ]
+        let mut out = [0u8; Self::ENCODED_LEN];
+        let mut i = 0;
+        while i < 16 {
+            out[i] = credits[i];
+            out[16 + i] = work[i];
+            i += 1;
+        }
+        out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != Self::ENCODED_LEN {
             return None;
         }
-        let credits_paid = u64::from_le_bytes(bytes[..8].try_into().ok()?);
-        let work_units = u64::from_le_bytes(bytes[8..].try_into().ok()?);
+        let credits_paid = u128::from_le_bytes(bytes[..16].try_into().ok()?);
+        let work_units = u128::from_le_bytes(bytes[16..].try_into().ok()?);
         Some(Self {
             credits_paid,
             work_units,
@@ -75,10 +79,10 @@ impl WorkPerCreditEma {
             return self.work_per_credit_micros_ema;
         }
         let sample = ((epoch_verified_work
-            .saturating_mul(BITS_PER_CREDIT as u128)
+            .saturating_mul(BITS_PER_CREDIT)
             .saturating_mul(MICRO_SCALE as u128))
-            / (distributed_xcr.bits() as u128))
-            .clamp(1, u64::MAX as u128) as u64;
+            / distributed_xcr.bits())
+        .clamp(1, u64::MAX as u128) as u64;
         let blended = (((self.work_per_credit_micros_ema as u128) * 63 + (sample as u128)) / 64)
             .max(1) as u64;
         let max_step = ((self.work_per_credit_micros_ema as u128) / 100).max(1) as u64;
@@ -90,6 +94,90 @@ impl WorkPerCreditEma {
         );
         self.work_per_credit_micros_ema
     }
+}
+
+// ---------------------------------------------------------------------------------------------- //
+// C-03: Correlation-Scaled Equivocation Slashing & Inactivity Leak                               //
+// ---------------------------------------------------------------------------------------------- //
+
+/// Continuous epochs without finalization (60 minutes at 60 s/epoch) before the quadratic
+/// inactivity leak begins reducing offline validators' effective voting weight (`C-03`).
+pub const INACTIVITY_LEAK_START_EPOCHS: u64 = 60;
+
+/// Share of forfeited unvested rewards paid to the fraud-proof reporter (`500 bps` = 5%;
+/// the remaining 95% is burned) (`C-03`).
+pub const REPORTER_BOUNTY_BPS: u16 = 500;
+
+/// Maximum correlation-scaled equivocation jail duration (`525,600` epochs = 1 year at 60 s/epoch).
+pub const MAX_CORRELATION_JAIL_EPOCHS: u64 = 525_600;
+
+/// Slashing and jail record emitted when a validator is proven to have equivocated (`C-03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EquivocationPenalty {
+    pub offender: Address,
+    pub key_commitment: Hash32,
+    pub jail_until_epoch: EpochId,
+    pub forfeit_unvested_bps: u16,
+    pub reporter_bounty_bps: u16,
+}
+
+/// Computes correlation-scaled jail duration: `base_jail * ceil(3 * equivocating_weight / total_weight)^2`,
+/// capped at [`MAX_CORRELATION_JAIL_EPOCHS`] (`525,600` = 1 year) (`C-03`).
+pub fn compute_correlation_jail_epochs(
+    base_jail: u64,
+    equivocating_weight: u128,
+    total_weight: u128,
+) -> u64 {
+    if base_jail == 0 || equivocating_weight == 0 || total_weight == 0 {
+        return 0;
+    }
+    if equivocating_weight >= total_weight {
+        return base_jail.saturating_mul(9).min(MAX_CORRELATION_JAIL_EPOCHS);
+    }
+    let factor = if let Some(tripled) = equivocating_weight.checked_mul(3) {
+        tripled.div_ceil(total_weight)
+    } else {
+        // `equivocating_weight < total_weight <= u128::MAX` and `3 * e > u128::MAX`, so `factor`
+        // is in `{2, 3}`. `3 * e > 2 * t` iff `e > 2 * (t - e)`.
+        let diff = total_weight - equivocating_weight;
+        if diff
+            .checked_mul(2)
+            .is_some_and(|two_diff| equivocating_weight > two_diff)
+        {
+            3
+        } else {
+            2
+        }
+    }
+    .min(u128::from(MAX_CORRELATION_JAIL_EPOCHS));
+    let sq = factor.saturating_mul(factor);
+    u128::from(base_jail)
+        .saturating_mul(sq)
+        .min(u128::from(MAX_CORRELATION_JAIL_EPOCHS)) as u64
+}
+
+/// Applies quadratic inactivity-leak weight decay (`w - floor(w * delta^2 / K)`, floored at `0`)
+/// to an offline validator once finalization stalls past [`INACTIVITY_LEAK_START_EPOCHS`], allowing
+/// online members to regain `>= 2W/3 + 1` without ever lowering the BFT quorum fraction (`C-03`).
+pub fn apply_inactivity_leak_weight(
+    weight: u64,
+    missed_epochs_past_start: u64,
+    leak_divisor: u64,
+) -> u64 {
+    if weight == 0 || missed_epochs_past_start == 0 {
+        return weight;
+    }
+    if leak_divisor == 0 {
+        return 0;
+    }
+    let delta = u128::from(missed_epochs_past_start);
+    let delta_sq = delta.saturating_mul(delta);
+    let divisor = u128::from(leak_divisor);
+    if delta_sq >= divisor {
+        return 0;
+    }
+    let penalty = (u128::from(weight) * delta_sq) / divisor;
+    weight.saturating_sub(penalty as u64)
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
@@ -116,19 +204,22 @@ mod tests {
     }
 
     #[test]
-    fn work_credit_record_round_trips_as_sixteen_bytes() {
+    fn work_credit_record_round_trips_as_thirty_two_bytes_without_u64_truncation() {
+        let huge_credits = 50_000_000u128 * BITS_PER_CREDIT; // > u64::MAX (~18.45M XCR)
+        let huge_work = u128::from(u64::MAX) + 0x0102_0304_0506_0708;
         let sample = WorkCreditRecord {
-            credits_paid: 12,
-            work_units: 0x0102_0304_0506_0708,
+            credits_paid: huge_credits,
+            work_units: huge_work,
         };
         let bytes = sample.to_bytes();
-        assert_eq!(bytes.len(), 16);
-        assert_eq!(bytes[..8], 12u64.to_le_bytes());
-        assert_eq!(bytes[8..], 0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes[..16], huge_credits.to_le_bytes());
+        assert_eq!(bytes[16..], huge_work.to_le_bytes());
         assert_eq!(WorkCreditRecord::from_bytes(&bytes), Some(sample));
-        assert!(WorkCreditRecord::from_bytes(&bytes[..15]).is_none());
+        assert!(WorkCreditRecord::from_bytes(&bytes[..31]).is_none());
+        assert!(WorkCreditRecord::from_bytes(&bytes[..16]).is_none());
         let extreme = WorkCreditRecord {
-            credits_paid: u64::MAX,
+            credits_paid: u128::MAX,
             work_units: 0,
         };
         assert_eq!(
@@ -145,5 +236,49 @@ mod tests {
             rate.observe_epoch(0, Amount::from_credits(1).unwrap()),
             1_000_000
         );
+    }
+
+    #[test]
+    fn correlation_jail_and_inactivity_leak_scale_quadratically() {
+        assert_eq!(compute_correlation_jail_epochs(0, 100, 1_000), 0);
+        assert_eq!(compute_correlation_jail_epochs(100, 0, 1_000), 0);
+        assert_eq!(compute_correlation_jail_epochs(100, 100, 0), 0);
+        // Single offender (<= 1/3): ceil(3 * 100 / 1000) = 1 -> 1x base_jail.
+        assert_eq!(compute_correlation_jail_epochs(100, 100, 1_000), 100);
+        // Correlated > 1/3: ceil(3 * 334 / 1000) = 2 -> 4x base_jail.
+        assert_eq!(compute_correlation_jail_epochs(100, 334, 1_000), 400);
+        // Correlated > 2/3: ceil(3 * 667 / 1000) = 3 -> 9x base_jail.
+        assert_eq!(compute_correlation_jail_epochs(100, 667, 1_000), 900);
+        // Capped at 1 year (525,600 epochs).
+        assert_eq!(
+            compute_correlation_jail_epochs(500_000, 1_000, 1_000),
+            MAX_CORRELATION_JAIL_EPOCHS
+        );
+        // Large `u128` weights near `u128::MAX` must not under-penalize via `saturating_mul(3)`.
+        assert_eq!(
+            compute_correlation_jail_epochs(100, u128::MAX, u128::MAX),
+            900
+        );
+        assert_eq!(
+            compute_correlation_jail_epochs(100, u128::MAX / 2, u128::MAX),
+            400
+        );
+        let two_thirds = (u128::MAX / 3) * 2;
+        assert_eq!(
+            compute_correlation_jail_epochs(100, two_thirds, u128::MAX),
+            400
+        );
+        assert_eq!(
+            compute_correlation_jail_epochs(100, two_thirds + 1, u128::MAX),
+            900
+        );
+
+        // Inactivity leak quadratic decay:
+        assert_eq!(apply_inactivity_leak_weight(1_000, 0, 10_000), 1_000);
+        assert_eq!(apply_inactivity_leak_weight(1_000, 10, 10_000), 990);
+        assert_eq!(apply_inactivity_leak_weight(1_000, 50, 10_000), 750);
+        assert_eq!(apply_inactivity_leak_weight(1_000, 100, 10_000), 0);
+        assert_eq!(apply_inactivity_leak_weight(1_000, u64::MAX, 10_000), 0);
+        assert_eq!(apply_inactivity_leak_weight(1_000, 1, 0), 0);
     }
 }

@@ -34,12 +34,92 @@
 
 //! Operating-system cryptographically secure random number generator (`BCryptGenRandom` on
 //! Windows, `getrandom(2)` on Linux/Android/FreeBSD/DragonFly/illumos/Solaris, `getentropy(2)` on
-//! macOS/OpenBSD/NetBSD, and `/dev/urandom` on other Unix targets) with zero fallback.
+//! Apple/OpenBSD/NetBSD, and a cached `/dev/urandom` descriptor on other Unix targets) with zero
+//! fallback. On `wasm32`, returns [`CsprngError::UnsupportedTarget`] so hosts can supply
+//! `crypto.getRandomValues` (or `wasi:random`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Platform OS CSPRNG bindings only; never part of consensus verification or
+//!   wire formats, so target support and hardening can evolve locally without forking mainnet.
 
+use core::fmt;
+#[cfg(feature = "std")]
 use std::io;
 
+/// Freeze-adjacent OS RNG contract (SHOULD S-C7): secrets only from this crate; crypto wipe via
+/// the same crate; no weaker fallback if the OS generator fails.
+pub const OS_RNG_CONTRACT: &str = "xcr_csprng_only_no_weaker_fallback";
+
+/// Error returned when the operating-system CSPRNG cannot supply entropy.
+#[derive(Debug)]
+pub enum CsprngError {
+    /// The target has no built-in OS CSPRNG wired up (for example `wasm32-unknown-unknown` or
+    /// `no_std` builds without the `std` feature, where the host environment must supply
+    /// `crypto.getRandomValues`, `wasi:random`, or a caller-provided seed).
+    UnsupportedTarget,
+    /// The underlying operating-system RNG call failed.
+    #[cfg(feature = "std")]
+    Os(io::Error),
+}
+
+#[cfg(feature = "std")]
+impl CsprngError {
+    /// Returns the coarse [`io::ErrorKind`] corresponding to this failure.
+    #[must_use]
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::UnsupportedTarget => io::ErrorKind::Unsupported,
+            Self::Os(err) => err.kind(),
+        }
+    }
+}
+
+impl fmt::Display for CsprngError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedTarget => f.write_str(
+                "no operating-system CSPRNG on this target; on wasm32 supply host crypto.getRandomValues",
+            ),
+            #[cfg(feature = "std")]
+            Self::Os(err) => err.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for CsprngError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedTarget => None,
+            #[cfg(feature = "std")]
+            Self::Os(err) => Some(err),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<io::Error> for CsprngError {
+    fn from(err: io::Error) -> Self {
+        Self::Os(err)
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<CsprngError> for io::Error {
+    fn from(err: CsprngError) -> Self {
+        match err {
+            CsprngError::UnsupportedTarget => {
+                io::Error::new(io::ErrorKind::Unsupported, err.to_string())
+            }
+            CsprngError::Os(inner) => inner,
+        }
+    }
+}
+
 /// Fills `buf` with bytes from the operating system's CSPRNG.
-pub fn fill_bytes(buf: &mut [u8]) -> io::Result<()> {
+///
+/// On `wasm32`, non-empty calls return [`Err(CsprngError::UnsupportedTarget)`] without falling
+/// back to weak entropy; WASM hosts must supply `crypto.getRandomValues` (or `wasi:random`).
+pub fn fill_bytes(buf: &mut [u8]) -> Result<(), CsprngError> {
     if buf.is_empty() {
         return Ok(());
     }
@@ -47,16 +127,18 @@ pub fn fill_bytes(buf: &mut [u8]) -> io::Result<()> {
 }
 
 /// Returns 32 bytes from the operating system's CSPRNG.
-pub fn random_32() -> io::Result<[u8; 32]> {
+pub fn random_32() -> Result<[u8; 32], CsprngError> {
     let mut out = [0u8; 32];
     fill_bytes(&mut out)?;
     Ok(out)
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
+
+    use super::CsprngError;
 
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
@@ -70,7 +152,7 @@ mod imp {
         ) -> i32;
     }
 
-    pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
+    pub(super) fn fill(buf: &mut [u8]) -> Result<(), CsprngError> {
         for chunk in buf.chunks_mut(u32::MAX as usize) {
             // SAFETY: `chunk` is a valid, writable, exclusively borrowed buffer of exactly
             // `chunk.len()` bytes (bounded by `u32::MAX` above); a null algorithm handle is
@@ -84,33 +166,43 @@ mod imp {
                 )
             };
             if status != 0 {
-                return Err(io::Error::other(format!(
+                return Err(CsprngError::Os(io::Error::other(format!(
                     "BCryptGenRandom failed with NTSTATUS {status:#010x}"
-                )));
+                ))));
             }
         }
         Ok(())
     }
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "illumos",
-    target_os = "solaris"
+/// Kernel `getrandom(2)` backend.
+///
+/// Minimum runtime libc versions (because `getrandom` is linked directly from libc):
+/// - Linux: glibc 2.25+ (or musl 1.1.20+)
+/// - Android: API level 28+ (Android 9)
+#[cfg(all(
+    feature = "std",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    )
 ))]
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
+
+    use super::CsprngError;
 
     unsafe extern "C" {
         fn getrandom(buf: *mut core::ffi::c_void, buflen: usize, flags: core::ffi::c_uint)
         -> isize;
     }
 
-    pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
+    pub(super) fn fill(buf: &mut [u8]) -> Result<(), CsprngError> {
         let mut offset = 0usize;
         while offset < buf.len() {
             let rem = &mut buf[offset..];
@@ -122,14 +214,14 @@ mod imp {
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(err);
+                return Err(CsprngError::Os(err));
             }
             let written = n as usize;
             if written == 0 || written > rem.len() {
-                return Err(io::Error::other(format!(
+                return Err(CsprngError::Os(io::Error::other(format!(
                     "getrandom returned invalid length {written} for {} requested bytes",
                     rem.len()
-                )));
+                ))));
             }
             offset += written;
         }
@@ -137,29 +229,43 @@ mod imp {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "openbsd", target_os = "netbsd"))]
+/// POSIX/BSD/Apple `getentropy(2)` backend (256-byte maximum per call).
+///
+/// Covers all Apple targets via `target_vendor = "apple"` (macOS 10.12+, iOS 10+, tvOS 10+,
+/// watchOS 3+, visionOS 1+), avoiding `/dev/urandom` file descriptor exhaustion and sandbox issues.
+#[cfg(all(
+    feature = "std",
+    any(target_vendor = "apple", target_os = "openbsd", target_os = "netbsd")
+))]
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
+
+    use super::CsprngError;
 
     unsafe extern "C" {
         fn getentropy(buf: *mut core::ffi::c_void, buflen: usize) -> core::ffi::c_int;
     }
 
-    pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
+    pub(super) fn fill(buf: &mut [u8]) -> Result<(), CsprngError> {
         for chunk in buf.chunks_mut(256) {
             // SAFETY: `chunk` is a valid, writable, exclusively borrowed slice of at most 256 bytes,
-            // which is the POSIX/BSD/macOS maximum accepted by `getentropy(2)`.
+            // which is the POSIX/BSD/Apple maximum accepted by `getentropy(2)`.
             let rc = unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(CsprngError::Os(io::Error::last_os_error()));
             }
         }
         Ok(())
     }
 }
 
+/// Remaining Unix fallback backed by a single cached `/dev/urandom` descriptor.
+///
+/// `std::fs::File::open` sets `O_CLOEXEC` on Unix, and reading through `&File` allows concurrent
+/// callers to share the cached descriptor without exhausting `RLIMIT_NOFILE`.
 #[cfg(all(
+    feature = "std",
     unix,
     not(any(
         target_os = "linux",
@@ -168,7 +274,7 @@ mod imp {
         target_os = "dragonfly",
         target_os = "illumos",
         target_os = "solaris",
-        target_os = "macos",
+        target_vendor = "apple",
         target_os = "openbsd",
         target_os = "netbsd"
     ))
@@ -176,14 +282,50 @@ mod imp {
 mod imp {
     use std::fs::File;
     use std::io::{self, Read};
+    use std::sync::OnceLock;
 
-    pub(super) fn fill(buf: &mut [u8]) -> io::Result<()> {
-        let mut file = File::open("/dev/urandom")?;
-        file.read_exact(buf)
+    use super::CsprngError;
+
+    static URANDOM: OnceLock<File> = OnceLock::new();
+
+    fn urandom() -> io::Result<&'static File> {
+        if let Some(file) = URANDOM.get() {
+            return Ok(file);
+        }
+        let opened = File::open("/dev/urandom")?;
+        // If another thread initialized `URANDOM` concurrently, `set` returns `Err(opened)` and
+        // immediately closes our duplicate descriptor. Transient open failures are never cached.
+        let _ = URANDOM.set(opened);
+        URANDOM
+            .get()
+            .ok_or_else(|| io::Error::other("/dev/urandom cache unexpectedly empty"))
+    }
+
+    pub(super) fn fill(buf: &mut [u8]) -> Result<(), CsprngError> {
+        let mut file = urandom()?;
+        file.read_exact(buf)?;
+        Ok(())
     }
 }
 
-#[cfg(not(any(windows, unix)))]
+/// WebAssembly backend without a built-in OS CSPRNG.
+///
+/// Returning [`CsprngError::UnsupportedTarget`] allows `xcr-protocol` to compile cleanly to
+/// `wasm32-unknown-unknown` without issuing weak entropy. WASM hosts must obtain randomness from
+/// the host environment's `crypto.getRandomValues` (WebCrypto) or `wasi:random`.
+#[cfg(any(
+    not(feature = "std"),
+    all(target_arch = "wasm32", not(any(windows, unix)))
+))]
+mod imp {
+    use super::CsprngError;
+
+    pub(super) fn fill(_buf: &mut [u8]) -> Result<(), CsprngError> {
+        Err(CsprngError::UnsupportedTarget)
+    }
+}
+
+#[cfg(all(feature = "std", not(any(windows, unix, target_arch = "wasm32"))))]
 compile_error!("xcr-csprng: no operating-system CSPRNG is wired up for this target");
 
 #[cfg(test)]
@@ -220,5 +362,20 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn csprng_error_reports_kind_and_display() {
+        let unsupported = CsprngError::UnsupportedTarget;
+        assert_eq!(unsupported.kind(), io::ErrorKind::Unsupported);
+        assert!(unsupported.to_string().contains("crypto.getRandomValues"));
+        assert!(core::error::Error::source(&unsupported).is_none());
+
+        let io_err: io::Error = unsupported.into();
+        assert_eq!(io_err.kind(), io::ErrorKind::Unsupported);
+
+        let wrapped = CsprngError::from(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        assert_eq!(wrapped.kind(), io::ErrorKind::PermissionDenied);
+        assert!(core::error::Error::source(&wrapped).is_some());
     }
 }

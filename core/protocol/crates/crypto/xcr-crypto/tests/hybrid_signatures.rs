@@ -285,9 +285,11 @@ fn ml_dsa_half_is_plain_fips_204_over_the_bound_message() {
     let mut kp = hybrid_kp(6);
     let bundle = kp.hybrid_key_bundle().unwrap().clone();
     let msg = b"interop";
-    let (_, ml_dsa_sig, _) = parts(&kp.sign(msg));
+    let sig = kp.sign(msg);
+    let (sig64, ml_dsa_sig, _) = parts(&sig);
 
     let mut bound = bundle.commitment().as_bytes().to_vec();
+    bound.extend_from_slice(&sig64);
     bound.extend_from_slice(msg);
     assert!(ML_DSA_65.verify(
         bundle.ml_dsa_public_key(),
@@ -297,6 +299,27 @@ fn ml_dsa_half_is_plain_fips_204_over_the_bound_message() {
     ));
     // The context string is part of what is signed.
     assert!(!ML_DSA_65.verify(bundle.ml_dsa_public_key(), &bound, b"", &ml_dsa_sig));
+
+    // PQ strong unforgeability: swapping in a different valid Schnorr signature from the same
+    // key over the same message MUST fail verification because ML-DSA commits to `sig64`.
+    let (other_sig64, _, _) = parts(&kp.sign(msg));
+    assert_ne!(sig64, other_sig64);
+    let malleated = Signature::Hybrid {
+        sig64: other_sig64,
+        ml_dsa_sig,
+        key_bundle: Some(Box::new(bundle.clone())),
+    };
+    assert!(!kp.public_key().verify(msg, &malleated));
+
+    // Bounded LRU cache verification agrees with uncached verification.
+    let cache = xcr_crypto::PreparedKeyCache::with_capacity(4);
+    assert!(xcr_crypto::verify_hybrid_with_cache(
+        &bundle, msg, &sig, &cache
+    ));
+    assert_eq!(cache.len(), 1);
+    assert!(!xcr_crypto::verify_hybrid_with_cache(
+        &bundle, msg, &malleated, &cache
+    ));
 }
 
 /// Proves CLAIM-SAFE-27.
@@ -421,4 +444,104 @@ fn every_account_path_needs_both_halves() {
         let decoded = Signature::from_bytes(&published_broken.to_bytes()).unwrap();
         assert!(!pk.verify(msg, &decoded));
     }
+}
+
+#[test]
+fn hybrid_ml_dsa_87_and_sig_suite_id_behave_as_specified() {
+    use xcr_crypto::{
+        HYBRID87_KEY_BUNDLE_BYTES, HYBRID87_SIGNATURE_BYTES, HYBRID87_SIGNATURE_WITH_KEY_BYTES,
+        PreparedKeyCache, SigSuiteId,
+    };
+
+    assert_eq!(SigSuiteId::from_u8(0x01), Some(SigSuiteId::HybridMlDsa65));
+    assert_eq!(SigSuiteId::from_u8(0x02), Some(SigSuiteId::HybridMlDsa87));
+    assert_eq!(SigSuiteId::from_u8(0x03), Some(SigSuiteId::SlhDsaShake128s));
+    assert_eq!(SigSuiteId::from_u8(0x04), Some(SigSuiteId::RpoXmss));
+    assert_eq!(SigSuiteId::from_u8(0x05), Some(SigSuiteId::ReservedFnDsa));
+    assert_eq!(
+        SigSuiteId::from_u8(0x06),
+        Some(SigSuiteId::P256WebAuthnSession)
+    );
+    assert_eq!(SigSuiteId::from_u8(0x07), Some(SigSuiteId::SlhDsaShake256s));
+    assert_eq!(SigSuiteId::from_u8(0x08), None);
+    assert!(SigSuiteId::HybridMlDsa65.is_root_pq_safe());
+    assert!(SigSuiteId::HybridMlDsa87.is_root_pq_safe());
+    assert!(SigSuiteId::SlhDsaShake128s.is_root_pq_safe());
+    assert!(SigSuiteId::RpoXmss.is_root_pq_safe());
+    assert!(SigSuiteId::SlhDsaShake256s.is_root_pq_safe());
+    assert!(!SigSuiteId::ReservedFnDsa.is_root_pq_safe());
+    assert!(!SigSuiteId::P256WebAuthnSession.is_root_pq_safe());
+    assert!(SigSuiteId::SlhDsaShake128s.is_hash_based());
+    assert!(SigSuiteId::RpoXmss.is_hash_based());
+    assert!(SigSuiteId::SlhDsaShake256s.is_hash_based());
+    assert!(!SigSuiteId::HybridMlDsa87.is_hash_based());
+    assert!(SigSuiteId::P256WebAuthnSession.is_session_only());
+    assert!(!SigSuiteId::SlhDsaShake256s.is_session_only());
+    assert_eq!(
+        SigSuiteId::SlhDsaShake256s.to_signature_scheme(),
+        Some(SignatureScheme::SlhDsa256s)
+    );
+    assert_eq!(
+        SignatureScheme::SlhDsa256s.sig_suite_id(),
+        Some(SigSuiteId::SlhDsaShake256s)
+    );
+
+    assert!(SignatureScheme::SlhDsa.is_pq_safe());
+    assert!(SignatureScheme::SlhDsa.is_post_lattice_safe());
+    assert!(SignatureScheme::SlhDsa256s.is_pq_safe());
+    assert!(SignatureScheme::SlhDsa256s.is_post_lattice_safe());
+    assert!(SignatureScheme::HybridMlDsa87.is_pq_safe());
+    assert!(!SignatureScheme::HybridMlDsa87.is_post_lattice_safe());
+    assert!(!SignatureScheme::WotsPlusMerkle.is_pq_safe());
+
+    // NIST Level-5 SLH-DSA-SHAKE-256s account suite dispatch (`SigSuiteId = 0x07`).
+    let mut slh256 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x77; 32]);
+    let slh256_pk = slh256.public_key();
+    assert_eq!(slh256_pk.scheme(), SignatureScheme::SlhDsa256s);
+    let raw_pk = slh256.slh_dsa_256s_public_key().unwrap();
+    assert_eq!(slh256_pk, xcr_crypto::PublicKey::from_slh_dsa_256s(&raw_pk));
+    let slh256_sig = slh256.sign(b"level5-post-lattice");
+    let wire = slh256_sig.to_bytes();
+    assert_eq!(wire[0], SignatureScheme::SlhDsa256s as u8);
+    assert_eq!(wire.len(), 1 + xcr_crypto::SLH_DSA_256S_SIG_WITH_PK_BYTES);
+    let decoded = Signature::from_bytes(&wire).unwrap();
+    assert_eq!(decoded, slh256_sig);
+    assert!(slh256_pk.verify(b"level5-post-lattice", &decoded));
+    assert!(!slh256_pk.verify(b"tampered", &decoded));
+    // Raw 29,792-byte signature verification with stored 64-byte public key + context separation.
+    let raw_sig = &wire[1 + xcr_crypto::SLH_DSA_256S_PK_BYTES..];
+    assert!(slh256_pk.verify_with_slh_dsa_256s_pk(b"level5-post-lattice", raw_sig, &raw_pk));
+    assert!(xcr_crypto::verify_hash_signature(
+        &raw_pk.to_bytes(),
+        b"level5-post-lattice",
+        raw_sig
+    ));
+    assert!(!raw_pk.verify(
+        b"level5-post-lattice",
+        xcr_crypto::SLH_DSA_ACCOUNT_CONTEXT,
+        raw_sig
+    ));
+    // Re-tagging as SlhDsa (128s/128f) must fail decoding.
+    let mut retagged = wire.clone();
+    retagged[0] = SignatureScheme::SlhDsa as u8;
+    assert!(Signature::from_bytes(&retagged).is_none());
+    // Cloning stateless SlhDsa256s keypair works.
+    assert!(slh256.try_clone().is_some());
+
+    let mut kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x87; 32]);
+    let pk = kp.public_key();
+    let bundle = kp.hybrid_key_bundle87().unwrap().clone();
+    assert_eq!(bundle.to_bytes().len(), HYBRID87_KEY_BUNDLE_BYTES);
+    let pub_sig = kp.sign_publishing_key_bundle(b"cat5").unwrap();
+    assert_eq!(pub_sig.to_bytes().len(), HYBRID87_SIGNATURE_WITH_KEY_BYTES);
+    assert!(pk.verify(
+        b"cat5",
+        &Signature::from_bytes(&pub_sig.to_bytes()).unwrap()
+    ));
+
+    let bare = kp.sign(b"cat5");
+    assert_eq!(bare.to_bytes().len(), HYBRID87_SIGNATURE_BYTES);
+    let cache = PreparedKeyCache::with_capacity(4);
+    assert!(pk.verify_with_key_bundle87(b"cat5", &bare, &bundle, Some(&cache)));
+    assert!(!pk.verify_with_key_bundle87(b"other", &bare, &bundle, Some(&cache)));
 }

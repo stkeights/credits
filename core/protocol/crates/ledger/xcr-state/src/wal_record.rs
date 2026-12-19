@@ -35,10 +35,15 @@
 //! The write-ahead log record: every state change a node persists, with its tag numbers
 //! and its frame.
 
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
-use crate::archival::ArchiveRecord;
+use crate::archival::{ArchiveRecord, ArchivedBatchRoot};
 use crate::cancellable_sends::StoredCancellableSend;
 use crate::cosigner_cancel::StoredCopilot;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
@@ -54,8 +59,9 @@ use crate::records::{
 use crate::recurring_mandates::StoredRecurringMandate;
 use crate::trade_keys::StoredTradeKey;
 
-/// 8-byte binary header identifying a Credits v1 Write-Ahead Log.
-pub const WAL_MAGIC: [u8; 8] = *b"XCRWAL01";
+/// 8-byte binary header identifying a Credits v2 Write-Ahead Log (`u128` 12-decimal amounts,
+/// versioned framing, and extended-tag support).
+pub const WAL_MAGIC: [u8; 8] = *b"XCRWAL02";
 
 pub const TAG_UPSERT_ACCOUNT: u8 = 1;
 pub const TAG_RECORD_FAST_FINALITY: u8 = 2;
@@ -113,6 +119,24 @@ pub const TAG_UPSERT_RECURRING_MANDATE: u8 = 64;
 pub const TAG_SET_WORK_RATE: u8 = 65;
 /// WAL record tag for [`WalRecord::SetForwardingPhi`] (`CLAIM-MINE-02`).
 pub const TAG_SET_FORWARDING_PHI: u8 = 66;
+/// WAL record tag for [`WalRecord::SnapshotPqPool`] (snapshot-restore-only shielded pool state).
+pub const TAG_SNAPSHOT_PQ_POOL: u8 = 67;
+/// WAL record tag for [`WalRecord::RecordPayoutRoot`] (32-byte epoch payout commitment).
+pub const TAG_RECORD_PAYOUT_ROOT: u8 = 68;
+/// WAL record tag for [`WalRecord::RecordArchivedBatchRoot`] (root-only cold-archive batch).
+pub const TAG_RECORD_ARCHIVED_BATCH_ROOT: u8 = 69;
+/// WAL record tag for [`WalRecord::RecordExtensionEntry`] (`S-05` extension rollup registry).
+pub const TAG_RECORD_EXTENSION_ENTRY: u8 = 70;
+/// WAL record tag for [`WalRecord::RecordHolderTallyRoot`] (compact holder-tally commitment).
+pub const TAG_RECORD_HOLDER_TALLY_ROOT: u8 = 71;
+/// WAL record tag for [`WalRecord::UpsertSwapOffer`] (active cross-chain atomic swap offer).
+pub const TAG_UPSERT_SWAP_OFFER: u8 = 72;
+/// WAL record tag for [`WalRecord::RemoveSwapOffer`] (remove filled, cancelled, or expired offer).
+pub const TAG_REMOVE_SWAP_OFFER: u8 = 73;
+/// WAL record tag for [`WalRecord::SetExtensionLocked`] (`S-05` turnstile locked asset balance).
+pub const TAG_SET_EXTENSION_LOCKED: u8 = 74;
+/// Maximum number of active cross-chain atomic swap offers retained in `LedgerState::swap_offers`.
+pub const MAX_SWAP_OFFERS: usize = 4_096;
 /// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry.
 pub const MAX_SIGNAL_TALLY_ROWS: usize = 64;
 /// Most deployments one [`WalRecord::SetHolderTally`] may carry.
@@ -212,7 +236,7 @@ pub enum WalRecord {
     /// `docs/SELF_REGULATION.md` `SR-01` & `SR-07`).
     SetTrailingFeeEms {
         trailing_fee_ems_bits: u128,
-        unreplenished_archived_bits: u64,
+        unreplenished_archived_bits: u128,
     },
     RecordEpochSettlement {
         epoch: EpochId,
@@ -495,13 +519,52 @@ pub enum WalRecord {
     SetWorkRate {
         work_per_credit_micros_ema: u64,
         last_verified_work: u64,
-        last_distributed_bits: u64,
+        last_distributed_bits: u128,
     },
-    /// Canonical 36-byte `ForwardingPhi::to_bytes()` payload (`TAG_SET_FORWARDING_PHI = 66`,
+    /// Canonical 44-byte `ForwardingPhi::to_bytes()` payload (`TAG_SET_FORWARDING_PHI = 66`,
     /// `CLAIM-MINE-02`).
     SetForwardingPhi {
-        /// Canonical 36-byte `ForwardingPhi::to_bytes()` payload (`xcr-ponc`).
-        phi_bytes: [u8; 36],
+        /// Canonical 44-byte `ForwardingPhi::to_bytes()` payload (`xcr-ponc::FORWARDING_PHI_BYTES`).
+        phi_bytes: [u8; 44],
+    },
+    /// Snapshot-restore-only shielded pool state (`TAG_SNAPSHOT_PQ_POOL = 67`).
+    ///
+    /// Never accepted during normal WAL replay (`apply_in_memory` / `check_pq_pool_record`); only
+    /// accepted during explicit snapshot restoration (`LedgerState::apply_snapshot_record`).
+    SnapshotPqPool {
+        nullifiers: Vec<Hash32>,
+        notes: Vec<Vec<u8>>,
+        roots: Vec<Hash32>,
+        frontier: Vec<u8>,
+        pool_balance: Amount,
+    },
+    /// Compact 32-byte commitment to an epoch's payout distribution (`TAG_RECORD_PAYOUT_ROOT = 68`).
+    RecordPayoutRoot {
+        payouts_root: Hash32,
+        payout_count: u64,
+        total_bits: u128,
+        epoch: EpochId,
+    },
+    /// Root-only cold-archive batch root (`TAG_RECORD_ARCHIVED_BATCH_ROOT = 69`, `T-02`).
+    RecordArchivedBatchRoot { batch: ArchivedBatchRoot },
+    /// Registered or updated extension rollup entry (`TAG_RECORD_EXTENSION_ENTRY = 70`, `S-05`).
+    RecordExtensionEntry { entry: ExtensionRegistryEntry },
+    /// Compact 32-byte commitment to a holder-consent tally snapshot (`TAG_RECORD_HOLDER_TALLY_ROOT = 71`).
+    RecordHolderTallyRoot {
+        root: Hash32,
+        row_count: u64,
+        nullifier_count: u64,
+        epoch: EpochId,
+    },
+    /// Inserts or updates an active cross-chain atomic swap offer (`TAG_UPSERT_SWAP_OFFER = 72`).
+    UpsertSwapOffer { offer: AtomicSwapOffer },
+    /// Removes an active cross-chain atomic swap offer by `offer_id` (`TAG_REMOVE_SWAP_OFFER = 73`).
+    RemoveSwapOffer { offer_id: Hash32 },
+    /// Sets an extension rollup's locked turnstile asset balance (`TAG_SET_EXTENSION_LOCKED = 74`, `S-05`).
+    SetExtensionLocked {
+        extension_id: Hash32,
+        asset_id: Hash32,
+        amount: Amount,
     },
 }
 
@@ -524,6 +587,29 @@ impl WalRecord {
     /// Parses [`WalRecord::to_tagged_bytes`].
     pub fn from_tagged_bytes(bytes: &[u8]) -> Option<Self> {
         Self::decode(*bytes.first()?, &bytes[1..])
+    }
+
+    /// `version ‖ tag ‖ payload` (`XCRWAL02` versioned record framing).
+    pub fn to_versioned_tagged_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + self.payload_size_hint());
+        out.push(crate::wal_header::WAL_RECORD_VERSION);
+        out.push(0);
+        out[1] = self.encode_payload_into(&mut out);
+        out
+    }
+
+    /// Parses [`WalRecord::to_versioned_tagged_bytes`], rejecting unknown record versions or
+    /// unimplemented extended tags (`0xFF`).
+    pub fn from_versioned_tagged_bytes(bytes: &[u8]) -> Option<Self> {
+        let &version = bytes.first()?;
+        if version != crate::wal_header::WAL_RECORD_VERSION {
+            return None;
+        }
+        let &tag = bytes.get(1)?;
+        if tag == crate::wal_header::TAG_EXTENDED {
+            return None;
+        }
+        Self::decode(tag, &bytes[2..])
     }
 }
 

@@ -35,6 +35,7 @@
 //! Replay-windowed directional ChaCha20-Poly1305 transport session cipher with symmetric chain
 //! key ratcheting (`SessionCipher`).
 
+use alloc::vec::Vec;
 use xcr_primitives::Hash32;
 
 use crate::domain_hash::domain_hash;
@@ -47,6 +48,10 @@ pub const REKEY_INTERVAL: u64 = 1 << 20;
 
 /// Maximum forward epoch jump accepted on a single unauthenticated datagram before Poly1305 check.
 const MAX_SKIPPED_REKEY_EPOCHS: u64 = 4;
+
+/// Hard upper bound on a single sealed session packet (`16 MiB`), preventing unbounded allocation
+/// before Poly1305 authentication.
+pub const MAX_SESSION_PACKET_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
 fn ratchet_session_key(session_id: &Hash32, current_key: &[u8; 32], next_epoch: u64) -> [u8; 32] {
@@ -63,7 +68,9 @@ fn ratchet_session_key(session_id: &Hash32, current_key: &[u8; 32], next_epoch: 
 
 /// Directional AEAD session cipher with a 1,024-packet (`[u64; 16]`) anti-replay sliding window
 /// and automatic forward-secret symmetric key ratcheting every `REKEY_INTERVAL` (`1 << 20`) packets.
-#[derive(Clone)]
+///
+/// Intentionally does **not** implement `Clone` to prevent duplicate instances from reusing
+/// ChaCha20-Poly1305 `(key, nonce)` pairs.
 pub struct SessionCipher {
     pub session_id: Hash32,
     tx_key: [u8; 32],
@@ -177,28 +184,43 @@ impl SessionCipher {
     }
 
     /// Authenticates, checks the 1,024-packet anti-replay window, ratchets across `REKEY_INTERVAL`
-    /// boundaries without an extra RTT, and decrypts `packet`.
+    /// boundaries without an extra RTT, and decrypts `packet` into a fresh `Vec<u8>`.
+    ///
+    /// Rejects packets shorter than `24` bytes or larger than [`MAX_SESSION_PACKET_BYTES`].
     pub fn open(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        if packet.len() < 24 {
-            return None;
+        let mut out = Vec::new();
+        self.open_into(packet, &mut out).then_some(out)
+    }
+
+    /// Like [`Self::open`], writing authenticated plaintext into `out` (cleared on both entry and
+    /// failure, zeroizing rejected bytes before truncation).
+    pub fn open_into(&mut self, packet: &[u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        if packet.len() < 24 || packet.len() > MAX_SESSION_PACKET_BYTES {
+            return false;
         }
-        let nonce = u64::from_le_bytes(packet[0..8].try_into().ok()?);
+        let Ok(nonce_bytes) = <[u8; 8]>::try_from(&packet[0..8]) else {
+            return false;
+        };
+        let nonce = u64::from_le_bytes(nonce_bytes);
         if nonce == 0 {
-            return None;
+            return false;
         }
         let ct_end = packet.len() - 16;
-        let tag: [u8; 16] = packet[ct_end..].try_into().ok()?;
+        let Ok(tag) = <[u8; 16]>::try_from(&packet[ct_end..]) else {
+            return false;
+        };
 
         // 1. Check 1,024-packet anti-replay window BEFORE mutating state:
         if nonce <= self.highest_rx_nonce {
             let delta = self.highest_rx_nonce - nonce;
             if delta >= REPLAY_WINDOW_PACKETS {
-                return None;
+                return false;
             }
             let word = (delta >> 6) as usize;
             let bit = delta & 63;
             if ((self.rx_window_bitmap[word] >> bit) & 1) == 1 {
-                return None; // Replay!
+                return false; // Replay!
             }
         }
 
@@ -208,14 +230,16 @@ impl SessionCipher {
         let candidate_key = if pkt_epoch == self.rx_epoch {
             ZeroizeKey(self.rx_key)
         } else if pkt_epoch < self.rx_epoch {
-            let (prev_ep, prev_k) = self.prev_rx_key?;
+            let Some((prev_ep, prev_k)) = self.prev_rx_key else {
+                return false;
+            };
             if prev_ep != pkt_epoch {
-                return None;
+                return false;
             }
             ZeroizeKey(prev_k)
         } else {
             if pkt_epoch - self.rx_epoch > MAX_SKIPPED_REKEY_EPOCHS {
-                return None;
+                return false;
             }
             let mut cur_ep = self.rx_epoch;
             let mut cur_k = ZeroizeKey(self.rx_key);
@@ -231,16 +255,16 @@ impl SessionCipher {
             cur_k
         };
 
-        let mut plaintext = packet[8..ct_end].to_vec();
+        out.extend_from_slice(&packet[8..ct_end]);
         if !crate::chacha20poly1305::open_in_place(
             &candidate_key.0,
             &aead_nonce(nonce),
             self.session_id.as_bytes(),
-            &mut plaintext,
+            out,
             &tag,
         ) {
-            crate::zeroize_vec(&mut plaintext);
-            return None;
+            crate::zeroize_vec(out);
+            return false;
         }
 
         // 3. Commit ratcheted key epoch (only after authentication):
@@ -295,7 +319,7 @@ impl SessionCipher {
             self.prev_rx_key = None;
         }
 
-        Some(plaintext)
+        true
     }
 }
 

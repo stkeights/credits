@@ -48,7 +48,7 @@ const NOW: u64 = 1_800_000_000;
 const CREATOR: [u8; 32] = [1; 32];
 const BACKER: [u8; 32] = [2; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -139,7 +139,7 @@ fn a_missed_goal_refunds_each_backer_in_one_update() {
     let backer = account_keypair(&BACKER).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor, NOW);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let mut state = with_accounts();
         let (id, req) = create(&chain, fee);
         write(&chain, &req, &mut state, &ctx);

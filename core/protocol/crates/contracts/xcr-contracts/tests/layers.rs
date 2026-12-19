@@ -42,25 +42,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 enum Layer {
-    Rules,
+    Sys = 0,
+    Primitives = 1,
+    Crypto = 2,
+    Proofs = 3,
+    Contracts = 4,
+    Consensus = 5,
+    Ledger = 6,
+    Messages = 7,
+    Transition = 8,
 }
 
 const LAYERS: &[(&str, Layer)] = &[
-    ("xcr-primitives", Layer::Rules),
-    ("xcr-codec", Layer::Rules),
-    ("xcr-csprng", Layer::Rules),
-    ("xcr-crypto", Layer::Rules),
-    ("xcr-ponc", Layer::Rules),
-    ("xcr-bulletproofs", Layer::Rules),
-    ("xcr-stark", Layer::Rules),
-    ("xcr-stark-circuits", Layer::Rules),
-    ("xcr-consensus", Layer::Rules),
-    ("xcr-contracts", Layer::Rules),
-    ("xcr-wire-protocol", Layer::Rules),
-    ("xcr-epoch-kernel", Layer::Rules),
-    ("xcr-state", Layer::Rules),
-    ("xcr-state-transition", Layer::Rules),
+    ("xcr-csprng", Layer::Sys),
+    ("xcr-primitives", Layer::Primitives),
+    ("xcr-codec", Layer::Primitives),
+    ("xcr-crypto", Layer::Crypto),
+    ("xcr-bulletproofs", Layer::Proofs),
+    ("xcr-stark", Layer::Proofs),
+    ("xcr-stark-circuits", Layer::Proofs),
+    ("xcr-contracts", Layer::Contracts),
+    ("xcr-ponc", Layer::Consensus),
+    ("xcr-consensus", Layer::Consensus),
+    ("xcr-state", Layer::Ledger),
+    ("xcr-wire-protocol", Layer::Messages),
+    ("xcr-epoch-kernel", Layer::Transition),
+    ("xcr-state-transition", Layer::Transition),
 ];
 
 fn workspace_crates() -> PathBuf {

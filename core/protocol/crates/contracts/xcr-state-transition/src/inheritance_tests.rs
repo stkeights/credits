@@ -103,6 +103,7 @@ fn a_plans_claim_starts_only_after_its_inactivity_window() {
     );
     let window = ctx.legacy_window;
     let policy = LegacySplitPolicy {
+        version: 1,
         owner,
         allocations: vec![
             build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
@@ -138,10 +139,13 @@ fn a_plans_claim_starts_only_after_its_inactivity_window() {
         execute_at_epoch(&chain, &heartbeat(&chain, ping_at), &state, &ctx, ping_at).unwrap(),
         &mut state,
     );
-    assert!(matches!(
-        &change.records[0],
-        WalRecord::RecordSpentNullifiers { .. }
-    ));
+    assert_eq!(change.fees, vec![charge_split(5_000, ctx.min_fee)]);
+    assert!(
+        change
+            .records
+            .iter()
+            .any(|r| matches!(r, WalRecord::UpsertPriceOrFreeTransfer { .. }))
+    );
     assert_eq!(state.legacy_states[&owner].last_active_epoch, ping_at.0);
 
     let due = EpochId(ping_at.0 + window.min_inactivity_epochs);
@@ -200,6 +204,7 @@ fn presigned_cold_heartbeat_batch_enforces_schedule_7_day_window_and_monotonic_e
     );
 
     let policy = LegacySplitPolicy {
+        version: 1,
         owner,
         allocations: vec![
             build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
@@ -375,6 +380,7 @@ fn heartbeat_is_rate_limited_to_once_per_epoch_and_cancel_requires_active_grace_
         true,
     );
     let policy = LegacySplitPolicy {
+        version: 1,
         owner,
         allocations: vec![
             build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),

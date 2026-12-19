@@ -39,9 +39,12 @@
 //! Nodes refuse both operations until a signalled upgrade switches key rotation on
 //! (`xcr_consensus::KeyRotationRules`).
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::KeyRecord;
-use xcr_contracts::wire::{Addr, Amt, Epoch, ExactBytes, Flag, Hash, Opt, Pubkey, Sig, U8, U32};
+use xcr_contracts::wire::{
+    Addr, Amt, Codec, Epoch, ExactBytes, Flag, Hash, Opt, Pubkey, Sampler, Sig, U8, U32,
+};
 use xcr_crypto::{
     FORS_SIGNATURE_BYTES, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, PublicKey,
     RotationAuth, Signature,
@@ -136,12 +139,77 @@ pub struct EscapeKeyReplacementWire {
     pub escape_sig: Vec<u8>,
 }
 
-struct_codec! {
-    /// A key rotation certificate.
-    pub(crate) KeyRotation for KeyRotationWire {
-        account: Addr, generation: U32, previous_pubkey: Pubkey, new_pubkey: Pubkey,
-        effective_epoch: Epoch, outgoing_sig: Opt(Sig),
-        escape: Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))), new_key_pop_sig: Sig,
+/// A key rotation certificate; enforces `outgoing_sig.is_some() != escape.is_some()` on decode.
+pub(crate) struct KeyRotation;
+impl Codec<KeyRotationWire> for KeyRotation {
+    fn put(&self, value: &KeyRotationWire, out: &mut Vec<u8>) {
+        Addr.put(&value.account, out);
+        U32.put(&value.generation, out);
+        Pubkey.put(&value.previous_pubkey, out);
+        Pubkey.put(&value.new_pubkey, out);
+        Epoch.put(&value.effective_epoch, out);
+        Opt(Sig).put(&value.outgoing_sig, out);
+        Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))).put(&value.escape, out);
+        Sig.put(&value.new_key_pop_sig, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<KeyRotationWire> {
+        let account = Addr.take(bytes, pos)?;
+        let generation = U32.take(bytes, pos)?;
+        let previous_pubkey = Pubkey.take(bytes, pos)?;
+        let new_pubkey = Pubkey.take(bytes, pos)?;
+        let effective_epoch = Epoch.take(bytes, pos)?;
+        let outgoing_sig = Opt(Sig).take(bytes, pos)?;
+        let escape = Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))).take(bytes, pos)?;
+        if outgoing_sig.is_some() == escape.is_some() {
+            return None;
+        }
+        let new_key_pop_sig = Sig.take(bytes, pos)?;
+        Some(KeyRotationWire {
+            account,
+            generation,
+            previous_pubkey,
+            new_pubkey,
+            effective_epoch,
+            outgoing_sig,
+            escape,
+            new_key_pop_sig,
+        })
+    }
+    fn len(&self, value: &KeyRotationWire) -> usize {
+        Addr.len(&value.account)
+            + U32.len(&value.generation)
+            + Pubkey.len(&value.previous_pubkey)
+            + Pubkey.len(&value.new_pubkey)
+            + Epoch.len(&value.effective_epoch)
+            + Opt(Sig).len(&value.outgoing_sig)
+            + Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))).len(&value.escape)
+            + Sig.len(&value.new_key_pop_sig)
+    }
+    fn sample(&self, s: &mut Sampler) -> KeyRotationWire {
+        let account = Addr.sample(s);
+        let generation = U32.sample(s);
+        let previous_pubkey = Pubkey.sample(s);
+        let new_pubkey = Pubkey.sample(s);
+        let effective_epoch = Epoch.sample(s);
+        let (outgoing_sig, escape) = if s.next() & 1 == 0 {
+            (Some(Sig.sample(s)), None)
+        } else {
+            (
+                None,
+                Some((Hash.sample(s), ExactBytes(FORS_SIGNATURE_BYTES).sample(s))),
+            )
+        };
+        let new_key_pop_sig = Sig.sample(s);
+        KeyRotationWire {
+            account,
+            generation,
+            previous_pubkey,
+            new_pubkey,
+            effective_epoch,
+            outgoing_sig,
+            escape,
+            new_key_pop_sig,
+        }
     }
 }
 

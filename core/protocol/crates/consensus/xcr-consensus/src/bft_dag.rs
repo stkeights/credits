@@ -35,7 +35,9 @@
 //! The three-round BFT DAG: its vertices and the engine that commits them.
 
 use super::*;
-use crate::seal_bft::verify_member_signature;
+use crate::seal_bft::{verify_member_signature, verify_member_signature_cached};
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Domain tag for deterministic BFT DAG wave leader selection and linearized wave batch digests
 /// (`CLAIM-CONS-01`).
@@ -54,6 +56,32 @@ pub const MAX_DAG_VERTEX_PARENTS: usize = 256;
 /// Maximum number of shared transaction hashes permitted in a single [`DagVertex`].
 pub const MAX_DAG_VERTEX_SHARED_TXS: usize = 4_096;
 
+/// Maximum distinct equivocating vertices retained per `(round, author)` slot.
+pub const MAX_EQUIVOCATION_VERTICES_PER_SLOT: usize = 4;
+
+/// Maximum number of pending encrypted commits permitted per shard in [`CommitRevealOrderPool`]
+/// (`#10a`).
+pub const MAX_PENDING_COMMITS_PER_SHARD: usize = 2_048;
+
+/// Number of waves after `commit_wave` during which a committed order may be revealed (`#10a`).
+pub const COMMIT_REVEAL_EXPIRY_WAVES: u64 = 2;
+
+/// Minimum refundable reveal bond (`0.01 XCR` = `10_000_000_000` bits) required per encrypted
+/// order commit to deter non-reveal griefing (`#10a`).
+pub const MIN_COMMIT_REVEAL_BOND_BITS: u128 = 10_000_000_000;
+
+/// Domain tag for SHA3-256 commit-reveal ciphertext commitments (`#10a`).
+pub const COMMIT_REVEAL_DOMAIN: &str = "XCR.BFTDAG.COMMIT_REVEAL.V1";
+
+/// Two-tier BFT DAG finality classification (`C-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalityTier {
+    /// 1-RTT optimistic finality: `>= floor(5W/6) + 1` weighted distinct round `r+1` implicit votes.
+    OptimisticFinal,
+    /// 3-round hard BFT finality: `>= floor(2W/3) + 1` weighted distinct round `r+2` certificates.
+    HardFinal,
+}
+
 /// Authenticated BFT DAG vertex for multi-party `Vault` & Phase-2 Reserve state (~450 ms, 3 rounds).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DagVertex {
@@ -65,6 +93,9 @@ pub struct DagVertex {
     pub public_key: PublicKey,
     pub parents: Vec<Hash32>,
     pub shared_tx_ids: Vec<Hash32>,
+    /// Author-reported millisecond timestamp committed into `id` (V4 when non-zero; `0` preserves
+    /// the legacy V3 vertex digest) for `F-02` work-weighted median fair ordering.
+    pub timestamp_ms: u64,
     pub signature: Signature,
 }
 
@@ -127,7 +158,32 @@ impl DagVertex {
         }
     }
 
-    /// Constructs and cryptographically signs a [`DagVertex`] bound to `(chain, epoch, round)`.
+    /// Computes the canonical `Hash32` vertex ID with an optional `timestamp_ms` (`F-02`).
+    /// When `timestamp_ms == 0`, returns the exact legacy `XCR.BFTDAG.VERTEX.V3` digest; otherwise
+    /// commits to `timestamp_ms` under `XCR.BFTDAG.VERTEX.V4`.
+    pub fn compute_id_with_timestamp(
+        chain: &ChainDomain,
+        epoch: EpochId,
+        round: u64,
+        author: &Address,
+        parents: &[Hash32],
+        shared_tx_ids: &[Hash32],
+        timestamp_ms: u64,
+    ) -> Option<Hash32> {
+        let base = Self::compute_id(chain, epoch, round, author, parents, shared_tx_ids)?;
+        if timestamp_ms == 0 {
+            Some(base)
+        } else {
+            Some(chain_domain_hash(
+                "XCR.BFTDAG.VERTEX.V4",
+                chain,
+                &[base.as_bytes(), &timestamp_ms.to_le_bytes()],
+            ))
+        }
+    }
+
+    /// Constructs and cryptographically signs a [`DagVertex`] bound to `(chain, epoch, round)`
+    /// with `timestamp_ms = 0`.
     pub fn sign(
         chain: ChainDomain,
         epoch: EpochId,
@@ -136,9 +192,31 @@ impl DagVertex {
         parents: Vec<Hash32>,
         shared_tx_ids: Vec<Hash32>,
     ) -> Option<Self> {
+        Self::sign_with_timestamp(chain, epoch, round, keypair, parents, shared_tx_ids, 0)
+    }
+
+    /// Constructs and cryptographically signs a [`DagVertex`] with an explicit `timestamp_ms`
+    /// (`F-02` fair ordering).
+    pub fn sign_with_timestamp(
+        chain: ChainDomain,
+        epoch: EpochId,
+        round: u64,
+        keypair: &mut Keypair,
+        parents: Vec<Hash32>,
+        shared_tx_ids: Vec<Hash32>,
+        timestamp_ms: u64,
+    ) -> Option<Self> {
         let public_key = keypair.public_key();
         let author = public_key.to_address();
-        let id = Self::compute_id(&chain, epoch, round, &author, &parents, &shared_tx_ids)?;
+        let id = Self::compute_id_with_timestamp(
+            &chain,
+            epoch,
+            round,
+            &author,
+            &parents,
+            &shared_tx_ids,
+            timestamp_ms,
+        )?;
         let signature = keypair.sign(id.as_bytes());
         Some(Self {
             id,
@@ -149,6 +227,7 @@ impl DagVertex {
             public_key,
             parents,
             shared_tx_ids,
+            timestamp_ms,
             signature,
         })
     }
@@ -156,6 +235,16 @@ impl DagVertex {
     /// Verifies structural bounds, canonical `id`, committee membership, and cryptographic
     /// signature authenticity against `(expected_chain, committee)`.
     pub fn verify(&self, expected_chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
+        self.verify_cached(expected_chain, committee, None)
+    }
+
+    /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    pub fn verify_cached(
+        &self,
+        expected_chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> bool {
         if &self.chain != expected_chain || self.epoch != committee.epoch {
             return false;
         }
@@ -173,13 +262,14 @@ impl DagVertex {
                 return false;
             }
         }
-        let Some(expected_id) = Self::compute_id(
+        let Some(expected_id) = Self::compute_id_with_timestamp(
             &self.chain,
             self.epoch,
             self.round,
             &self.author,
             &self.parents,
             &self.shared_tx_ids,
+            self.timestamp_ms,
         ) else {
             return false;
         };
@@ -192,27 +282,35 @@ impl DagVertex {
         if member.public_key != self.public_key {
             return false;
         }
-        verify_member_signature(
+        verify_member_signature_cached(
             committee,
             &self.author,
             &self.id,
             &self.signature.to_bytes(),
+            cache,
         )
         .is_some()
     }
 }
 
-/// Three-round pipelined BFT DAG ordering shared Vault and contract transactions.
+/// Three-round pipelined BFT DAG ordering shared Vault and contract transactions (Mysticeti-C).
 pub struct BftDagEngine {
     chain: ChainDomain,
     committee: QuorumCommittee,
     vertices: BTreeMap<Hash32, DagVertex>,
     by_round: BTreeMap<u64, Vec<Hash32>>,
-    author_round_vertex: BTreeMap<(u64, Address), Hash32>,
+    /// All known distinct vertex IDs authored by `author` in `round` (may contain `> 1` entry
+    /// on equivocation so honest causal cones referencing a conflicting vertex never stall).
+    author_round_vertices: BTreeMap<(u64, Address), Vec<Hash32>>,
     equivocators: BTreeSet<(u64, Address)>,
     committed_vertices: BTreeSet<Hash32>,
     committed_waves: BTreeSet<u64>,
+    /// Decided wave outcomes (`Some(anchor_id)` = committed, `None` = skipped).
+    decided_waves: BTreeMap<u64, Option<Hash32>>,
     ordered_ops: BTreeSet<Hash32>,
+    pruned_before_round: u64,
+    first_undecided_wave: u64,
+    last_pruned_wave: u64,
 }
 
 impl BftDagEngine {
@@ -222,11 +320,15 @@ impl BftDagEngine {
             committee,
             vertices: BTreeMap::new(),
             by_round: BTreeMap::new(),
-            author_round_vertex: BTreeMap::new(),
+            author_round_vertices: BTreeMap::new(),
             equivocators: BTreeSet::new(),
             committed_vertices: BTreeSet::new(),
             committed_waves: BTreeSet::new(),
+            decided_waves: BTreeMap::new(),
             ordered_ops: BTreeSet::new(),
+            pruned_before_round: 0,
+            first_undecided_wave: 0,
+            last_pruned_wave: 0,
         }
     }
 
@@ -252,6 +354,12 @@ impl BftDagEngine {
         self.committed_waves.contains(&wave)
     }
 
+    /// Returns `Some(Some(anchor_id))` if `wave` was committed, `Some(None)` if skipped, or `None`
+    /// if undecided.
+    pub fn decided_wave(&self, wave: u64) -> Option<Option<Hash32>> {
+        self.decided_waves.get(&wave).copied()
+    }
+
     pub fn attach_key_bundle(&mut self, bundle: &HybridKeyBundle) -> bool {
         self.committee.attach_key_bundle(bundle)
     }
@@ -260,9 +368,19 @@ impl BftDagEngine {
         &self.equivocators
     }
 
+    /// Inserts a verified DAG vertex.
+    ///
+    /// Conflicting equivocating vertices for the same `(round, author)` are recorded in
+    /// `equivocators` **and stored keyed by `id`** so honest vertices referencing an alternate
+    /// equivocating vertex never stall (Mysticeti-C liveness). Safety is preserved because
+    /// implicit round `r+1` votes accept at most one vertex per `(round, author)` slot and round
+    /// `r+2` certificates require `>= 2f + 1` distinct weighted round `r+1` supporters.
     pub fn insert_vertex(&mut self, vertex: DagVertex) -> bool {
-        if !vertex.verify(&self.chain, &self.committee) {
+        if vertex.round < self.pruned_before_round || !vertex.verify(&self.chain, &self.committee) {
             return false;
+        }
+        if self.vertices.contains_key(&vertex.id) {
+            return true;
         }
         if vertex.round > 0 {
             let prev_round = vertex.round - 1;
@@ -289,169 +407,522 @@ impl BftDagEngine {
             }
         }
         let slot = (vertex.round, vertex.author);
-        if let Some(&existing_id) = self.author_round_vertex.get(&slot) {
-            if existing_id == vertex.id {
-                return true;
-            }
-            // Reject conflicting second vertex from the same `(round, author)` (`CONS-04`),
-            // recording the equivocation without retroactively invalidating the already-admitted
-            // first vertex so committed anchors remain monotonic (`H-1`).
+        let id = vertex.id;
+        let round = vertex.round;
+        if let Some(existing) = self.author_round_vertices.get(&slot)
+            && !existing.contains(&id)
+            && existing.len() >= MAX_EQUIVOCATION_VERTICES_PER_SLOT
+        {
             self.equivocators.insert(slot);
             return false;
         }
-        let id = vertex.id;
-        let round = vertex.round;
-        self.author_round_vertex.insert(slot, id);
+        let entry = self.author_round_vertices.entry(slot).or_default();
+        if !entry.is_empty() && !entry.contains(&id) {
+            self.equivocators.insert(slot);
+        }
+        if !entry.contains(&id) {
+            entry.push(id);
+        }
         if self.vertices.insert(id, vertex).is_none() {
             self.by_round.entry(round).or_default().push(id);
         }
         true
     }
 
-    /// Checks whether `anchor_id` at round `r` has achieved `2f + 1` quorum support across
-    /// distinct Round-1 (`r + 1`) and Round-2 (`r + 2`) committee authors.
+    /// Prunes vertices, round indices, committed markers, equivocation markers, and ordered op IDs
+    /// strictly below `min_round` (clamped to `<= 3 * first_undecided_wave` and to
+    /// `<= earliest_uncommitted_round` so undecided waves and uncommitted causal cones are never
+    /// dropped) to bound memory usage.
     ///
-    /// Because [`Self::insert_vertex`] admits at most one vertex per `(round, author)` and rejects
-    /// conflicting follow-ups, already-admitted vertices are never retroactively excluded by late
-    /// equivocations, keeping committed anchors strictly monotonic (`H-1`).
-    pub fn has_2f_plus_1_round2_support(&self, anchor_id: &Hash32) -> bool {
+    /// An `ordered_ops` entry is evicted only when no remaining vertex with
+    /// `round >= clamped_min_round` still references it. Also prunes `decided_waves` and
+    /// `committed_waves` entries strictly below `last_pruned_wave`.
+    pub fn prune_before_round(&mut self, min_round: u64) {
+        let mut clamped = min_round.min(self.first_undecided_wave.saturating_mul(3));
+        if let Some(earliest_uncommitted) = self.by_round.iter().find_map(|(&r, ids)| {
+            ids.iter()
+                .any(|id| !self.committed_vertices.contains(id))
+                .then_some(r)
+        }) {
+            clamped = clamped.min(earliest_uncommitted);
+        }
+        if clamped <= self.pruned_before_round {
+            return;
+        }
+        self.pruned_before_round = clamped;
+        let old_rounds: Vec<u64> = self.by_round.range(..clamped).map(|(&r, _)| r).collect();
+        let mut removed_txs: BTreeSet<Hash32> = BTreeSet::new();
+        for r in old_rounds {
+            if let Some(ids) = self.by_round.remove(&r) {
+                for id in ids {
+                    self.committed_vertices.remove(&id);
+                    if let Some(v) = self.vertices.remove(&id) {
+                        for tx_id in v.shared_tx_ids {
+                            removed_txs.insert(tx_id);
+                        }
+                    }
+                }
+            }
+        }
+        if !removed_txs.is_empty() {
+            for v in self.vertices.values() {
+                for tx_id in &v.shared_tx_ids {
+                    removed_txs.remove(tx_id);
+                }
+            }
+            for tx_id in removed_txs {
+                self.ordered_ops.remove(&tx_id);
+            }
+        }
+        self.author_round_vertices.retain(|&(r, _), _| r >= clamped);
+        self.equivocators.retain(|&(r, _)| r >= clamped);
+        let new_pruned_wave = clamped / 3;
+        if new_pruned_wave > self.last_pruned_wave {
+            self.last_pruned_wave = new_pruned_wave;
+            self.decided_waves
+                .retain(|&w, _| w >= self.last_pruned_wave);
+            self.committed_waves.retain(|&w| w >= self.last_pruned_wave);
+        }
+    }
+
+    /// Returns `true` iff `r1_vertex` (at round `anchor.round + 1`) casts a valid Mysticeti-C
+    /// implicit vote for `anchor_id`: `anchor_id` is its **first** referenced vertex from
+    /// `(anchor.round, anchor.author)` and **no** conflicting `A' != anchor_id` from that same
+    /// `(round, author)` is referenced anywhere in `r1_vertex.parents`.
+    pub fn is_round1_implicit_vote(&self, r1_vertex: &DagVertex, anchor_id: &Hash32) -> bool {
+        let Some(anchor) = self.vertices.get(anchor_id) else {
+            return false;
+        };
+        let Some(expected_r1) = anchor.round.checked_add(1) else {
+            return false;
+        };
+        if r1_vertex.round != expected_r1 {
+            return false;
+        }
+        let mut saw_anchor = false;
+        for p in &r1_vertex.parents {
+            let Some(pv) = self.vertices.get(p) else {
+                continue;
+            };
+            if pv.round == anchor.round && pv.author == anchor.author {
+                if *p == *anchor_id {
+                    saw_anchor = true;
+                } else {
+                    // Conflicting vertex from the same `(round, author)` referenced -> no vote.
+                    return false;
+                }
+            }
+        }
+        saw_anchor
+    }
+
+    /// Returns `true` iff `r2_vertex` (at round `anchor.round + 2`) certifies `anchor_id` by
+    /// referencing `>= floor(2W/3) + 1` weighted distinct round `r+1` implicit supporters of
+    /// `anchor_id`.
+    pub fn is_round2_certificate(&self, r2_vertex: &DagVertex, anchor_id: &Hash32) -> bool {
+        let Some(anchor) = self.vertices.get(anchor_id) else {
+            return false;
+        };
+        let Some(expected_r2) = anchor.round.checked_add(2) else {
+            return false;
+        };
+        if r2_vertex.round != expected_r2 {
+            return false;
+        }
+        let threshold = u128::from(self.committee.quorum_threshold());
+        let mut seen_authors = BTreeSet::new();
+        let mut support_weight: u128 = 0;
+        for p in &r2_vertex.parents {
+            if let Some(pv) = self.vertices.get(p)
+                && self.is_round1_implicit_vote(pv, anchor_id)
+                && seen_authors.insert(pv.author)
+                && let Some(w) = self.member_weight(&pv.author)
+            {
+                support_weight += u128::from(w);
+            }
+        }
+        support_weight >= threshold
+    }
+
+    /// Returns `true` iff `anchor_id` has achieved 1-RTT **optimistic finality** (`C-01`):
+    /// `>= floor(5W/6) + 1` weighted distinct round `r+1` implicit votes.
+    pub fn is_optimistically_final(&self, anchor_id: &Hash32) -> bool {
         let Some(anchor) = self.vertices.get(anchor_id) else {
             return false;
         };
         let Some(r1_round) = anchor.round.checked_add(1) else {
             return false;
         };
-        let Some(r2_round) = anchor.round.checked_add(2) else {
-            return false;
-        };
-        let threshold = u128::from(self.committee.quorum_threshold());
-
-        // Round r+1 vertices directly referencing `anchor_id` (deduplicated by validator author).
         let Some(r1_ids) = self.by_round.get(&r1_round) else {
             return false;
         };
-        let mut r1_supporter_ids = BTreeSet::new();
+        let opt_threshold = u128::from(self.committee.optimistic_quorum_threshold());
         let mut r1_authors = BTreeSet::new();
         let mut r1_weight: u128 = 0;
         for id in r1_ids {
             if let Some(v) = self.vertices.get(id)
-                && v.parents.contains(anchor_id)
+                && self.is_round1_implicit_vote(v, anchor_id)
+                && r1_authors.insert(v.author)
                 && let Some(w) = self.member_weight(&v.author)
             {
-                r1_supporter_ids.insert(v.id);
-                if r1_authors.insert(v.author) {
-                    r1_weight += u128::from(w);
-                }
+                r1_weight += u128::from(w);
             }
         }
-        if r1_weight < threshold {
-            return false;
-        }
+        r1_weight >= opt_threshold
+    }
 
-        // Round r+2 vertices referencing at least one round r+1 supporter (deduplicated by author).
+    /// Returns the highest [`FinalityTier`] achieved by `anchor_id`, if any.
+    pub fn finality_tier(&self, anchor_id: &Hash32) -> Option<FinalityTier> {
+        if self.is_committed_3round(anchor_id) {
+            Some(FinalityTier::HardFinal)
+        } else if self.is_optimistically_final(anchor_id) {
+            Some(FinalityTier::OptimisticFinal)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff `>= floor(2W/3) + 1` weighted distinct round `r+1` authors blame
+    /// `anchor_id` (authored a round `r+1` vertex NOT casting an implicit vote for `anchor_id`).
+    pub fn is_anchor_blamed(&self, anchor_id: &Hash32) -> bool {
+        let Some(anchor) = self.vertices.get(anchor_id) else {
+            return false;
+        };
+        let Some(r1_round) = anchor.round.checked_add(1) else {
+            return false;
+        };
+        let Some(r1_ids) = self.by_round.get(&r1_round) else {
+            return false;
+        };
+        let threshold = u128::from(self.committee.quorum_threshold());
+        let mut blame_authors = BTreeSet::new();
+        let mut blame_weight: u128 = 0;
+        for id in r1_ids {
+            if let Some(v) = self.vertices.get(id)
+                && !self.is_round1_implicit_vote(v, anchor_id)
+                && blame_authors.insert(v.author)
+                && let Some(w) = self.member_weight(&v.author)
+            {
+                blame_weight += u128::from(w);
+            }
+        }
+        blame_weight >= threshold
+    }
+
+    /// Returns `true` iff `wave` can be **directly skipped** because `>= floor(2W/3) + 1` weighted
+    /// distinct round `3*wave + 1` authors blame the wave leader (either no leader vertex exists
+    /// and `>= 2f+1` round `r+1` authors emitted vertices without referencing it, or every known
+    /// leader vertex in `(3*wave, leader)` is blamed by `>= 2f+1`).
+    pub fn is_wave_skipped_direct(&self, epoch_seed: Hash32, wave: u64) -> bool {
+        let Some(anchor_round) = wave.checked_mul(3) else {
+            return false;
+        };
+        let Some(r1_round) = anchor_round.checked_add(1) else {
+            return false;
+        };
+        let Some(leader) = wave_leader(&self.committee, epoch_seed, wave) else {
+            return false;
+        };
+        let Some(r1_ids) = self.by_round.get(&r1_round) else {
+            return false;
+        };
+        match self.author_round_vertices.get(&(anchor_round, leader)) {
+            None => {
+                let threshold = u128::from(self.committee.quorum_threshold());
+                let mut authors = BTreeSet::new();
+                let mut weight: u128 = 0;
+                for id in r1_ids {
+                    if let Some(v) = self.vertices.get(id)
+                        && authors.insert(v.author)
+                        && let Some(w) = self.member_weight(&v.author)
+                    {
+                        weight += u128::from(w);
+                    }
+                }
+                weight >= threshold
+            }
+            Some(ids) => ids.iter().all(|aid| self.is_anchor_blamed(aid)),
+        }
+    }
+
+    /// Checks whether `anchor_id` at round `r` is directly committed (`HardFinal`) under
+    /// Mysticeti-C: `>= floor(2W/3) + 1` weighted distinct round `r+2` **certificates** exist for
+    /// `anchor_id`, where each certificate itself references `>= floor(2W/3) + 1` weighted
+    /// distinct round `r+1` implicit supporters of `anchor_id`.
+    pub fn has_2f_plus_1_round2_support(&self, anchor_id: &Hash32) -> bool {
+        let Some(anchor) = self.vertices.get(anchor_id) else {
+            return false;
+        };
+        let Some(r2_round) = anchor.round.checked_add(2) else {
+            return false;
+        };
         let Some(r2_ids) = self.by_round.get(&r2_round) else {
             return false;
         };
+        let threshold = u128::from(self.committee.quorum_threshold());
         let mut r2_authors = BTreeSet::new();
         let mut r2_weight: u128 = 0;
         for id in r2_ids {
             if let Some(v) = self.vertices.get(id)
-                && v.parents.iter().any(|p| r1_supporter_ids.contains(p))
-                && let Some(w) = self.member_weight(&v.author)
+                && self.is_round2_certificate(v, anchor_id)
                 && r2_authors.insert(v.author)
+                && let Some(w) = self.member_weight(&v.author)
             {
                 r2_weight += u128::from(w);
             }
         }
-
         r2_weight >= threshold
     }
 
     /// Checks whether `anchor_id` at round `r` has achieved 3-round BFT commit finality
-    /// (`round r` proposal -> `round r+1` quorum references -> `round r+2` quorum certificates).
+    /// (`round r` proposal -> `round r+1` quorum implicit votes -> `round r+2` quorum certificates).
     #[inline]
     pub fn is_committed_3round(&self, anchor_id: &Hash32) -> bool {
         self.has_2f_plus_1_round2_support(anchor_id)
     }
 
-    /// Deterministically linearizes wave `wave` (`anchor_round = 3 * wave`) once the wave leader's
-    /// anchor vertex achieves 3-round BFT commit finality.
+    /// Collects all vertex IDs causally reachable from `root_id` (inclusive) in `self.vertices`.
+    fn causal_history(&self, root_id: Hash32) -> BTreeSet<Hash32> {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![root_id];
+        while let Some(vid) = stack.pop() {
+            if !visited.insert(vid) {
+                continue;
+            }
+            if let Some(v) = self.vertices.get(&vid) {
+                for &parent in &v.parents {
+                    if !visited.contains(&parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    /// Deterministically linearizes all newly decided waves up through `wave` (`anchor_round = 3 * wave`)
+    /// once the wave leader's anchor vertex achieves 3-round BFT commit finality (`HardFinal`).
     ///
-    /// Traverses the anchor's uncommitted causal cone via DFS over `parents`, sorts uncommitted
-    /// vertices by `(round asc, author asc, id asc)`, marks them committed, collects unique
-    /// `shared_tx_ids` (excluding op IDs already ordered in earlier waves of this epoch, capped to
-    /// `max_ops`), and returns the [`CommittedDagWave`]. Returns `None` if the wave was already
-    /// committed, the leader has no vertex at `3 * wave`, or the anchor lacks 3-round commit.
+    /// Implements Mysticeti-C's deterministic **indirect-decision rule**: walks backward across
+    /// undecided earlier waves `w' < wave`, committing `w'` iff at least one `r+2` certificate for
+    /// `w'` is causally reachable from the latest decided anchor (else skipping `w'`).
+    ///
+    /// Each decided anchor receives its own fresh `ordered_ops` `Vec` and its own `max_ops` budget,
+    /// returning one [`CommittedDagWave`] per decided anchor so `batch_digest` and
+    /// `committed_vertices` are identical regardless of whether an earlier wave was decided
+    /// directly or indirectly.
+    pub fn linearize_committed_waves(
+        &mut self,
+        epoch_seed: Hash32,
+        wave: u64,
+        max_ops: usize,
+    ) -> Vec<CommittedDagWave> {
+        if wave < self.first_undecided_wave {
+            return Vec::new();
+        }
+        let Some(anchor_round) = wave.checked_mul(3) else {
+            return Vec::new();
+        };
+        let Some(leader) = wave_leader(&self.committee, epoch_seed, wave) else {
+            return Vec::new();
+        };
+        let Some(anchor_id) = self
+            .author_round_vertices
+            .get(&(anchor_round, leader))
+            .and_then(|ids| {
+                ids.iter().copied().find(|aid| {
+                    !self.committed_vertices.contains(aid) && self.is_committed_3round(aid)
+                })
+            })
+        else {
+            return Vec::new();
+        };
+
+        // Indirect-decision backward walk across undecided earlier waves `w' < wave`.
+        let first_undecided = self.first_undecided_wave;
+        let mut decisions: Vec<(u64, Option<Hash32>)> = Vec::new();
+        decisions.push((wave, Some(anchor_id)));
+        let mut current_anchor = anchor_id;
+        for w_prev in (first_undecided..wave).rev() {
+            if let Some(prev_round) = w_prev.checked_mul(3)
+                && let Some(prev_leader) = wave_leader(&self.committee, epoch_seed, w_prev)
+                && let Some(candidates) = self.author_round_vertices.get(&(prev_round, prev_leader))
+            {
+                let history = self.causal_history(current_anchor);
+                let found = candidates.iter().copied().find(|&cand_id| {
+                    history.iter().any(|hid| {
+                        self.vertices
+                            .get(hid)
+                            .is_some_and(|hv| self.is_round2_certificate(hv, &cand_id))
+                    })
+                });
+                if let Some(prev_anchor) = found {
+                    decisions.push((w_prev, Some(prev_anchor)));
+                    current_anchor = prev_anchor;
+                } else {
+                    decisions.push((w_prev, None));
+                }
+            } else {
+                decisions.push((w_prev, None));
+            }
+        }
+        decisions.reverse();
+
+        let mut committed = Vec::new();
+        for (dec_wave, maybe_anchor) in decisions {
+            self.decided_waves.insert(dec_wave, maybe_anchor);
+            let Some(dec_anchor) = maybe_anchor else {
+                continue;
+            };
+            self.committed_waves.insert(dec_wave);
+            let mut wave_ops = Vec::new();
+            self.collect_anchor_cone(dec_anchor, max_ops, &mut wave_ops);
+            let batch_digest =
+                compute_batch_digest(self.committee.epoch, dec_wave, dec_anchor, &wave_ops);
+            committed.push(CommittedDagWave {
+                epoch: self.committee.epoch,
+                wave: dec_wave,
+                anchor_id: dec_anchor,
+                ordered_ops: wave_ops,
+                batch_digest,
+            });
+        }
+        self.first_undecided_wave = wave.saturating_add(1);
+        committed
+    }
+
+    /// Deterministically linearizes wave `wave` (`anchor_round = 3 * wave`) once the wave leader's
+    /// anchor vertex achieves 3-round BFT commit finality (`HardFinal`).
+    ///
+    /// Delegates to [`Self::linearize_committed_waves`] and returns the entry for `wave`.
     pub fn linearize_committed_wave(
         &mut self,
         epoch_seed: Hash32,
         wave: u64,
         max_ops: usize,
     ) -> Option<CommittedDagWave> {
-        if self
-            .committed_waves
+        let waves = self.linearize_committed_waves(epoch_seed, wave, max_ops);
+        waves.into_iter().find(|w| w.wave == wave)
+    }
+
+    fn collect_anchor_cone(
+        &mut self,
+        anchor_id: Hash32,
+        max_ops: usize,
+        ordered_ops: &mut Vec<Hash32>,
+    ) {
+        let full_history = self.causal_history(anchor_id);
+        // Group round `r+1` vertices inside `full_history` for deterministic `F-02` median timestamps.
+        let mut history_by_round: BTreeMap<u64, Vec<Hash32>> = BTreeMap::new();
+        for &hid in &full_history {
+            if let Some(v) = self.vertices.get(&hid) {
+                history_by_round.entry(v.round).or_default().push(hid);
+            }
+        }
+
+        let mut uncommitted: Vec<(u64, Address, Hash32)> = full_history
             .iter()
-            .next_back()
-            .is_some_and(|&last| wave <= last)
-        {
-            return None;
-        }
-        let anchor_round = wave.checked_mul(3)?;
-        let leader = wave_leader(&self.committee, epoch_seed, wave)?;
-        let &anchor_id = self.author_round_vertex.get(&(anchor_round, leader))?;
-        if self.committed_vertices.contains(&anchor_id) || !self.is_committed_3round(&anchor_id) {
-            return None;
-        }
-
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![anchor_id];
-        while let Some(vid) = stack.pop() {
-            if self.committed_vertices.contains(&vid) || !visited.insert(vid) {
-                continue;
-            }
-            if let Some(v) = self.vertices.get(&vid) {
-                for &parent in &v.parents {
-                    if !self.committed_vertices.contains(&parent) && !visited.contains(&parent) {
-                        stack.push(parent);
-                    }
-                }
-            }
-        }
-
-        let mut cone: Vec<(u64, Address, Hash32)> = visited
-            .into_iter()
+            .copied()
+            .filter(|vid| !self.committed_vertices.contains(vid))
             .filter_map(|vid| {
                 let v = self.vertices.get(&vid)?;
                 Some((v.round, v.author, v.id))
             })
             .collect();
-        cone.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        // Process parents before children when computing monotone fair timestamps.
+        uncommitted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        self.committed_waves.insert(wave);
-        let mut ordered_ops = Vec::new();
-        for (_, _, vid) in cone {
-            self.committed_vertices.insert(vid);
-            if let Some(v) = self.vertices.get(&vid) {
-                for &tx_id in &v.shared_tx_ids {
-                    if ordered_ops.len() >= max_ops {
-                        break;
+        let f_plus_1 = (u128::from(self.committee.total_weight()) / 3).saturating_add(1);
+        let anchor_ts = self.vertices.get(&anchor_id).map_or(0, |v| v.timestamp_ms);
+        let anchor_median = self
+            .vertices
+            .get(&anchor_id)
+            .and_then(|av| {
+                let prev_round = av.round.checked_sub(1)?;
+                let mut samples = Vec::new();
+                for p in &av.parents {
+                    if let Some(pv) = self.vertices.get(p)
+                        && pv.round == prev_round
+                        && let Some(w) = self.member_weight(&pv.author)
+                    {
+                        samples.push(crate::ValidatorTimeSample {
+                            validator: pv.author,
+                            weight: w,
+                            reported_unix: pv.timestamp_ms,
+                        });
                     }
-                    if self.ordered_ops.insert(tx_id) {
-                        ordered_ops.push(tx_id);
+                }
+                crate::bft_median_clock::weighted_median_unix(&samples, f_plus_1)
+            })
+            .unwrap_or(anchor_ts);
+
+        let mut fair_ts_map: BTreeMap<Hash32, u64> = BTreeMap::new();
+        for &(round, _, vid) in &uncommitted {
+            let mut max_parent_ts = 0u64;
+            if let Some(v) = self.vertices.get(&vid) {
+                for p in &v.parents {
+                    if let Some(&pts) = fair_ts_map.get(p) {
+                        max_parent_ts = max_parent_ts.max(pts);
                     }
                 }
             }
+            let raw_median = round
+                .checked_add(1)
+                .and_then(|r1| history_by_round.get(&r1))
+                .and_then(|r1_ids| {
+                    let mut samples = Vec::new();
+                    for sid in r1_ids {
+                        if let Some(sv) = self.vertices.get(sid)
+                            && self.is_round1_implicit_vote(sv, &vid)
+                            && let Some(w) = self.member_weight(&sv.author)
+                        {
+                            samples.push(crate::ValidatorTimeSample {
+                                validator: sv.author,
+                                weight: w,
+                                reported_unix: sv.timestamp_ms,
+                            });
+                        }
+                    }
+                    crate::bft_median_clock::weighted_median_unix(&samples, f_plus_1)
+                })
+                .map_or(anchor_median, |m| m.min(anchor_median));
+            fair_ts_map.insert(vid, raw_median.max(max_parent_ts));
         }
 
-        let batch_digest =
-            compute_batch_digest(self.committee.epoch, wave, anchor_id, &ordered_ops);
-        Some(CommittedDagWave {
-            epoch: self.committee.epoch,
-            wave,
-            anchor_id,
-            ordered_ops,
-            batch_digest,
-        })
+        uncommitted.sort_unstable_by(|a, b| {
+            let ta = fair_ts_map.get(&a.2).copied().unwrap_or(0);
+            let tb = fair_ts_map.get(&b.2).copied().unwrap_or(0);
+            ta.cmp(&tb)
+                .then(a.0.cmp(&b.0))
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+
+        for (_, _, vid) in uncommitted {
+            let Some(tx_ids) = self.vertices.get(&vid).map(|v| v.shared_tx_ids.clone()) else {
+                continue;
+            };
+            let mut unique_new = BTreeSet::new();
+            for &tx_id in &tx_ids {
+                if !self.ordered_ops.contains(&tx_id) {
+                    unique_new.insert(tx_id);
+                }
+            }
+            // Stop BEFORE marking `vid` committed if adding it would exceed `max_ops` — unless
+            // `ordered_ops` is still empty, in which case commit this single vertex to prevent
+            // permanent head-of-line deadlock when one vertex exceeds the caller's `max_ops`.
+            if !ordered_ops.is_empty()
+                && ordered_ops.len().saturating_add(unique_new.len()) > max_ops
+            {
+                break;
+            }
+            self.committed_vertices.insert(vid);
+            for tx_id in tx_ids {
+                if self.ordered_ops.insert(tx_id) {
+                    ordered_ops.push(tx_id);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -648,31 +1119,43 @@ pub struct DagOrderCertificate {
 }
 
 impl DagOrderCertificate {
-    /// Assembles a verified [`DagOrderCertificate`] from matching valid [`DagOrderVote`]s if their
-    /// deduplicated committee weight reaches `quorum_threshold`.
+    /// Assembles a verified [`DagOrderCertificate`] by grouping verified [`DagOrderVote`]s by
+    /// `(epoch, wave, anchor_id, batch_digest)` in deterministic `BTreeMap` order and returning the
+    /// first group whose deduplicated committee weight reaches `quorum_threshold`.
     pub fn from_votes(
         chain: &ChainDomain,
         committee: &QuorumCommittee,
         votes: &[DagOrderVote],
     ) -> Option<Self> {
-        let first = votes.first()?;
-        let mut collected: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
+        type VoteKey = (EpochId, u64, Hash32, Hash32);
+        let threshold = committee.quorum_threshold_u128();
+        let mut groups: BTreeMap<VoteKey, (u128, BTreeMap<Address, Vec<u8>>)> = BTreeMap::new();
         for vote in votes {
-            if (vote.epoch, vote.wave, vote.anchor_id, vote.batch_digest)
-                == (first.epoch, first.wave, first.anchor_id, first.batch_digest)
-                && vote.verify(chain, committee).is_some()
-            {
-                collected.insert(vote.validator, vote.signature.clone());
+            let Some(weight) = vote.verify(chain, committee) else {
+                continue;
+            };
+            let key = (vote.epoch, vote.wave, vote.anchor_id, vote.batch_digest);
+            let (acc_weight, collected) = groups.entry(key).or_insert_with(|| (0, BTreeMap::new()));
+            collected.entry(vote.validator).or_insert_with(|| {
+                *acc_weight = acc_weight.saturating_add(u128::from(weight));
+                vote.signature.clone()
+            });
+        }
+        for ((epoch, wave, anchor_id, batch_digest), (acc_weight, collected)) in groups {
+            if acc_weight >= threshold && !collected.is_empty() {
+                let cert = Self {
+                    epoch,
+                    wave,
+                    anchor_id,
+                    batch_digest,
+                    votes: collected.into_iter().collect(),
+                };
+                if cert.verify(chain, committee) {
+                    return Some(cert);
+                }
             }
         }
-        let cert = Self {
-            epoch: first.epoch,
-            wave: first.wave,
-            anchor_id: first.anchor_id,
-            batch_digest: first.batch_digest,
-            votes: collected.into_iter().collect(),
-        };
-        cert.verify(chain, committee).then_some(cert)
+        None
     }
 
     /// `true` iff every signature comes from a distinct member of `committee` (matching
@@ -776,11 +1259,12 @@ impl DagOrderCertificate {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DagSafetyState {
     pub epoch: EpochId,
-    pub authored_rounds: BTreeMap<u32, Hash32>,
+    pub authored_rounds: BTreeMap<u64, Hash32>,
     pub order_votes: BTreeMap<u64, (Hash32, Hash32)>,
 }
 
 const DAG_SAFETY_VERSION_V1: u8 = 1;
+const DAG_SAFETY_VERSION_V2: u8 = 2;
 
 impl DagSafetyState {
     pub const fn new(epoch: EpochId) -> Self {
@@ -793,7 +1277,7 @@ impl DagSafetyState {
 
     /// Records `vertex_id` for `round`. Returns `false` if a different vertex was already authored
     /// for `round` (blocking equivocation).
-    pub fn record_authored_round(&mut self, round: u32, vertex_id: Hash32) -> bool {
+    pub fn record_authored_round(&mut self, round: u64, vertex_id: Hash32) -> bool {
         match self.authored_rounds.get(&round) {
             Some(&existing) => existing == vertex_id,
             None => {
@@ -820,8 +1304,9 @@ impl DagSafetyState {
         }
     }
 
-    /// Deterministic wire layout: `version (1) ‖ epoch (8) ‖ authored_count (4) ‖
-    /// [round (4) ‖ vertex_id (32)]* ‖ vote_count (4) ‖ [wave (8) ‖ anchor_id (32) ‖ batch_digest (32)]*`.
+    /// Deterministic V2 wire layout: `version (1) ‖ epoch (8) ‖ authored_count (4) ‖
+    /// [round (8) ‖ vertex_id (32)]* ‖ vote_count (4) ‖ [wave (8) ‖ anchor_id (32) ‖ batch_digest (32)]*`.
+    /// [`Self::decode`] also accepts legacy V1 records (4-byte `round`).
     pub fn encode(&self) -> Vec<u8> {
         let skip_authored = self
             .authored_rounds
@@ -834,9 +1319,9 @@ impl DagSafetyState {
             .saturating_sub(MAX_DAG_SAFETY_ENTRIES);
         let kept_votes = self.order_votes.len() - skip_votes;
         let mut out = Vec::with_capacity(
-            1 + 8 + 4 + kept_authored.saturating_mul(36) + 4 + kept_votes.saturating_mul(72),
+            1 + 8 + 4 + kept_authored.saturating_mul(40) + 4 + kept_votes.saturating_mul(72),
         );
-        out.push(DAG_SAFETY_VERSION_V1);
+        out.push(DAG_SAFETY_VERSION_V2);
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&(kept_authored as u32).to_le_bytes());
         for (&round, vertex_id) in self.authored_rounds.iter().skip(skip_authored) {
@@ -855,7 +1340,7 @@ impl DagSafetyState {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let version = dag_take_array::<1>(bytes, &mut pos)?[0];
-        if version != DAG_SAFETY_VERSION_V1 {
+        if version != DAG_SAFETY_VERSION_V1 && version != DAG_SAFETY_VERSION_V2 {
             return None;
         }
         let epoch = EpochId(dag_take_u64(bytes, &mut pos)?);
@@ -865,7 +1350,11 @@ impl DagSafetyState {
         }
         let mut authored_rounds = BTreeMap::new();
         for _ in 0..authored_count {
-            let round = dag_take_u32(bytes, &mut pos)?;
+            let round = if version == DAG_SAFETY_VERSION_V1 {
+                u64::from(dag_take_u32(bytes, &mut pos)?)
+            } else {
+                dag_take_u64(bytes, &mut pos)?
+            };
             let vertex_id = Hash32::from_bytes(dag_take_array::<32>(bytes, &mut pos)?);
             if authored_rounds.insert(round, vertex_id).is_some() {
                 return None;
@@ -924,4 +1413,577 @@ fn dag_take_signature(bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let sig = bytes.get(*pos..pos.checked_add(len)?)?.to_vec();
     *pos += len;
     Some(sig)
+}
+
+/// Computes `SHA3-256(COMMIT_REVEAL_DOMAIN || salt || plaintext_bytes)` for two-phase
+/// commit-reveal encrypted ordering (`#10a`).
+///
+/// Both `COMMIT_REVEAL_DOMAIN` and the 32-byte `salt` have fixed lengths, so concatenation is
+/// injective with respect to `(salt, plaintext_bytes)`.
+pub fn compute_commit_ciphertext_hash(salt: &[u8; 32], plaintext_bytes: &[u8]) -> Hash32 {
+    let mut hasher = xcr_crypto::Sha3_256::new();
+    hasher.update(COMMIT_REVEAL_DOMAIN.as_bytes());
+    hasher.update(salt);
+    hasher.update(plaintext_bytes);
+    Hash32::from_bytes(hasher.finalize())
+}
+
+/// Phase-1 encrypted transaction commitment awaiting reveal in a subsequent DAG wave (`#10a`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncryptedOrderCommit {
+    pub commit_id: Hash32,
+    pub sender: Address,
+    pub ciphertext_hash: Hash32,
+    pub commit_wave: u64,
+    pub bond_bits: u128,
+}
+
+/// Errors returned by [`CommitRevealOrderPool`] (`#10a`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitRevealError {
+    /// Shard commit pool already holds [`MAX_PENDING_COMMITS_PER_SHARD`] pending entries.
+    PoolFull,
+    /// Posted `bond_bits` is strictly below [`MIN_COMMIT_REVEAL_BOND_BITS`].
+    BondBelowMinimum { provided: u128, minimum: u128 },
+    /// A pending commit with the same `commit_id` already exists in the pool.
+    DuplicateCommit,
+    /// No pending commit with the given `commit_id` exists.
+    UnknownCommit,
+    /// Reveal arrived before `commit_wave + 1`.
+    RevealTooEarly,
+    /// Reveal arrived strictly after `commit_wave + COMMIT_REVEAL_EXPIRY_WAVES`.
+    RevealExpired,
+    /// Revealed `SHA3-256(COMMIT_REVEAL_DOMAIN || salt || plaintext_bytes)` did not match
+    /// `ciphertext_hash`.
+    CiphertextHashMismatch,
+}
+
+/// Two-phase commit-reveal encrypted ordering pool with refundable reveal bonds (`#10a`).
+///
+/// Phase 1 (`submit_commit`) locks a refundable reveal bond (`>= MIN_COMMIT_REVEAL_BOND_BITS`)
+/// alongside the blinded `ciphertext_hash` and `commit_wave`. Phase 2 (`reveal_and_verify`)
+/// verifies the plaintext and 32-byte salt within `commit_wave + 1 ..= commit_wave + 2` and
+/// refunds `bond_bits`. Unrevealed commits older than `COMMIT_REVEAL_EXPIRY_WAVES` are pruned by
+/// `expire_and_slash`, routing their slashed bonds to the Security Endurance Pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitRevealOrderPool {
+    pending: BTreeMap<Hash32, EncryptedOrderCommit>,
+}
+
+impl CommitRevealOrderPool {
+    pub const fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, commit_id: &Hash32) -> Option<&EncryptedOrderCommit> {
+        self.pending.get(commit_id)
+    }
+
+    /// Registers a Phase-1 encrypted commit, enforcing `bond_bits >= MIN_COMMIT_REVEAL_BOND_BITS`,
+    /// `commit_id` uniqueness, and [`MAX_PENDING_COMMITS_PER_SHARD`].
+    pub fn submit_commit(&mut self, commit: EncryptedOrderCommit) -> Result<(), CommitRevealError> {
+        if commit.bond_bits < MIN_COMMIT_REVEAL_BOND_BITS {
+            return Err(CommitRevealError::BondBelowMinimum {
+                provided: commit.bond_bits,
+                minimum: MIN_COMMIT_REVEAL_BOND_BITS,
+            });
+        }
+        if self.pending.contains_key(&commit.commit_id) {
+            return Err(CommitRevealError::DuplicateCommit);
+        }
+        if self.pending.len() >= MAX_PENDING_COMMITS_PER_SHARD {
+            return Err(CommitRevealError::PoolFull);
+        }
+        self.pending.insert(commit.commit_id, commit);
+        Ok(())
+    }
+
+    /// Verifies a Phase-2 reveal against `commit_id` within
+    /// `commit_wave + 1 ..= commit_wave + COMMIT_REVEAL_EXPIRY_WAVES`, removing the pending
+    /// commit and returning the refunded `bond_bits` on success.
+    ///
+    /// Rejected reveals leave the pending commit intact so a malicious third party cannot grief
+    /// an honest sender by submitting a malformed reveal before the honest reveal arrives.
+    pub fn reveal_and_verify(
+        &mut self,
+        commit_id: &Hash32,
+        plaintext_bytes: &[u8],
+        salt: &[u8; 32],
+        reveal_wave: u64,
+    ) -> Result<u128, CommitRevealError> {
+        let Some(&commit) = self.pending.get(commit_id) else {
+            return Err(CommitRevealError::UnknownCommit);
+        };
+        let Some(earliest_wave) = commit.commit_wave.checked_add(1) else {
+            return Err(CommitRevealError::RevealExpired);
+        };
+        if reveal_wave < earliest_wave {
+            return Err(CommitRevealError::RevealTooEarly);
+        }
+        let latest_wave = commit
+            .commit_wave
+            .saturating_add(COMMIT_REVEAL_EXPIRY_WAVES);
+        if reveal_wave > latest_wave {
+            return Err(CommitRevealError::RevealExpired);
+        }
+        let computed = compute_commit_ciphertext_hash(salt, plaintext_bytes);
+        if !xcr_crypto::ct_eq_slice(computed.as_bytes(), commit.ciphertext_hash.as_bytes()) {
+            return Err(CommitRevealError::CiphertextHashMismatch);
+        }
+        self.pending.remove(commit_id);
+        Ok(commit.bond_bits)
+    }
+
+    /// Prunes all unrevealed commits strictly older than [`COMMIT_REVEAL_EXPIRY_WAVES`] relative
+    /// to `current_wave` (`current_wave > commit_wave + COMMIT_REVEAL_EXPIRY_WAVES`) and returns
+    /// the total slashed bond bits to be routed to the Security Endurance Pool.
+    pub fn expire_and_slash(&mut self, current_wave: u64) -> u128 {
+        let mut slashed: u128 = 0;
+        self.pending.retain(|_, commit| {
+            let expired =
+                current_wave.saturating_sub(commit.commit_wave) > COMMIT_REVEAL_EXPIRY_WAVES;
+            if expired {
+                slashed = slashed.saturating_add(commit.bond_bits);
+            }
+            !expired
+        });
+        slashed
+    }
+}
+
+#[cfg(test)]
+mod mysticeti_tests {
+    use super::*;
+
+    const CHAIN: ChainDomain = ChainDomain::new("xcr-mysticeti-test", Hash32([0x5a; 32]));
+
+    fn setup(n: u8) -> (QuorumCommittee, Vec<Keypair>, BftDagEngine) {
+        let kps: Vec<Keypair> = (1..=n)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [i; 32]))
+            .collect();
+        let members = kps
+            .iter()
+            .map(|kp| QuorumMember {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                weight: 100,
+                wan_rtt_ms: 50,
+            })
+            .collect();
+        let comm = QuorumCommittee::new(EpochId(1), members);
+        let dag = BftDagEngine::new(comm.clone(), CHAIN);
+        (comm, kps, dag)
+    }
+
+    /// Proves Mysticeti-C safety under leader equivocation: with `n = 4` (`f = 1`, quorum = 3),
+    /// an equivocating leader sending `A` to `f+1` and `A'` to `f+1` (even when `f` Byzantine
+    /// validators equivocate in rounds `r+1` and `r+2` to support both!) CANNOT commit both `A`
+    /// and `A'`. Also checks that a round `r+1` vertex referencing both `A` and `A'` casts no
+    /// implicit vote for either.
+    #[test]
+    fn equivocating_leader_cannot_commit_both_anchors() {
+        let (_, mut kps, mut dag) = setup(7); // n=7, f=2, W=700, Q=467 (5 validators)
+        let epoch = EpochId(1);
+        // Byzantine validators: 0 (equivocating leader) and 1. Honest: 2, 3, 4, 5, 6.
+        let a =
+            DagVertex::sign(CHAIN, epoch, 0, &mut kps[0], vec![], vec![Hash32([1; 32])]).unwrap();
+        let a_prime =
+            DagVertex::sign(CHAIN, epoch, 0, &mut kps[0], vec![], vec![Hash32([2; 32])]).unwrap();
+        let mut r0_others = Vec::new();
+        for kp in &mut kps[1..] {
+            r0_others.push(DagVertex::sign(CHAIN, epoch, 0, kp, vec![], vec![]).unwrap());
+        }
+        assert!(dag.insert_vertex(a.clone()));
+        // Conflicting vertex is stored (liveness) and flagged as equivocation.
+        assert!(dag.insert_vertex(a_prime.clone()));
+        assert!(dag.equivocators().contains(&(0, kps[0].address())));
+        for v in &r0_others {
+            assert!(dag.insert_vertex(v.clone()));
+        }
+
+        let base_others: Vec<Hash32> = r0_others.iter().map(|v| v.id).collect();
+        let mut parents_a = vec![a.id];
+        parents_a.extend_from_slice(&base_others[..4]);
+        let mut parents_ap = vec![a_prime.id];
+        parents_ap.extend_from_slice(&base_others[..4]);
+
+        // Byzantine 0 & 1 equivocate in round 1, voting for BOTH A and A'.
+        let mut r1_for_a = Vec::new();
+        let mut r1_for_ap = Vec::new();
+        for kp in kps.iter_mut().take(2) {
+            let va = DagVertex::sign(CHAIN, epoch, 1, kp, parents_a.clone(), vec![]).unwrap();
+            let vap = DagVertex::sign(CHAIN, epoch, 1, kp, parents_ap.clone(), vec![]).unwrap();
+            assert!(dag.insert_vertex(va.clone()));
+            assert!(dag.insert_vertex(vap.clone()));
+            r1_for_a.push(va.id);
+            r1_for_ap.push(vap.id);
+        }
+        // Honest 2, 3, 4 (f+1 = 3) see and implicitly vote for A -> total 5/7 for A!
+        for kp in kps.iter_mut().take(5).skip(2) {
+            let va = DagVertex::sign(CHAIN, epoch, 1, kp, parents_a.clone(), vec![]).unwrap();
+            assert!(dag.insert_vertex(va.clone()));
+            r1_for_a.push(va.id);
+        }
+        // Honest 5 sees A', honest 6 sees both A and A' (must cast NO implicit vote for either!).
+        let v5 = DagVertex::sign(CHAIN, epoch, 1, &mut kps[5], parents_ap.clone(), vec![]).unwrap();
+        assert!(dag.is_round1_implicit_vote(&v5, &a_prime.id));
+        assert!(dag.insert_vertex(v5.clone()));
+        r1_for_ap.push(v5.id);
+
+        let mut parents_both = vec![a.id, a_prime.id];
+        parents_both.extend_from_slice(&base_others[..4]);
+        let v6 = DagVertex::sign(CHAIN, epoch, 1, &mut kps[6], parents_both, vec![]).unwrap();
+        assert!(!dag.is_round1_implicit_vote(&v6, &a.id));
+        assert!(!dag.is_round1_implicit_vote(&v6, &a_prime.id));
+        assert!(dag.insert_vertex(v6.clone()));
+        r1_for_ap.push(v6.id);
+
+        // Round 2: 5 validators build certificates referencing all 5 supporters of A -> A commits!
+        for kp in kps.iter_mut().take(5) {
+            let c_a = DagVertex::sign(CHAIN, epoch, 2, kp, r1_for_a.clone(), vec![]).unwrap();
+            assert!(dag.insert_vertex(c_a));
+        }
+        // Even if ALL 7 validators reference A's 3 real supporters + 2 non-supporters in round 2,
+        // none of those round-2 vertices certifies A' (only 300 < 467 weight)!
+        let mut mixed_ap = r1_for_ap.clone(); // 3 supporters (0,1,5) + 1 abstainer (6)
+        mixed_ap.push(r1_for_a[2]); // honest 2 voted for A, NOT A'
+        for kp in kps.iter_mut().take(7) {
+            let c_ap = DagVertex::sign(CHAIN, epoch, 2, kp, mixed_ap.clone(), vec![]).unwrap();
+            assert!(!dag.is_round2_certificate(&c_ap, &a_prime.id));
+            assert!(dag.insert_vertex(c_ap));
+        }
+
+        assert!(dag.is_committed_3round(&a.id));
+        assert!(!dag.is_committed_3round(&a_prime.id));
+        assert_eq!(dag.finality_tier(&a.id), Some(FinalityTier::HardFinal));
+        assert_eq!(dag.finality_tier(&a_prime.id), None);
+    }
+
+    #[test]
+    fn optimistic_finality_direct_skip_prune_and_u64_safety_state() {
+        let (_, mut kps, mut dag) = setup(6); // W=600, Q=401 (5), OptQ=floor(3000/6)+1=501 (6)
+        let epoch = EpochId(1);
+        let r0: Vec<DagVertex> = kps
+            .iter_mut()
+            .map(|kp| DagVertex::sign(CHAIN, epoch, 0, kp, vec![], vec![]).unwrap())
+            .collect();
+        for v in &r0 {
+            assert!(dag.insert_vertex(v.clone()));
+        }
+        let r0_ids: Vec<Hash32> = r0.iter().map(|v| v.id).collect();
+        let anchor = r0[0].id;
+        // 5 of 6 round-1 votes = 500 < 501 -> NOT optimistically final yet.
+        for kp in kps.iter_mut().take(5) {
+            let v1 = DagVertex::sign(CHAIN, epoch, 1, kp, r0_ids.clone(), vec![]).unwrap();
+            assert!(dag.insert_vertex(v1));
+        }
+        assert!(!dag.is_optimistically_final(&anchor));
+        // 6th vote -> 600 >= 501 -> OptimisticFinal!
+        let v1_last = DagVertex::sign(CHAIN, epoch, 1, &mut kps[5], r0_ids, vec![]).unwrap();
+        assert!(dag.insert_vertex(v1_last));
+        assert!(dag.is_optimistically_final(&anchor));
+        assert_eq!(
+            dag.finality_tier(&anchor),
+            Some(FinalityTier::OptimisticFinal)
+        );
+
+        // Direct skip when leader is missing:
+        let seed = Hash32([0x99; 32]);
+        let (_, mut kps2, mut dag2) = setup(4); // W=400, Q=267 (3)
+        let leader = wave_leader(dag2.committee(), seed, 0).unwrap();
+        let mut present = Vec::new();
+        for kp in &mut kps2 {
+            if kp.address() != leader {
+                let v = DagVertex::sign(CHAIN, epoch, 0, kp, vec![], vec![]).unwrap();
+                present.push(v.id);
+                assert!(dag2.insert_vertex(v));
+            }
+        }
+        assert!(!dag2.is_wave_skipped_direct(seed, 0));
+        for kp in &mut kps2 {
+            if kp.address() != leader {
+                let v1 = DagVertex::sign(CHAIN, epoch, 1, kp, present.clone(), vec![]).unwrap();
+                assert!(dag2.insert_vertex(v1));
+            }
+        }
+        assert!(dag2.is_wave_skipped_direct(seed, 0));
+
+        // Prune before round 1 is clamped to 0 while wave 0 is undecided / uncommitted.
+        dag2.prune_before_round(1);
+        assert_eq!(dag2.round_vertices(0).len(), 3);
+        assert_eq!(dag2.round_vertices(1).len(), 3);
+
+        // DagSafetyState persists u64 rounds > u32::MAX.
+        let mut safety = DagSafetyState::new(epoch);
+        let big_round = u64::from(u32::MAX) + 42;
+        assert!(safety.record_authored_round(big_round, anchor));
+        assert!(!safety.record_authored_round(big_round, Hash32([0xee; 32])));
+        let decoded = DagSafetyState::decode(&safety.encode()).unwrap();
+        assert_eq!(decoded, safety);
+    }
+
+    #[test]
+    fn direct_vs_indirect_linearization_matches_batch_digest_and_resists_hol_deadlock() {
+        let (comm, mut kps, mut node_a) = setup(4); // W=400, Q=267 (3)
+        let mut node_b = BftDagEngine::new(comm.clone(), CHAIN);
+        let mut node_hol = BftDagEngine::new(comm.clone(), CHAIN);
+        let epoch = EpochId(1);
+        let seed = Hash32([0x77; 32]);
+
+        let mut prev_ids: Vec<Hash32> = Vec::new();
+        let mut all_verts = Vec::new();
+        let shared_tx = Hash32([0xdd; 32]);
+        for r in 0..=5u64 {
+            let mut round_ids = Vec::new();
+            for (i, kp) in kps.iter_mut().enumerate() {
+                let mut txs = vec![
+                    Hash32([((r as u8) << 4) | (i as u8); 32]),
+                    Hash32([0x80 | ((r as u8) << 4) | (i as u8); 32]),
+                    Hash32([0xc0 | ((r as u8) << 4) | (i as u8); 32]),
+                ];
+                if r == 0 || r == 4 {
+                    txs.push(shared_tx);
+                }
+                let v = DagVertex::sign_with_timestamp(
+                    CHAIN,
+                    epoch,
+                    r,
+                    kp,
+                    prev_ids.clone(),
+                    txs,
+                    1_000 + r * 100,
+                )
+                .unwrap();
+                round_ids.push(v.id);
+                all_verts.push(v);
+            }
+            prev_ids = round_ids;
+        }
+        for v in &all_verts {
+            assert!(node_a.insert_vertex(v.clone()));
+            assert!(node_b.insert_vertex(v.clone()));
+            assert!(node_hol.insert_vertex(v.clone()));
+        }
+
+        // Node A linearizes wave 0 directly, then wave 1 directly.
+        let a_w0 = node_a.linearize_committed_wave(seed, 0, 100).unwrap();
+        let a_w1 = node_a.linearize_committed_wave(seed, 1, 100).unwrap();
+
+        // Node B skips wave 0 and indirectly decides wave 0 while linearizing wave 1.
+        let b_waves = node_b.linearize_committed_waves(seed, 1, 100);
+        assert_eq!(b_waves.len(), 2);
+        assert_eq!(b_waves[0], a_w0);
+        assert_eq!(b_waves[1], a_w1);
+        assert_eq!(b_waves[1].batch_digest, a_w1.batch_digest);
+
+        // Safe prune: after wave 0 and wave 1 are decided (all r0..=r2 vertices committed in wave 1's
+        // cone), pruning before round 3 removes r0..=r2 and wave 0 metadata while preserving `shared_tx`
+        // (still referenced in round 4) in `ordered_ops`.
+        node_a.prune_before_round(100);
+        assert!(node_a.round_vertices(0).is_empty());
+        assert!(node_a.round_vertices(2).is_empty());
+        assert!(!node_a.round_vertices(3).is_empty());
+        assert_eq!(node_a.decided_wave(0), None);
+        assert!(!node_a.is_wave_committed(0));
+        assert!(node_a.is_wave_committed(1));
+        assert!(node_a.ordered_ops.contains(&shared_tx));
+
+        // HoL deadlock prevention: `max_ops = 1` is smaller than the 4 ops in the round-0 anchor,
+        // yet `collect_anchor_cone` still commits that single vertex rather than returning empty.
+        let hol_w0 = node_hol.linearize_committed_wave(seed, 0, 1).unwrap();
+        assert_eq!(hol_w0.ordered_ops.len(), 4);
+
+        // Equivocation slot cap: at most `MAX_EQUIVOCATION_VERTICES_PER_SLOT` (4) distinct vertices
+        // per `(round, author)`.
+        let mut cap_dag = BftDagEngine::new(comm.clone(), CHAIN);
+        for k in 0..=MAX_EQUIVOCATION_VERTICES_PER_SLOT {
+            let v = DagVertex::sign(
+                CHAIN,
+                epoch,
+                0,
+                &mut kps[0],
+                vec![],
+                vec![Hash32([k as u8; 32])],
+            )
+            .unwrap();
+            let accepted = cap_dag.insert_vertex(v);
+            assert_eq!(accepted, k < MAX_EQUIVOCATION_VERTICES_PER_SLOT);
+        }
+
+        // `DagOrderCertificate::from_votes` ignores a poisoned minority/forged `votes[0]`.
+        let fake_vote = DagOrderVote {
+            epoch,
+            wave: 99,
+            anchor_id: Hash32([0xee; 32]),
+            batch_digest: Hash32([0xff; 32]),
+            validator: kps[0].address(),
+            signature: vec![0u8; 64],
+        };
+        let msg = dag_order_vote_message(&CHAIN, epoch, 1, a_w1.anchor_id, a_w1.batch_digest);
+        let mut votes = vec![fake_vote];
+        for kp in &mut kps[1..4] {
+            votes.push(DagOrderVote {
+                epoch,
+                wave: 1,
+                anchor_id: a_w1.anchor_id,
+                batch_digest: a_w1.batch_digest,
+                validator: kp.address(),
+                signature: kp.sign(msg.as_bytes()).to_bytes(),
+            });
+        }
+        let cert = DagOrderCertificate::from_votes(&CHAIN, &comm, &votes).unwrap();
+        assert_eq!(cert.wave, 1);
+        assert_eq!(cert.batch_digest, a_w1.batch_digest);
+        assert!(cert.verify(&CHAIN, &comm));
+    }
+
+    #[test]
+    fn commit_reveal_pool_enforces_refund_wrong_plaintext_expiry_slash_and_shard_cap() {
+        let mut pool = CommitRevealOrderPool::new();
+        let sender = Address::from_bytes([0x11; 32]);
+        let salt = [0x42u8; 32];
+        let plaintext = b"swap 100 XCR -> USDC min_out=95";
+        let ciphertext_hash = compute_commit_ciphertext_hash(&salt, plaintext);
+        let commit_id = Hash32([0x01; 32]);
+
+        // Below-minimum bond is rejected.
+        let low_bond = EncryptedOrderCommit {
+            commit_id,
+            sender,
+            ciphertext_hash,
+            commit_wave: 10,
+            bond_bits: MIN_COMMIT_REVEAL_BOND_BITS - 1,
+        };
+        assert_eq!(
+            pool.submit_commit(low_bond),
+            Err(CommitRevealError::BondBelowMinimum {
+                provided: MIN_COMMIT_REVEAL_BOND_BITS - 1,
+                minimum: MIN_COMMIT_REVEAL_BOND_BITS,
+            })
+        );
+        assert!(pool.is_empty());
+
+        // Valid commit accepted; duplicate commit_id rejected.
+        let commit = EncryptedOrderCommit {
+            commit_id,
+            sender,
+            ciphertext_hash,
+            commit_wave: 10,
+            bond_bits: MIN_COMMIT_REVEAL_BOND_BITS + 5_000,
+        };
+        assert_eq!(pool.submit_commit(commit), Ok(()));
+        assert_eq!(
+            pool.submit_commit(commit),
+            Err(CommitRevealError::DuplicateCommit)
+        );
+        assert_eq!(pool.pending_count(), 1);
+
+        // Same-wave reveal is too early; wrong plaintext or wrong salt is rejected without
+        // evicting the commit.
+        assert_eq!(
+            pool.reveal_and_verify(&commit_id, plaintext, &salt, 10),
+            Err(CommitRevealError::RevealTooEarly)
+        );
+        assert_eq!(
+            pool.reveal_and_verify(&commit_id, b"forged order", &salt, 11),
+            Err(CommitRevealError::CiphertextHashMismatch)
+        );
+        let mut wrong_salt = salt;
+        wrong_salt[0] ^= 0x01;
+        assert_eq!(
+            pool.reveal_and_verify(&commit_id, plaintext, &wrong_salt, 11),
+            Err(CommitRevealError::CiphertextHashMismatch)
+        );
+        assert_eq!(pool.pending_count(), 1);
+
+        // Reveal past commit_wave + 2 is expired.
+        assert_eq!(
+            pool.reveal_and_verify(&commit_id, plaintext, &salt, 13),
+            Err(CommitRevealError::RevealExpired)
+        );
+
+        // Valid reveal in commit_wave + 2 succeeds and refunds full bond_bits.
+        let refunded = pool
+            .reveal_and_verify(&commit_id, plaintext, &salt, 12)
+            .unwrap();
+        assert_eq!(refunded, MIN_COMMIT_REVEAL_BOND_BITS + 5_000);
+        assert!(pool.is_empty());
+        assert_eq!(
+            pool.reveal_and_verify(&commit_id, plaintext, &salt, 12),
+            Err(CommitRevealError::UnknownCommit)
+        );
+
+        // 2-wave expiry slashing: commits at waves 20 and 21 survive at wave 22; at wave 23
+        // only wave-20 expires and is slashed, and at wave 24 wave-21 expires and is slashed.
+        let c20 = EncryptedOrderCommit {
+            commit_id: Hash32([0x20; 32]),
+            sender,
+            ciphertext_hash,
+            commit_wave: 20,
+            bond_bits: MIN_COMMIT_REVEAL_BOND_BITS,
+        };
+        let c21 = EncryptedOrderCommit {
+            commit_id: Hash32([0x21; 32]),
+            sender,
+            ciphertext_hash,
+            commit_wave: 21,
+            bond_bits: MIN_COMMIT_REVEAL_BOND_BITS * 2,
+        };
+        pool.submit_commit(c20).unwrap();
+        pool.submit_commit(c21).unwrap();
+        assert_eq!(pool.expire_and_slash(22), 0);
+        assert_eq!(pool.pending_count(), 2);
+        assert_eq!(pool.expire_and_slash(23), MIN_COMMIT_REVEAL_BOND_BITS);
+        assert_eq!(pool.pending_count(), 1);
+        assert_eq!(pool.expire_and_slash(24), MIN_COMMIT_REVEAL_BOND_BITS * 2);
+        assert!(pool.is_empty());
+
+        // 2,048 per-shard cap enforcement.
+        for i in 0..MAX_PENDING_COMMITS_PER_SHARD {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            pool.submit_commit(EncryptedOrderCommit {
+                commit_id: Hash32(id_bytes),
+                sender,
+                ciphertext_hash,
+                commit_wave: 100,
+                bond_bits: MIN_COMMIT_REVEAL_BOND_BITS,
+            })
+            .unwrap();
+        }
+        assert_eq!(pool.pending_count(), MAX_PENDING_COMMITS_PER_SHARD);
+        let overflow = EncryptedOrderCommit {
+            commit_id: Hash32([0xff; 32]),
+            sender,
+            ciphertext_hash,
+            commit_wave: 100,
+            bond_bits: MIN_COMMIT_REVEAL_BOND_BITS,
+        };
+        assert_eq!(
+            pool.submit_commit(overflow),
+            Err(CommitRevealError::PoolFull)
+        );
+
+        // Expiring all 2,048 commits slashes their full combined bond and frees capacity.
+        let total_slashed = pool.expire_and_slash(100 + COMMIT_REVEAL_EXPIRY_WAVES + 1);
+        assert_eq!(
+            total_slashed,
+            (MAX_PENDING_COMMITS_PER_SHARD as u128) * MIN_COMMIT_REVEAL_BOND_BITS
+        );
+        assert!(pool.is_empty());
+        assert_eq!(pool.submit_commit(overflow), Ok(()));
+    }
 }

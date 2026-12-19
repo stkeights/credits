@@ -39,9 +39,13 @@
 //! items up. And a length or count too big for its field is written as the largest number
 //! the field holds, followed by every item; such a record is refused when read back.
 
-use std::ops::RangeInclusive;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
-use xcr_contracts::wire::{Addr, Amt, Codec, Hash, SampleMode, Sampler, U8, U16, U32, U64};
+use xcr_codec::wire::WireError;
+use xcr_contracts::wire::{Addr, Amt, Codec, Hash, SampleMode, Sampler, U8, U16, U32, U64, U128};
 
 use crate::wal_header::{decode_var_count, encode_var_count, encoded_var_count_len};
 use crate::wal_record::MAX_WAL_COLLECTION_ITEMS;
@@ -61,10 +65,13 @@ impl Fixed for Hash {
     const BYTES: usize = 32;
 }
 impl Fixed for Amt {
-    const BYTES: usize = 8;
+    const BYTES: usize = 16;
 }
 impl Fixed for U64 {
     const BYTES: usize = 8;
+}
+impl Fixed for U128 {
+    const BYTES: usize = 16;
 }
 impl<A: Fixed, B: Fixed> Fixed for (A, B) {
     const BYTES: usize = A::BYTES + B::BYTES;
@@ -78,16 +85,38 @@ impl<A: Fixed, B: Fixed, C: Fixed> Fixed for (A, B, C) {
 /// written the long way when the short way would do, or if the bytes left cannot hold that
 /// many items.
 pub struct Many<C>(pub C);
+/// Initial `Vec::with_capacity` ceiling when decoding variable-length WAL lists, preventing
+/// oversized pre-allocations from adversarial count prefixes.
+const INITIAL_DECODE_CAP: usize = 1_024;
+
 impl<T, C: Codec<T> + Fixed> Codec<Vec<T>> for Many<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
+        self.try_put(value, out)
+            .expect("Many list length exceeds MAX_WAL_COLLECTION_ITEMS");
+    }
+    fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let max = MAX_WAL_COLLECTION_ITEMS.min(u32::MAX as usize);
+        if value.len() > max || u32::try_from(value.len()).is_err() {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max,
+            });
+        }
+        let start = out.len();
         encode_var_count(out, value.len());
         for item in value {
-            self.0.put(item, out);
+            if let Err(err) = self.0.try_put(item, out) {
+                out.truncate(start);
+                return Err(err);
+            }
         }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<T>> {
         let count = decode_var_count(bytes, pos, C::BYTES, MAX_WAL_COLLECTION_ITEMS)?;
-        let mut items = Vec::with_capacity(count);
+        let rem = bytes.len().saturating_sub(*pos);
+        let min_item = C::BYTES.max(1);
+        let mut items = Vec::with_capacity(count.min(INITIAL_DECODE_CAP).min(rem / min_item));
         for _ in 0..count {
             items.push(self.0.take(bytes, pos)?);
         }
@@ -95,6 +124,9 @@ impl<T, C: Codec<T> + Fixed> Codec<Vec<T>> for Many<C> {
     }
     fn len(&self, value: &Vec<T>) -> usize {
         encoded_var_count_len(value.len()) + value.len() * C::BYTES
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        1
     }
     fn sample(&self, s: &mut Sampler) -> Vec<T> {
         let count = match s.mode {
@@ -122,41 +154,94 @@ macro_rules! counted_list {
     ($(#[$doc:meta])* $name:ident, $count:ident, $int:ty) => {
         $(#[$doc])*
         pub struct $name<C>(pub usize, pub C);
+        impl<C> $name<C> {
+            #[inline]
+            const fn effective_max(&self) -> usize {
+                let prefix_cap = (<$int>::MAX as usize).saturating_sub(1);
+                if self.0 == ANY {
+                    prefix_cap
+                } else if self.0 < (<$int>::MAX as usize) {
+                    self.0
+                } else {
+                    <$int>::MAX as usize
+                }
+            }
+        }
         impl<T, C: Codec<T>> Codec<Vec<T>> for $name<C> {
             fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
-                let n = value.len().min(<$int>::MAX as usize);
-                $count.put(&<$int>::try_from(n).unwrap_or(<$int>::MAX), out);
-                for item in &value[..n] {
+                let max = self.effective_max();
+                assert!(
+                    value.len() <= max,
+                    "{} length {} exceeds maximum {}",
+                    stringify!($name),
+                    value.len(),
+                    max
+                );
+                let count = <$int>::try_from(value.len())
+                    .expect(concat!(stringify!($name), " length overflows count prefix"));
+                $count.put(&count, out);
+                for item in value {
                     self.1.put(item, out);
                 }
             }
+            fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
+                let max = self.effective_max();
+                if value.len() > max {
+                    return Err(WireError::LengthOverflow {
+                        len: value.len(),
+                        max,
+                    });
+                }
+                let Ok(count) = <$int>::try_from(value.len()) else {
+                    return Err(WireError::LengthOverflow {
+                        len: value.len(),
+                        max,
+                    });
+                };
+                let start = out.len();
+                $count.put(&count, out);
+                for item in value {
+                    if let Err(err) = self.1.try_put(item, out) {
+                        out.truncate(start);
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            }
             fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<T>> {
                 let count = $count.take(bytes, pos)? as usize;
-                let max = if self.0 == ANY {
-                    <$int>::MAX as usize - 1
-                } else {
-                    self.0
-                };
+                let max = self.effective_max();
                 if count > max {
                     return None;
                 }
-                // Every item takes at least a byte, so more cannot be coming than bytes left.
-                let mut items = Vec::with_capacity(count.min(bytes.len() - *pos));
+                let min_item = self.1.min_encoded_bytes().max(1);
+                let rem = bytes.len().saturating_sub(*pos);
+                let max_by_bytes = rem / min_item;
+                if count > max_by_bytes {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(count.min(INITIAL_DECODE_CAP).min(max_by_bytes));
                 for _ in 0..count {
                     items.push(self.1.take(bytes, pos)?);
                 }
                 Some(items)
             }
             fn len(&self, value: &Vec<T>) -> usize {
-                let n = value.len().min(<$int>::MAX as usize);
-                size_of::<$int>() + value[..n].iter().map(|v| self.1.len(v)).sum::<usize>()
+                let max = self.effective_max();
+                assert!(
+                    value.len() <= max,
+                    "{} length {} exceeds maximum {}",
+                    stringify!($name),
+                    value.len(),
+                    max
+                );
+                size_of::<$int>() + value.iter().map(|v| self.1.len(v)).sum::<usize>()
+            }
+            fn min_encoded_bytes(&self) -> usize {
+                size_of::<$int>()
             }
             fn sample(&self, s: &mut Sampler) -> Vec<T> {
-                let max = if self.0 == ANY {
-                    <$int>::MAX as usize - 1
-                } else {
-                    self.0.min(<$int>::MAX as usize)
-                };
+                let max = self.effective_max();
                 let count = sample_count(s, max);
                 (0..count).map(|_| self.1.sample(s)).collect()
             }
@@ -248,7 +333,7 @@ fn take_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u
 
 fn take_text(bytes: &[u8], pos: &mut usize, len: usize) -> Option<String> {
     let slice = take_slice(bytes, pos, len)?;
-    std::str::from_utf8(slice).ok().map(str::to_owned)
+    core::str::from_utf8(slice).ok().map(str::to_owned)
 }
 
 /// Bytes with a `u16` length, of at most the given length.
@@ -306,20 +391,42 @@ mod state_09_tests {
     use super::*;
 
     #[test]
-    fn counted16_put_clamps_items_without_corrupting_trailing_frame_state_09() {
+    fn counted16_try_put_rejects_oversized_without_writing_state_09() {
         let items: Vec<u8> = vec![0xAB; 65_540];
-        let codec = (Counted16(ANY, U8), U64);
-        let value = (items, 0x1122_3344_5566_7788u64);
-        let mut out = Vec::new();
-        codec.put(&value, &mut out);
-        assert_eq!(out.len(), codec.len(&value));
-        assert_eq!(out.len(), 2 + (u16::MAX as usize) + 8);
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), u16::MAX);
+        let codec = Counted16(ANY, U8);
+        let mut out = vec![0xDE, 0xAD];
+        let err = codec.try_put(&items, &mut out).unwrap_err();
         assert_eq!(
-            u64::from_le_bytes(out[out.len() - 8..].try_into().unwrap()),
-            0x1122_3344_5566_7788u64
+            err,
+            WireError::LengthOverflow {
+                len: 65_540,
+                max: u16::MAX as usize - 1
+            }
         );
-        // Oversized clamped frame (`count == u16::MAX`) is still rejected on decode.
-        assert_eq!(codec.take(&out, &mut 0), None);
+        assert_eq!(out, vec![0xDE, 0xAD]);
+
+        // Bounded Counted8/Counted16/Counted32 also reject past explicit `max`.
+        assert!(
+            Counted8(3, U8)
+                .try_put(&vec![1, 2, 3, 4], &mut out)
+                .is_err()
+        );
+        assert!(Counted16(2, U8).try_put(&vec![1, 2, 3], &mut out).is_err());
+        assert!(Counted32(1, U8).try_put(&vec![1, 2], &mut out).is_err());
+        assert_eq!(out, vec![0xDE, 0xAD]);
+
+        // Adversarial count prefix larger than remaining payload is rejected immediately.
+        let mut fake = Vec::new();
+        fake.extend_from_slice(&u32::MAX.to_le_bytes());
+        fake.extend_from_slice(&[0u8; 8]);
+        assert_eq!(Counted32(ANY, Hash).take(&fake, &mut 0), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn counted16_put_panics_on_oversized_instead_of_clamping() {
+        let items: Vec<u8> = vec![0xAB; 65_540];
+        let mut out = Vec::new();
+        Counted16(ANY, U8).put(&items, &mut out);
     }
 }

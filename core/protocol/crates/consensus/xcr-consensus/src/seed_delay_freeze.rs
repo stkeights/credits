@@ -45,6 +45,8 @@ use crate::sequential_seed_delay::{
     DEFAULT_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, prove_ungrindable_epoch_seed,
     verify_ungrindable_epoch_seed,
 };
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_crypto::domain_hash;
 use xcr_primitives::{EpochId, Hash32};
 

@@ -1,0 +1,369 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Pure, zero-I/O inter-binary CLI flag constants, stdout wire formatters/parsers, and
+//! `AnnounceNodeRelease` `format=` routing for automated node self-update (`--self-check`,
+//! `--constitution-report`, `--shadow-replay`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: These CLI flags, stdout line prefixes, checkpoint field names, and
+//!   `format=` document tags are parsed live by older deployed binaries vetting newer staged
+//!   releases; incompatible edits stall or abort fleet auto-upgrades.
+
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+
+use xcr_codec::hex::hex_decode_array;
+use xcr_primitives::Hash32;
+
+pub use crate::release_wire::{
+    NODE_RELEASE_MANIFEST_FORMAT, RELEASE_POLICY_ROTATION_FORMAT, RELEASE_SIGNAL_FORMAT,
+};
+
+// ── --self-check CLI & Stdout ABI ───────────────────────────────────────────────────────────────
+
+/// CLI flag invoked by a running node to preflight-test a staged binary before executable swap.
+pub const SELF_CHECK_FLAG: &str = "--self-check";
+
+/// Leading token on the stdout line emitted when `--self-check` succeeds.
+pub const SELF_CHECK_OK_PREFIX: &str = "SELF_CHECK_OK ";
+
+/// Formats the canonical `--self-check` success banner (`SELF_CHECK_OK <ver> <build>`).
+#[must_use]
+pub fn format_self_check_ok(version: &str, build_number: u64) -> String {
+    format!("{SELF_CHECK_OK_PREFIX}{version} {build_number}")
+}
+
+/// Parses `(version, build_number)` from the stdout emitted by `<staged_bin> --self-check`.
+#[must_use]
+pub fn parse_self_check_ok(stdout: &str) -> Option<(String, u64)> {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with(SELF_CHECK_OK_PREFIX))?;
+    let mut parts = line.split_whitespace();
+    let tag = parts.next()?;
+    if tag != "SELF_CHECK_OK" {
+        return None;
+    }
+    let version = parts.next()?;
+    if version.is_empty() {
+        return None;
+    }
+    let build = parts.next()?.parse::<u64>().ok()?;
+    Some((version.to_owned(), build))
+}
+
+// ── --constitution-report CLI & Stdout ABI ──────────────────────────────────────────────────────
+
+/// CLI flag invoked to ask a staged binary for its money-rule constitution report.
+pub const CONSTITUTION_REPORT_FLAG: &str = "--constitution-report";
+
+/// Sentinel line terminating a complete `--constitution-report` stdout stream.
+pub const CONSTITUTION_REPORT_END: &str = "end";
+
+/// Expected ledger pool-guard verdict line confirming 1-bit over-withdrawal is refused.
+pub const CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT: &str = "guard pool creates_one_bit refused";
+
+/// Expected ledger pool-guard verdict line confirming an in-bounds pool update is accepted.
+pub const CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL: &str =
+    "guard pool keeps_within_the_pool accepted";
+
+/// Formats the two ledger pool-guard lines appended to the kernel constitution report.
+#[must_use]
+pub fn format_pool_guard_lines(
+    creates_one_bit_refused: bool,
+    keeps_within_pool_refused: bool,
+) -> [String; 2] {
+    let verdict = |refused: bool| if refused { "refused" } else { "accepted" };
+    [
+        format!(
+            "guard pool creates_one_bit {}",
+            verdict(creates_one_bit_refused)
+        ),
+        format!(
+            "guard pool keeps_within_the_pool {}",
+            verdict(keeps_within_pool_refused)
+        ),
+    ]
+}
+
+/// Returns `true` iff `lines` ends with the canonical [`CONSTITUTION_REPORT_END`] sentinel.
+#[must_use]
+pub fn has_constitution_report_end(lines: &[String]) -> bool {
+    lines.last().map(String::as_str) == Some(CONSTITUTION_REPORT_END)
+}
+
+// ── --shadow-replay CLI & Stdout Checkpoint ABI ─────────────────────────────────────────────────
+
+/// CLI flag launching a staged binary in read-only WAL shadow-replay mode.
+pub const SHADOW_REPLAY_FLAG: &str = "--shadow-replay";
+/// CLI flag naming the network profile during `--shadow-replay`.
+pub const SHADOW_NETWORK_FLAG: &str = "--network";
+/// CLI flag naming the first epoch to checkpoint during `--shadow-replay`.
+pub const SHADOW_FROM_EPOCH_FLAG: &str = "--from-epoch";
+
+/// Seals that must agree in a row for a staged release to pass shadow replay (one day).
+pub const SHADOW_SEALS: u64 = 1_440;
+/// Minimum seals a release with an imminent `required_by_epoch` must shadow.
+pub const MIN_SHADOW_SEALS: u64 = 60;
+/// Silence timeout in seconds (`10 minutes`) before a quiet shadow process is rejected.
+pub const SHADOW_SILENCE_SECS: u64 = 600;
+
+/// Leading token for a shadow replay checkpoint line.
+pub const SHADOW_CHECKPOINT_PREFIX: &str = "SHADOW_CHECKPOINT";
+/// Current schema version token of a shadow checkpoint line.
+pub const SHADOW_CHECKPOINT_VERSION: &str = "v1";
+/// Leading token for a shadow replay liveness heartbeat line.
+pub const SHADOW_ALIVE_LINE: &str = "SHADOW_ALIVE";
+/// Leading token emitted when the shadow detects a broken money rule in the WAL.
+pub const SHADOW_MONEY_RULE_BROKEN_PREFIX: &str = "SHADOW_MONEY_RULE_BROKEN";
+/// Leading token emitted when the shadow fails to read or replay the WAL.
+pub const SHADOW_FAILED_PREFIX: &str = "SHADOW_FAILED";
+
+/// Structured fields of a `SHADOW_CHECKPOINT v1 ...` stdout line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowCheckpointLine {
+    pub epoch: u64,
+    pub state_root: Hash32,
+    pub circulating_bits: u128,
+    pub burned_bits: u128,
+    pub pool_bits: u128,
+    pub pockets_bits: u128,
+    pub stealth_bits: u128,
+    pub archived_bits: u128,
+}
+
+/// Formats `cp` into the exact canonical `SHADOW_CHECKPOINT v1 ...` stdout line.
+#[must_use]
+pub fn format_shadow_checkpoint(cp: &ShadowCheckpointLine) -> String {
+    format!(
+        "{SHADOW_CHECKPOINT_PREFIX} {SHADOW_CHECKPOINT_VERSION} epoch={} root={} circulating={} burned={} pool={} pockets={} stealth={} archived={}",
+        cp.epoch,
+        cp.state_root.to_hex(),
+        cp.circulating_bits,
+        cp.burned_bits,
+        cp.pool_bits,
+        cp.pockets_bits,
+        cp.stealth_bits,
+        cp.archived_bits,
+    )
+}
+
+/// Parses a `SHADOW_CHECKPOINT v1 ...` stdout line strictly, verifying all 8 fields in order.
+#[must_use]
+pub fn parse_shadow_checkpoint(line: &str) -> Option<ShadowCheckpointLine> {
+    let mut parts = line.trim().split(' ');
+    if parts.next()? != SHADOW_CHECKPOINT_PREFIX {
+        return None;
+    }
+    if parts.next()? != SHADOW_CHECKPOINT_VERSION {
+        return None;
+    }
+    let epoch = parts.next()?.strip_prefix("epoch=")?.parse::<u64>().ok()?;
+    let root_hex = parts.next()?.strip_prefix("root=")?;
+    let state_root = Hash32(hex_decode_array::<32>(root_hex)?);
+    let circulating_bits = parts
+        .next()?
+        .strip_prefix("circulating=")?
+        .parse::<u128>()
+        .ok()?;
+    let burned_bits = parts
+        .next()?
+        .strip_prefix("burned=")?
+        .parse::<u128>()
+        .ok()?;
+    let pool_bits = parts.next()?.strip_prefix("pool=")?.parse::<u128>().ok()?;
+    let pockets_bits = parts
+        .next()?
+        .strip_prefix("pockets=")?
+        .parse::<u128>()
+        .ok()?;
+    let stealth_bits = parts
+        .next()?
+        .strip_prefix("stealth=")?
+        .parse::<u128>()
+        .ok()?;
+    let archived_bits = parts
+        .next()?
+        .strip_prefix("archived=")?
+        .parse::<u128>()
+        .ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ShadowCheckpointLine {
+        epoch,
+        state_root,
+        circulating_bits,
+        burned_bits,
+        pool_bits,
+        pockets_bits,
+        stealth_bits,
+        archived_bits,
+    })
+}
+
+/// Formats a shadow replay heartbeat line (`SHADOW_ALIVE <next_seq>`).
+#[must_use]
+pub fn format_shadow_alive(next_seq: u64) -> String {
+    format!("{SHADOW_ALIVE_LINE} {next_seq}")
+}
+
+/// Computes how many agreeing seals a release must shadow: [`SHADOW_SEALS`], or half the epochs
+/// remaining before `required_by_epoch` clamped to `[MIN_SHADOW_SEALS, SHADOW_SEALS]`.
+#[must_use]
+pub fn required_shadow_seals(required_by_epoch: Option<u64>, active_epoch: u64) -> u64 {
+    match required_by_epoch {
+        None => SHADOW_SEALS,
+        Some(by) => (by.saturating_sub(active_epoch) / 2).clamp(MIN_SHADOW_SEALS, SHADOW_SEALS),
+    }
+}
+
+// ── AnnounceNodeRelease `format=` Routing ───────────────────────────────────────────────────────
+
+/// Discriminant for text documents carried inside `P2pMessage::AnnounceNodeRelease`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseDocumentKind {
+    Manifest,
+    Rotation,
+    Signal,
+    Unknown,
+}
+
+/// Inspects the first non-empty, non-comment `format=` line of a release document.
+#[must_use]
+pub fn classify_release_document(text: &str) -> ReleaseDocumentKind {
+    let format = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .and_then(|l| l.strip_prefix("format="))
+        .map(str::trim);
+    match format {
+        Some(NODE_RELEASE_MANIFEST_FORMAT) => ReleaseDocumentKind::Manifest,
+        Some(RELEASE_POLICY_ROTATION_FORMAT) => ReleaseDocumentKind::Rotation,
+        Some(RELEASE_SIGNAL_FORMAT) => ReleaseDocumentKind::Signal,
+        _ => ReleaseDocumentKind::Unknown,
+    }
+}
+
+/// Returns `true` for a replacement release policy (`XCR_RELEASE_POLICY_ROTATION_V1`) or a miner
+/// build signal (`XCR_RELEASE_SIGNAL_V1`) — documents that travel without a binary.
+#[must_use]
+pub fn is_release_side_document(text: &str) -> bool {
+    matches!(
+        classify_release_document(text),
+        ReleaseDocumentKind::Rotation | ReleaseDocumentKind::Signal
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_check_banner_roundtrip_and_rejection() {
+        let line = format_self_check_ok("0.5.7.abc1234", 42);
+        assert_eq!(line, "SELF_CHECK_OK 0.5.7.abc1234 42");
+        assert_eq!(
+            parse_self_check_ok(&format!("info line\n{line}\n")),
+            Some(("0.5.7.abc1234".to_owned(), 42))
+        );
+        assert!(parse_self_check_ok("SELF_CHECK_OK 0.5.7").is_none());
+        assert!(parse_self_check_ok("OTHER_OK 0.5.7 42").is_none());
+    }
+
+    #[test]
+    fn constitution_pool_guard_lines_match_frozen_abi() {
+        let [a, b] = format_pool_guard_lines(true, false);
+        assert_eq!(a, CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT);
+        assert_eq!(b, CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL);
+        assert!(has_constitution_report_end(&[
+            a,
+            b,
+            CONSTITUTION_REPORT_END.to_owned()
+        ]));
+        assert!(!has_constitution_report_end(&[]));
+    }
+
+    #[test]
+    fn shadow_checkpoint_roundtrip_and_seals_clamping() {
+        let cp = ShadowCheckpointLine {
+            epoch: 1_234,
+            state_root: Hash32([0xab; 32]),
+            circulating_bits: 100_000,
+            burned_bits: 500,
+            pool_bits: 25_000,
+            pockets_bits: 60_000,
+            stealth_bits: 10_000,
+            archived_bits: 5_000,
+        };
+        let line = format_shadow_checkpoint(&cp);
+        assert_eq!(parse_shadow_checkpoint(&line), Some(cp));
+        assert!(parse_shadow_checkpoint(&format!("{line} extra=1")).is_none());
+        assert!(parse_shadow_checkpoint("SHADOW_CHECKPOINT v2 epoch=1").is_none());
+        assert_eq!(format_shadow_alive(99), "SHADOW_ALIVE 99");
+
+        assert_eq!(required_shadow_seals(None, 5), SHADOW_SEALS);
+        assert_eq!(required_shadow_seals(Some(1_000), 0), 500);
+        assert_eq!(required_shadow_seals(Some(10), 0), MIN_SHADOW_SEALS);
+        assert_eq!(required_shadow_seals(Some(1_000_000), 0), SHADOW_SEALS);
+    }
+
+    #[test]
+    fn release_document_routing_tags() {
+        assert_eq!(
+            classify_release_document("# comment\nformat=XCR_NODE_RELEASE_V1\nversion=1"),
+            ReleaseDocumentKind::Manifest
+        );
+        assert!(!is_release_side_document("format=XCR_NODE_RELEASE_V1\n"));
+        assert_eq!(
+            classify_release_document("format=XCR_RELEASE_POLICY_ROTATION_V1\n"),
+            ReleaseDocumentKind::Rotation
+        );
+        assert!(is_release_side_document(
+            "format=XCR_RELEASE_POLICY_ROTATION_V1\n"
+        ));
+        assert_eq!(
+            classify_release_document("format=XCR_RELEASE_SIGNAL_V1\n"),
+            ReleaseDocumentKind::Signal
+        );
+        assert!(is_release_side_document("format=XCR_RELEASE_SIGNAL_V1\n"));
+        assert_eq!(
+            classify_release_document("format=UNKNOWN\n"),
+            ReleaseDocumentKind::Unknown
+        );
+    }
+}

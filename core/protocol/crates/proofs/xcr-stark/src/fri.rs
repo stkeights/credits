@@ -43,6 +43,8 @@
 use crate::field::{FieldElement, Fp, Fp3};
 use crate::par::par_ranges;
 use crate::poly::{domain_root, eval, intt};
+use alloc::vec;
+use alloc::vec::Vec;
 
 const INV_TWO: Fp = Fp::new(2).inverse();
 

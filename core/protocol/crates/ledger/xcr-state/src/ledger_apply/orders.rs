@@ -34,6 +34,7 @@
 
 //! UpsertOrderBook.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;

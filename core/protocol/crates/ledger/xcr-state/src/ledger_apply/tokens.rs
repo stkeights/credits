@@ -34,6 +34,7 @@
 
 //! UpsertToken and the asset-supply update of UpsertHeldFundsOrBurn.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
@@ -59,7 +60,11 @@ impl LedgerState {
             }
         }
         for (owner, aid, new_units) in balance_updates {
-            let old_units = self.asset_balances.insert((owner, aid), new_units);
+            let old_units = if new_units == 0 {
+                self.asset_balances.remove(&(owner, aid))
+            } else {
+                self.asset_balances.insert((owner, aid), new_units)
+            };
             if update_acc {
                 let old_h = old_units
                     .filter(|&u| u > 0)

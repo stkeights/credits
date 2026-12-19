@@ -36,6 +36,10 @@
 
 //! Shared by the wire-format tests of RPC and P2P messages, and by the robustness tests that
 //! feed every decoder of bytes from the network hostile input.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Test-only mutation and robustness harness; never executed on mainnet or
+//!   exposed on the wire.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

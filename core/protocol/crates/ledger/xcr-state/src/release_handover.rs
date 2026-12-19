@@ -61,10 +61,12 @@
 //!
 //! Once the keys retire nothing is measured again: the handover is one way.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_codec::struct_codec;
-use xcr_contracts::wire::{Addr, Opt, U64};
+use xcr_contracts::wire::{Addr, Opt, U64, U128};
 use xcr_crypto::domain_hash;
 use xcr_primitives::{Address, Hash32};
 
@@ -77,6 +79,11 @@ use crate::{LedgerState, WalRecord};
 pub const TAG_RECORD_SEAL_COMPUTE: u8 = 59;
 /// The handover state as compaction and catch-up sync carry it (`RestoreReleaseHandover`).
 pub const TAG_RESTORE_RELEASE_HANDOVER: u8 = 60;
+
+/// Hybrid hard sunset horizon: `18 months` (`547.5 days * 1,440 epochs/day = 788,400` 1-minute
+/// epochs). Release keys retire automatically at `epoch >= sunset_epoch` even if the maturity
+/// metric has not yet been reached.
+pub const BOOTSTRAP_SUNSET_EPOCHS: u64 = 788_400;
 
 /// The handover thresholds. Every network that records the handover uses [`Self::PHASE2`];
 /// other values are for tests of the measurement.
@@ -92,6 +99,8 @@ pub struct HandoverThresholds {
     /// The share of compute, in basis points, a release needs once the keys retire (`85%`, the
     /// supermajority of §3, `xcr_consensus::governance::SUPERMAJORITY_COMPUTE_BPS`).
     pub release_supermajority_bps: u64,
+    /// Hard sunset epoch at which the release keys retire unconditionally (hybrid sunset).
+    pub sunset_epoch: u64,
 }
 
 impl HandoverThresholds {
@@ -99,13 +108,13 @@ impl HandoverThresholds {
     ///
     /// Freeze pins (upgrade legitimacy): `min_counted_authors = 10_000` (authors-to-half),
     /// `window_days = 30` / `window_epochs = 43_200`, `release_supermajority_bps = 8_500` (85%),
-    /// author concentration cap = `10_000 − 8_500 = 1_500` (15%). Enabling RecursiveZk later
-    /// must not redefine these — only fill the already-capped ZK work class.
+    /// author concentration cap = `10_000 − 8_500 = 1_500` (15%), `sunset_epoch = 788_400` (18m).
     pub const PHASE2: Self = Self {
         min_counted_authors: 10_000,
         day_epochs: 1_440,
         window_days: 30,
         release_supermajority_bps: 8_500,
+        sunset_epoch: BOOTSTRAP_SUNSET_EPOCHS,
     };
 
     /// Epochs in the window: `43,200` for [`Self::PHASE2`].
@@ -125,21 +134,21 @@ pub struct HandoverSummary {
     pub day: u64,
     /// Seals of that day the ledger applied so far.
     pub day_seals: u64,
-    /// Fees, in bits, those seals settled.
-    pub day_fee_bits: u64,
+    /// Fees, in bits, those seals settled (`u128`, no `u64` saturation).
+    pub day_fee_bits: u128,
     /// Whole days in a row, up to the last closed one, that met the compute tests.
     pub qualifying_days: u64,
-    /// Sealed epochs in a row, up to the last one, that settled fees.
+    /// Sealed epochs in a row, up to the last one, that settled fees (informational).
     pub fee_run_epochs: u64,
     /// The fees of the last whole days in a row, oldest first: at most two windows' worth.
-    pub fee_days: Vec<u64>,
+    pub fee_days: Vec<u128>,
 }
 
 struct_codec! {
     /// The handover summary as a log record stores it.
     pub Summary for HandoverSummary {
         keys_retired_at_epoch: Opt(U64), last_epoch: Opt(U64), day: U64, day_seals: U64,
-        day_fee_bits: U64, qualifying_days: U64, fee_run_epochs: U64, fee_days: Many(U64),
+        day_fee_bits: U128, qualifying_days: U64, fee_run_epochs: U64, fee_days: Many(U128),
     }
 }
 
@@ -244,7 +253,7 @@ impl ReleaseHandoverState {
     }
 
     fn clear_day(&mut self, tree: &mut Option<&mut RadixMerkleSet>) {
-        let day = std::mem::take(&mut self.day_compute);
+        let day = core::mem::take(&mut self.day_compute);
         if let Some(tree) = tree.as_deref_mut() {
             for (author, w) in &day {
                 tree.remove(&day_leaf_hash(author, *w));
@@ -254,13 +263,36 @@ impl ReleaseHandoverState {
         self.summary.day_fee_bits = 0;
     }
 
+    /// Voluntarily and irreversibly retires the release keys at `epoch`.
+    pub fn retire_voluntarily(
+        &mut self,
+        epoch: u64,
+        mut tree: Option<&mut RadixMerkleSet>,
+    ) -> bool {
+        if self.summary.keys_retired_at_epoch.is_some() {
+            return false;
+        }
+        let old_leaf = summary_leaf_hash(&self.summary);
+        self.clear_day(&mut tree);
+        self.summary = HandoverSummary {
+            keys_retired_at_epoch: Some(epoch),
+            last_epoch: Some(epoch),
+            ..HandoverSummary::default()
+        };
+        if let Some(tree) = tree {
+            tree.replace(old_leaf.as_ref(), summary_leaf_hash(&self.summary));
+        }
+        true
+    }
+
     /// Measures the seal of `epoch`: the fees it settled and each author's verified weight.
-    /// Returns `true` if this seal retired the keys. A seal at or before one already measured,
-    /// or any seal once the keys retired, changes nothing.
+    /// Returns `true` if this seal retired the keys (via maturity metric OR hard sunset
+    /// `epoch >= th.sunset_epoch`). A seal at or before one already measured, or any seal once
+    /// the keys retired, changes nothing.
     pub fn observe_seal(
         &mut self,
         epoch: u64,
-        fee_bits: u64,
+        fee_bits: u128,
         authors: &[(Address, u64)],
         th: &HandoverThresholds,
         mut tree: Option<&mut RadixMerkleSet>,
@@ -268,6 +300,9 @@ impl ReleaseHandoverState {
         let s = &self.summary;
         if s.keys_retired_at_epoch.is_some() || s.last_epoch.is_some_and(|last| epoch <= last) {
             return false;
+        }
+        if th.sunset_epoch > 0 && epoch >= th.sunset_epoch {
+            return self.retire_voluntarily(epoch, tree);
         }
         let day_epochs = th.day_epochs.max(1);
         let old_leaf = summary_leaf_hash(&self.summary);
@@ -336,7 +371,7 @@ impl ReleaseHandoverState {
             s.fee_days.drain(..extra);
         }
         if s.qualifying_days >= th.window_days
-            && s.fee_run_epochs >= th.window_epochs()
+            && fee_days_active_enough(&s.fee_days, th.window_days)
             && fees_not_fading(&s.fee_days, th.window_days)
         {
             self.summary = HandoverSummary {
@@ -370,15 +405,29 @@ impl ReleaseHandoverState {
             .collect()
     }
 
-    /// Applies a `RestoreReleaseHandover` record: sets the summary and the listed authors'
-    /// compute for the day.
+    /// Applies a `RestoreReleaseHandover` record: sets the summary and replaces the day's compute
+    /// when starting a different day/summary. Refuses to un-retire `keys_retired_at_epoch`.
     pub fn restore(
         &mut self,
-        summary: HandoverSummary,
+        mut summary: HandoverSummary,
         day_compute: &[(Address, u64)],
         mut tree: Option<&mut RadixMerkleSet>,
     ) {
+        if let Some(retired_at) = self.summary.keys_retired_at_epoch {
+            // Once retired, handover is strictly one-way; never un-retire or overwrite with a
+            // later retirement epoch.
+            match summary.keys_retired_at_epoch {
+                None => return,
+                Some(inc) if inc > retired_at => {
+                    summary.keys_retired_at_epoch = Some(retired_at);
+                }
+                _ => {}
+            }
+        }
         let old_leaf = summary_leaf_hash(&self.summary);
+        if self.summary != summary {
+            self.clear_day(&mut tree);
+        }
         self.summary = summary;
         for &(author, w) in day_compute {
             self.set_day_weight(author, w, &mut tree);
@@ -399,9 +448,23 @@ impl ReleaseHandoverState {
     }
 }
 
+/// At least 90% of days in the latest window settled non-zero fees (e.g. `>= 27` of `30` days),
+/// avoiding a single empty-fee epoch resetting a multi-week handover measurement.
+fn fee_days_active_enough(fee_days: &[u128], window_days: u64) -> bool {
+    let Ok(w) = usize::try_from(window_days) else {
+        return false;
+    };
+    if w == 0 || fee_days.len() < w {
+        return false;
+    }
+    let latest = &fee_days[fee_days.len() - w..];
+    let non_empty = latest.iter().filter(|&&f| f > 0).count() as u128;
+    non_empty * 10 >= (w as u128) * 9
+}
+
 /// The fees of the last window are at least those of the window before. Needs two whole
 /// windows of days in a row.
-fn fees_not_fading(fee_days: &[u64], window_days: u64) -> bool {
+fn fees_not_fading(fee_days: &[u128], window_days: u64) -> bool {
     let Ok(w) = usize::try_from(window_days) else {
         return false;
     };
@@ -409,7 +472,7 @@ fn fees_not_fading(fee_days: &[u64], window_days: u64) -> bool {
         return false;
     }
     let (earlier, latest) = fee_days[fee_days.len() - 2 * w..].split_at(w);
-    let sum = |d: &[u64]| d.iter().map(|f| u128::from(*f)).sum::<u128>();
+    let sum = |d: &[u128]| d.iter().fold(0u128, |acc, &f| acc.saturating_add(f));
     sum(latest) >= sum(earlier)
 }
 
@@ -423,7 +486,7 @@ impl LedgerState {
     pub fn apply_seal_compute_mem(
         &mut self,
         epoch: u64,
-        fee_bits: u64,
+        fee_bits: u128,
         authors: &[(Address, u64)],
         update_acc: bool,
     ) {

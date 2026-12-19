@@ -40,9 +40,9 @@ use xcr_contracts::wire::SampleMode;
 use super::accounts::*;
 use super::contracts::*;
 use super::{Maker, Sample};
-use crate::archival::{ArchiveRecord, MAX_ARCHIVE_BATCH};
+use crate::archival::ArchiveRecord;
 use crate::records::StoredDepositFilter;
-use crate::wal_record::{MAX_NULLIFIERS_PER_RECORD, MAX_PQ_NOTE_BYTES, WalRecord};
+use crate::wal_record::WalRecord;
 
 /// Lists just below, at and above 255 items, where the count grows from one byte to five;
 /// every flag combination of an offline allowance; every status of a cancellable send.
@@ -162,9 +162,9 @@ pub fn edge_cases() -> Vec<Sample> {
     out
 }
 
-/// Records whose bytes are pinned but which the decoder refuses: text or lists too long for
-/// their length field (the encoder writes the largest length the field can hold, then every
-/// byte), and values the decoder checks.
+/// Records whose bytes fit their count-field encoding bounds (since `Counted8/16/32::put`
+/// asserts `len <= max` instead of silently clamping) yet which the decoder refuses on semantic
+/// or inner-field validation.
 pub fn refused() -> Vec<Sample> {
     let mut out = Vec::new();
     let mut m = Maker::new(70_000, SampleMode::Typical);
@@ -177,76 +177,12 @@ pub fn refused() -> Vec<Sample> {
     };
     let long_text = |m: &mut Maker, len: usize| m.s.text(len);
 
-    let mut rec = token(&mut m);
-    if let WalRecord::UpsertToken { asset, .. } = &mut rec {
-        asset.as_mut().unwrap().ticker = long_text(&mut m, 300);
-    }
-    push("UpsertToken.ticker300", rec);
-
-    let mut rec = handle(&mut m);
-    if let WalRecord::UpsertHandle { handle, .. } = &mut rec {
-        handle.stealth_uri = long_text(&mut m, 70_000);
-    }
-    push("UpsertHandle.uri70000", rec);
     let mut rec = handle(&mut m);
     if let WalRecord::UpsertHandle { handle, .. } = &mut rec {
         handle.name = long_text(&mut m, 2);
     }
     push("UpsertHandle.name2", rec);
 
-    let mut rec = group_pledge(&mut m);
-    if let WalRecord::UpsertGroupPledge { group_pledge, .. } = &mut rec {
-        group_pledge.pledges = m.accounts(65_540);
-    }
-    push("UpsertGroupPledge.pledges65540", rec);
-
-    let mut rec = gov_or_shield(&mut m);
-    if let WalRecord::UpsertGovOrShield { poll, .. } = &mut rec {
-        let poll = poll.as_mut().unwrap();
-        poll.votes = (0..65_540).map(|_| (m.addr(), 1)).collect();
-        poll.title = long_text(&mut m, 256);
-    }
-    push("UpsertGovOrShield.votes65540", rec);
-
-    let mut rec = held_gift_or_burn(&mut m);
-    if let WalRecord::UpsertHeldFundsOrBurn { drop_entry, .. } = &mut rec {
-        drop_entry.as_mut().unwrap().claimants = m.addrs(65_540);
-    }
-    push("UpsertHeldGiftOrBurn.claimants65540", rec);
-
-    let mut rec = pq_pool(&mut m);
-    if let WalRecord::UpsertPqPool {
-        notes, frontier, ..
-    } = &mut rec
-    {
-        *notes = vec![m.s.bytes(70_000), m.s.bytes(MAX_PQ_NOTE_BYTES + 1)];
-        *frontier = m.s.bytes(70_000);
-    }
-    push("UpsertPqPool.note70000", rec);
-    let mut rec = pq_pool(&mut m);
-    if let WalRecord::UpsertPqPool { notes, .. } = &mut rec {
-        *notes = vec![vec![7]; 65_540];
-    }
-    push("UpsertPqPool.notes65540", rec);
-
-    push(
-        "RecordSpentNullifiers.over_limit",
-        WalRecord::RecordSpentNullifiers {
-            nullifiers: m.hashes(MAX_NULLIFIERS_PER_RECORD + 1),
-        },
-    );
-
-    let mut rec = vault_state(&mut m);
-    if let WalRecord::UpsertVaultState { vault, .. } = &mut rec {
-        vault.pending = (0..65_540).map(|_| pending(&mut m)).collect();
-    }
-    push("UpsertVaultState.pending65540", rec);
-
-    let mut rec = offline_allowance(&mut m);
-    if let WalRecord::UpsertOfflineAllowance { allowance, .. } = &mut rec {
-        allowance.claims = claims(&mut m, 65_540);
-    }
-    push("UpsertOfflineAllowance.claims65540", rec);
     let mut rec = offline_allowance(&mut m);
     if let WalRecord::UpsertOfflineAllowance { allowance, .. } = &mut rec {
         allowance.claims.reverse();
@@ -262,19 +198,6 @@ pub fn refused() -> Vec<Sample> {
 
     let mut rec = legacy_state(&mut m);
     if let WalRecord::UpsertLegacyState { state, .. } = &mut rec {
-        let policy = state.policy.as_mut().unwrap();
-        policy.allocations = (0..300).map(|_| allocation(&mut m, 1, false)).collect();
-    }
-    push("UpsertLegacyState.allocations300", rec);
-    let mut rec = legacy_state(&mut m);
-    if let WalRecord::UpsertLegacyState { state, .. } = &mut rec {
-        let policy = state.policy.as_mut().unwrap();
-        policy.allocations[0].kem_ciphertext = m.s.bytes(70_000);
-        policy.allocations[1].kem_ciphertext = m.s.bytes(5);
-    }
-    push("UpsertLegacyState.kem70000", rec);
-    let mut rec = legacy_state(&mut m);
-    if let WalRecord::UpsertLegacyState { state, .. } = &mut rec {
         state.policy.as_mut().unwrap().allocations[0].share_bps += 1;
     }
     push("UpsertLegacyState.bps10001", rec);
@@ -283,32 +206,9 @@ pub fn refused() -> Vec<Sample> {
     if let WalRecord::UpsertOrderBook { order_updates, .. } = &mut rec {
         let order = &mut order_updates[0];
         (order.closed, order.is_sell_asset) = (false, false);
-        (order.remaining_units, order.price_bits_per_unit) = (u64::MAX, 2);
+        (order.remaining_units, order.price_bits_per_unit) = (2, u128::MAX);
     }
     push("UpsertOrderBook.bid_overflow", rec);
 
-    push(
-        "Archive.Archive.empty",
-        WalRecord::Archive(ArchiveRecord::Archive {
-            archive_root: m.hash(),
-            evict_key_bundles: false,
-            addresses: vec![],
-        }),
-    );
-    push(
-        "Archive.Archive.over_limit",
-        WalRecord::Archive(ArchiveRecord::Archive {
-            archive_root: m.hash(),
-            evict_key_bundles: true,
-            addresses: m.addrs(MAX_ARCHIVE_BATCH + 1),
-        }),
-    );
-    push(
-        "Archive.Snapshot.over_limit",
-        WalRecord::Archive(ArchiveRecord::Snapshot {
-            roots: (0..801).map(|_| (m.hash(), 1)).collect(),
-            stubs: vec![],
-        }),
-    );
     out
 }

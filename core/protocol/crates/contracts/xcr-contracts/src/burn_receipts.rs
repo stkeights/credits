@@ -35,6 +35,9 @@
 //!
 //! Burns `XCR` or a token's supply on-chain, with a fixed `burn_memo` and a receipt id anyone
 //! can check.
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -42,7 +45,7 @@ use xcr_codec::hex::hex_encode_into;
 pub fn burn_receipt_digest(
     burner: &Address,
     asset_id: Option<&Hash32>,
-    amount_bits_or_units: u64,
+    amount_bits_or_units: u128,
     memo: &str,
     salt: &[u8; 16],
 ) -> Hash32 {
@@ -75,7 +78,7 @@ pub fn sign_burn_receipt_with_fee(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
     asset_id: Option<&Hash32>,
-    amount_bits_or_units: u64,
+    amount_bits_or_units: u128,
     memo: &str,
     fee: Amount,
     salt: [u8; 16],
@@ -95,7 +98,7 @@ pub fn sign_burn_receipt(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
     asset_id: Option<&Hash32>,
-    amount_bits_or_units: u64,
+    amount_bits_or_units: u128,
     memo: &str,
     salt: [u8; 16],
 ) -> Result<(Address, PublicKey, Hash32, Vec<u8>), &'static str> {
@@ -123,7 +126,7 @@ pub struct BurnReceipt {
     pub burner: Address,
     /// `None` burns XCR (`amount` in bits); `Some` burns that token's units.
     pub asset_id: Option<Hash32>,
-    pub amount: u64,
+    pub amount: u128,
     pub memo: String,
     pub salt: [u8; 16],
 }
@@ -140,9 +143,9 @@ impl BurnReceipt {
         )
     }
 
-    /// `xcrburn1_` + hex of `burner(32) | tag(1) [| asset(32)] | amount(8 LE) | salt(16) | memo`.
+    /// `xcrburn1_` + hex of `burner(32) | tag(1) [| asset(32)] | amount(16 LE) | salt(16) | memo`.
     pub fn to_uri(&self) -> String {
-        let mut raw = Vec::with_capacity(32 + 33 + 8 + 16 + self.memo.len());
+        let mut raw = Vec::with_capacity(32 + 33 + 16 + 16 + self.memo.len());
         raw.extend_from_slice(self.burner.as_bytes());
         match &self.asset_id {
             Some(a) => {
@@ -171,9 +174,9 @@ impl BurnReceipt {
             ),
             _ => return None,
         };
-        let amount = u64::from_le_bytes(rest.get(0..8)?.try_into().ok()?);
-        let salt: [u8; 16] = rest.get(8..24)?.try_into().ok()?;
-        let memo = std::str::from_utf8(rest.get(24..)?).ok()?.to_owned();
+        let amount = u128::from_le_bytes(rest.get(0..16)?.try_into().ok()?);
+        let salt: [u8; 16] = rest.get(16..32)?.try_into().ok()?;
+        let memo = core::str::from_utf8(rest.get(32..)?).ok()?.to_owned();
         (amount > 0 && memo.len() <= 48).then_some(Self {
             burner,
             asset_id,

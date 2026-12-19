@@ -3,21 +3,40 @@
 //! Mining uses the devnet virtual machine at one leading-zero bit, so a share appears after a
 //! handful of hashes. Nothing here opens a socket or reads a wallet file.
 
+use alloc::sync::Arc;
+
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
-use crate::difficulty::{DynamicDifficultyController, digest_difficulty_q8};
+#[allow(deprecated)]
+use crate::difficulty::DynamicDifficultyController;
+use crate::difficulty::digest_difficulty_q8;
 use crate::epoch_dag::EpochShareDag;
 use crate::share::{
     ComputeShare, DIFFICULTY_Q8_ONE_BIT, EMERGENCY_MIN_DIFFICULTY_Q8, ShareError, WorkProof,
     compute_share_id, share_worker,
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_with_buf};
+use crate::zk_fold_vm::ZkStateVerifier;
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
     canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
     execute_zk_fold_from_context, execute_zk_fold_vm, fold_digests_match_pins,
     zk_fold_context_hash,
 };
+
+struct ProbeAcceptAllZkVerifier;
+
+impl ZkStateVerifier for ProbeAcceptAllZkVerifier {
+    fn verify_state_proof(
+        &self,
+        _epoch: EpochId,
+        _state_root: &Hash32,
+        _verified_tx_count: u32,
+        _proof_digest: &Hash32,
+    ) -> bool {
+        true
+    }
+}
 
 /// The crate's pre-sign report. `Err` names the decision that came out the wrong way.
 pub fn release_probe() -> Result<Vec<String>, String> {
@@ -40,11 +59,13 @@ fn forwarding_pay_line() -> Result<String, String> {
     if !FORWARDING_PAY_SIMS_GREEN {
         return Err("ponc.forwarding_pay sims were not marked green".into());
     }
-    if EDGE_RELAY_ACTIVATED || edge_relay_accepted() {
-        return Err("ponc.forwarding_pay EdgeRelay was accepted before activation".into());
+    if !EDGE_RELAY_ACTIVATED || !edge_relay_accepted() {
+        return Err("ponc.forwarding_pay EdgeRelay activation latch must be open".into());
     }
     if refuse_edge_relay() != Err(crate::ShareError::EdgeRelayDisabled) {
-        return Err("ponc.forwarding_pay the activation gate did not refuse EdgeRelay".into());
+        return Err(
+            "ponc.forwarding_pay refuse_edge_relay did not return EdgeRelayDisabled".into(),
+        );
     }
     let (fwd, work) = split_reward_pools(10_000, PHI_HARD_CAP_BPS);
     if fwd != 5_000 || work != 5_000 {
@@ -76,11 +97,12 @@ fn forwarding_pay_line() -> Result<String, String> {
         return Err("ponc.forwarding_pay a long slow-raise did not pin at the hard cap".into());
     }
     Ok(
-        "ponc.forwarding_pay sims=green edge_relay=disabled phi_cap=half sqrt=pinned thermostat=pinned"
+        "ponc.forwarding_pay sims=green edge_relay=enabled phi_cap=half sqrt=pinned thermostat=pinned"
             .to_owned(),
     )
 }
 
+#[allow(deprecated)]
 fn difficulty_line() -> Result<String, String> {
     let zero = Hash32::ZERO;
     let mut ff = Hash32([0xff; 32]);
@@ -479,6 +501,8 @@ fn share_line() -> Result<String, String> {
         verified_weight: forged_weight,
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
     };
     if !matches!(fresh.submit_share(forged), Err(ShareError::InvalidDigest)) {
         return Err(
@@ -513,6 +537,8 @@ fn share_line() -> Result<String, String> {
         verified_weight: 1,
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
     };
     if edge.has_canonical_id() {
         return Err("ponc.share an edge-relay share reported a canonical id".into());
@@ -680,7 +706,18 @@ fn share_line() -> Result<String, String> {
     {
         return Err("ponc.dag a zk share was accepted while zk work is off".into());
     }
-    let mut zk_on = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    let mut zk_no_verifier = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    if !zk_no_verifier.has_zk_verifier() {
+        return Err("ponc.dag default CanonicalZkFoldVerifier was not installed".into());
+    }
+    zk_no_verifier.set_zk_verifier(None);
+    if zk_no_verifier.precheck_share_header(&zk_share) != Err(ShareError::RecursiveZkDisabled) {
+        return Err("ponc.dag a zk share was accepted without an installed verifier".into());
+    }
+    let verifier: Arc<dyn ZkStateVerifier> = Arc::new(ProbeAcceptAllZkVerifier);
+    let mut zk_on = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::clone(&verifier));
     if zk_on.precheck_share_header(&zk_share).is_err()
         || zk_on.submit_share(zk_share.clone()).is_err()
     {
@@ -694,7 +731,9 @@ fn share_line() -> Result<String, String> {
     }
     let mut zk_bad_id = zk_share.clone();
     zk_bad_id.id.0[0] ^= 1;
-    let mut zk_fresh = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    let mut zk_fresh = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::clone(&verifier));
     if zk_fresh.precheck_share_header(&zk_bad_id) != Err(ShareError::IdMismatch) {
         return Err("ponc.dag a zk share with a flipped id was accepted".into());
     }
@@ -806,7 +845,7 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
         .map_err(|_| "ponc.settle the paying share was refused".to_owned())?;
     let paid = dag.settle_epoch_with_endurance(fee, drip);
     let emission = EpochShareDag::phase1_epoch_emission(epoch).bits();
-    let paid_bits: u64 = paid
+    let paid_bits: u128 = paid
         .payouts
         .iter()
         .map(|(_, amount, _)| amount.bits())
@@ -875,8 +914,10 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
     let Some(zk_share) = zk_share else {
         return Err("ponc.settle no second zk share met six bits".into());
     };
+    let verifier: Arc<dyn ZkStateVerifier> = Arc::new(ProbeAcceptAllZkVerifier);
     let mut both = EpochShareDag::new(epoch, seed, 1, *cfg)
         .with_recursive_zk(true)
+        .with_zk_verifier(Arc::clone(&verifier))
         .with_max_zk_share_bps(0);
     let cpu = ComputeShare::mine_cpu_share(epoch, &seed, author, None, vec![], 7, 1, cfg);
     both.submit_share(cpu)
@@ -894,6 +935,7 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
     wide.set_min_difficulty_q8(wide.min_difficulty_q8);
     let full = EpochShareDag::new(epoch, seed, 1, *cfg)
         .with_recursive_zk(true)
+        .with_zk_verifier(verifier)
         .with_max_zk_share_bps(10_000);
     // Rebuild at the uncapped default and confirm both workers are paid.
     let mut uncapped = full;

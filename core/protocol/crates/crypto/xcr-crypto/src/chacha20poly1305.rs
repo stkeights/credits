@@ -89,7 +89,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 }
 
 /// XORs `data` in place with the ChaCha20 keystream starting at block `counter` (§2.4).
-fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     let blocks = data.len().div_ceil(64);
     assert!(
         blocks <= (u32::MAX - counter) as usize + 1,

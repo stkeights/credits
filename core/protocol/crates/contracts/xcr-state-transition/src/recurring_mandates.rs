@@ -45,7 +45,10 @@
 //!   and reclaim `100%` of the `0.10 XCR` storage bond (even when `payer` has `0` liquid balance).
 //! - [`list`]: lists mandates where `address` is `payer` or `payee`.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::recurring_mandates::{
     MANDATE_DEPOSIT_BOND_BITS, MAX_MANDATE_PERIOD_SECS, MAX_MANDATE_UNDO_WINDOW_SECS,
@@ -58,7 +61,10 @@ use xcr_wire_protocol::rpc::{
     MAX_RECURRING_MANDATES_REPLY, NodeRpcRequest, NodeRpcResponse, RecurringMandateWireRecord,
 };
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, Outcome, charge_split, check_expiry_bounds,
+    debit_balance_checked, reject, require_weight_fee, unchanged,
+};
 
 /// Runs [`NodeRpcRequest::CreateRecurringMandate`].
 pub fn create(
@@ -125,12 +131,8 @@ pub fn create(
     if !(MIN_MANDATE_PERIOD_SECS..=MAX_MANDATE_PERIOD_SECS).contains(period_secs) {
         return reject(state, *mandate_id, "mandate period_secs out of bounds");
     }
-    if *expires_unix <= ctx.now_unix {
-        return reject(
-            state,
-            *mandate_id,
-            "mandate expires_unix must be in the future",
-        );
+    if let Err(err) = check_expiry_bounds(*expires_unix, ctx.now_unix) {
+        return reject(state, *mandate_id, err);
     }
     if *undo_window_secs > MAX_MANDATE_UNDO_WINDOW_SECS {
         return reject(
@@ -139,27 +141,21 @@ pub fn create(
             "mandate undo_window_secs exceeds maximum (7 days)",
         );
     }
-    if *fee < ctx.min_fee {
-        return reject(state, *mandate_id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *mandate_id, "fee below weight-scaled minimum");
     }
     if payer == payee {
         return reject(state, *mandate_id, "mandate payer and payee must differ");
     }
-    let Some(payer_bal) = state.accounts.get(payer).map(|p| p.state.balance) else {
-        return reject(state, *mandate_id, "payer Account not found");
-    };
     if !state.accounts.contains_key(payee) {
         return reject(state, *mandate_id, "payee Account not found");
     }
     let Some(total_debit) = deposit_bond.checked_add(*fee) else {
         return reject(state, *mandate_id, "amount overflow");
     };
-    let Some(new_payer_bal) = payer_bal.checked_sub(total_debit) else {
-        return reject(
-            state,
-            *mandate_id,
-            "insufficient payer balance for mandate bond and fee",
-        );
+    let new_payer_bal = match debit_balance_checked(state, payer, total_debit) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *mandate_id, err),
     };
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
@@ -228,8 +224,8 @@ pub fn pull(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     {
         return reject(state, *pull_id, "invalid PullRecurringMandate signature");
     }
-    if *fee < ctx.min_fee {
-        return reject(state, *pull_id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *pull_id, "fee below weight-scaled minimum");
     }
 
     let Some(mut m) = state.recurring_mandates.get(mandate_id).cloned() else {
@@ -314,15 +310,9 @@ pub fn pull(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         m.escrowed_pull = None;
     }
 
-    let Some(payer_bal) = state.accounts.get(&m.payer).map(|p| p.state.balance) else {
-        return reject(state, *pull_id, "payer Account not found");
-    };
-    let Some(new_payer_bal) = payer_bal.checked_sub(*amount) else {
-        return reject(
-            state,
-            *pull_id,
-            "insufficient payer balance for mandate pull",
-        );
+    let new_payer_bal = match debit_balance_checked(state, &m.payer, *amount) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *pull_id, err),
     };
 
     let immediate_credit = if m.undo_window_secs == 0 {
@@ -413,8 +403,8 @@ pub fn undo_or_cancel(
             "invalid UndoOrCancelRecurringMandate signature",
         );
     }
-    if *fee < ctx.min_fee {
-        return reject(state, *tx_id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *tx_id, "fee below weight-scaled minimum");
     }
 
     let Some(mut m) = state.recurring_mandates.get(mandate_id).cloned() else {
@@ -524,15 +514,25 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::GetRecurringMandates { address } = req else {
         unreachable!("dispatched by request type")
     };
-    let mut matched: Vec<&StoredRecurringMandate> = state
-        .recurring_mandates
-        .values()
-        .filter(|m| m.payer == *address || m.payee == *address)
-        .collect();
-    matched.sort_by_key(|m| (m.closed, m.mandate_id));
+    let cap = MAX_RECURRING_MANDATES_REPLY.min(MAX_READ_PAGE_ITEMS);
+    let mut matched: Vec<&StoredRecurringMandate> = Vec::with_capacity(cap);
+    for m in state.recurring_mandates.values() {
+        if m.payer != *address && m.payee != *address {
+            continue;
+        }
+        let key = (m.closed, m.mandate_id);
+        let pos = matched
+            .binary_search_by_key(&key, |x| (x.closed, x.mandate_id))
+            .unwrap_or_else(|i| i);
+        if pos < cap {
+            matched.insert(pos, m);
+            if matched.len() > cap {
+                matched.pop();
+            }
+        }
+    }
     let mandates: Vec<RecurringMandateWireRecord> = matched
         .into_iter()
-        .take(MAX_RECURRING_MANDATES_REPLY)
         .map(|m| {
             (
                 m.mandate_id,

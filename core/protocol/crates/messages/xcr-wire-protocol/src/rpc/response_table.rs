@@ -38,27 +38,29 @@
 //! (`RETIRED_RESPONSE_TAGS`) and decodes as unknown. To add a response, add its variant to
 //! [`NodeRpcResponse`] and one line here with a new tag.
 
-use xcr_crypto::STEALTH_META_ADDRESS_BYTES;
+use alloc::vec::Vec;
+use xcr_crypto::{MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES};
 
 use super::NodeRpcResponse;
+use super::fields::{FinalizedLegacyList, PqPoolNotesList};
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
-    MAX_CANCELLABLE_SENDS_REPLY, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_STATUS_MESSAGE_BYTES,
-    MAX_MILESTONE_PLEDGE_LIST, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY,
-    MAX_STATE_COMMITMENT_WIRE_BYTES, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
-    MAX_TRANSPORT_LOCATORS_REPLY, PQ_POOL_NOTES_PER_PAGE,
+    MAX_CANCELLABLE_SENDS_REPLY, MAX_COMPACT_HEADERS_PER_REPLY, MAX_LIMITED_KEY_QUERY,
+    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_PQ_NOTE_WIRE_BYTES,
+    MAX_PQ_NULLIFIER_QUERY, MAX_STATE_COMMITMENT_WIRE_BYTES, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE,
+    MAX_TRANSPORT_LOCATOR_RECORD_BYTES, MAX_TRANSPORT_LOCATORS_REPLY,
 };
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, Kem, List8, List16, List32,
-    NonEmptyBytes, Opt, Pubkey, Raw, Str, U8, U16, U32, U64,
+    NonEmptyBytes, Opt, Pubkey, Raw, Str, U8, U16, U32, U64, U128,
 };
 
 use crate::rpc_family::FamilyAccount;
 use crate::rpc_guardian::GuardianKey;
-use crate::rpc_inheritance::{FinalizedEntry, MAX_FINALIZED_LEGACY_PAGE, OwnerStatus};
+use crate::rpc_inheritance::OwnerStatus;
 use crate::rpc_key_rotation::KeyRec;
 use crate::rpc_node_update::UpdateStatus;
 use crate::rpc_vault::Vault;
@@ -74,67 +76,69 @@ wire_table! {
     2 => AccountInfo { found: Flag, balance: Amt, nonce: U64, daily_limit: Amt },
     3 => FastPayReceipt {
         accepted: Flag, tx_id: Hash, finality_latency_ms: U16, fee_worker: Amt, fee_burned: Amt,
-        new_state_root: Hash, message: Str(65_535),
+        new_state_root: Hash, message: Str(256),
     },
     4 => AckShutdown,
-    5 => Error(message: Str(65_535)),
+    5 => Error(message: Str(256)),
     6 => LightAccountProof {
         found: Flag, authenticated_root: Hash, balance: Amt, nonce: U64, daily_limit: Amt,
-        daily_spent: Amt, current_day: U64, key_record_commitment: Hash,
-        inclusion_proof_bytes: Bytes(65_535),
+        daily_spent: Amt, current_day: U64, key_record_commitment: Hash, public_key: Pubkey,
+        last_touched_epoch: Epoch, inclusion_proof_bytes: Bytes(65_535),
     },
     7 => GenesisUnlocked {
-        unlocked: Flag, active_epoch: Epoch, epoch0_seed: Hash, message: Str(65_535),
+        unlocked: Flag, active_epoch: Epoch, epoch0_seed: Hash, message: Str(256),
     },
     8 => AckStealthAnnounce,
     9 => StealthOutputs { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Kem)) },
     10 => StealthClaimReceipt {
         accepted: Flag, claimed_amount: Amt, fee_burned: Amt, new_account_balance: Amt,
-        new_state_root: Hash, message: Str(65_535),
+        new_state_root: Hash, message: Str(256),
     },
     12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(92), Kem)) },
     13 => InspectResult {
         kind: U8, target_hex: Str(160), address: Addr, balance: Amt, nonce: U64,
         daily_limit: Amt, daily_spent: Amt, current_day: U64, key_record_commitment: Hash,
-        epoch: Epoch, authenticated_root: Hash, inclusion_proof_bytes: Bytes(1024),
+        public_key: Pubkey, last_touched_epoch: Epoch, epoch: Epoch, authenticated_root: Hash,
+        inclusion_proof_bytes: Bytes(1024),
     },
     14 => ContractReceipt {
-        accepted: Flag, contract_id: Hash, amount: Amt, new_state_root: Hash, message: Str(65_535),
+        accepted: Flag, contract_id: Hash, amount: Amt, new_state_root: Hash, message: Str(256),
     },
     15 => HtlcList { escrows: List32(0..=64, (Hash, Addr, Addr, Amt, Hash, U64, U8, Opt(Raw))) },
     16 => PayChannelList {
         channels: List32(0..=64, (Hash, Addr, Pubkey, Addr, Amt, U64, Flag, Amt)),
     },
-    17 => SwapOfferList { offers: List32(0..=20, Bytes(SWAP_OFFER_BYTES)) },
-    18 => AssetPortfolio { assets: List32(0..=64, (Hash, Str(65_535), U64, U8, U64)) },
+    17 => SwapOfferList { offers: List32(0..=64, Bytes(SWAP_OFFER_BYTES)) },
+    18 => AssetPortfolio { assets: List32(0..=64, (Hash, Str(256), U64, U8, U64)) },
     19 => SupplyAndContractsSummary {
         accounts_total: Amt, stealth_utxos_total: Amt, locked_contracts_total: Amt,
         circulating_supply: Amt, total_burned: Amt, delta_conserved: Flag, open_script_vaults: U32,
-        group_pledges: List32(0..=64, (Hash, Str(65_535), Amt, Amt, U64, U8)),
+        group_pledges: List32(0..=64, (Hash, Str(256), Amt, Amt, U64, U8)),
     },
-    20 => OrderBookSnapshot { orders: List32(0..=64, (Hash, Addr, Hash, Flag, U64, U64, Amt)) },
+    20 => OrderBookSnapshot { orders: List32(0..=64, (Hash, Addr, Hash, Flag, U64, U128, Amt)) },
     21 => HandleResolution {
-        found: Flag, normalized_name: Str(65_535), owner: Addr, stealth_uri: Str(65_535),
+        found: Flag, normalized_name: Str(256), owner: Addr,
+        stealth_uri: Str(xcr_crypto::STEALTH_URI_MAX_LEN),
         owner_since_epoch: U64,
     },
     22 => LaneAndDeedSnapshot {
         next_lane_seq: U64,
-        deeds: List32(0..=64, (Hash, Addr, Addr, Str(65_535), Str(65_535), Hash)),
-        endorsements: List32(0..=64, (Hash, Addr, Addr, Str(65_535), Hash, U64, Flag)),
+        deeds: List32(0..=64, (Hash, Addr, Addr, Str(256), Str(256), Hash)),
+        endorsements: List32(0..=64, (Hash, Addr, Addr, Str(256), Hash, U64, Flag)),
     },
     23 => PollSnapshot {
         total_delegates: U32,
-        polls: List32(0..=64, (Hash, Str(65_535), Str(65_535), U64, U64, U64, U64, U64)),
+        polls: List32(0..=64, (Hash, Str(256), Str(256), U64, U128, U128, U128, U64)),
     },
     25 => PoolsAndPricesSnapshot {
-        pools: List32(0..=64, (Hash, Str(65_535), Amt, U64, U64)),
-        feeds: List32(0..=64, (Str(65_535), U64, U32, U64)),
+        pools: List32(0..=64, (Hash, Str(256), Amt, U64, U64)),
+        feeds: List32(0..=64, (Str(256), U64, U32, U64)),
     },
     26 => StealthAddressPublished { id: Hash },
     27 => StealthAddressLookup { id: Hash, meta_bytes: Bytes(STEALTH_META_ADDRESS_BYTES) },
     28 => PqPoolNotes {
-        total_notes: U32, start_index: U32, pool_balance: Amt, root: Raw,
-        notes: List16(0..=PQ_POOL_NOTES_PER_PAGE, Bytes16(MAX_PQ_NOTE_WIRE_BYTES)),
+        total_notes: U64, start_index: U64, pool_balance: Amt, root: Raw,
+        notes: PqPoolNotesList,
     },
     29 => PqNullifierStatus { spent: List8(0..=MAX_PQ_NULLIFIER_QUERY, Flag01) },
     140 => PoolSpendStatus {
@@ -150,11 +154,6 @@ wire_table! {
         now_unix: U64, settle_grace_secs: U64,
         sends: List8(0..=MAX_CANCELLABLE_SENDS_REPLY, (Hash, Addr, Addr, Amt, U64)),
     },
-    // Retired with phone mining: no node sends it. Kept so the tag isn't reused.
-    95 => MiningJob {
-        epoch: Epoch, epoch_seed: Hash, min_cpu_zero_bits: U32, scratchpad_words: U32, rounds: U32,
-        ms_left_in_epoch: U32, mining_open: Flag01,
-    },
     11 | 100 => [NetworkTelemetry, Peers] via super::response_special,
     // Offline allowances (records in `offline_wire.rs`).
     80 => OfflineAllowanceStates { states: List8(0..=MAX_OFFLINE_ALLOWANCE_QUERY, Allowance) },
@@ -169,7 +168,7 @@ wire_table! {
     111 => LegacyOwnerStatus(status: OwnerStatus),
     112 => FinalizedLegacyPage {
         total_finalized: U32, start_index: U32,
-        entries: List8(0..=MAX_FINALIZED_LEGACY_PAGE, FinalizedEntry),
+        entries: FinalizedLegacyList,
     },
     // Node releases and self-update (records in `rpc_node_update.rs`).
     113 => NodeUpdateStatus(status: UpdateStatus),
@@ -184,7 +183,7 @@ wire_table! {
     124 => RestrictedKeyInfo {
         found: Flag, role: U8, proxy_pubkey: Opt(Pubkey), bind_id: Hash,
         band_bytes: Bytes(TradeKeyBand::ENCODED_LEN), day: U64, units_today: U64,
-        fee_bits_today: U64,
+        fee_bits_today: U128,
     },
     122 => MilestonePledgeStatus {
         found: Flag, title: Str(48), creator: Addr, beneficiary: Addr, goal_amount: Amt,
@@ -203,14 +202,14 @@ wire_table! {
     },
     142 => WorkCreditRate {
         epoch: Epoch, work_per_credit_micros_ema: U64, last_verified_work: U64,
-        last_distributed_bits: U64,
+        last_distributed_bits: U128,
     },
     143 => StateCommitmentInfo {
         epoch: Epoch, commitment_bytes: NonEmptyBytes(MAX_STATE_COMMITMENT_WIRE_BYTES),
     },
     144 => FeeMarketInfo {
-        epoch: Epoch, elastic_active: Flag, fast_pay_min_fee_bits: U64,
-        contract_min_fee_bits: U64, pool_min_fee_bits: U64,
+        epoch: Epoch, elastic_active: Flag, fast_pay_min_fee_bits: U128,
+        contract_min_fee_bits: U128, pool_min_fee_bits: U128,
     },
     145 => TransportLocators {
         records: List8(
@@ -221,6 +220,35 @@ wire_table! {
     146 => LocalityBridgeStatus {
         accepted: Flag, nullifier: Hash, pending_outbox: U32, delivered_count: U32,
         message: Str(MAX_LOCALITY_STATUS_MESSAGE_BYTES),
+    },
+    147 => StealthOutputsV3 {
+        outputs: List32(
+            0..=64,
+            (Addr, Amt, Raw, U8, Bytes(92), Kem, Raw, Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES)),
+        ),
+    },
+    148 => PqPoolCompactHeaders {
+        total_notes: U64,
+        start_index: U64,
+        headers: List16(0..=MAX_COMPACT_HEADERS_PER_REPLY, (U8, Raw, U16)),
+    },
+    149 => StealthOutputsSince {
+        outputs: List16(
+            0..=MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE,
+            (
+                Addr,
+                Amt,
+                Raw,
+                U8,
+                Bytes(92),
+                Kem,
+                Raw,
+                Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
+            ),
+        ),
+        next_seq: U64,
+        total_seq: U64,
+        has_more: Flag,
     },
 }
 

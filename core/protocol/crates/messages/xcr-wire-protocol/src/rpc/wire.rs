@@ -91,3 +91,44 @@ pub const MAX_TRANSPORT_LOCATOR_RECORD_BYTES: usize =
 pub const MAX_LOCALITY_TARGET_LOCATOR_BYTES: usize = 256;
 /// Largest status message carried in `NodeRpcResponse::LocalityBridgeStatus` (`CLAIM-SAFE-07b`).
 pub const MAX_LOCALITY_STATUS_MESSAGE_BYTES: usize = 256;
+/// Largest canonical V3 [`xcr_crypto::StealthOutput`] encoding (header + 1,024-byte OVK receipt).
+pub const MAX_STEALTH_OUTPUT_V3_BYTES: usize =
+    xcr_crypto::STEALTH_OUTPUT_MIN_BYTES + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES;
+/// Largest optional sealed memo carried in [`crate::rpc::NodeRpcRequest::AnnounceStealthOutputV3`].
+pub const MAX_STEALTH_MEMO_V3_BYTES: usize = xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES;
+/// Largest canonical V3 [`xcr_crypto::StealthClaim`] encoding (unlinkable or explicit hybrid mode).
+pub const MAX_STEALTH_CLAIM_V3_BYTES: usize = 1 + 96 + HYBRID_SIGNATURE_WITH_KEY_BYTES;
+/// Most 35-byte compact shielded scan headers returned in one
+/// [`crate::rpc::NodeRpcResponse::PqPoolCompactHeaders`] reply (`4,096 * 35 B = 143,360 B`).
+pub const MAX_COMPACT_HEADERS_PER_REPLY: usize = 4_096;
+/// Most stealth outputs returned in one [`crate::rpc::NodeRpcResponse::StealthOutputsSince`]
+/// reply (`256 * 2,313 B = 592,128 B`, comfortably inside [`crate::MAX_FRAGMENTED_PACKET_BYTES`]).
+pub const MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE: usize = 256;
+
+/// Largest single V3 stealth output wire item encoded inside
+/// [`crate::rpc::NodeRpcResponse::StealthOutputsSince`].
+const MAX_STEALTH_OUTPUT_WIRE_ITEM_BYTES: usize = 32
+    + 16
+    + 32
+    + 1
+    + (4 + 92)
+    + (4 + xcr_crypto::STEALTH_KEM_CT_BYTES)
+    + 16
+    + (4 + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES);
+/// Largest total [`crate::rpc::NodeRpcResponse::StealthOutputsSince`] reply on the wire.
+const MAX_STEALTH_OUTPUTS_SINCE_WIRE_BYTES: usize =
+    1 + 2 + MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE * MAX_STEALTH_OUTPUT_WIRE_ITEM_BYTES + 8 + 8 + 1;
+
+const _: () = assert!(MAX_STEALTH_OUTPUTS_SINCE_WIRE_BYTES <= crate::MAX_FRAGMENTED_PACKET_BYTES);
+
+/// Clamps a client's requested `max_items` on [`crate::rpc::NodeRpcRequest::GetStealthOutputsSince`]
+/// to `<=` [`MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE`].
+#[inline]
+pub const fn clamp_stealth_outputs_since_max_items(max_items: u16) -> usize {
+    let requested = max_items as usize;
+    if requested > MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE {
+        MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE
+    } else {
+        requested
+    }
+}

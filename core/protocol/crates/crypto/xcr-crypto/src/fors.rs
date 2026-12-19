@@ -37,6 +37,7 @@
 //! Built strictly from `SHA-256` and `SHAKE256` (`K = 32` binary preimage trees of height `8`),
 //! surviving even a hypothetical algebraic break of both Curve25519 and Module-LWE (`ML-DSA-65`).
 
+use alloc::vec::Vec;
 use xcr_primitives::Hash32;
 
 use crate::{Shake256, ct_eq_slice, domain_hash, zeroize_bytes};
@@ -50,10 +51,35 @@ pub const FORS_LEAVES_PER_TREE: usize = 1 << FORS_TREE_HEIGHT;
 /// Encoded byte length of a [`ForsFewTimeSignature`]:
 /// `32B pub_seed + 32 * (32B leaf_secret + 8 * 32B auth_path) = 9,248 bytes`.
 pub const FORS_SIGNATURE_BYTES: usize = 32 + FORS_TREES * (32 + FORS_TREE_HEIGHT * 32);
-/// Strict maximum number of distinct escape signatures safe to produce under one
-/// [`ForsFewTimeKeypair`] (`FORS-SHA256-32x8` is a few-time emergency escape primitive;
-/// at `r <= 8`, classical forgery probability stays `< 2^-160` and quantum `< 2^-80`).
+/// Recommended maximum signatures under one [`ForsFewTimeKeypair`] for full ~128-bit post-quantum
+/// security (`r = 1`: `(1/256)^32 = 2^-256` classical, `~2^-128` quantum via Grover).
+pub const MAX_FORS_SAFE_PQ_SIGNATURES: u32 = 1;
+/// Hard cap on distinct escape signatures enforced by [`ForsFewTimeKeypair::sign`]
+/// (`FORS-SHA256-32x8` is a few-time emergency escape primitive; at `r = 8`, classical forgery
+/// probability is `<= (8/256)^32 = 2^-160` and quantum is `~2^-80`. Prefer
+/// [`MAX_FORS_SAFE_PQ_SIGNATURES`] (`1`) for 128-bit PQ security and rotate immediately after).
 pub const MAX_FORS_ESCAPE_SIGNATURES: u32 = 8;
+
+/// Error returned by [`ForsFewTimeKeypair::sign`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForsError {
+    /// The keypair has already produced [`MAX_FORS_ESCAPE_SIGNATURES`] signatures; refusing to
+    /// sign further to prevent catastrophic FORS forgery.
+    Exhausted { max: u32 },
+}
+
+impl core::fmt::Display for ForsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Exhausted { max } => write!(
+                f,
+                "FORS few-time keypair exhausted ({max} signatures already issued)"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ForsError {}
 
 const FORS_PUB_SEED_DOMAIN: &str = "XCR.FORS.PUB_SEED.V1";
 const FORS_SK_LEAF_DOMAIN: &str = "XCR.FORS.SK_LEAF.V1";
@@ -154,15 +180,16 @@ impl ForsFewTimeSignature {
 
 /// Pure-hash post-lattice few-time emergency escape-hatch keypair (`FORS-SHA256-32x8`).
 ///
-/// Must sign at most [`MAX_FORS_ESCAPE_SIGNATURES`] distinct messages across its lifetime
-/// (ideally strictly one emergency key-rotation certificate per registered escape root).
-#[derive(Clone)]
+/// Intentionally does **not** implement `Clone` so callers cannot duplicate its signature counter.
+/// Enforces at most [`MAX_FORS_ESCAPE_SIGNATURES`] signatures per instance; prefer strictly
+/// [`MAX_FORS_SAFE_PQ_SIGNATURES`] (`1`) per registered escape root for 128-bit PQ security.
 pub struct ForsFewTimeKeypair {
     sk_seed: [u8; 32],
     pub_seed: [u8; 32],
     /// Cached 9 levels (`256 -> 128 -> ... -> 1`) for each of the 32 trees so signing is `< 50 µs`.
     tree_levels: Vec<Vec<Vec<Hash32>>>,
     public: ForsFewTimePublicKey,
+    used_signatures: u32,
 }
 
 impl Drop for ForsFewTimeKeypair {
@@ -208,7 +235,15 @@ impl ForsFewTimeKeypair {
             pub_seed,
             tree_levels,
             public: ForsFewTimePublicKey { root },
+            used_signatures: 0,
         }
+    }
+
+    /// Restores a keypair with a previously persisted `used_signatures` count.
+    pub fn from_seed_with_used(master_seed: [u8; 32], used_signatures: u32) -> Self {
+        let mut kp = Self::from_seed(master_seed);
+        kp.used_signatures = used_signatures;
+        kp
     }
 
     #[inline]
@@ -216,7 +251,20 @@ impl ForsFewTimeKeypair {
         self.public
     }
 
-    pub fn sign(&self, message: &[u8]) -> ForsFewTimeSignature {
+    /// Number of signatures issued by this keypair instance.
+    #[inline]
+    pub const fn used_signatures(&self) -> u32 {
+        self.used_signatures
+    }
+
+    /// Signs `message`, refusing once [`MAX_FORS_ESCAPE_SIGNATURES`] have been issued.
+    pub fn sign(&mut self, message: &[u8]) -> Result<ForsFewTimeSignature, ForsError> {
+        if self.used_signatures >= MAX_FORS_ESCAPE_SIGNATURES {
+            return Err(ForsError::Exhausted {
+                max: MAX_FORS_ESCAPE_SIGNATURES,
+            });
+        }
+        self.used_signatures += 1;
         let indices = fors_message_indices(&self.public.root, &self.pub_seed, message);
         let mut trees = Vec::with_capacity(FORS_TREES);
         for (t, &leaf_idx) in indices.iter().enumerate() {
@@ -229,10 +277,10 @@ impl ForsFewTimeKeypair {
             }
             trees.push((sk_leaf, path));
         }
-        ForsFewTimeSignature {
+        Ok(ForsFewTimeSignature {
             pub_seed: self.pub_seed,
             trees,
-        }
+        })
     }
 }
 
@@ -279,7 +327,7 @@ pub type ForsStatelessSignature = ForsFewTimeSignature;
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
     since = "0.5.8",
-    note = "renamed to `ForsFewTimeKeypair` (docs/NAMING_MIGRATION.md)"
+    note = "FORS is few-time (NOT stateless); renamed to `ForsFewTimeKeypair` (docs/NAMING_MIGRATION.md)"
 )]
 pub type ForsStatelessKeypair = ForsFewTimeKeypair;
 // xcr-rename: keep-end
@@ -290,13 +338,29 @@ mod tests {
 
     #[test]
     fn fors_pure_hash_few_time_signature_roundtrip_and_tamper_rejection() {
-        let escape_kp = ForsFewTimeKeypair::from_seed([0x42; 32]);
+        let mut escape_kp = ForsFewTimeKeypair::from_seed([0x42; 32]);
         let pk = escape_kp.public_key();
-        let sig = escape_kp.sign(b"century-escape-payload");
+        let sig = escape_kp.sign(b"century-escape-payload").unwrap();
+        assert_eq!(escape_kp.used_signatures(), 1);
         let encoded = sig.to_bytes();
         assert_eq!(encoded.len(), FORS_SIGNATURE_BYTES);
         let decoded = ForsFewTimeSignature::from_bytes(&encoded).unwrap();
         assert!(pk.verify(b"century-escape-payload", &decoded));
         assert!(!pk.verify(b"tampered-payload", &decoded));
+    }
+
+    #[test]
+    fn fors_enforces_hard_signature_cap() {
+        let mut kp = ForsFewTimeKeypair::from_seed([0x99; 32]);
+        for i in 0..MAX_FORS_ESCAPE_SIGNATURES {
+            assert!(kp.sign(&i.to_le_bytes()).is_ok());
+        }
+        assert_eq!(kp.used_signatures(), MAX_FORS_ESCAPE_SIGNATURES);
+        assert_eq!(
+            kp.sign(b"one-too-many"),
+            Err(ForsError::Exhausted {
+                max: MAX_FORS_ESCAPE_SIGNATURES
+            })
+        );
     }
 }

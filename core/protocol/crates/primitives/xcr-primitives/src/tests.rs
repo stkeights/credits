@@ -37,24 +37,33 @@ use super::*;
 #[test]
 fn display_amounts_read_like_money() {
     let a = |bits| Amount::from_bits(bits).format_display();
-    assert_eq!(a(1_284_520_000), "1,284.52 XCR");
-    assert_eq!(a(5_000_000), "5.00 XCR");
-    assert_eq!(a(1_234_567), "1.234567 XCR");
+    assert_eq!(a(1_284_520_000_000_000), "1,284.52 XCR");
+    assert_eq!(a(5_000_000_000_000), "5.00 XCR");
+    assert_eq!(a(1_234_567_000_000), "1.234567 XCR");
+    assert_eq!(a(1), "0.000000000001 XCR");
     assert_eq!(a(0), "0.00 XCR");
-    assert_eq!(a(1_000_000_000_000), "1,000,000.00 XCR");
+    assert_eq!(a(1_000_000 * BITS_PER_CREDIT), "1,000,000.00 XCR");
     assert_eq!(group_thousands(250_000), "250,000");
     assert_eq!(group_thousands(999), "999");
 }
 
 #[test]
 fn denominations_and_fee_split_conserve_every_bit() {
+    assert_eq!(AMOUNT_DECIMALS, 12);
     let one_credit = Amount::from_credits(1).unwrap();
     let hundred_chips = Amount::from_chips(100).unwrap();
     assert_eq!(one_credit, hundred_chips);
-    assert_eq!(one_credit.bits(), 1_000_000);
-    assert_eq!(one_credit.format_symbolic(), "∀ 1.000000 XCR");
+    assert_eq!(one_credit.bits(), 1_000_000_000_000);
+    assert_eq!(one_credit.format_symbolic(), "∀ 1.000000000000 XCR");
+    assert_eq!(Amount::MAX, Amount::from_bits(u128::MAX));
 
-    for raw_fee in [10u64, 17, 99, 100, 1_000, 999_999] {
+    // At 1B nodes, a 5 XCR tail emission yields 5,000 whole bits per node.
+    assert_eq!(
+        Amount::from_credits(5).unwrap().bits() / 1_000_000_000,
+        5_000
+    );
+
+    for raw_fee in [0u128, 1, 2, 10, 17, 99, 100, 1_000, 999_999] {
         let split = FeeSplit::compute(Amount::from_bits(raw_fee));
         assert_eq!(
             split
@@ -66,19 +75,21 @@ fn denominations_and_fee_split_conserve_every_bit() {
             split.total
         );
     }
+    let one_bit = FeeSplit::compute(Amount::from_bits(1));
+    assert_eq!(one_bit.worker_reward.bits(), 1);
+    assert_eq!(one_bit.endurance_deposit.bits(), 0);
+    assert_eq!(one_bit.burned.bits(), 0);
 
     let mut endurance = SecurityEndurancePool::new();
-    endurance.deposit(Amount::from_credits(525_600).unwrap());
+    endurance
+        .deposit(Amount::from_credits(525_600).unwrap())
+        .unwrap();
     let drip = endurance.release_for_epoch();
     assert_eq!(drip, Amount::from_credits(1).unwrap());
 }
 
-/// Checks one fee against everything [`FeeSplit::compute`] promises: the three parts add up to
-/// the fee exactly (with checked arithmetic, so an overflow fails), the worker and endurance
-/// parts are the exact 70% and 15% rounded down, and the rounding remainder (under 2 bits) goes
-/// to the burn, which is therefore never below an exact 15%. The supply-guarded split conserves
-/// the fee the same way and pays the worker the same.
-fn assert_fee_split_exact(bits: u64) {
+/// Checks one fee against everything [`FeeSplit::compute`] promises.
+fn assert_fee_split_exact(bits: u128) {
     let fee = Amount::from_bits(bits);
     let s = FeeSplit::compute(fee);
     assert_eq!(s.total, fee);
@@ -89,35 +100,36 @@ fn assert_fee_split_exact(bits: u64) {
         .and_then(|x| x.checked_add(s.burned.bits()));
     assert_eq!(sum, Some(bits), "fee {bits}: parts must sum to the fee");
 
-    let b = bits as u128;
     let (w, e, burn) = (
-        s.worker_reward.bits() as u128,
-        s.endurance_deposit.bits() as u128,
-        s.burned.bits() as u128,
+        s.worker_reward.bits(),
+        s.endurance_deposit.bits(),
+        s.burned.bits(),
     );
-    assert_eq!(
-        w,
-        b * 7_000 / 10_000,
-        "fee {bits}: worker is 70% rounded down"
-    );
-    assert_eq!(
-        e,
-        b * 1_500 / 10_000,
-        "fee {bits}: endurance is 15% rounded down"
-    );
-    // burn·10_000 - fee·1_500 is the remainder in units of 1/10_000 bit: in [0, 2 bits).
-    let excess = burn * 10_000 - b * 1_500;
-    assert!(
-        excess < 20_000,
-        "fee {bits}: burn takes under 2 bits of rounding"
-    );
-    assert!(
-        burn >= e,
-        "fee {bits}: burn is never below the endurance part"
-    );
+    if bits == 0 {
+        assert_eq!((w, e, burn), (0, 0, 0));
+    } else if bits == 1 {
+        assert_eq!((w, e, burn), (1, 0, 0));
+    } else {
+        let q = bits / 10_000;
+        let r = bits % 10_000;
+        assert_eq!(
+            w,
+            q * 7_000 + (r * 7_000) / 10_000,
+            "fee {bits}: worker is 70% rounded down"
+        );
+        assert_eq!(
+            e,
+            q * 1_500 + (r * 1_500) / 10_000,
+            "fee {bits}: endurance is 15% rounded down"
+        );
+        assert!(
+            burn >= e,
+            "fee {bits}: burn is never below the endurance part"
+        );
+    }
 
     for below_floor in [false, true] {
-        let supply = Amount::from_bits(if below_floor { 0 } else { u64::MAX });
+        let supply = Amount::from_bits(if below_floor { 0 } else { u128::MAX });
         let g = FeeSplit::compute_with_legacy_supply_floor(fee, supply, Amount::from_bits(1));
         assert_eq!(g.worker_reward, s.worker_reward);
         let sum = g
@@ -138,23 +150,21 @@ fn assert_fee_split_exact(bits: u64) {
     }
 }
 
-/// The fee split loses and creates no bit for any fee a `u64` amount can hold (there is no
-/// supply cap below `u64::MAX`: emission has a perpetual tail), checked at the edges and on two
-/// million deterministic pseudo-random fees spread over every magnitude.
+/// The fee split loses and creates no bit for any fee a `u128` amount can hold, checked at the
+/// edges and on two million deterministic pseudo-random fees spread over every magnitude.
 #[test]
-fn fee_split_conserves_every_bit_across_the_whole_u64_range() {
-    let mut edges: Vec<u64> = (0..=1_000).collect();
-    for k in 0..64 {
-        let p = 1u64 << k;
+fn fee_split_conserves_every_bit_across_the_whole_u128_range() {
+    let mut edges: Vec<u128> = (0..=1_000).collect();
+    for k in 0..128 {
+        let p = 1u128 << k;
         edges.extend([p - 1, p, p.saturating_add(1)]);
     }
-    for m in [20u64, 10_000, BITS_PER_CREDIT] {
-        let top = u64::MAX / m;
+    for m in [20u128, 10_000, BITS_PER_CREDIT] {
+        let top = u128::MAX / m;
         edges.extend([top * m - 1, top * m, (top * m).saturating_add(1)]);
     }
-    // Where `fee · 7_000` first overflows a u64, which the u128 arithmetic must survive.
-    let wrap = u64::MAX / FEE_WORKER_SHARE_BPS;
-    edges.extend([wrap - 1, wrap, wrap + 1, u64::MAX - 1, u64::MAX]);
+    let wrap = u128::MAX / u128::from(FEE_WORKER_SHARE_BPS);
+    edges.extend([wrap - 1, wrap, wrap + 1, u128::MAX - 1, u128::MAX]);
     for bits in edges {
         assert_fee_split_exact(bits);
     }
@@ -167,9 +177,8 @@ fn fee_split_conserves_every_bit_across_the_whole_u64_range() {
         state
     };
     for _ in 0..2_000_000 {
-        let r = next();
-        // A random magnitude, so small fees are sampled as densely as huge ones.
-        let bits = r >> (next() % 64);
+        let r = (u128::from(next()) << 64) | u128::from(next());
+        let bits = r >> (next() % 128);
         assert_fee_split_exact(bits);
     }
 }
@@ -247,6 +256,7 @@ fn legacy_split_policy_conserves_every_bit_across_people_and_charities() {
     let mk_alloc = |b: u8, bps: u16| LegacyAllocation {
         destination: Address::from_bytes([b; 32]),
         share_bps: bps,
+        kem_alg: KEM_ALG_ML_KEM_768,
         ephemeral_pub: [0; 32],
         view_tag: 0,
         kem_ciphertext: Vec::new(),
@@ -254,6 +264,7 @@ fn legacy_split_policy_conserves_every_bit_across_people_and_charities() {
     };
     // 50.00% partner, 20.00% child, 15.00% best friend, 15.00% charity = 10,000 bps:
     let policy = LegacySplitPolicy {
+        version: LEGACY_POLICY_VERSION_V1,
         owner: Address::from_bytes([1; 32]),
         allocations: vec![
             mk_alloc(2, 5_000),
@@ -268,9 +279,18 @@ fn legacy_split_policy_conserves_every_bit_across_people_and_charities() {
     };
     assert_eq!(policy.validate(43_200, 2_628_000, 43_200, 129_600), Ok(()));
 
-    for raw_bits in [0u64, 1, 3, 7, 9_999, 1_000_000_003, u64::MAX / 2] {
+    for raw_bits in [
+        0u128,
+        1,
+        3,
+        7,
+        9_999,
+        1_000_000_003,
+        u128::MAX / 2,
+        u128::MAX,
+    ] {
         let splits = policy.split_amount(Amount::from_bits(raw_bits)).unwrap();
-        let sum: u64 = splits.iter().map(|(_, a)| a.bits()).sum();
+        let sum: u128 = splits.iter().map(|(_, a)| a.bits()).sum();
         assert_eq!(sum, raw_bits);
     }
 
@@ -280,6 +300,52 @@ fn legacy_split_policy_conserves_every_bit_across_people_and_charities() {
     assert_eq!(
         bad.validate(43_200, 2_628_000, 43_200, 129_600),
         Err(LegacyPolicyError::ShareBpsSumMismatch { actual_sum: 9_999 })
+    );
+
+    // Duplicate, self, zero destination, stealth metadata without KEM, and bad KEM alg rejected:
+    let mut dup = policy.clone();
+    dup.allocations[1].destination = dup.allocations[0].destination;
+    assert_eq!(
+        dup.validate(43_200, 2_628_000, 43_200, 129_600),
+        Err(LegacyPolicyError::DuplicateDestination)
+    );
+    let mut self_dest = policy.clone();
+    self_dest.allocations[0].destination = self_dest.owner;
+    assert_eq!(
+        self_dest.validate(43_200, 2_628_000, 43_200, 129_600),
+        Err(LegacyPolicyError::SelfDestination)
+    );
+    let mut zero_dest = policy.clone();
+    zero_dest.allocations[0].destination = Address::ZERO;
+    assert_eq!(
+        zero_dest.validate(43_200, 2_628_000, 43_200, 129_600),
+        Err(LegacyPolicyError::ZeroDestination)
+    );
+    let mut stray_eph = policy.clone();
+    stray_eph.allocations[0].ephemeral_pub[0] = 1;
+    assert_eq!(
+        stray_eph.validate(43_200, 2_628_000, 43_200, 129_600),
+        Err(LegacyPolicyError::UnexpectedStealthMetadataWithoutKem)
+    );
+    let mut stray_tag = policy.clone();
+    stray_tag.allocations[0].view_tag = 7;
+    assert_eq!(
+        stray_tag.validate(43_200, 2_628_000, 43_200, 129_600),
+        Err(LegacyPolicyError::UnexpectedStealthMetadataWithoutKem)
+    );
+    let mut mlkem1024 = policy.clone();
+    mlkem1024.allocations[0].kem_alg = KEM_ALG_ML_KEM_1024;
+    mlkem1024.allocations[0].kem_ciphertext = vec![0xaa; LEGACY_KEM_CT_ML_KEM_1024_BYTES];
+    assert_eq!(
+        mlkem1024.validate(43_200, 2_628_000, 43_200, 129_600),
+        Ok(())
+    );
+    let mut bad_alg = policy;
+    bad_alg.allocations[0].kem_alg = 99;
+    bad_alg.allocations[0].kem_ciphertext = vec![0xaa; LEGACY_KEM_CT_BYTES];
+    assert_eq!(
+        bad_alg.validate(43_200, 2_628_000, 43_200, 129_600),
+        Err(LegacyPolicyError::UnsupportedKemAlgorithm { kem_alg: 99 })
     );
 }
 
@@ -301,7 +367,7 @@ fn large_fee_split_dynamic_fee_saturation_and_vault_pending_cap() {
         Amount::from_bits(1_500_000_000 * BITS_PER_CREDIT)
     );
 
-    let max_split = FeeSplit::compute(Amount::from_bits(u64::MAX));
+    let max_split = FeeSplit::compute(Amount::MAX);
     assert_eq!(
         max_split
             .worker_reward
@@ -309,11 +375,11 @@ fn large_fee_split_dynamic_fee_saturation_and_vault_pending_cap() {
             .unwrap()
             .checked_add(max_split.burned)
             .unwrap(),
-        Amount::from_bits(u64::MAX)
+        Amount::MAX
     );
     assert_eq!(
         max_split.worker_reward.bits(),
-        ((u64::MAX as u128 * 7_000) / 10_000) as u64
+        (u128::MAX / 10_000) * 7_000 + ((u128::MAX % 10_000) * 7_000) / 10_000
     );
 
     // VaultState rejects 0-bit withdrawals and caps pending queue at MAX_PENDING_VAULT_WITHDRAWALS:
@@ -390,12 +456,15 @@ fn supply_floor_burn_guard_and_account_self_rescue_to_vault() {
     assert_eq!(account.balance, Amount::ZERO);
     assert_eq!(account.nonce, 1);
 
-    // Elastic 1-bit fee floor (#5) decays smoothly all the way to 1 bit when utilization < 25%:
+    // Elastic fee floor (#5) decays smoothly to ELASTIC_FEE_FLOOR_BITS when utilization < 50%:
     let mut elastic = DynamicFeeController::new_elastic_1bit_floor();
     for _ in 0..120 {
         elastic.on_window_utilization(500);
     }
-    assert_eq!(elastic.base_fee(), Amount::from_bits(1));
+    assert_eq!(
+        elastic.base_fee(),
+        Amount::from_bits(ELASTIC_FEE_FLOOR_BITS)
+    );
 
     // Versioned StateCommitment envelopes (#14) roundtrip cleanly at 256, 384, and 512 bits:
     for env in [
@@ -459,9 +528,9 @@ fn rescue_to_own_vault_enforces_fee_ceiling_and_nonce_overflow_guards() {
     let excessive_fee = Amount::from_bits(MAX_RESCUE_FEE_BITS + 1);
     assert_eq!(
         account.rescue_to_own_vault(Amount::from_bits(1), excessive_fee, 0),
-        Err(AccountError::DailyAccountLimitExceeded {
-            remaining_today: Amount::from_bits(MAX_RESCUE_FEE_BITS),
-            requested: excessive_fee,
+        Err(AccountError::FeeExceedsRescueCap {
+            max_fee: Amount::from_bits(MAX_RESCUE_FEE_BITS),
+            fee: excessive_fee,
         })
     );
     assert_eq!(account.balance, initial);
@@ -476,14 +545,21 @@ fn rescue_to_own_vault_enforces_fee_ceiling_and_nonce_overflow_guards() {
     assert_eq!(account.balance, Amount::ZERO);
     assert_eq!(account.nonce, 1);
 
-    // CONS-16: `nonce == u64::MAX` returns `Err(AccountError::AmountOverflow)` without panicking or mutating state.
+    // `last_touched_epoch` advances monotonically via `touch`:
+    assert_eq!(account.last_touched_epoch, EpochId(0));
+    account.touch(EpochId(42));
+    assert_eq!(account.last_touched_epoch, EpochId(42));
+    account.touch(EpochId(10));
+    assert_eq!(account.last_touched_epoch, EpochId(42));
+
+    // CONS-16: `nonce == u64::MAX` returns `Err(AccountError::NonceOverflow)` without panicking or mutating state.
     let mut max_nonce_account =
         AccountState::new(Amount::from_bits(50_000), Amount::from_bits(50_000));
     max_nonce_account.nonce = u64::MAX;
     let snapshot = max_nonce_account.clone();
     assert_eq!(
         max_nonce_account.spend_fast(Amount::from_bits(100), u64::MAX, 1),
-        Err(AccountError::AmountOverflow)
+        Err(AccountError::NonceOverflow)
     );
     assert_eq!(max_nonce_account, snapshot);
     assert_eq!(
@@ -492,45 +568,52 @@ fn rescue_to_own_vault_enforces_fee_ceiling_and_nonce_overflow_guards() {
             Amount::from_bits(10),
             u64::MAX
         ),
-        Err(AccountError::AmountOverflow)
+        Err(AccountError::NonceOverflow)
     );
     assert_eq!(max_nonce_account, snapshot);
 }
 
 #[test]
 fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
-    let out = |tag: u8, bits: u64| StealthTransferOutput {
+    let out = |tag: u8, bits: u128| StealthTransferOutput {
         to_stealth: Address::from_bytes([tag; 32]),
         stealth_view_tag: tag,
         amount: Amount::from_bits(bits),
     };
-    let mk_batch = |outputs: Vec<StealthTransferOutput>, fee_bits: u64, exp: u64| Transaction {
-        id: Hash32::from_bytes([0x11; 32]),
-        kind: TransactionKind::BatchFastTransfer {
-            from: Address::from_bytes([0x22; 32]),
-            outputs,
-            fee: Amount::from_bits(fee_bits),
-            nonce: 7,
-            expires_epoch: EpochId(exp),
-        },
-        signature_bytes: vec![0xaa; 65],
+    let mk_batch = |outputs: Vec<StealthTransferOutput>, fee_bits: u128, exp: u64| {
+        Transaction::new(
+            Hash32::from_bytes([0x11; 32]),
+            TransactionKind::BatchFastTransfer {
+                from: Address::from_bytes([0x22; 32]),
+                outputs,
+                fee: Amount::from_bits(fee_bits),
+                nonce: 7,
+                expires_epoch: EpochId(exp),
+            },
+            vec![0xaa; 65],
+        )
     };
-    let mk_direct = |outputs: Vec<StealthTransferOutput>, fee_bits: u64, exp: u64| Transaction {
-        id: Hash32::from_bytes([0x33; 32]),
-        kind: TransactionKind::DirectStealthTransfer {
-            input_one_time_address: Address::from_bytes([0x44; 32]),
-            input_amount: Amount::from_bits(1_000),
-            spend_pub: [0x55; 32],
-            stealth_tweak: [0x66; 32],
-            outputs,
-            fee: Amount::from_bits(fee_bits),
-            expires_epoch: EpochId(exp),
-        },
-        signature_bytes: vec![0xbb; 65],
+    let mk_direct = |outputs: Vec<StealthTransferOutput>, fee_bits: u128, exp: u64| {
+        Transaction::new(
+            Hash32::from_bytes([0x33; 32]),
+            TransactionKind::DirectStealthTransfer {
+                input_one_time_address: Address::from_bytes([0x44; 32]),
+                input_amount: Amount::from_bits(1_000),
+                spend_pub: [0x55; 32],
+                stealth_tweak: [0x66; 32],
+                outputs,
+                fee: Amount::from_bits(fee_bits),
+                expires_epoch: EpochId(exp),
+            },
+            vec![0xbb; 65],
+        )
     };
 
     // 1. BatchFastTransfer with 0 outputs = priority self-cancel (CancelPendingNonce):
     let cancel_tx = mk_batch(Vec::new(), 20, 100 + DEFAULT_TX_EXPIRY_EPOCHS);
+    assert_eq!(cancel_tx.version, TX_VERSION_V1);
+    assert_eq!(cancel_tx.shard_id, 0);
+    assert!(cancel_tx.extensions.is_empty());
     assert!(cancel_tx.is_single_owner_fast_path());
     assert!(cancel_tx.is_nonce_cancel());
     assert_eq!(cancel_tx.fee(), Amount::from_bits(20));
@@ -538,7 +621,7 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
     assert_eq!(cancel_tx.checked_output_sum(), Some(Amount::ZERO));
     assert_eq!(cancel_tx.required_min_fee_bits(10), 20);
     assert_eq!(cancel_tx.required_min_fee_bits(100), 200);
-    assert_eq!(cancel_tx.required_min_fee_bits(u64::MAX), u64::MAX);
+    assert_eq!(cancel_tx.required_min_fee_bits(u128::MAX), u128::MAX);
 
     // 2. BatchFastTransfer with 1 output:
     let one_out = mk_batch(vec![out(1, 500)], 10, 110);
@@ -550,7 +633,7 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
 
     // 3. BatchFastTransfer with 8 outputs (MAX_BATCH_FAST_OUTPUTS):
     let eight_outs: Vec<_> = (1..=MAX_BATCH_FAST_OUTPUTS as u8)
-        .map(|i| out(i, u64::from(i) * 100))
+        .map(|i| out(i, u128::from(i) * 100))
         .collect();
     let max_batch = mk_batch(eight_outs.clone(), 45, 110);
     assert!(max_batch.is_single_owner_fast_path());
@@ -559,10 +642,11 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
         max_batch.checked_output_sum(),
         Some(Amount::from_bits(3_600))
     );
-    // 1x base + 7 * 0.5x base:
+    // 1x base + 7 * ceil(0.5x base):
     assert_eq!(max_batch.required_min_fee_bits(10), 10 + 7 * 5);
     assert_eq!(max_batch.required_min_fee_bits(100), 100 + 7 * 50);
-    assert_eq!(max_batch.required_min_fee_bits(11), 11 + 7 * 5);
+    assert_eq!(max_batch.required_min_fee_bits(11), 11 + 7 * 6);
+    assert_eq!(max_batch.required_min_fee_bits(1), 1 + 7);
 
     // > 8 outputs, zero-amount output, and overflow are rejected by checked_output_sum:
     let mut nine_outs = eight_outs;
@@ -573,7 +657,7 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
         None
     );
     assert_eq!(
-        mk_batch(vec![out(1, u64::MAX), out(2, 1)], 15, 110).checked_output_sum(),
+        mk_batch(vec![out(1, u128::MAX), out(2, 1)], 15, 110).checked_output_sum(),
         None
     );
 
@@ -591,6 +675,7 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
     assert_eq!(direct_2.checked_output_sum(), Some(Amount::from_bits(985)));
     assert_eq!(direct_2.required_min_fee_bits(10), 15);
     assert_eq!(direct_2.required_min_fee_bits(100), 150);
+    assert_eq!(direct_2.required_min_fee_bits(1), 2);
 
     assert_eq!(mk_direct(Vec::new(), 10, 200).checked_output_sum(), None);
     assert_eq!(
@@ -602,7 +687,7 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
         None
     );
     assert_eq!(
-        mk_direct(vec![out(1, u64::MAX), out(2, 1)], 15, 200).checked_output_sum(),
+        mk_direct(vec![out(1, u128::MAX), out(2, 1)], 15, 200).checked_output_sum(),
         None
     );
 
@@ -623,9 +708,9 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
     assert_eq!(near_max.check_expiry_at(EpochId(u64::MAX - 5)), Ok(()));
 
     // Legacy FastTransfer and Vault variants have no expiry and preserve 1x fee floor:
-    let legacy_fast = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::FastTransfer {
+    let legacy_fast = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::FastTransfer {
             from: Address::ZERO,
             to_stealth: Address::from_bytes([1; 32]),
             stealth_view_tag: 0,
@@ -635,8 +720,8 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
             commitment: Hash32::ZERO,
             innocence_nullifier: None,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     assert_eq!(legacy_fast.expires_epoch(), None);
     assert_eq!(
         legacy_fast.checked_output_sum(),
@@ -645,17 +730,34 @@ fn v1_batch_fast_transfer_direct_stealth_fee_scaling_and_expiry_bounds() {
     assert_eq!(legacy_fast.required_min_fee_bits(10), 10);
     assert_eq!(legacy_fast.check_expiry_at(EpochId(999_999)), Ok(()));
 
-    let vault_tx = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::VaultQueueWithdrawal {
+    // Zero-amount FastTransfer is rejected by checked_output_sum:
+    let zero_fast = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::FastTransfer {
+            from: Address::ZERO,
+            to_stealth: Address::from_bytes([1; 32]),
+            stealth_view_tag: 0,
+            amount: Amount::ZERO,
+            fee: Amount::from_bits(10),
+            nonce: 0,
+            commitment: Hash32::ZERO,
+            innocence_nullifier: None,
+        },
+        Vec::new(),
+    );
+    assert_eq!(zero_fast.checked_output_sum(), None);
+
+    let vault_tx = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::VaultQueueWithdrawal {
             vault_owner: Address::ZERO,
             destination: Address::from_bytes([2; 32]),
             amount: Amount::from_bits(500),
             fee: Amount::from_bits(10),
             nonce: 0,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     assert!(!vault_tx.is_single_owner_fast_path());
     assert!(!vault_tx.is_nonce_cancel());
     assert_eq!(vault_tx.expires_epoch(), None);

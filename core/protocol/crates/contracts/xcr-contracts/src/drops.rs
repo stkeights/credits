@@ -37,6 +37,8 @@
 //! commits to its public key, and each claim is that key's signature over (drop, claimant, chain),
 //! so a claim seen in transit cannot be redirected. One claim per Account, none after expiry; after
 //! expiry only the creator's signed reclaim takes back the unclaimed shares.
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{Keypair, PublicKey, Signature, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 

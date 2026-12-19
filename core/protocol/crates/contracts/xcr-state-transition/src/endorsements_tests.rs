@@ -95,7 +95,7 @@ fn endorsement_revoke_is_free_and_idempotent() {
         "kyc",
         Hash32::from_bytes([3; 32]),
         NOW + 1_000,
-        ctx.min_fee,
+        crate::test_fee(&ctx),
         [2; 16],
     )
     .unwrap();
@@ -109,7 +109,7 @@ fn endorsement_revoke_is_free_and_idempotent() {
         schema: "kyc".to_owned(),
         claim_commitment: Hash32::from_bytes([3; 32]),
         expiry_unix: NOW + 1_000,
-        fee: ctx.min_fee,
+        fee: crate::test_fee(&ctx),
         salt: [2; 16],
         signature_bytes,
     };

@@ -35,28 +35,35 @@
 //! Signed digital checks: the payee cashes one for up to its maximum, or the drawer cancels
 //! it. Either way its id is spent, so it can be used once.
 
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use xcr_contracts::cheques::{
     DigitalCheque, check_cancel_digest, check_cash_digest, cheque_cancelled_marker,
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
-use xcr_primitives::{AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT};
-use xcr_state::{LedgerState, WalRecord};
+use xcr_primitives::{Address, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT};
+use xcr_state::{ArchivedAccountStub, LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject};
+use crate::staged_ledger::{archive_stub_record, auto_onboard_account, credit_account_or_archived};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, weight_min_fee};
 
-/// `CashOrCancelCheck`. A cancel takes the network's minimum fee from the drawer and writes the
-/// spent check, then the marker that tells a cancelled check from a cashed one. A cash takes
-/// the amount and the minimum fee from the drawer and pays the payee, opening the payee's
-/// Account if need be, all in one record.
+/// `CashOrCancelCheck`. A cancel takes the network's weight-scaled minimum fee from the drawer and
+/// writes the spent check, then the marker that tells a cancelled check from a cashed one. A cash
+/// takes the amount and the weight-scaled minimum fee from the drawer and pays the payee, opening
+/// the payee's Account if need be, all in one record.
 pub fn cash_or_cancel(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
-    let min_fee = ctx.min_fee;
+    let min_fee = weight_min_fee(req, ctx);
     let NodeRpcRequest::CashOrCancelCheck {
         is_cancel,
         check_bytes,
@@ -100,16 +107,9 @@ pub fn cash_or_cancel(
         }
         // A cancel writes state (the spent id) like any other operation, so it pays the
         // network's minimum fee, taken from the drawer by the one record it writes.
-        let Some(new_drawer_bal) = state
-            .accounts
-            .get(&chk.drawer)
-            .and_then(|sp| sp.state.balance.checked_sub(min_fee))
-        else {
-            return reject(
-                state,
-                *check_id,
-                "the drawer's Pocket cannot pay the fee to cancel",
-            );
+        let new_drawer_bal = match debit_balance_checked(state, &chk.drawer, min_fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *check_id, err),
         };
         let fs = charge_split(ctx.legacy_supply_floor_bps, min_fee);
         return Change::receipt(
@@ -155,13 +155,7 @@ pub fn cash_or_cancel(
     let Some(total_debit) = actual_amount.checked_add(min_fee) else {
         return reject(state, *check_id, "check amount overflow");
     };
-    let Some(drawer_cur_bal) = state.accounts.get(&chk.drawer).map(|sp| sp.state.balance) else {
-        return reject(state, *check_id, "drawer Pocket not found");
-    };
-    let Some(new_drawer_bal) = drawer_cur_bal.checked_sub(total_debit) else {
-        return reject(state, *check_id, "insufficient drawer Pocket balance");
-    };
-    let payee_is_new = !state.accounts.contains_key(&chk.payee);
+    let payee_is_new = !state.accounts.contains_key(&chk.payee) && !state.is_archived(&chk.payee);
     if payee_is_new && ctx.hybrid_accounts_only && !actor_pubkey.scheme.is_quantum_safe_account() {
         return reject(
             state,
@@ -170,38 +164,62 @@ pub fn cash_or_cancel(
         );
     }
     let mut updates = Vec::new();
-    let mut auto_onboard_account = None;
+    let mut extra_records = Vec::new();
+    let mut auto_onboard_account_opt = None;
     if chk.drawer == chk.payee {
-        let net = drawer_cur_bal.checked_sub(min_fee).unwrap_or(Amount::ZERO);
+        let net = match debit_balance_checked(state, &chk.drawer, min_fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *check_id, err),
+        };
         updates.push((chk.drawer, net));
     } else {
+        if let Err(err) =
+            state.check_deposit_filter_allowed(&chk.drawer, &chk.payee, *actual_amount)
+        {
+            return reject(state, *check_id, err);
+        }
+        let new_drawer_bal = match debit_balance_checked(state, &chk.drawer, total_debit) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *check_id, err),
+        };
         updates.push((chk.drawer, new_drawer_bal));
-        match state.accounts.get(&chk.payee) {
-            Some(payee) => {
-                let Some(payee_after) = payee.state.balance.checked_add(*actual_amount) else {
-                    return reject(state, *check_id, "payee balance overflow");
-                };
-                updates.push((chk.payee, payee_after));
+        if state.accounts.contains_key(&chk.payee) || state.is_archived(&chk.payee) {
+            let mut accs: BTreeMap<Address, Amount> = BTreeMap::new();
+            let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+            if let Err(err) =
+                credit_account_or_archived(state, &mut accs, &mut stubs, &chk.payee, *actual_amount)
+            {
+                return reject(state, *check_id, err);
             }
-            // A payee with no Account is given one, holding the amount, by the same record
-            // that takes the drawer's money.
-            None => {
-                let mut st = AccountState::new(*actual_amount, DEFAULT_ACCOUNT_DAILY_LIMIT);
-                st.current_day = ctx.now_unix / 86_400;
-                auto_onboard_account = Some((chk.payee, *actor_pubkey, st));
-            }
+            updates.extend(accs);
+            extra_records.extend(archive_stub_record(stubs));
+        } else {
+            let (mut st, clear_rec) = match auto_onboard_account(
+                state,
+                &chk.payee,
+                *actual_amount,
+                DEFAULT_ACCOUNT_DAILY_LIMIT,
+            ) {
+                Ok(v) => v,
+                Err(err) => return reject(state, *check_id, err),
+            };
+            st.current_day = ctx.now_unix / 86_400;
+            extra_records.extend(clear_rec);
+            auto_onboard_account_opt = Some((chk.payee, *actor_pubkey, st));
         }
     }
     let fs = charge_split(ctx.legacy_supply_floor_bps, min_fee);
     // One record: it takes the drawer's money (so it is the one a seal must have reserved
     // the drawer's Account for), pays the payee, and opens the payee's Account if need be.
+    let mut records = vec![WalRecord::SettleCheck {
+        check_id: *check_id,
+        account_updates: updates,
+        fee_burned: fs.burned,
+        auto_onboard_account: auto_onboard_account_opt,
+    }];
+    records.extend(extra_records);
     Change::receipt(
-        vec![WalRecord::SettleCheck {
-            check_id: *check_id,
-            account_updates: updates,
-            fee_burned: fs.burned,
-            auto_onboard_account,
-        }],
+        records,
         Some(fs),
         *check_id,
         *actual_amount,

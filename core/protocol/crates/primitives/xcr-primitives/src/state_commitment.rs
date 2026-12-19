@@ -39,6 +39,7 @@
 //! suite IDs exist now; activation is signalled later and must not rewrite pinned V1 outputs).
 
 use super::*;
+use alloc::vec::Vec;
 
 /// Versioned cryptographic state-commitment envelope (`docs/LONG_TERM_SUSTAINABILITY.md` #14),
 /// allowing future protocol eras to widen state roots from 256-bit (`SHA-256` / `RPO-256`) to

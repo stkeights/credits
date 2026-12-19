@@ -175,10 +175,12 @@ fn certified_link(keys: &mut BTreeMap<Address, Keypair>, tip: &ChainTip, root: H
             epoch_seed: tip.next_epoch_seed,
             prev_seal_id: tip.seal_id,
             time_unix: tip.time_unix + 60,
+            cumulative_ponc_work: tip.cumulative_work,
             body_digest: hash(&format!("body {}", epoch.0)),
             next_epoch_seed: hash(&format!("seed {}", epoch.0 + 1)),
             next_committee_root: Hash32::ZERO,
             endurance_after: tip.endurance,
+            ..SealHeader::default()
         },
         proof: SealProof::Genesis(Vec::new()),
         next_committee: SealLink::seats_of(committee),
@@ -488,7 +490,10 @@ fn a_gap_or_a_broken_link_refuses_the_chain() {
 
     // Any header field changed after certification breaks the certificate.
     let mut changed = f.links.clone();
-    changed[2].header.endurance_after = Amount::from_bits(1);
+    changed[2].header.endurance_after = changed[2]
+        .header
+        .endurance_after
+        .saturating_add(Amount::from_bits(1));
     assert_eq!(
         f.chain(&f.genesis(), &changed).unwrap_err(),
         ChainRejected("a certificate is for another seal")
@@ -1122,10 +1127,12 @@ mod remediation_tests {
                 epoch_seed: tip0.next_epoch_seed,
                 prev_seal_id: tip0.seal_id,
                 time_unix: tip0.time_unix + 60,
+                cumulative_ponc_work: tip0.cumulative_work,
                 body_digest: hash("sybil-e1-body"),
                 next_epoch_seed: hash("sybil-e2-seed"),
                 next_committee_root: committee_root(&fabricated_comm),
                 endurance_after: tip0.endurance,
+                ..SealHeader::default()
             },
             proof: SealProof::Genesis(Vec::new()),
             next_committee: SealLink::seats_of(&fabricated_comm),
@@ -1420,10 +1427,12 @@ mod remediation_tests {
                     epoch_seed: tip.next_epoch_seed,
                     prev_seal_id: tip.seal_id,
                     time_unix: tip.time_unix + 60,
+                    cumulative_ponc_work: tip.cumulative_work,
                     body_digest: hash(&format!("wide-body-{}", epoch.0)),
                     next_epoch_seed: hash(&format!("wide-seed-{}", epoch.0 + 1)),
                     next_committee_root: Hash32::ZERO,
                     endurance_after: tip.endurance,
+                    ..SealHeader::default()
                 },
                 proof: SealProof::Genesis(Vec::new()),
                 next_committee: SealLink::seats_of(committee),
@@ -1545,6 +1554,64 @@ mod remediation_tests {
                 &bundles,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn accept_handover_batch_truncates_stale_links_when_joining_at_checkpoint() {
+        let root = hash("truncate-root");
+        let mut f = fixture(27, root);
+        // Apply seals 0..=19 sequentially (checkpoint at 16, plus 3 intermediate links 17, 18, 19).
+        let mut chain = SealChain::new(CHAIN, f.rules.clone(), MIN_AUTHORS, f.epoch0_seed);
+        chain
+            .accept_handover_batch(&f.links[..=19], &f.bundles)
+            .expect("initial 0..=19 accepted");
+        assert_eq!(chain.links().len(), 20);
+        assert_eq!(chain.latest_tip().next_epoch, EpochId(20));
+
+        // Incoming skip chain holds 0, 8, 16, 24, 25, 26, 27 (omits 17..=19, joins at checkpoint 16).
+        let skip = f.skip_chain(24);
+        let tip = chain
+            .accept_handover_batch(&skip, &f.bundles)
+            .expect("skip chain joining at checkpoint 16 accepted");
+        assert_eq!(tip.next_epoch, EpochId(28));
+        // Intermediate links 17, 18, 19 must be truncated before extending with 24, 25, 26, 27.
+        let epochs: Vec<u64> = chain.links().iter().map(|l| l.header.epoch.0).collect();
+        let expected: Vec<u64> = (0..=16).chain([24, 25, 26, 27]).collect();
+        assert_eq!(epochs, expected);
+    }
+
+    #[test]
+    fn cumulative_ponc_work_tracks_across_certified_and_handover_and_rejects_decrease() {
+        let root = hash("c04-work-root");
+        let mut f = fixture(9, root);
+        let base_work = f.links[0].header.cumulative_ponc_work;
+        let members: Vec<Address> = f.committee().members().iter().map(|m| m.address).collect();
+        // Increase cumulative_ponc_work on each certified link and re-sign the chain.
+        for i in 1..f.links.len() {
+            f.links[i].header.prev_seal_id = f.links[i - 1].seal_id(&CHAIN);
+            f.links[i].header.cumulative_ponc_work = base_work + (i as u128) * 1_000;
+            f.links[i].proof = SealProof::Certified(certify(
+                &mut f.keys,
+                &members,
+                &f.links[i],
+                &[hash(&format!("wroot {i}"))],
+            ));
+        }
+        let tips = f.chain(&f.genesis(), &f.links).expect("increasing work ok");
+        assert_eq!(tips.last().unwrap().cumulative_work, base_work + 9_000);
+
+        let skip = f.skip_chain(8);
+        let skip_tips = f.chain(&f.genesis(), &skip).expect("skip increasing ok");
+        assert_eq!(skip_tips.last().unwrap().cumulative_work, base_work + 9_000);
+
+        // Decreasing cumulative_ponc_work on a certified link is rejected.
+        let mut bad = f.links[..=2].to_vec();
+        bad[2].header.cumulative_ponc_work = bad[1].header.cumulative_ponc_work - 1;
+        bad[2].proof = SealProof::Certified(certify(&mut f.keys, &members, &bad[2], &[root]));
+        assert_eq!(
+            f.chain(&f.genesis(), &bad).unwrap_err(),
+            ChainRejected("a seal's cumulative PoNC work decreased")
         );
     }
 }

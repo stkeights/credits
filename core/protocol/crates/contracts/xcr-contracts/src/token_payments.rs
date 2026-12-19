@@ -34,6 +34,7 @@
 
 //! Path-converting FX payments and fee-in-token transfer signing rules.
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -45,7 +46,7 @@ pub fn converting_payment_digest(
     in_asset_id: &Hash32,
     max_in_units: u64,
     out_asset_id: Option<&Hash32>,
-    min_out_amount_or_units: u64,
+    min_out_amount_or_units: u128,
     fee: Amount,
     salt: &[u8; 16],
 ) -> Hash32 {
@@ -78,7 +79,7 @@ pub fn sign_converting_payment(
     in_asset_id: &Hash32,
     max_in_units: u64,
     out_asset_id: Option<&Hash32>,
-    min_out_amount_or_units: u64,
+    min_out_amount_or_units: u128,
     fee: Amount,
     salt: [u8; 16],
 ) -> Result<(Address, PublicKey, Hash32, Vec<u8>), &'static str> {

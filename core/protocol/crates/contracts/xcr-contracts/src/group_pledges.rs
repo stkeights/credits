@@ -42,6 +42,7 @@
 //! - If `now_unix >= deadline_unix && total_pledged < goal_amount`, settling automatically refunds
 //!   **100% of every backer's exact pledge** back into their `Spending Account` in one atomic WAL frame.
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -215,7 +216,7 @@ mod tests {
             Some(Amount::from_bits(5))
         );
         assert_eq!(
-            group_pledge_total(&[(a, Amount::from_bits(u64::MAX)), (a, Amount::from_bits(1))]),
+            group_pledge_total(&[(a, Amount::from_bits(u128::MAX)), (a, Amount::from_bits(1))]),
             None
         );
     }

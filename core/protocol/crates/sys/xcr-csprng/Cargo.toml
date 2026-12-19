@@ -2,6 +2,7 @@
 name = "xcr-csprng"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
@@ -13,5 +14,13 @@ description = "Zero-dependency operating-system CSPRNG and volatile memory zeroi
 # default and allowed only on the minimal OS-boundary items.
 [lints.rust]
 unsafe_code = "deny"
+
+[features]
+default = ["std"]
+std = []
+# Compiles the pre-sign release probe (`release_probe`) into the library so
+# `xcr-headless-node --release-suite` can run it. Excluded from default production builds so
+# its test-only `unsafe` (`MaybeUninit::assume_init`) is not compiled in.
+release-suite = ["std"]
 
 [dependencies]

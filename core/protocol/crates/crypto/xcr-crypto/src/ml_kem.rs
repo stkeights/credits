@@ -48,6 +48,9 @@
 
 use crate::keccak::{Sha3_256, Sha3_512, Shake128, Shake256};
 use crate::{ct_eq_slice, os_random_32};
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
 
 const N: usize = 256;
 const Q: u32 = 3_329;
@@ -109,7 +112,7 @@ impl core::fmt::Display for MlKemError {
     }
 }
 
-impl std::error::Error for MlKemError {}
+impl core::error::Error for MlKemError {}
 
 /// An ML-KEM decapsulation key, wiped on drop.
 #[derive(Clone)]
@@ -833,6 +836,22 @@ impl MlKemParams {
         Ok(out)
     }
 
+    /// `ML-KEM.Encaps_internal(ek, m)` (Algorithm 17) when the caller has already verified `ek`
+    /// with [`Self::check_encapsulation_key`] (e.g. during wire deserialization).
+    pub(crate) fn encapsulate_internal_unchecked(
+        &self,
+        ek: &[u8],
+        m: &[u8; 32],
+    ) -> Result<([u8; 32], Vec<u8>), MlKemError> {
+        if ek.len() != self.encapsulation_key_bytes {
+            return Err(MlKemError::InvalidLength);
+        }
+        let (key, mut r) = g(&[m, &h(ek)]);
+        let c = self.pke_encrypt(ek, m, &r);
+        crate::zeroize_slice(&mut r[..]);
+        Ok((key, c))
+    }
+
     /// `ML-KEM.Encaps_internal(ek, m)` (Algorithm 17): `(shared secret, ciphertext)`.
     pub fn encapsulate_internal(
         &self,
@@ -845,10 +864,7 @@ impl MlKemParams {
         if !self.check_encapsulation_key(ek) {
             return Err(MlKemError::InvalidEncapsulationKey);
         }
-        let (key, mut r) = g(&[m, &h(ek)]);
-        let c = self.pke_encrypt(ek, m, &r);
-        crate::zeroize_slice(&mut r[..]);
-        Ok((key, c))
+        self.encapsulate_internal_unchecked(ek, m)
     }
 
     /// `ML-KEM.Encaps` (Algorithm 20) with fresh operating-system randomness.

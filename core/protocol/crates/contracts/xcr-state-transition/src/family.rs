@@ -35,6 +35,9 @@
 //! Family Accounts: a limited key's cap and end date, and the record of what it spent
 //! (RPC tags 122-123).
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::session_keys::{
     LimitedKeyGrant, limited_key_adjust_digest, verify_limited_key_adjust_sig_in,
 };
@@ -45,7 +48,7 @@ use xcr_wire_protocol::rpc_family::{
     FamilyAccountWire, LimitedKeyAdjustWire, MAX_FAMILY_ACCOUNT_SPENDS,
 };
 
-use crate::{Change, Ctx, Outcome, reject, unchanged};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
 
 /// Furthest ahead a limited key's end date may be moved: a year (like a new limited key).
 pub const MAX_LIMITED_KEY_LIFETIME_SECS: u64 = 366 * 86_400;
@@ -133,17 +136,34 @@ fn adjust_limited_key(
     if (a.max_spend, a.expiry_unix) == crate::session_keys::effective_limits(state, &grant) {
         return reject(state, a.tx_id, "limited key already has those limits");
     }
+    let fee = ctx.min_fee;
+    let new_owner_bal = match debit_balance_checked(state, &grant.owner, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, a.tx_id, err),
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let fee_tx = xcr_crypto::domain_hash("XCR.FAMILY.ADJUST_FEE.V1", &[a.tx_id.as_bytes()]);
     Change::receipt(
-        vec![WalRecord::UpsertLimitedKeyLimits {
-            tx_id: a.tx_id,
-            limits: StoredLimitedKeyLimits {
-                session_id: grant.session_id,
-                max_spend: a.max_spend,
-                expiry_unix: a.expiry_unix,
-                version: a.version,
+        vec![
+            WalRecord::UpsertLimitedKeyLimits {
+                tx_id: a.tx_id,
+                limits: StoredLimitedKeyLimits {
+                    session_id: grant.session_id,
+                    max_spend: a.max_spend,
+                    expiry_unix: a.expiry_unix,
+                    version: a.version,
+                },
             },
-        }],
-        None,
+            WalRecord::UpsertLaneOrBundle {
+                tx_id: fee_tx,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: vec![(grant.owner, new_owner_bal)],
+                fee_burned: fs.burned,
+            },
+        ],
+        Some(fs),
         a.tx_id,
         Amount::ZERO,
         format!(

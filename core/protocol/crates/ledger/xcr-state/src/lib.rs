@@ -45,12 +45,16 @@
 //! It holds no file: the log, replay and compaction are `xcr-storage`, whose `PersistentLedger`
 //! dereferences to a [`LedgerState`].
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod account_spending;
 pub mod archival;
 pub mod cancellable_sends;
 pub mod cosigner_cancel;
+pub mod disk_formats;
 pub mod family;
 pub mod guardian;
 pub mod handle_expiry;
@@ -68,9 +72,12 @@ pub mod records;
 pub mod recurring_mandates;
 pub mod release_handover;
 pub mod shared_set;
+pub mod snapshot;
 pub mod state_leaves;
 pub mod state_root;
+pub mod store;
 pub mod trade_keys;
+pub mod undo;
 mod wal_fields;
 pub mod wal_header;
 pub mod wal_record;
@@ -83,14 +90,17 @@ pub mod wal_samples;
 
 pub use account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use archival::{
-    ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, ArchivedBatch,
-    DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree, EpochNullifierArchive, MAX_ARCHIVE_BATCH,
-    MAX_RECENT_FAST_TX_IDS, RevivalError, TAG_ARCHIVE,
+    ArchiveInclusionProof, ArchiveMode, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub,
+    ArchivedBatch, ArchivedBatchRoot, DEFAULT_DORMANT_THRESHOLD_EPOCHS,
+    DUST_ACCOUNT_ARCHIVAL_EPOCHS, DUST_ACCOUNT_THRESHOLD_BITS, DormantArchiveTree,
+    EpochNullifierArchive, MAX_ARCHIVE_BATCH, MAX_ARCHIVE_PROOF_DEPTH, MAX_RECENT_FAST_TX_IDS,
+    RetiredEraRecord, RevivalError, TAG_ARCHIVE,
 };
 pub use cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
 };
 pub use cosigner_cancel::StoredCopilot;
+pub use disk_formats::{SEAL_SNAPSHOT_MAGIC_V3, SNAPSHOT_MAGIC_V3};
 pub use family::{MAX_SPENDS_KEPT_PER_KEY, StoredLimitedKeyLimits, StoredLimitedKeySpend};
 pub use guardian::StoredGuardianKey;
 pub use inheritance::{
@@ -98,6 +108,7 @@ pub use inheritance::{
     TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, legacy_leaf_hash,
 };
 pub use key_records::TAG_SET_KEY_RECORD;
+pub use ledger_apply::MAX_RECENT_PQ_POOL_ROOTS;
 pub use ledger_state::LedgerState;
 pub use light_client::*;
 pub use milestone_pledges::{
@@ -105,20 +116,32 @@ pub use milestone_pledges::{
     StoredMilestonePledge,
 };
 pub use offline_allowances::{
-    MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS, MergedOfflineAllowances, OfflineAllowanceMergeReject,
-    OfflineAllowancePartition, OfflineAllowanceSpend, StoredOfflineAllowance, StoredOfflineClaim,
-    heal_allowance_replicas, merge_offline_allowances, merge_partitioned_allowances,
+    HealedOfflineAllowance, MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS, MergedOfflineAllowances,
+    OfflineAllowanceMergeReject, OfflineAllowancePartition, OfflineAllowanceSpend,
+    StoredOfflineAllowance, StoredOfflineClaim, heal_allowance_replicas, merge_offline_allowances,
+    merge_partitioned_allowances,
 };
 pub use radix_merkle::{
-    RadixInclusionProof, RadixMerkleSet, RadixProofStep, smt_branch_hash, smt_leaf_hash,
+    NamespacedMerkleTree, NmtNamespaceProof, NmtNode, RadixArenaOverflow, RadixInclusionProof,
+    RadixMerkleSet, RadixMerkleSet384, RadixNonMembershipProof, RadixProofStep, StateProof,
+    smt_branch_hash, smt_leaf_hash,
 };
 pub use records::*;
 pub use recurring_mandates::{PendingMandatePull, StoredRecurringMandate};
 pub use shared_set::SharedSet;
+pub use snapshot::{
+    CLOSED_CONTRACT_RETENTION_SECS, HTLC_PREIMAGE_GRACE_SECS, debited_accounts_of_record,
+    debited_accounts_of_records,
+};
 pub use state_leaves::*;
+pub use state_root::{
+    MAX_STATE_DIFF_PROOF_DEPTH, compute_true_wide_state_commitment_384, verify_state_diff_inclusion,
+};
 pub use trade_keys::StoredTradeKey;
+pub use undo::{LedgerStage, LedgerUndoLog};
 pub use wal_record::*;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 #[allow(dead_code, deprecated, unused_imports)]
 #[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
@@ -145,6 +168,7 @@ mod wal_table_tests;
 #[cfg(any(test, feature = "release-suite"))]
 mod wal_vector_tests;
 
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 #[cfg(feature = "release-suite")]

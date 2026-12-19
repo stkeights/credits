@@ -34,16 +34,19 @@
 
 //! The deposit filter an owner sets on incoming payments: set it, and read it.
 
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::deposit_filter::{deposit_filter_digest, verify_shield_sig_in};
 use xcr_primitives::{Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredDepositFilter, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Outcome, reject, unchanged};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
 
-/// `SetDepositFilter`: the owner's minimum deposit and sender allowlist (at most 16). Free. One
-/// `UpsertGovOrShield` record.
-pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
+/// `SetDepositFilter`: the owner's minimum deposit and sender allowlist (at most 16). Charges
+/// `ctx.min_fee` when changing the filter. One `UpsertGovOrShield` record.
+pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::SetDepositFilter {
         tx_id,
         owner,
@@ -91,6 +94,12 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Ou
     if is_noop {
         return unchanged(state, *tx_id, *min_deposit, "deposit filter unchanged");
     }
+    let fee = ctx.min_fee;
+    let new_owner_bal = match debit_balance_checked(state, owner, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *tx_id, err),
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     Change::receipt(
         vec![WalRecord::UpsertGovOrShield {
             tx_id: *tx_id,
@@ -102,10 +111,10 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Ou
                 strict_allowlist_only: *strict_allowlist_only,
                 allowlist: allowlist.clone(),
             }),
-            account_updates: Vec::new(),
-            fee_burned: Amount::ZERO,
+            account_updates: vec![(*owner, new_owner_bal)],
+            fee_burned: fs.burned,
         }],
-        None,
+        Some(fs),
         *tx_id,
         *min_deposit,
         format!(

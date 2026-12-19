@@ -39,15 +39,25 @@
 //! default daily limit if need be), once per Account, before the expiry.
 //! [`NodeRpcRequest::ReclaimDrop`] gives the creator what is left after the expiry.
 
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use xcr_contracts::drops::{drop_create_digest, drop_reclaim_digest, verify_drop_claim_in};
 use xcr_contracts::held_payments::verify_gift_or_burn_sig_in;
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::domain_hash;
 use xcr_primitives::{AccountState, Address, Amount, ChainDomain, Hash32};
-use xcr_state::{LedgerState, StoredDrop, WalRecord};
+use xcr_state::{ArchivedAccountStub, LedgerState, StoredDrop, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, auto_onboard_account, credit_account_or_archived};
+use crate::{
+    Change, Ctx, Outcome, charge_split, check_expiry_bounds, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// Runs a [`NodeRpcRequest::CreateDrop`] at the seal's time.
 pub fn create(
@@ -86,26 +96,27 @@ pub fn create(
             *fee,
         );
         if expected != *drop_id
-            || !verify_gift_or_burn_sig_in(state, creator_pubkey, creator, drop_id, signature_bytes)
             || each_amount.is_zero()
+            || *each_amount < min_fee
             || !(1..=100).contains(max_claims)
-            || *fee < min_fee
-            || *expiry_unix <= ctx.now_unix
+            || require_weight_fee(req, *fee, ctx).is_err()
+            || !verify_gift_or_burn_sig_in(state, creator_pubkey, creator, drop_id, signature_bytes)
         {
             return reject(state, *drop_id, "invalid CreateDrop");
         }
-        let Some(total_pool_bits) = each_amount.bits().checked_mul(*max_claims as u64) else {
+        if let Err(err) = check_expiry_bounds(*expiry_unix, ctx.now_unix) {
+            return reject(state, *drop_id, err);
+        }
+        let Some(total_pool_bits) = each_amount.bits().checked_mul(u128::from(*max_claims)) else {
             return reject(state, *drop_id, "drop amount overflow");
         };
         let pool_amt = Amount::from_bits(total_pool_bits);
         let Some(tot) = pool_amt.checked_add(*fee) else {
             return reject(state, *drop_id, "overflow");
         };
-        let Some(c_cur) = state.accounts.get(creator).map(|p| p.state.balance) else {
-            return reject(state, *drop_id, "creator Pocket not found");
-        };
-        let Some(c_new) = c_cur.checked_sub(tot) else {
-            return reject(state, *drop_id, "insufficient creator balance");
+        let c_new = match debit_balance_checked(state, creator, tot) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *drop_id, err),
         };
         let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
         records.push(WalRecord::UpsertHeldFundsOrBurn {
@@ -197,6 +208,7 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     rp.remaining_claims -= 1;
     rp.claimants.push(*claimant);
     let rem = rp.remaining_claims;
+    let mut extra_records = Vec::new();
     let (onboard, account_updates, msg) = if let Some(sp) = state.accounts.get(claimant) {
         let Some(new_bal) = sp.state.balance.checked_add(each) else {
             return reject(state, *drop_id, "overflow");
@@ -209,9 +221,35 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
                 each.format_symbolic()
             ),
         )
+    } else if state.is_archived(claimant) {
+        let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+        let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+        if let Err(err) =
+            credit_account_or_archived(state, &mut accounts, &mut stubs, claimant, each)
+        {
+            return reject(state, *drop_id, err);
+        }
+        extra_records.extend(archive_stub_record(stubs));
+        (
+            None,
+            Vec::new(),
+            format!(
+                "claimed {} from drop into archived stub ({rem} claims remaining)",
+                each.format_symbolic()
+            ),
+        )
     } else {
-        let mut st = AccountState::new(each, xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
+        let (mut st, clear_rec) = match auto_onboard_account(
+            state,
+            claimant,
+            each,
+            xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
+        ) {
+            Ok(v) => v,
+            Err(err) => return reject(state, *drop_id, err),
+        };
         st.current_day = ctx.now_unix / 86_400;
+        extra_records.extend(clear_rec);
         (
             Some((*claimant, *claimant_pubkey, st)),
             Vec::new(),
@@ -221,7 +259,15 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             ),
         )
     };
-    write_drop_record(claim_tx, rp, onboard, account_updates, each, msg)
+    write_drop_record(
+        claim_tx,
+        rp,
+        onboard,
+        account_updates,
+        extra_records,
+        each,
+        msg,
+    )
 }
 
 /// Runs a [`NodeRpcRequest::ReclaimDrop`] at the seal's time.
@@ -268,27 +314,32 @@ pub fn reclaim(
     let Some(refund_bits) = rp
         .each_amount
         .bits()
-        .checked_mul(u64::from(rp.remaining_claims))
+        .checked_mul(u128::from(rp.remaining_claims))
     else {
         return reject(state, *drop_id, "overflow");
     };
     let refund = Amount::from_bits(refund_bits);
-    let Some(cur) = state.accounts.get(creator).map(|p| p.state.balance) else {
-        return reject(
-            state,
-            *drop_id,
-            "the creator has no Pocket to be refunded into",
-        );
-    };
-    let Some(new_bal) = cur.checked_add(refund) else {
-        return reject(state, *drop_id, "overflow");
-    };
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    if let Err(err) = credit_account_or_archived(state, &mut accounts, &mut stubs, creator, refund)
+    {
+        return reject(state, *drop_id, err);
+    }
+    let extra_records: Vec<WalRecord> = archive_stub_record(stubs).into_iter().collect();
     rp.remaining_claims = 0;
     let msg = format!(
         "reclaimed {} left in expired drop",
         refund.format_symbolic()
     );
-    write_drop_record(reclaim_tx, rp, None, vec![(*creator, new_bal)], refund, msg)
+    write_drop_record(
+        reclaim_tx,
+        rp,
+        None,
+        accounts.into_iter().collect(),
+        extra_records,
+        refund,
+        msg,
+    )
 }
 
 /// Id recorded for one Account's claim of a drop, so a retried request is answered as already done.
@@ -313,11 +364,13 @@ fn write_drop_record(
     rp: StoredDrop,
     onboard: Option<(Address, xcr_crypto::PublicKey, AccountState)>,
     account_updates: Vec<(Address, Amount)>,
+    extra_records: Vec<WalRecord>,
     payout: Amount,
     msg: String,
 ) -> Outcome {
     let drop_id = rp.drop_id;
-    let record = WalRecord::UpsertHeldFundsOrBurn {
+    let mut records = Vec::with_capacity(1 + extra_records.len());
+    records.push(WalRecord::UpsertHeldFundsOrBurn {
         tx_id,
         held_payment: None,
         drop_entry: Some(rp),
@@ -326,6 +379,7 @@ fn write_drop_record(
         asset_updates: Vec::new(),
         account_updates,
         total_burned_delta: Amount::ZERO,
-    };
-    Change::receipt(vec![record], None, drop_id, payout, msg)
+    });
+    records.extend(extra_records);
+    Change::receipt(records, None, drop_id, payout, msg)
 }

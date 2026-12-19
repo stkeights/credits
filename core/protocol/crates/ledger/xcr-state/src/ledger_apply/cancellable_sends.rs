@@ -34,6 +34,7 @@
 
 //! UpsertCancellableSend.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::cancellable_sends::StoredCancellableSend;

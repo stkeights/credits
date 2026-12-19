@@ -35,6 +35,11 @@
 
 //! What each contract request does to the Credits ledger (`xcr-state-transition`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Contract state transitions, `NodeRpcRequest` payload decoding,
+//!   `weight_min_fee()`, and `AccountIndexRegistry` resolution for `BuilderTip::recipient` are
+//!   mainnet consensus rules; any change requires a coordinated network upgrade.
+//!
 //! This crate is part of the rules layer (`docs/UPGRADES.md` §10). Every node runs the same
 //! contract operations, in the order and at the time the epoch's seal lists them
 //! (`docs/CONSENSUS_PONC.md` §4.2.1), and must reach the same state: an operation here is a pure
@@ -48,29 +53,41 @@
 //!
 //! Handlers do not change `AccountState::nonce`, so payment nonces never wait on a contract.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+use alloc::borrow::ToOwned;
+extern crate alloc;
 
 pub mod account_ops;
 pub mod amm_pools;
+pub mod atomic_swap_offers;
 pub mod bundles;
 pub mod burns;
 pub mod cancellable_sends;
 pub mod cheques;
+pub mod consensus_dispatch;
 pub mod cosigner_cancel;
 pub mod deeds;
 pub mod deposit_filter;
 pub mod drops;
 pub mod endorsements;
+pub mod epoch_ordering;
+pub mod estate_cascade;
+pub mod extension_rollup;
 pub mod family;
+pub mod fast_pay;
 pub mod free_transfers;
 pub mod group_pledges;
 pub mod guardian;
+pub mod handle_sweep;
 pub mod handles;
 pub mod held_payments;
 pub mod htlc;
 pub mod inheritance;
 pub mod key_rotation;
 pub mod lanes;
+pub mod legacy_distribution;
 pub mod metered_cheques;
 pub mod milestone_pledges;
 pub mod offline_allowance;
@@ -78,6 +95,7 @@ pub mod orders;
 pub mod partition_heal;
 pub mod paychan;
 pub mod polls;
+pub mod pool_spends;
 pub mod pq_pool;
 pub mod prices;
 pub mod recurring_mandates;
@@ -91,16 +109,53 @@ pub mod token_payments;
 pub mod tokens;
 pub mod vault;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_consensus::{
     CancelWindowRules, HandleExpiryRules, KeyRotationRules, LegacyWindowRules, ProtocolRules,
     StateHygieneRules,
 };
-use xcr_primitives::{Amount, ChainDomain, FeeSplit, Hash32};
+use xcr_primitives::{AccountError, AccountState, Address, Amount, ChainDomain, FeeSplit, Hash32};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
+
+pub use fast_pay::{SECS_PER_DAY, day_index};
+
+/// Maximum number of resting order-book fills executed in a single transaction.
+pub const MAX_ORDER_FILLS_PER_TX: usize = 32;
+/// Maximum lifetime allowed for contract expiries (`10` non-leap years).
+pub const MAX_CONTRACT_EXPIRY_SECS: u64 = 10 * 365 * SECS_PER_DAY;
+/// Maximum number of items processed per per-seal sweep call.
+pub const MAX_SWEEP_ITEMS_PER_SEAL: usize = 64;
+/// Maximum number of items returned per bounded RPC read page.
+pub const MAX_READ_PAGE_ITEMS: usize = 64;
+
+/// Canonical minimum execution fee floor (in bits) for already-sealed operations and safety-lane
+/// preflights under `rules`: `1` bit while [`ProtocolRules::elastic_fee_rooms`] is active,
+/// otherwise `rules.min_base_fee_bits`.
+#[inline]
+pub const fn sealed_min_fee_bits(rules: &ProtocolRules) -> u128 {
+    if rules.elastic_fee_rooms {
+        1
+    } else {
+        rules.min_base_fee_bits
+    }
+}
+
+/// Returns a copy of `rules` with `min_base_fee_bits` set to [`sealed_min_fee_bits`], eliminating
+/// manual `elastic_fee_rooms` 1-bit override mutations across callers.
+#[inline]
+pub const fn sealed_execution_rules(rules: &ProtocolRules) -> ProtocolRules {
+    let mut effective = *rules;
+    effective.min_base_fee_bits = sealed_min_fee_bits(rules);
+    effective
+}
 
 /// What an operation may know besides the request and the ledger, computed once per request.
 #[derive(Clone, Copy, Debug)]
@@ -144,6 +199,9 @@ pub struct Ctx {
     /// State-hygiene bonds, DEX minimum LP lock, and handle launch decay
     /// ([`ProtocolRules::state_hygiene`]).
     pub state_hygiene: StateHygieneRules,
+    /// Minimum distinct oracle reporters required for a price feed quorum
+    /// (defaults to [`xcr_contracts::oracle_feeds::MIN_ORACLE_QUORUM`] = `7`).
+    pub min_oracle_quorum: usize,
 }
 
 impl Ctx {
@@ -165,7 +223,17 @@ impl Ctx {
             shielded_pool_deposits: rules.shielded_pool_deposits,
             key_rotation: rules.key_rotation,
             state_hygiene: rules.state_hygiene,
+            min_oracle_quorum: xcr_contracts::oracle_feeds::MIN_ORACLE_QUORUM,
         }
+    }
+
+    /// The context for executing an already-sealed operation (or safety-lane preflight) under
+    /// `rules` at `now_unix`, automatically applying the `1`-bit minimum fee floor when
+    /// [`ProtocolRules::elastic_fee_rooms`] is active ([`sealed_min_fee_bits`]).
+    pub const fn for_sealed_execution(rules: &ProtocolRules, now_unix: u64) -> Self {
+        let mut ctx = Self::new(rules, now_unix);
+        ctx.min_fee = Amount::from_bits(sealed_min_fee_bits(rules));
+        ctx
     }
 }
 
@@ -226,8 +294,81 @@ pub fn minimum_fee_for_weight(
     Amount::from_bits(
         base_fee
             .bits()
-            .saturating_mul(operation_weight_units(req, encoded_len)),
+            .saturating_mul(u128::from(operation_weight_units(req, encoded_len))),
     )
+}
+
+/// Computes the weight-scaled minimum fee for `req` using its canonical encoded size hint (`SR-19`).
+pub fn weight_min_fee(req: &NodeRpcRequest, ctx: &Ctx) -> Amount {
+    minimum_fee_for_weight(ctx.min_fee, req, req.encoded_size_hint())
+}
+
+/// Verifies `fee >= weight_min_fee(req, ctx)`.
+pub fn require_weight_fee(
+    req: &NodeRpcRequest,
+    fee: Amount,
+    ctx: &Ctx,
+) -> Result<Amount, &'static str> {
+    if fee < weight_min_fee(req, ctx) {
+        return Err("fee below weight-scaled minimum");
+    }
+    Ok(fee)
+}
+
+/// Returns a weight-scaled test fee comfortably covering hybrid self-contained signatures and
+/// multi-signature / bundle envelopes.
+#[cfg(test)]
+pub(crate) fn test_fee(ctx: &Ctx) -> Amount {
+    Amount::from_bits(ctx.min_fee.bits().saturating_mul(32))
+}
+
+/// Checks balance and `daily_limit` for debiting `amount` from `address` via
+/// [`LedgerState::contract_debit_preview`] and touches `last_touched_epoch`.
+pub fn debit_account_checked(
+    state: &LedgerState,
+    address: &Address,
+    amount: Amount,
+) -> Result<AccountState, &'static str> {
+    if !state.accounts.contains_key(address) {
+        return Err("Pocket not found");
+    }
+    let mut next = state
+        .contract_debit_preview(address, amount)
+        .map_err(|err| match err {
+            AccountError::InsufficientBalance { .. } => "insufficient balance",
+            AccountError::DailyAccountLimitExceeded { .. } => "daily limit exceeded",
+            AccountError::NonceOverflow => "nonce overflow",
+            AccountError::FeeExceedsRescueCap { .. } => "fee exceeds rescue cap",
+            AccountError::InvalidNonce { .. } => "invalid nonce",
+            AccountError::AmountOverflow => "amount overflow",
+            _ => "account debit rejected",
+        })?;
+    let epoch = state.seal_clock().map_or(state.latest_epoch, |c| c.epoch);
+    next.touch(epoch);
+    Ok(next)
+}
+
+/// Convenience wrapper over [`debit_account_checked`] returning the post-debit balance.
+#[inline]
+pub(crate) fn debit_balance_checked(
+    state: &LedgerState,
+    address: &Address,
+    amount: Amount,
+) -> Result<Amount, &'static str> {
+    debit_account_checked(state, address, amount).map(|s| s.balance)
+}
+
+/// Validates that `expiry_unix` is strictly in the future and at most
+/// [`MAX_CONTRACT_EXPIRY_SECS`] past `now_unix`.
+#[inline]
+pub(crate) fn check_expiry_bounds(expiry_unix: u64, now_unix: u64) -> Result<(), &'static str> {
+    if expiry_unix <= now_unix {
+        return Err("expiry must be in the future");
+    }
+    if expiry_unix > now_unix.saturating_add(MAX_CONTRACT_EXPIRY_SECS) {
+        return Err("expiry exceeds maximum allowed lifetime");
+    }
+    Ok(())
 }
 
 /// What stays on record once a payment channel or script vault has been opened under `id`.
@@ -391,6 +532,8 @@ pub fn execute(
         NodeRpcRequest::ClaimHtlc { .. } => htlc::claim(req, state, ctx),
         NodeRpcRequest::RefundHtlc { .. } => htlc::refund(req, state, ctx),
         NodeRpcRequest::GetHtlcs | NodeRpcRequest::GetHtlcById { .. } => htlc::list(req, state),
+        NodeRpcRequest::PostSwapOffer { .. } => atomic_swap_offers::post(chain, req, state, ctx),
+        NodeRpcRequest::GetSwapOffers => atomic_swap_offers::list_at(state, ctx.now_unix),
         NodeRpcRequest::LockScriptVault { .. } => script_vaults::lock(chain, req, state, ctx),
         NodeRpcRequest::SpendScriptVault { .. } => script_vaults::spend(chain, req, state, ctx),
         NodeRpcRequest::RegisterGuardianKey(_) | NodeRpcRequest::GetGuardianKey { .. } => {
@@ -510,8 +653,8 @@ pub fn execute(
             endorsements::issue_or_revoke_endorsement(chain, req, state, ctx)
         }
         NodeRpcRequest::PollAction { .. } => polls::action(chain, req, state, ctx),
-        NodeRpcRequest::GetPollSummary => polls::summary(req, state),
-        NodeRpcRequest::SetDepositFilter { .. } => deposit_filter::set(chain, req, state),
+        NodeRpcRequest::GetPollSummary => polls::summary(req, state, ctx),
+        NodeRpcRequest::SetDepositFilter { .. } => deposit_filter::set(chain, req, state, ctx),
         NodeRpcRequest::GetDepositFilter { .. } => deposit_filter::get(req, state),
         NodeRpcRequest::CreateRecurringMandate { .. } => {
             recurring_mandates::create(chain, req, state, ctx)
@@ -523,6 +666,10 @@ pub fn execute(
             recurring_mandates::undo_or_cancel(chain, req, state, ctx)
         }
         NodeRpcRequest::GetRecurringMandates { .. } => recurring_mandates::list(req, state, ctx),
+        NodeRpcRequest::AnnounceStealthOutputV3 { .. } => account_ops::announce_stealth_v3(req),
+        NodeRpcRequest::ClaimStealthUtxoV3 { .. } => {
+            account_ops::claim_stealth(chain, req, state, ctx, None)
+        }
         _ => return None,
     })
 }
@@ -761,5 +908,36 @@ mod tests {
             inner: Box::new(freeing[0].clone()),
         };
         assert_eq!(operation_weight_units(&wrapped_cancel, 6_008), 1);
+    }
+
+    #[test]
+    fn ctx_for_sealed_execution_and_day_index_apply_canonical_rules() {
+        let schedule =
+            xcr_consensus::RuleSchedule::for_network(xcr_consensus::NetworkProfile::LocalDevnet);
+        let mut rules = *schedule.rules_at(xcr_primitives::EpochId(1));
+        rules.min_base_fee_bits = 10;
+
+        rules.elastic_fee_rooms = false;
+        let standard_ctx = Ctx::new(&rules, 1_700_000_000);
+        let sealed_off = Ctx::for_sealed_execution(&rules, 1_700_000_000);
+        assert_eq!(standard_ctx.min_fee, Amount::from_bits(10));
+        assert_eq!(sealed_off.min_fee, Amount::from_bits(10));
+        assert_eq!(sealed_min_fee_bits(&rules), 10);
+        assert_eq!(sealed_execution_rules(&rules).min_base_fee_bits, 10);
+
+        rules.elastic_fee_rooms = true;
+        let standard_on = Ctx::new(&rules, 1_700_000_000);
+        let sealed_on = Ctx::for_sealed_execution(&rules, 1_700_000_000);
+        assert_eq!(standard_on.min_fee, Amount::from_bits(10));
+        assert_eq!(sealed_on.min_fee, Amount::from_bits(1));
+        assert_eq!(sealed_on.now_unix, 1_700_000_000);
+        assert_eq!(sealed_min_fee_bits(&rules), 1);
+        assert_eq!(sealed_execution_rules(&rules).min_base_fee_bits, 1);
+
+        assert_eq!(SECS_PER_DAY, 86_400);
+        assert_eq!(day_index(0), 0);
+        assert_eq!(day_index(86_399), 0);
+        assert_eq!(day_index(86_400), 1);
+        assert_eq!(day_index(1_700_000_000), 1_700_000_000 / 86_400);
     }
 }

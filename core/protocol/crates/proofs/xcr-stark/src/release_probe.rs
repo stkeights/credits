@@ -5,13 +5,20 @@ use xcr_primitives::Hash32;
 
 use crate::field::{FieldElement, Fp, Fp3, P, batch_inverse};
 use crate::fri::{coset_values, fold_coset, fold_layer};
-use crate::merkle::{MerkleTree, hash_leaf, verify_batch, verify_path};
+use crate::merkle::{
+    MerkleTree, MerkleTree384, hash_leaf, hash_leaf_384, verify_batch, verify_batch_384,
+    verify_path, verify_path_384,
+};
 use crate::par::{first_match, threads};
 use crate::poly::{coset_evaluate, coset_interpolate, domain_root, eval, intt, ntt};
-use crate::proof::{Opening, StarkProof};
+use crate::proof::{Opening, Opening384, StarkProof, StarkProof384};
 use crate::rpo_air::RpoChainAir;
-use crate::transcript::Transcript;
-use crate::{Layout, StarkError, StarkParams, VerifyError, verify};
+use crate::transcript::{Transcript, Transcript384};
+use crate::{
+    Layout, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+    PROOF_SUITE_RESERVED_M31_WHIR_V2, ProofEnvelope, StarkError, StarkParams, VerifyError, verify,
+    verify_384, verify_envelope,
+};
 
 fn yes(cond: bool, what: &str) -> Result<(), String> {
     if cond { Ok(()) } else { Err(what.to_owned()) }
@@ -29,6 +36,22 @@ fn empty_proof() -> StarkProof {
         pow_nonce: 0,
         trace: Opening::default(),
         composition: Opening::default(),
+        fri: Vec::new(),
+    }
+}
+
+fn empty_proof_384() -> StarkProof384 {
+    StarkProof384 {
+        trace_root: [0u8; 48],
+        composition_root: [0u8; 48],
+        ood_trace: Vec::new(),
+        ood_trace_next: Vec::new(),
+        ood_composition: Vec::new(),
+        fri_roots: Vec::new(),
+        fri_remainder: Vec::new(),
+        pow_nonce: 0,
+        trace: Opening384::default(),
+        composition: Opening384::default(),
         fri: Vec::new(),
     }
 }
@@ -171,7 +194,17 @@ fn merkle() -> Result<String, String> {
         !verify_path(&tree.root(), 2, leaves[0], &tree.prove(0)),
         "stark.merkle an index past the depth was accepted",
     )?;
-    Ok("stark.merkle empty=refuse one_leaf=accept tampered=refuse".to_owned())
+    let tree384 = MerkleTree384::new(leaves.iter().copied().map(hash_leaf_384).collect());
+    let path384 = tree384.prove(0);
+    let batch384 = tree384.prove_batch(&[0]);
+    yes(
+        verify_path_384(&tree384.root(), 0, leaves[0], &path384)
+            && !verify_path_384(&tree384.root(), 0, b"tampered", &path384)
+            && verify_batch_384(&tree384.root(), 1, &opened, &batch384)
+            && !verify_batch_384(&tree384.root(), 1, &tampered, &batch384),
+        "stark.merkle384 path or batch check failed",
+    )?;
+    Ok("stark.merkle empty=refuse one_leaf=accept tampered=refuse sha3_384=ok".to_owned())
 }
 
 fn fri_and_poly() -> Result<String, String> {
@@ -299,7 +332,11 @@ fn transcript_and_soundness() -> Result<String, String> {
         "stark.soundness an empty trace produced a bound",
     )?;
     yes(
-        verify(&air, &empty_proof(), &params) == Err(VerifyError::Malformed),
+        verify(&air, &empty_proof(), &params) == Err(VerifyError::BadStatement),
+        "stark.verifier toy parameters below the minimum floor were accepted",
+    )?;
+    yes(
+        verify(&air, &empty_proof(), &StarkParams::DEFAULT) == Err(VerifyError::Malformed),
         "stark.verifier an empty proof was not malformed",
     )?;
     let bytes = empty_proof().to_bytes();
@@ -309,7 +346,41 @@ fn transcript_and_soundness() -> Result<String, String> {
             && StarkProof::from_bytes(&bytes[..bytes.len().saturating_sub(1)]).is_none(),
         "stark.proof an empty proof did not round-trip, or a short encoding was accepted",
     )?;
-    Ok("stark.transcript pow=both_sides stark.layout accept=small refuse=bad_params stark.verifier malformed=refuse full_prove_not_in_suite".to_owned())
+    let mut t384_a = Transcript384::new(b"xcr-stark-probe");
+    let mut t384_b = Transcript384::new(b"xcr-stark-probe");
+    yes(
+        t384_a.draw_fp() == t384_b.draw_fp() && t384_a.check_pow(0, 0),
+        "stark.transcript384 determinism or zero-bit PoW failed",
+    )?;
+    let bytes384 = empty_proof_384().to_bytes();
+    yes(
+        verify_384(&air, &empty_proof_384(), &params) == Err(VerifyError::BadStatement)
+            && verify_384(&air, &empty_proof_384(), &StarkParams::DEFAULT)
+                == Err(VerifyError::Malformed)
+            && StarkProof384::from_bytes(&bytes384).as_ref() == Some(&empty_proof_384())
+            && StarkProof384::from_bytes(&[]).is_none()
+            && StarkProof384::from_bytes(&bytes384[..bytes384.len().saturating_sub(1)]).is_none(),
+        "stark.proof384 floor, malformed, or round-trip check failed",
+    )?;
+    yes(
+        verify_envelope(
+            &air,
+            &ProofEnvelope::new(PROOF_SUITE_RESERVED_M31_WHIR_V2, bytes384.clone()),
+            &StarkParams::DEFAULT,
+        ) == Err(VerifyError::BadStatement)
+            && verify_envelope(
+                &air,
+                &ProofEnvelope::new(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, bytes),
+                &StarkParams::DEFAULT,
+            ) == Err(VerifyError::Malformed)
+            && verify_envelope(
+                &air,
+                &ProofEnvelope::new(PROOF_SUITE_GOLDILOCKS_SHA256_V1, bytes384),
+                &StarkParams::DEFAULT,
+            ) == Err(VerifyError::Malformed),
+        "stark.envelope suite dispatch failed to reject reserved or mismatched suites",
+    )?;
+    Ok("stark.transcript pow=both_sides stark.layout accept=small refuse=bad_params stark.verifier malformed=refuse suite384=ok full_prove_not_in_suite".to_owned())
 }
 
 #[cfg(test)]

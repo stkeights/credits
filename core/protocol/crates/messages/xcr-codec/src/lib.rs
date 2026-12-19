@@ -38,10 +38,20 @@
 //! Everything here is a pure function of its input: no files, sockets, clocks or randomness.
 //! Consensus-critical crates may depend on it freely.
 
-pub mod base64url;
-pub mod hex;
-pub mod wire;
+#![cfg_attr(not(feature = "std"), no_std)]
 
+extern crate alloc;
+
+pub mod account_ref;
+pub mod base64url;
+pub mod bech32m;
+pub mod hex;
+pub mod lz77;
+pub mod wire;
+pub mod xpsbt;
+
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;

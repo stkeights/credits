@@ -37,6 +37,9 @@
 //! Handle fees are split by [`charge_split`], so on a network with a supply floor they burn
 //! nothing when charged and the seal takes the burn (`docs/CLAIMS.md`, CLAIM-SAFE-16).
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
 use xcr_contracts::handles::{
     format_xcr_handle, handle_register_digest, handle_release_digest, handle_transfer_digest,
     normalize_xcr_handle, registration_fee_for_handle_at_epoch, verify_handle_sig_in,
@@ -45,7 +48,10 @@ use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredOnchainHandle, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
+    unchanged, weight_min_fee,
+};
 
 /// `RegisterOrTransferHandle`: registers a free handle to the actor for its registration fee,
 /// or moves the actor's handle to another registered Account. One `UpsertHandle` record.
@@ -90,13 +96,16 @@ pub fn register_or_transfer(
             return reject(state, *tx_id, "handle @name.xcr is already registered");
         }
         let eval_epoch = state.seal_clock.map_or(state.latest_epoch.0, |c| c.epoch.0);
+        // Note: `state.handles.len()` is O(1) on BTreeMap; callers registering sequentially within
+        // the launch Dutch-auction window should account for the current active handle count.
         let req_fee = registration_fee_for_handle_at_epoch(
             &clean,
             eval_epoch,
             ctx.state_hygiene.launch_handle_dutch_epochs,
             state.handles.len(),
-        );
-        let expected = handle_register_digest(chain, &clean, actor, stealth_uri, *fee);
+        )
+        .max(weight_min_fee(req, ctx));
+        let expected = handle_register_digest(chain, &clean, actor, stealth_uri, *fee, salt);
         if *fee < req_fee
             || expected != *tx_id
             || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
@@ -115,7 +124,7 @@ pub fn register_or_transfer(
         let expected =
             handle_transfer_digest(chain, &clean, actor, target_owner, stealth_uri, *fee, salt);
         if cur_h.owner != *actor
-            || *fee < ctx.min_fee
+            || require_weight_fee(req, *fee, ctx).is_err()
             || expected != *tx_id
             || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
             || !state.accounts.contains_key(target_owner)
@@ -125,20 +134,18 @@ pub fn register_or_transfer(
         (*target_owner, state.accounts[target_owner].public_key)
     };
 
-    let Some(cur_bal) = state.accounts.get(actor).map(|p| p.state.balance) else {
-        return reject(state, *tx_id, "actor Pocket not found");
-    };
-    let Some(new_bal) = cur_bal.checked_sub(*fee) else {
-        return reject(state, *tx_id, "insufficient XCR for handle fee");
+    let new_bal = match debit_balance_checked(state, actor, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *tx_id, err),
     };
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let now_epoch = state.latest_epoch.0;
-    // Once handles can change hands by release and expiry, the epoch marks when the current
-    // owner took the handle: an owner who only moves it to a new stealth address keeps it.
+    // Never reset `owner_since_epoch` on transfer (prevents indefinite lease-expiry reset by
+    // bouncing handles between throwaway accounts).
     let owner_since_epoch = match state.handles.get(&clean) {
-        Some(h) if ctx.handle_expiry.is_on() && h.owner == new_owner => h.owner_since_epoch,
-        _ => now_epoch,
+        Some(h) => h.owner_since_epoch,
+        None => now_epoch,
     };
     let message = format!(
         "on-chain handle `{}` bound to {}",
@@ -217,15 +224,12 @@ pub fn release(
             "only the handle's owner can release it: invalid release signature",
         );
     }
-    if *fee < ctx.min_fee {
-        return reject(state, *tx_id, "fee below the base fee");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *tx_id, "fee below weight-scaled minimum");
     }
-    let Some(new_bal) = state
-        .accounts
-        .get(owner)
-        .and_then(|p| p.state.balance.checked_sub(*fee))
-    else {
-        return reject(state, *tx_id, "insufficient XCR for handle fee");
+    let new_bal = match debit_balance_checked(state, owner, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *tx_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(

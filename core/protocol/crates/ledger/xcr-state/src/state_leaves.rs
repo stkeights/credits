@@ -34,6 +34,7 @@
 
 //! Canonical leaf hashes of the state tree. Every node must compute these identically.
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_primitives::{Address, Amount, Hash32, VaultState};
 
@@ -395,25 +396,26 @@ pub fn paychan_leaf_hash(ch: &StoredPayChannel) -> Hash32 {
     )
 }
 
-/// An Account's leaf: everything the ledger rules read from an Account. Its balance and nonce, its
-/// daily limit with what it has spent on its current day (so a proof of an Account proves what it
-/// may still spend today, and two nodes that disagree on a daily spend have different roots),
-/// and its spare commitment ([`Hash32::ZERO`] while unset, so setting it later changes only that
-/// Account's leaf).
-///
-/// The Account's public key is not in the leaf: the address is the hash of the key, so the
-/// address pins the key. Until accounts can rotate keys (the spare commitment is reserved for
-/// that), a leaf for an address is a leaf for exactly one key.
-pub fn account_leaf_hash(addr: &Address, state: &xcr_primitives::AccountState) -> Hash32 {
+/// An Account's leaf: everything the ledger rules read from an Account, including its active
+/// public-key commitment (`scheme` + `merkle_root`), balance, nonce, daily limit and spend,
+/// `current_day`, `last_touched_epoch`, and `aux_commitment`.
+pub fn account_leaf_hash(
+    addr: &Address,
+    public_key: &PublicKey,
+    state: &xcr_primitives::AccountState,
+) -> Hash32 {
     domain_hash(
-        "XCR.STATE.POCKET_LEAF.V4",
+        "XCR.STATE.POCKET_LEAF.V5",
         &[
             addr.as_bytes(),
+            &[public_key.scheme as u8],
+            public_key.merkle_root.as_bytes(),
             &state.balance.bits().to_le_bytes(),
             &state.nonce.to_le_bytes(),
             &state.daily_limit.bits().to_le_bytes(),
             &state.daily_spent.bits().to_le_bytes(),
             &state.current_day.to_le_bytes(),
+            &state.last_touched_epoch.0.to_le_bytes(),
             state.aux_commitment.as_bytes(),
         ],
     )
@@ -434,8 +436,11 @@ pub fn null_leaf_hash(n: &Hash32) -> Hash32 {
 
 #[inline]
 pub fn vault_locked_bits(v: &VaultState) -> u128 {
-    let pending_bits: u128 = v.pending.iter().map(|w| w.amount.bits() as u128).sum();
-    (v.balance.bits() as u128) + pending_bits
+    let pending_bits: u128 = v
+        .pending
+        .iter()
+        .fold(0u128, |acc, w| acc.saturating_add(w.amount.bits()));
+    v.balance.bits().saturating_add(pending_bits)
 }
 
 pub fn vault_leaf_hash(owner: &Address, v: &VaultState) -> Hash32 {
@@ -447,8 +452,9 @@ pub fn vault_leaf_hash(owner: &Address, v: &VaultState) -> Hash32 {
         pending_buf.extend_from_slice(&w.unlock_at_ms.to_le_bytes());
     }
     domain_hash(
-        "XCR.STATE.VAULT_LEAF.V1",
+        "XCR.STATE.VAULT_LEAF.V2",
         &[
+            &[v.version],
             owner.as_bytes(),
             &v.balance.bits().to_le_bytes(),
             &v.timelock_ms.to_le_bytes(),
@@ -507,6 +513,66 @@ pub fn max_order_seq_leaf_hash(max_order_seq: u64) -> Hash32 {
     )
 }
 
+/// State-root leaf for a registered extension rollup (`S-05`).
+#[inline]
+pub fn extension_leaf_hash(
+    entry: &xcr_contracts::extension_rollup::ExtensionRegistryEntry,
+) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.EXTENSION.V1",
+        &[
+            entry.extension_id.as_bytes(),
+            &[entry.verifier_suite_id],
+            entry.state_root.as_bytes(),
+            &entry.batch_nonce.to_le_bytes(),
+            entry.owner.as_bytes(),
+            &entry.bond.bits().to_le_bytes(),
+            &[u8::from(entry.paused)],
+        ],
+    )
+}
+
+/// State-root leaf for an extension rollup's locked turnstile asset balance (`S-05`).
+#[inline]
+pub fn extension_locked_leaf_hash(
+    extension_id: &Hash32,
+    asset_id: &Hash32,
+    amount: Amount,
+) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.EXTENSION_LOCKED.V1",
+        &[
+            extension_id.as_bytes(),
+            asset_id.as_bytes(),
+            &amount.bits().to_le_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf for an active cross-chain atomic swap offer.
+#[inline]
+pub fn swap_offer_leaf_hash(offer: &xcr_contracts::atomic_swap_offers::AtomicSwapOffer) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.SWAP_OFFER.V1",
+        &[
+            offer.offer_id.as_bytes(),
+            offer.maker_address.as_bytes(),
+            &[offer.maker_pubkey.scheme as u8],
+            offer.maker_pubkey.merkle_root.as_bytes(),
+            &offer.xcr_amount.bits().to_le_bytes(),
+            &(offer.counter_asset.len() as u8).to_le_bytes(),
+            offer.counter_asset.as_bytes(),
+            &(offer.counter_amount.len() as u8).to_le_bytes(),
+            offer.counter_amount.as_bytes(),
+            offer.hashlock.as_bytes(),
+            &offer.timelock_secs.to_le_bytes(),
+            &offer.expiry_unix.to_le_bytes(),
+            &(offer.signature_bytes.len() as u16).to_le_bytes(),
+            &offer.signature_bytes,
+        ],
+    )
+}
+
 /// Persistent one-time marker preventing replay of a closed and pruned HTLC (`STATE-02`).
 #[inline]
 pub fn htlc_opened_marker(escrow_id: &[u8; 32]) -> Hash32 {
@@ -520,7 +586,11 @@ pub fn htlc_opened_marker(escrow_id: &[u8; 32]) -> Hash32 {
     note = "renamed to `account_leaf_hash` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
-pub fn pocket_leaf_hash(addr: &Address, state: &xcr_primitives::AccountState) -> Hash32 {
-    account_leaf_hash(addr, state)
+pub fn pocket_leaf_hash(
+    addr: &Address,
+    public_key: &PublicKey,
+    state: &xcr_primitives::AccountState,
+) -> Hash32 {
+    account_leaf_hash(addr, public_key, state)
 }
 // xcr-rename: keep-end

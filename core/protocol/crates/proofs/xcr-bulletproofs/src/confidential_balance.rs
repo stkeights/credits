@@ -34,11 +34,12 @@
 
 //! Zero-knowledge homomorphic Pedersen balance-conservation proofs (`ConfidentialTransferProof`).
 
+use alloc::vec::Vec;
 use xcr_crypto::{EdwardsPoint, Scalar, domain_hash};
 use xcr_primitives::Amount;
 
 use crate::borromean_range::RangeProof64;
-use crate::pedersen::PedersenCommitment;
+use crate::pedersen::{PedersenCommitment, scalar_from_u128};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfidentialTransferProof {
@@ -84,12 +85,38 @@ fn ct_io_transcript_digest(
 impl ConfidentialTransferProof {
     /// Constructs a full confidential transfer proof from secret input `(amount, blinding)` notes
     /// and desired `(output_amount, bit_width)` targets plus `public_fee`.
+    ///
+    /// Prefer [`Self::create_with_blinds`] when the caller must retain or transmit the derived
+    /// output blinding scalars to recipients so the outputs remain spendable.
     pub fn create(
         inputs: &[(Amount, Scalar)],
         outputs: &[(Amount, u8)],
         public_fee: Amount,
         entropy_seed: &[u8; 32],
     ) -> Option<Self> {
+        let (proof, mut blinds) =
+            Self::create_with_blinds(inputs, outputs, public_fee, entropy_seed)?;
+        for b in &mut blinds {
+            xcr_crypto::zeroize_bytes(&mut b.0);
+        }
+        Some(proof)
+    }
+
+    /// Constructs a confidential transfer proof and returns the derived output blinding scalars
+    /// in the same order as `outputs`. The caller is responsible for zeroizing the returned
+    /// scalars once encoded/transmitted.
+    pub fn create_with_blinds(
+        inputs: &[(Amount, Scalar)],
+        outputs: &[(Amount, u8)],
+        public_fee: Amount,
+        entropy_seed: &[u8; 32],
+    ) -> Option<(Self, Vec<Scalar>)> {
+        let zeroize_vec_scalars = |vs: &mut Vec<Scalar>| {
+            for s in vs.iter_mut() {
+                xcr_crypto::zeroize_bytes(&mut s.0);
+            }
+            vs.clear();
+        };
         if inputs.is_empty() || outputs.is_empty() {
             return None;
         }
@@ -97,30 +124,44 @@ impl ConfidentialTransferProof {
         let mut in_blind_sum = Scalar::ZERO;
         let mut input_commits = Vec::with_capacity(inputs.len());
         for &(amt, blind) in inputs {
-            in_sum += amt.bits() as u128;
+            let Some(next) = in_sum.checked_add(amt.bits()) else {
+                xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
+                return None;
+            };
+            in_sum = next;
             in_blind_sum = in_blind_sum + blind;
             input_commits.push(PedersenCommitment::commit(amt, blind));
         }
 
-        let mut out_sum: u128 = public_fee.bits() as u128;
+        let mut out_sum: u128 = public_fee.bits();
         let mut out_blind_sum = Scalar::ZERO;
         let mut output_bundles = Vec::with_capacity(outputs.len());
+        let mut out_blinds = Vec::with_capacity(outputs.len());
         for (idx, &(amt, bit_width)) in outputs.iter().enumerate() {
-            out_sum += amt.bits() as u128;
+            let Some(next) = out_sum.checked_add(amt.bits()) else {
+                xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
+                xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
+                zeroize_vec_scalars(&mut out_blinds);
+                return None;
+            };
+            out_sum = next;
             let idx_bytes = (idx as u32).to_le_bytes();
-            let mut out_blind =
+            let out_blind =
                 Scalar::hash_from_parts("XCR.ZK.CT_OUT_BLIND.V1", &[entropy_seed, &idx_bytes]);
             out_blind_sum = out_blind_sum + out_blind;
             let mut sub_seed =
                 Scalar::hash_from_parts("XCR.ZK.CT_RANGE_SEED.V1", &[entropy_seed, &idx_bytes]).0;
             let proved = RangeProof64::prove(amt, out_blind, bit_width, &sub_seed);
-            xcr_crypto::zeroize_bytes(&mut out_blind.0);
             xcr_crypto::zeroize_bytes(&mut sub_seed);
             let Some((commit, range_proof)) = proved else {
+                let mut ob = out_blind;
+                xcr_crypto::zeroize_bytes(&mut ob.0);
                 xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
                 xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
+                zeroize_vec_scalars(&mut out_blinds);
                 return None;
             };
+            out_blinds.push(out_blind);
             output_bundles.push((commit, range_proof));
         }
 
@@ -128,6 +169,7 @@ impl ConfidentialTransferProof {
         if in_sum != out_sum {
             xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
             xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
+            zeroize_vec_scalars(&mut out_blinds);
             return None;
         }
 
@@ -165,13 +207,16 @@ impl ConfidentialTransferProof {
         xcr_crypto::zeroize_bytes(&mut k.0);
         xcr_crypto::zeroize_bytes(&mut r_excess.0);
 
-        Some(Self {
-            inputs: input_commits,
-            outputs: output_bundles,
-            public_fee,
-            excess_nonce_point: r_bytes,
-            excess_response: s,
-        })
+        Some((
+            Self {
+                inputs: input_commits,
+                outputs: output_bundles,
+                public_fee,
+                excess_nonce_point: r_bytes,
+                excess_response: s,
+            },
+            out_blinds,
+        ))
     }
 
     /// Public validator verification: checks every output's zero-knowledge range proof AND
@@ -200,7 +245,7 @@ impl ConfidentialTransferProof {
             sum_out = sum_out + c.0;
         }
 
-        let fee_pt = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(self.public_fee.bits()));
+        let fee_pt = EdwardsPoint::mul_basepoint_ct(&scalar_from_u128(self.public_fee.bits()));
         let excess_pt = sum_in - sum_out - fee_pt;
 
         let Some(excess_s) = Scalar::from_canonical_bytes(&self.excess_response.0) else {
@@ -220,10 +265,15 @@ impl ConfidentialTransferProof {
             ],
         );
 
-        EdwardsPoint::vartime_multiscalar_mul_with_tables(
-            &[(excess_s, EdwardsPoint::pedersen_h_table())],
-            &[(-e, excess_pt)],
-        ) == r_pt
+        #[cfg(feature = "std")]
+        let h_tbl = EdwardsPoint::pedersen_h_table();
+        #[cfg(not(feature = "std"))]
+        let h_tbl_owned =
+            xcr_crypto::PrecomputedPointTable::new(&EdwardsPoint::pedersen_generator_h());
+        #[cfg(not(feature = "std"))]
+        let h_tbl = &h_tbl_owned;
+        EdwardsPoint::vartime_multiscalar_mul_with_tables(&[(excess_s, h_tbl)], &[(-e, excess_pt)])
+            == r_pt
     }
 }
 
@@ -284,5 +334,27 @@ mod tests {
         .unwrap();
         assert!(ct_alt_fee.verify());
         assert_ne!(ct.excess_nonce_point, ct_alt_fee.excess_nonce_point);
+    }
+
+    #[test]
+    fn create_with_blinds_returns_matching_output_blindings() {
+        let b_in = Scalar::hash_from_parts("TEST.CT.BLIND", &[b"in"]);
+        let (proof, blinds) = ConfidentialTransferProof::create_with_blinds(
+            &[(Amount::from_bits(200), b_in)],
+            &[(Amount::from_bits(120), 8), (Amount::from_bits(70), 8)],
+            Amount::from_bits(10),
+            &[0x33; 32],
+        )
+        .unwrap();
+        assert!(proof.verify());
+        assert_eq!(blinds.len(), 2);
+        assert_eq!(
+            proof.outputs[0].0,
+            PedersenCommitment::commit(Amount::from_bits(120), blinds[0])
+        );
+        assert_eq!(
+            proof.outputs[1].0,
+            PedersenCommitment::commit(Amount::from_bits(70), blinds[1])
+        );
     }
 }

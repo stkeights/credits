@@ -83,7 +83,7 @@ fn tag_decisions() -> Result<(), String> {
     Ok(())
 }
 
-fn remainder(amount: u64) -> WalRecord {
+fn remainder(amount: u128) -> WalRecord {
     WalRecord::KeepStealthRemainder {
         one_time_address: Address::from_bytes([0x11; 32]),
         amount: Amount::from_bits(amount),
@@ -166,26 +166,27 @@ fn record_decisions() -> Result<(), String> {
     )?;
     check(
         "a handle release layout shifted",
-        name_bytes.len() == 46
+        // 1 (tag) + 32 (tx_id) + 1 (len) + 3 (name) + 16 (fee_burned u128) + 1 (0 accounts) = 54
+        name_bytes.len() == 54
             && name_bytes[0] == TAG_RELEASE_HANDLE
             && name_bytes[33] == 3
-            && name_bytes[45] == 0,
+            && name_bytes[53] == 0,
     )?;
     let mut accounts = name_bytes.clone();
-    accounts[45] = 1;
+    accounts[53] = 1;
     check(
         "accepted a handle release whose pocket count claims a pocket that is not there",
         WalRecord::from_tagged_bytes(&accounts).is_none(),
     )?;
     let mut long_count = name_bytes.clone();
-    long_count[45] = 0xff;
+    long_count[53] = 0xff;
     long_count.extend_from_slice(&1u32.to_le_bytes());
     check(
         "accepted a pocket count written the long way when the short way would do",
         WalRecord::from_tagged_bytes(&long_count).is_none(),
     )?;
     let mut claimed = name_bytes;
-    claimed[45] = 0xff;
+    claimed[53] = 0xff;
     claimed.extend_from_slice(&255u32.to_le_bytes());
     check(
         "accepted a pocket count of 255 with no pockets after it",
@@ -318,14 +319,18 @@ fn sample_round_trip() -> Result<(), String> {
 
 fn leaf_decisions() -> Result<(), String> {
     let address = Address::from_bytes([0x11; 32]);
+    let pk = PublicKey {
+        scheme: SignatureScheme::Ed25519,
+        merkle_root: Hash32([0x11; 32]),
+    };
     let account = AccountState::new(Amount::from_bits(1), Amount::from_bits(2));
-    let once = account_leaf_hash(&address, &account);
-    let twice = account_leaf_hash(&address, &account);
+    let once = account_leaf_hash(&address, &pk, &account);
+    let twice = account_leaf_hash(&address, &pk, &account);
     check("a pocket leaf changed between two calls", once == twice)?;
     let shifted = AccountState::new(Amount::from_bits(2), Amount::from_bits(2));
     check(
         "a pocket leaf ignored the balance",
-        account_leaf_hash(&address, &shifted) != once,
+        account_leaf_hash(&address, &pk, &shifted) != once,
     )?;
 
     let record = remainder(1);
@@ -369,7 +374,7 @@ fn leaf_decisions() -> Result<(), String> {
     Ok(())
 }
 
-fn account(address: Address, balance: u64, limit: u64, spent: u64) -> WalRecord {
+fn account(address: Address, balance: u128, limit: u128, spent: u128) -> WalRecord {
     let mut state = AccountState::new(Amount::from_bits(balance), Amount::from_bits(limit));
     state.daily_spent = Amount::from_bits(spent);
     WalRecord::UpsertAccount {
@@ -382,7 +387,7 @@ fn account(address: Address, balance: u64, limit: u64, spent: u64) -> WalRecord 
     }
 }
 
-fn debit(address: Address, new_balance: u64) -> WalRecord {
+fn debit(address: Address, new_balance: u128) -> WalRecord {
     WalRecord::SettleCheck {
         check_id: Hash32::from_bytes([new_balance as u8; 32]),
         account_updates: vec![(address, Amount::from_bits(new_balance))],
@@ -579,18 +584,27 @@ fn light_line() -> Result<String, String> {
         return Err("zk.light an empty tree proved an address".into());
     }
     let account = AccountState::new(Amount::from_bits(20), Amount::from_bits(100));
-    let leaf = StateLeaf::of_account(addr, &account);
+    let pk = PublicKey {
+        scheme: SignatureScheme::Ed25519,
+        merkle_root: Hash32([0x10; 32]),
+    };
+    let leaf = StateLeaf::of_account(addr, pk, &account);
     if leaf.balance != account.balance || leaf.nonce != 0 {
         return Err("zk.light a pocket leaf did not copy the pocket".into());
     }
     let other = Address::from_bytes([0x20; 32]);
     let second = StateLeaf {
         address: other,
+        public_key: PublicKey {
+            scheme: SignatureScheme::Ed25519,
+            merkle_root: Hash32([0x20; 32]),
+        },
         balance: Amount::from_bits(1),
         nonce: 1,
         daily_limit: Amount::ZERO,
         daily_spent: Amount::ZERO,
         current_day: 0,
+        last_touched_epoch: EpochId(0),
         key_record_commitment: Hash32::ZERO,
     };
     let kept_balance = Amount::from_bits(99);
@@ -677,13 +691,13 @@ fn light_line() -> Result<String, String> {
     let prev_seal = Hash32([0x77; 32]);
     if SuccinctEpochProof::prove_epoch_transition(
         &prev_seal,
-        Amount::from_bits(u64::MAX),
+        Amount::MAX,
         Scalar::from_u64(1),
         Amount::from_bits(1),
         Amount::ZERO,
         Scalar::from_u64(2),
         &header,
-        &mut [(signer.address(), signer.clone())],
+        &mut [(signer.address(), signer.try_clone().unwrap())],
     )
     .is_some()
     {
@@ -697,7 +711,7 @@ fn light_line() -> Result<String, String> {
         Amount::from_bits(2),
         Scalar::from_u64(2),
         &header,
-        &mut [(signer.address(), signer.clone())],
+        &mut [(signer.address(), signer.try_clone().unwrap())],
     )
     .is_some()
     {
@@ -713,7 +727,7 @@ fn light_line() -> Result<String, String> {
         burned,
         Scalar::from_u64(2),
         &mismatch,
-        &mut [(signer.address(), signer.clone())],
+        &mut [(signer.address(), signer.try_clone().unwrap())],
     )
     .is_some()
     {
@@ -727,7 +741,7 @@ fn light_line() -> Result<String, String> {
         burned,
         Scalar::from_u64(2),
         &header,
-        &mut [(signer.address(), signer.clone())],
+        &mut [(signer.address(), signer.try_clone().unwrap())],
     )
     .ok_or_else(|| "zk.light a matching transition was not produced".to_owned())?;
     let directory = [(signer.address(), signer.public_key(), 5u64)];
@@ -773,13 +787,13 @@ fn light_line() -> Result<String, String> {
     {
         return Err("zk.light a short transition proof was accepted".into());
     }
-    let mut too_many = proof_bytes[..180].to_vec();
-    too_many[176..180].copy_from_slice(&1025u32.to_le_bytes());
+    let mut too_many = proof_bytes[..SuccinctEpochProof::FIXED_PREFIX_LEN].to_vec();
+    too_many[225..229].copy_from_slice(&(crate::MAX_QUORUM_SIGNERS as u32 + 1).to_le_bytes());
     if SuccinctEpochProof::from_bytes(&too_many).is_some() {
-        return Err("zk.light a transition with more than 1024 signers was accepted".into());
+        return Err("zk.light a transition with too many signers was accepted".into());
     }
     let mut bad_s = proof_bytes.clone();
-    for b in &mut bad_s[144..176] {
+    for b in &mut bad_s[193..225] {
         *b = 0xff;
     }
     if SuccinctEpochProof::from_bytes(&bad_s).is_some() {

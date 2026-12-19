@@ -34,7 +34,8 @@
 
 //! Stake/compute-weighted Byzantine Fault Tolerant Median-Time-Past (`ConsensusClock`).
 
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 
 use xcr_primitives::{Address, EpochId};
 
@@ -142,6 +143,26 @@ impl ConsensusClock {
             1,
             MAX_CLOCK_STEP_PER_EPOCH_SECS,
         )
+    }
+
+    /// Partition-safe catch-up advance across one or more elapsed epochs (`#16a`).
+    ///
+    /// Scales the maximum forward step cleanly across skipped epochs
+    /// (`epochs_elapsed * MAX_CLOCK_STEP_PER_EPOCH_SECS`) so multi-day partitions or high-latency
+    /// links (e.g. Earth–Mars) heal in a single call while still capping clock spoofing and
+    /// preserving exact single-epoch parity with [`Self::advance_from_quorum`].
+    pub fn advance_from_quorum_partition_safe(
+        &mut self,
+        epoch: EpochId,
+        samples: &[ValidatorTimeSample],
+        quorum_threshold: u128,
+    ) -> Option<u64> {
+        if epoch <= self.last_epoch {
+            return None;
+        }
+        let epochs_elapsed = epoch.0.saturating_sub(self.last_epoch.0).max(1);
+        let max_step = epochs_elapsed.saturating_mul(MAX_CLOCK_STEP_PER_EPOCH_SECS);
+        self.advance_from_quorum_bounded(epoch, samples, quorum_threshold, 1, max_step)
     }
 }
 
@@ -340,5 +361,77 @@ mod tests {
             clk.advance_from_quorum_bounded(EpochId(3), &samples, 300, 15, 5),
             Some(1_045)
         );
+    }
+
+    #[test]
+    fn partition_safe_catchup_heals_100_epoch_gap_and_caps_spoofing() {
+        let start = 1_800_000_000u64;
+        // Scenario 1: honest 100-epoch partition (100 * 60s = 6_000s real elapsed time) recovers
+        // cleanly in a single call (unlike single-epoch advance_from_quorum which caps at +180s).
+        let mut honest_clk = ConsensusClock::new(start);
+        let honest_samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 400,
+                reported_unix: start + 6_000,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 400,
+                reported_unix: start + 6_005,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: 200,
+                reported_unix: start + 9_999_999,
+            },
+        ];
+        let recovered = honest_clk
+            .advance_from_quorum_partition_safe(EpochId(100), &honest_samples, 667)
+            .expect("quorum met");
+        assert_eq!(recovered, start + 6_005);
+        assert_eq!(honest_clk.last_epoch, EpochId(100));
+
+        // Stale or duplicate epoch is still rejected.
+        assert_eq!(
+            honest_clk.advance_from_quorum_partition_safe(EpochId(100), &honest_samples, 667),
+            None
+        );
+        assert_eq!(
+            honest_clk.advance_from_quorum_partition_safe(EpochId(50), &honest_samples, 667),
+            None
+        );
+
+        // Scenario 2: spoofed quorum reporting +1_000_000s across a 100-epoch gap is still capped
+        // strictly at 100 * MAX_CLOCK_STEP_PER_EPOCH_SECS (100 * 180s = 18_000s).
+        let mut spoof_clk = ConsensusClock::new(start);
+        let spoof_samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 700,
+                reported_unix: start + 1_000_000,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 300,
+                reported_unix: start + 2_000_000,
+            },
+        ];
+        let capped = spoof_clk
+            .advance_from_quorum_partition_safe(EpochId(100), &spoof_samples, 667)
+            .expect("quorum met");
+        assert_eq!(capped, start + 100 * MAX_CLOCK_STEP_PER_EPOCH_SECS);
+        assert_eq!(spoof_clk.last_epoch, EpochId(100));
+
+        // Scenario 3: single-epoch step matches legacy advance_from_quorum (capped at +180s).
+        let next_spoof = [ValidatorTimeSample {
+            validator: Address::from_bytes([1; 32]),
+            weight: 700,
+            reported_unix: capped + 5_000,
+        }];
+        let single_step = spoof_clk
+            .advance_from_quorum_partition_safe(EpochId(101), &next_spoof, 667)
+            .expect("quorum met");
+        assert_eq!(single_step, capped + MAX_CLOCK_STEP_PER_EPOCH_SECS);
     }
 }

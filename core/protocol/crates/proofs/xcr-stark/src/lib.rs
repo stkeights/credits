@@ -39,12 +39,22 @@
 //! (shielded pool, proofs of innocence, holder signals, and proof of reserves) live in
 //! `xcr-stark-circuits`.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Suite `0x01` (`PROOF_SUITE_GOLDILOCKS_SHA256_V1`), active verifier rules,
+//!   and default parameters are frozen; post-launch suite agility (`0x02..=0x05` via
+//!   `ProofEnvelope`) is safe ONLY through built-in governance activation.
+//!
 //! Everything here rests on hash functions and finite-field arithmetic, with no elliptic curves
 //! or pairings, so a quantum computer only gets generic (Grover-type) speedups:
 //!
 //! - **Field:** Goldilocks `p = 2^64 - 2^32 + 1` for the trace; challenges come from the cubic
 //!   extension (192 bits).
-//! - **Commitments:** SHA-256 Merkle trees. **Fiat-Shamir:** a SHA-256 transcript.
+//! - **Commitments:** SHA-256 Merkle trees (suite `0x01`, [`PROOF_SUITE_GOLDILOCKS_SHA256_V1`])
+//!   or SHA3-384 Merkle trees (suite `0x02`, [`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`], 128-bit
+//!   quantum BHT collision resistance). **Fiat-Shamir:** a matching SHA-256 ([`transcript::Transcript`])
+//!   or SHA3-384 ([`transcript::Transcript384`]) transcript. [`prove`] / [`verify`] execute
+//!   suite `0x01`; [`prove_384`] / [`verify_384`] execute suite `0x02`; [`prove_envelope`] /
+//!   [`verify_envelope`] dispatch both suites via [`ProofEnvelope`].
 //! - **Protocol:** DEEP-ALI with an FRI low-degree test (one fold by 2, then by 8; remainder sent in clear),
 //!   plus proof-of-work grinding before the queries.
 //! - **Zero knowledge:** the prover appends random rows to the trace (as many as the values the
@@ -62,7 +72,10 @@
 //! are chosen by; the previous set (blowup 16, 27 queries) met 128 conjectured bits but only 73
 //! proven.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod air;
 pub mod field;
@@ -72,8 +85,13 @@ pub mod par;
 pub mod poly;
 pub mod proof;
 pub mod prover;
+pub mod recursive;
 pub mod rpo;
 pub mod rpo_air;
+pub mod rpo_merkle;
+pub mod rpo_transcript;
+pub mod rpo_xmss;
+#[cfg(feature = "std")]
 pub mod soundness;
 pub mod transcript;
 
@@ -82,16 +100,196 @@ mod transcript_binding_tests;
 
 pub mod verifier;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 pub use air::{Air, BoundaryConstraint};
+use alloc::vec;
+use alloc::vec::Vec;
 pub use field::{FieldElement, Fp, Fp3};
-pub use proof::StarkProof;
-pub use prover::prove;
-pub use verifier::{VerifyError, verify};
+pub use merkle::Digest384;
+pub use proof::{Opening384, OpeningRpo, StarkProof, StarkProof384, StarkProofRpo};
+pub use prover::{prove, prove_384, prove_envelope, prove_rpo};
+pub use recursive::{
+    AGGREGATED_PROOF_VERSION, AggregatedProof, CommitteeMember, DOMAIN_RPO_STARK_STMT,
+    EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN, EPOCH_COMMITTEE_MAX_FAN_IN, EPOCH_COMMITTEE_MAX_VALIDATORS,
+    EPOCH_COMMITTEE_PROOF_VERSION, EPOCH_COMMITTEE_STATEMENT_BYTES, EpochCommitteeLayerShape,
+    EpochCommitteeTransitionProof, EpochCommitteeTransitionStatement, EpochCommitteeVote,
+    RecursiveVerifierAir, RpoStatement, RpoStatementAir, aggregate_rpo_proofs,
+    aggregate_rpo_proofs_with_suite, compute_committee_root, compute_epoch_vote_digest,
+    epoch_transition_vote_message, plan_epoch_committee_tree, prove_epoch_committee_transition,
+    prove_epoch_committee_transition_with_options, rpo_statement_trace, verify_aggregated_envelope,
+    verify_aggregated_proof, verify_epoch_committee_transition,
+    verify_epoch_committee_transition_envelope,
+};
+#[cfg(any(test, feature = "release-suite"))]
+pub use recursive::{
+    verify_aggregated_proof_unchecked_params, verify_epoch_committee_transition_unchecked_params,
+};
+pub use rpo_merkle::{DOMAIN_RPO_STARK_LEAF, DOMAIN_RPO_STARK_NODE, DigestRpo, RpoMerkleTree};
+pub use rpo_transcript::{DOMAIN_RPO_STARK_POW, DOMAIN_RPO_STARK_TRANSCRIPT, RpoTranscript};
+pub use rpo_xmss::{
+    RPO_WOTS_CHAINS, RPO_WOTS_LEN1, RPO_WOTS_LEN2, RPO_WOTS_W, RPO_XMSS_HEIGHT,
+    RPO_XMSS_MAX_LEAVES, RPO_XMSS_PUBLIC_KEY_BYTES, RPO_XMSS_SIGNATURE_BYTES,
+    RPO_XMSS_STEPS_PER_ROUND, RpoXmssError, RpoXmssKeypair, RpoXmssPublicKey, RpoXmssSignature,
+    leaf_index as rpo_xmss_leaf_index,
+};
+pub use verifier::{
+    MIN_VERIFIER_BLOWUP, MIN_VERIFIER_QUERIES, VerifyError, verify, verify_384, verify_envelope,
+    verify_rpo,
+};
+#[cfg(any(test, feature = "release-suite"))]
+pub use verifier::{
+    verify_384_unchecked_params, verify_envelope_unchecked_params, verify_rpo_unchecked_params,
+    verify_unchecked_params,
+};
 
 use field::GENERATOR;
+
+/// Active proof suite: Goldilocks field + DEEP-ALI/FRI + SHA-256 Merkle/transcript (`32 B`
+/// digests; ~85.33-bit quantum BHT collision bound).
+pub const PROOF_SUITE_GOLDILOCKS_SHA256_V1: u8 = 0x01;
+
+/// Post-quantum collision-hardened proof suite: Goldilocks field + DEEP-ALI/FRI + SHA3-384
+/// Merkle/transcript (`48 B` digests; 128-bit quantum BHT collision bound). Executed by
+/// [`prove_384`] / [`verify_384`] (and dispatched alongside suite `0x01` by [`prove_envelope`] /
+/// [`verify_envelope`]) using [`merkle::MerkleTree384`] and [`transcript::Transcript384`].
+pub const PROOF_SUITE_GOLDILOCKS_SHA3_384_V1: u8 = 0x02;
+
+/// Reserved Phase-2 suite hook: 31-bit field (Mersenne-31) + LogUp + WHIR / DEEP-FRI.
+pub const PROOF_SUITE_RESERVED_M31_WHIR_V2: u8 = 0x03;
+
+/// Active proof suite: recursive STARK batch proof aggregation (verifies multiple suite-`0x05`
+/// RPO-256 inner proofs inside an outer suite-`0x01` or suite-`0x02` STARK).
+pub const PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1: u8 = 0x04;
+
+/// Backwards-compatible alias for [`PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1`].
+pub const PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1: u8 = PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1;
+
+/// Active proof suite: Goldilocks field + DEEP-ALI/FRI + RPO-256 Merkle/transcript (`32 B`
+/// canonical digests of 4 Goldilocks limbs; STARK-friendly inner suite for recursive aggregation).
+pub const PROOF_SUITE_GOLDILOCKS_RPO256_V1: u8 = 0x05;
+
+/// Commitment and Fiat-Shamir digest mode (`Sha256` = 32 B legacy/fast, `Sha3_384` = 48 B
+/// providing 128-bit post-quantum BHT collision resistance, `Rpo256` = 32 B algebraic RPO-256
+/// for recursion-friendly inner proofs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DigestMode {
+    /// RFC 6234 SHA-256 (`32` bytes; `256 / 3 ≈ 85.33` bits quantum BHT collision resistance).
+    #[default]
+    Sha256,
+    /// FIPS 202 SHA3-384 (`48` bytes; `384 / 3 = 128.0` bits quantum BHT collision resistance).
+    Sha3_384,
+    /// RPO-256 over Goldilocks (`32` bytes; `4` canonical `Fp` limbs; `256 / 3 ≈ 85.33` bits BHT).
+    Rpo256,
+}
+
+impl DigestMode {
+    /// Output width in bytes (`32` or `48`).
+    #[inline]
+    pub const fn digest_bytes(self) -> usize {
+        match self {
+            Self::Sha256 | Self::Rpo256 => 32,
+            Self::Sha3_384 => 48,
+        }
+    }
+
+    /// Output width in bits (`256` or `384`).
+    #[inline]
+    pub const fn digest_bits(self) -> usize {
+        self.digest_bytes() * 8
+    }
+
+    /// Quantum BHT collision-resistance bound (`d / 3` bits).
+    #[inline]
+    pub const fn bht_collision_bits(self) -> f64 {
+        match self {
+            Self::Sha256 | Self::Rpo256 => 256.0 / 3.0,
+            Self::Sha3_384 => 128.0,
+        }
+    }
+
+    /// Corresponding [`ProofEnvelope`] suite identifier.
+    #[inline]
+    pub const fn suite_id(self) -> u8 {
+        match self {
+            Self::Sha256 => PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            Self::Sha3_384 => PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            Self::Rpo256 => PROOF_SUITE_GOLDILOCKS_RPO256_V1,
+        }
+    }
+
+    /// Resolves a [`ProofEnvelope`] suite identifier to its digest mode, if supported.
+    #[inline]
+    pub const fn from_suite_id(suite_id: u8) -> Option<Self> {
+        match suite_id {
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1 => Some(Self::Sha256),
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => Some(Self::Sha3_384),
+            PROOF_SUITE_GOLDILOCKS_RPO256_V1 => Some(Self::Rpo256),
+            _ => None,
+        }
+    }
+}
+
+/// Versioned, self-delimiting proof envelope (`P-02`) enabling seamless crypto-agility across
+/// hash widths and future Phase-2 proof systems without rewriting outer transaction layouts.
+///
+/// Wire encoding: `[suite_id: u8][payload_len: u32 LE][payload: payload_len bytes]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofEnvelope {
+    pub suite_id: u8,
+    pub payload: Vec<u8>,
+}
+
+impl ProofEnvelope {
+    #[inline]
+    pub const fn new(suite_id: u8, payload: Vec<u8>) -> Self {
+        Self { suite_id, payload }
+    }
+
+    /// Wraps a suite `0x01` ([`StarkProof`]) in a versioned envelope.
+    pub fn from_stark_proof(proof: &StarkProof) -> Self {
+        Self::new(PROOF_SUITE_GOLDILOCKS_SHA256_V1, proof.to_bytes())
+    }
+
+    /// Wraps a suite `0x02` ([`StarkProof384`]) in a versioned envelope.
+    pub fn from_stark_proof_384(proof: &StarkProof384) -> Self {
+        Self::new(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, proof.to_bytes())
+    }
+
+    /// Wraps a suite `0x05` ([`StarkProofRpo`]) in a versioned envelope.
+    pub fn from_stark_proof_rpo(proof: &StarkProofRpo) -> Self {
+        Self::new(PROOF_SUITE_GOLDILOCKS_RPO256_V1, proof.to_bytes())
+    }
+
+    /// Encodes the envelope as `[suite_id][payload_len_u32_le][payload]`.
+    pub fn encode(&self) -> Vec<u8> {
+        let len = u32::try_from(self.payload.len()).expect("proof envelope payload fits in u32");
+        let mut out = Vec::with_capacity(5 + self.payload.len());
+        out.push(self.suite_id);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    /// Decodes an envelope, rejecting truncated inputs, length overflow, or trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 5 {
+            return None;
+        }
+        let suite_id = bytes[0];
+        let len = u32::from_le_bytes(bytes[1..5].try_into().ok()?) as usize;
+        if bytes.len() != 5usize.checked_add(len)? {
+            return None;
+        }
+        Some(Self {
+            suite_id,
+            payload: bytes[5..].to_vec(),
+        })
+    }
+}
 
 /// Proof parameters. Prover and verifier must use the same ones (they are bound into the
 /// transcript).
@@ -121,6 +319,30 @@ impl StarkParams {
         remainder_degree: 16,
     };
 
+    /// Post-quantum-hardened parameter profile targeting >= 120 bits of proven quantum soundness
+    /// when paired with [`DigestMode::Sha3_384`] ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]):
+    /// `48` queries plus `20` grinding bits (`10` bits after Grover halving) and `128`-bit BHT
+    /// collision resistance (`384 / 3`).
+    pub const PQ_128: Self = Self {
+        blowup: 32,
+        queries: 48,
+        grinding_bits: 20,
+        fri_arity: 8,
+        remainder_degree: 16,
+    };
+
+    /// Recursion-friendly inner-proof parameter profile for suite `0x05` ([`DigestMode::Rpo256`]):
+    /// `fri_arity = 2` and `grinding_bits = 0` eliminate in-circuit grinding bit-decomposition,
+    /// while `48` queries at `blowup = 16` satisfy [`MIN_VERIFIER_QUERIES`] /
+    /// [`MIN_VERIFIER_BLOWUP`] and saturate RPO-256's `85.33`-bit quantum BHT collision bound.
+    pub const RECURSION_INNER: Self = Self {
+        blowup: 16,
+        queries: 48,
+        grinding_bits: 0,
+        fri_arity: 2,
+        remainder_degree: 16,
+    };
+
     /// Conjectured soundness in bits (the ethSTARK / FRI proximity-gap conjecture). Parameters
     /// are chosen by [`StarkParams::proven_security`] instead; see [`soundness`].
     pub fn conjectured_security_bits(&self) -> u32 {
@@ -141,7 +363,7 @@ impl StarkParams {
         }
     }
 
-    fn to_bytes(self) -> [u8; 20] {
+    pub(crate) fn to_bytes(self) -> [u8; 20] {
         let mut out = [0u8; 20];
         out[..4].copy_from_slice(&(self.blowup as u32).to_le_bytes());
         out[4..8].copy_from_slice(&(self.queries as u32).to_le_bytes());
@@ -250,12 +472,22 @@ impl Layout {
         }
         let zk = p.zk();
         let longest_period = periodic.iter().map(Vec::len).max().unwrap_or(0);
-        let n = (rows + zk)
+        let min_rows = rows
+            .checked_add(zk)
+            .ok_or(StarkError::InvalidParams("trace too long"))?;
+        let min_rem = p
+            .remainder_degree
+            .checked_mul(2)
+            .ok_or(StarkError::InvalidParams("remainder degree too large"))?;
+        let n = min_rows
             .max(longest_period)
-            .max(2 * p.remainder_degree)
+            .max(min_rem)
             .max(16)
-            .next_power_of_two();
-        let lde = n * p.blowup;
+            .checked_next_power_of_two()
+            .ok_or(StarkError::InvalidParams("trace too long"))?;
+        let lde = n
+            .checked_mul(p.blowup)
+            .ok_or(StarkError::InvalidParams("trace too long"))?;
         if lde.trailing_zeros() > field::TWO_ADICITY {
             return Err(StarkError::InvalidParams("trace too long"));
         }
@@ -298,8 +530,40 @@ impl Layout {
 
     /// The transcript's starting point: statement, public inputs, parameters and shape.
     pub fn transcript<A: Air>(&self, air: &A, params: &StarkParams) -> transcript::Transcript {
-        let mut t = transcript::Transcript::new(air.id().as_bytes());
-        t.absorb(&air.public_inputs());
+        self.init_transcript(air, params)
+    }
+
+    /// The suite `0x02` (SHA3-384) transcript's starting point: statement, public inputs,
+    /// parameters and shape.
+    pub fn transcript_384<A: Air>(
+        &self,
+        air: &A,
+        params: &StarkParams,
+    ) -> transcript::Transcript384 {
+        self.init_transcript(air, params)
+    }
+
+    /// The suite `0x05` (RPO-256) transcript's starting point: statement, public inputs,
+    /// parameters and shape.
+    pub fn transcript_rpo<A: Air>(
+        &self,
+        air: &A,
+        params: &StarkParams,
+    ) -> rpo_transcript::RpoTranscript {
+        self.init_transcript(air, params)
+    }
+
+    pub(crate) fn init_transcript<A: Air, T: transcript::FiatShamirTranscript>(
+        &self,
+        air: &A,
+        params: &StarkParams,
+    ) -> T {
+        let mut t = T::new(air.id().as_bytes());
+        if let Some(elems) = air.public_input_elements() {
+            t.absorb_elements(&elems);
+        } else {
+            t.absorb(&air.public_inputs());
+        }
         t.absorb(&params.to_bytes());
         let mut shape = Vec::with_capacity(24);
         shape.extend_from_slice(&(self.rows as u64).to_le_bytes());

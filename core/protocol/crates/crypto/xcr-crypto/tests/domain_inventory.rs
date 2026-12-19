@@ -84,6 +84,7 @@ fn domain_inventory_entries_are_unique_and_successors_are_reserved() {
     assert!(ACTIVE.contains(&"XCR.MESH.SEAL.V6"));
     assert!(ACTIVE.contains(&"XCR.STORAGE.STATE_ROOT.V3"));
     assert!(ACTIVE.contains(&"XCR.STORAGE.STATE_ROOT.V4"));
+    assert!(ACTIVE.contains(&"XCR.STORAGE.STATE_ROOT.V5"));
     assert!(ACTIVE.contains(&"XCR.CONSENSUS.SEAL_VOTE.V2"));
     assert!(ACTIVE.contains(&"XCR.CONSENSUS.SEAL_VOTE.V3"));
     assert!(ACTIVE.contains(&"XCR.STATE.WORK_RATE.V1"));
@@ -95,7 +96,7 @@ fn domain_inventory_entries_are_unique_and_successors_are_reserved() {
     assert!(ACTIVE.contains(&"XCR.HYBRID.ACCOUNT.V1"));
     assert_eq!(HYBRID_ML_DSA_CONTEXT, b"XCR.HYBRID.ACCOUNT.V1");
     assert!(RESERVED_SUCCESSORS.contains(&"XCR.MESH.SEAL.V7"));
-    assert!(RESERVED_SUCCESSORS.contains(&"XCR.STORAGE.STATE_ROOT.V5"));
+    assert!(RESERVED_SUCCESSORS.contains(&"XCR.STORAGE.STATE_ROOT.V6"));
     assert!(RESERVED_SUCCESSORS.contains(&"XCR.CONSENSUS.SEAL_VOTE.V4"));
     assert!(RESERVED_SUCCESSORS.contains(&"XCR.HYBRID.ACCOUNT.V2"));
 }

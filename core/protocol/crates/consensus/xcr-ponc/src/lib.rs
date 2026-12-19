@@ -33,6 +33,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 //! Fair-Launch **Proof of Network Compute (PoNC)** & **Protocol-Native Share-DAG**.
 //!
@@ -43,9 +44,12 @@
 //! - **Pool-Free Rewards:** Solo nodes insert lower-difficulty shares directly into the on-chain
 //!   Epoch Share-DAG and receive deterministic proportional payouts every epoch.
 
+extern crate alloc;
+
 pub mod difficulty;
 pub mod epoch_dag;
 pub mod forwarding_pay;
+pub mod payout_root;
 pub mod recursive_zk_fold_freeze;
 pub mod share;
 pub mod share_weight;
@@ -54,6 +58,7 @@ pub mod zk_fold_vm;
 
 use xcr_primitives::BITS_PER_CREDIT;
 
+#[allow(deprecated)]
 pub use difficulty::*;
 pub use epoch_dag::*;
 pub use forwarding_pay::{
@@ -62,11 +67,16 @@ pub use forwarding_pay::{
     MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH, MAX_RELAY_RECEIPTS_PER_BUNDLE,
     MIN_DISTINCT_RELAY_PEERS_DEVNET, MIN_DISTINCT_RELAY_PEERS_MAINNET, PHI_CEILING_GENESIS_BPS,
     PHI_FLOOR_GENESIS_BPS, PHI_FLOOR_MIN_BPS, PHI_GENESIS_BPS, PHI_HARD_CAP_BPS,
-    RELAY_RECEIPT_DIGEST_DOMAIN, RELAY_RECEIPT_DOMAIN, RELAY_RECEIPT_ROOT_DOMAIN, RelayTrafficKind,
-    SignedRelayReceipt, TARGET_GENESIS_MS, TARGET_MAX_MS, TARGET_WINDOW_EPOCHS,
-    compute_receipt_root, edge_relay_accepted, forwarding_weight, isqrt_u128, pin_state,
-    refuse_edge_relay, score_relay_receipts, split_forwarding_pool, split_reward_pools,
+    RELAY_CONTEXT_DIGEST_DOMAIN, RELAY_RECEIPT_DIGEST_DOMAIN, RELAY_RECEIPT_DOMAIN,
+    RELAY_RECEIPT_LEAF_DOMAIN, RELAY_RECEIPT_NODE_DOMAIN, RELAY_RECEIPT_ROOT_DOMAIN,
+    ReceiptInclusionProof, RelayScoringOptions, RelayTrafficKind, SignedRelayReceipt,
+    TARGET_GENESIS_MS, TARGET_MAX_MS, TARGET_WINDOW_EPOCHS, compute_receipt_root,
+    compute_relay_context_digest, edge_relay_accepted, forwarding_weight, isqrt_u128, pin_state,
+    prove_receipt_inclusion, refuse_edge_relay, score_relay_receipts,
+    score_relay_receipts_with_options, split_forwarding_pool, split_reward_pools,
+    verify_committed_receipt_subset, verify_receipt_inclusion,
 };
+pub use payout_root::*;
 pub use recursive_zk_fold_freeze::{
     PIN_AUTHOR, PIN_CTX, PIN_EPOCH, PIN_FOLD_0, PIN_FOLD_7, PIN_NONCE_0, PIN_NONCE_7, PIN_ROOT,
     PIN_SEED, PIN_SIGNAL_BITS, PIN_TX_COUNT, ZK_FOLD_CTX_DOMAIN, ZK_FOLD_CTX_DOMAIN_NEXT,
@@ -85,15 +95,19 @@ pub mod weights {
     pub use super::zk_fold_vm::*;
 }
 
-/// Initial Epoch 0 bootstrap issuance (`100.000000 XCR` per epoch across all Share-DAG workers).
-pub const INITIAL_EPOCH_EMISSION_BITS: u64 = 100 * BITS_PER_CREDIT;
+/// Initial Epoch 0 bootstrap issuance (`100 XCR` = `10^14` bits per epoch across all Share-DAG
+/// workers, at 12 decimal places).
+pub const INITIAL_EPOCH_EMISSION_BITS: u128 = 100 * BITS_PER_CREDIT;
 
-/// Perpetual tail emission: `5.000000 XCR` per epoch (2.628 M XCR a year). That is about 2.1% of
-/// supply in year 10, falling slowly as supply grows (about 1% near year 60), before fee burns.
-pub const TAIL_EPOCH_EMISSION_BITS: u64 = 5 * BITS_PER_CREDIT;
+/// Perpetual tail emission: `5 XCR` = `5 × 10^12` bits per epoch (2.628 M XCR a year). That is
+/// about 2.1% of supply in year 10, falling slowly as supply grows (about 1% near year 60), before
+/// fee burns.
+pub const TAIL_EPOCH_EMISSION_BITS: u128 = 5 * BITS_PER_CREDIT;
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 #[cfg(test)]

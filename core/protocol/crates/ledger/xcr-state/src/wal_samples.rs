@@ -39,7 +39,7 @@
 
 use xcr_contracts::wire::{SampleMode, Sampler};
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_primitives::{AccountState, Address, Amount, Hash32};
+use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
 use crate::records::*;
 use crate::wal_record::WalRecord;
@@ -138,8 +138,14 @@ impl Maker {
         Address::from_bytes(self.arr())
     }
 
+    fn u128(&mut self) -> u128 {
+        let lo = u128::from(self.s.next());
+        let hi = u128::from(self.s.next());
+        (hi << 64) | lo
+    }
+
     fn amt(&mut self) -> Amount {
-        Amount::from_bits(self.s.next())
+        Amount::from_bits(self.u128())
     }
 
     fn text(&mut self, min: usize, max: usize) -> String {
@@ -166,6 +172,7 @@ impl Maker {
             daily_spent: self.amt(),
             daily_limit: self.amt(),
             current_day: self.u64(),
+            last_touched_epoch: EpochId(self.u64()),
             aux_commitment: Hash32::ZERO,
         }
     }
@@ -194,7 +201,7 @@ impl Maker {
                 asset_id: self.hash(),
                 is_sell_asset: self.flag(),
                 remaining_units: self.u64() % 1_000_000,
-                price_bits_per_unit: 1 + self.u64() % 1_000_000_000,
+                price_bits_per_unit: 1 + u128::from(self.u64() % 1_000_000_000),
                 escrowed_xcr: self.amt(),
                 closed: self.flag(),
             })
@@ -312,6 +319,15 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ),
     ("SetWorkRate", work_rate, &[]),
     ("SetForwardingPhi", forwarding_phi, &[]),
+    ("SnapshotPqPool", snapshot_pq_pool, &[]),
+    ("RecordPayoutRoot", record_payout_root, &[]),
+    ("RecordArchivedBatchRoot", record_archived_batch_root, &[]),
+    ("RecordExtensionEntry", record_extension_entry, &[]),
+    ("RecordHolderTallyRoot", record_holder_tally_root, &[]),
+    ("UpsertSwapOffer", upsert_swap_offer, &[]),
+    ("RemoveSwapOffer", remove_swap_offer, &[]),
+    ("SetExtensionLocked", set_extension_locked, &[]),
+    ("Archive.StateSnapshot", archive_state_snapshot, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.

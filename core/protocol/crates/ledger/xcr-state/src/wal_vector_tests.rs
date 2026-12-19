@@ -107,6 +107,14 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::UpsertRecurringMandate { .. } => "UpsertRecurringMandate",
         WalRecord::SetWorkRate { .. } => "SetWorkRate",
         WalRecord::SetForwardingPhi { .. } => "SetForwardingPhi",
+        WalRecord::SnapshotPqPool { .. } => "SnapshotPqPool",
+        WalRecord::RecordPayoutRoot { .. } => "RecordPayoutRoot",
+        WalRecord::RecordArchivedBatchRoot { .. } => "RecordArchivedBatchRoot",
+        WalRecord::RecordExtensionEntry { .. } => "RecordExtensionEntry",
+        WalRecord::RecordHolderTallyRoot { .. } => "RecordHolderTallyRoot",
+        WalRecord::UpsertSwapOffer { .. } => "UpsertSwapOffer",
+        WalRecord::RemoveSwapOffer { .. } => "RemoveSwapOffer",
+        WalRecord::SetExtensionLocked { .. } => "SetExtensionLocked",
         WalRecord::UpsertLegacyState { .. } => "UpsertLegacyState",
         WalRecord::UpsertEstateEscrow { .. } => "UpsertEstateEscrow",
         WalRecord::SetKeyRecord { .. } => "SetKeyRecord",
@@ -115,10 +123,11 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::Archive(ArchiveRecord::Archive { .. }) => "Archive.Archive",
         WalRecord::Archive(ArchiveRecord::Revive { .. }) => "Archive.Revive",
         WalRecord::Archive(ArchiveRecord::Snapshot { .. }) => "Archive.Snapshot",
+        WalRecord::Archive(ArchiveRecord::StateSnapshot { .. }) => "Archive.StateSnapshot",
     }
 }
 
-const KIND_COUNT: usize = 51;
+const KIND_COUNT: usize = 60;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.
@@ -236,8 +245,15 @@ pub(super) fn leaf_lines() -> String {
                 address,
                 Some(record),
             )),
-            WalRecord::UpsertAccount { address, state, .. } => {
-                Some(crate::state_leaves::account_leaf_hash(address, state))
+            WalRecord::UpsertAccount {
+                address,
+                public_key,
+                state,
+            } => Some(crate::state_leaves::account_leaf_hash(
+                address, public_key, state,
+            )),
+            WalRecord::UpsertSwapOffer { offer } => {
+                Some(crate::state_leaves::swap_offer_leaf_hash(offer))
             }
             _ => continue,
         };

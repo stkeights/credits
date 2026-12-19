@@ -41,8 +41,8 @@ use crate::rpc::{NodeRpcRequest, NodeRpcResponse};
 use crate::rpc_inheritance::*;
 use xcr_crypto::SignatureScheme;
 use xcr_primitives::{
-    EpochId, LEGACY_KEM_CT_BYTES, LEGACY_NOTE_SEALED_BYTES, LegacyAllocation, LegacySplitPolicy,
-    MAX_LEGACY_RECIPIENTS,
+    EpochId, KEM_ALG_ML_KEM_768, LEGACY_KEM_CT_BYTES, LEGACY_NOTE_SEALED_BYTES,
+    LEGACY_POLICY_VERSION_V1, LegacyAllocation, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
 };
 
 #[test]
@@ -53,6 +53,7 @@ fn vault_legacy_cookie_and_genesis_header_rpcs_roundtrip_exact() {
     let alloc1 = LegacyAllocation {
         destination: Address::from_bytes([0x21; 32]),
         share_bps: 6_000,
+        kem_alg: KEM_ALG_ML_KEM_768,
         ephemeral_pub: [0x31; 32],
         view_tag: 7,
         kem_ciphertext: vec![0x42; LEGACY_KEM_CT_BYTES],
@@ -61,12 +62,14 @@ fn vault_legacy_cookie_and_genesis_header_rpcs_roundtrip_exact() {
     let alloc2 = LegacyAllocation {
         destination: Address::from_bytes([0x22; 32]),
         share_bps: 4_000,
+        kem_alg: KEM_ALG_ML_KEM_768,
         ephemeral_pub: [0; 32],
         view_tag: 0,
         kem_ciphertext: Vec::new(),
         sealed_note: [0; LEGACY_NOTE_SEALED_BYTES],
     };
     let policy = LegacySplitPolicy {
+        version: LEGACY_POLICY_VERSION_V1,
         owner,
         allocations: vec![alloc1.clone(), alloc2.clone()],
         inactivity_epochs: 525_600,
@@ -252,6 +255,7 @@ fn allocation(share_bps: u16, kem_len: usize) -> LegacyAllocation {
     LegacyAllocation {
         destination: Address::from_bytes([0x21; 32]),
         share_bps,
+        kem_alg: KEM_ALG_ML_KEM_768,
         ephemeral_pub: [0x31; 32],
         view_tag: 7,
         kem_ciphertext: vec![0x42; kem_len],
@@ -269,6 +273,7 @@ fn set_policy(clear: bool, allocations: Option<Vec<LegacyAllocation>>) -> NodeRp
         },
         clear,
         policy: allocations.map(|allocations| LegacySplitPolicy {
+            version: LEGACY_POLICY_VERSION_V1,
             owner: Address::from_bytes([1; 32]),
             allocations,
             inactivity_epochs: 525_600,
@@ -291,10 +296,12 @@ fn sent(request: &NodeRpcRequest) -> Vec<u8> {
 #[test]
 fn a_legacy_policy_request_clears_or_sets_and_its_shares_are_checked() {
     let kem = LEGACY_KEM_CT_BYTES;
+    let mut max_allocs = vec![allocation(312, kem); MAX_LEGACY_RECIPIENTS];
+    max_allocs[0].share_bps += 10_000 - 312 * MAX_LEGACY_RECIPIENTS as u16;
     let accepted = [
         set_policy(true, None),
         set_policy(false, Some(vec![allocation(10_000, 0)])),
-        set_policy(false, Some(vec![allocation(1, kem); MAX_LEGACY_RECIPIENTS])),
+        set_policy(false, Some(max_allocs)),
     ];
     for request in accepted {
         assert_eq!(NodeRpcRequest::decode(&sent(&request)), Some(request));
@@ -312,9 +319,15 @@ fn a_legacy_policy_request_clears_or_sets_and_its_shares_are_checked() {
         // A share outside 1..=10,000 basis points.
         set_policy(false, Some(vec![allocation(0, 0)])),
         set_policy(false, Some(vec![allocation(10_001, 0)])),
+        // Shares not summing to 10,000.
+        set_policy(false, Some(vec![allocation(9_999, 0)])),
+        set_policy(
+            false,
+            Some(vec![allocation(5_000, 0), allocation(4_999, 0)]),
+        ),
         // A ciphertext that is neither absent nor whole.
-        set_policy(false, Some(vec![allocation(5, kem - 1)])),
-        set_policy(false, Some(vec![allocation(5, kem + 1)])),
+        set_policy(false, Some(vec![allocation(10_000, kem - 1)])),
+        set_policy(false, Some(vec![allocation(10_000, kem + 1)])),
     ];
     for request in refused {
         assert_eq!(NodeRpcRequest::decode(&sent(&request)), None, "{request:?}");
@@ -335,11 +348,11 @@ fn a_cookie_refuses_nested_wrappers_and_genesis_unlocks() {
         inner: Box::new(NodeRpcRequest::GetStatus),
     });
     assert_eq!(NodeRpcRequest::decode(&sent(&admin)), None);
-    let unlock_legacy = cookie(NodeRpcRequest::UnlockMainnetGenesis {
-        btc_block_hash_hex: "00".repeat(32),
-        public_headline: "headline".to_owned(),
-    });
-    assert_eq!(NodeRpcRequest::decode(&sent(&unlock_legacy)), None);
+    let mut unlock_legacy = vec![175u8, 1, 2, 3, 4, 5, 6, 7, 8];
+    let inner_legacy = [7u8];
+    unlock_legacy.extend_from_slice(&(inner_legacy.len() as u32).to_le_bytes());
+    unlock_legacy.extend_from_slice(&inner_legacy);
+    assert_eq!(NodeRpcRequest::decode(&unlock_legacy), None);
     let unlock_headers = cookie(NodeRpcRequest::UnlockGenesisWithHeaders {
         headers: vec![[0xaa; 80]; xcr_consensus::MIN_GENESIS_CHAIN_HEADERS],
     });
@@ -383,26 +396,49 @@ fn replies_past_their_limits_are_refused() {
             ],
         };
     let most = MAX_LEGACY_RECIPIENTS;
-    let cases = [
-        (vault(MAX_VAULT_PENDING_WIRE), true),
-        (vault(MAX_VAULT_PENDING_WIRE + 1), false),
-        (status(most as u8), true),
-        (status(most as u8 + 1), false),
-        (
-            page(MAX_FINALIZED_LEGACY_PAGE, vec![allocation(1, 0)]),
-            true,
-        ),
-        (
-            page(MAX_FINALIZED_LEGACY_PAGE + 1, vec![allocation(1, 0)]),
-            false,
-        ),
-        (page(1, Vec::new()), false),
-        (page(1, vec![allocation(1, 0); most + 1]), false),
+    let accepted_cases = [
+        vault(MAX_VAULT_PENDING_WIRE),
+        status(most as u8),
+        page(MAX_FINALIZED_LEGACY_PAGE, vec![allocation(1, 0)]),
     ];
-    for (reply, accepted) in cases {
+    for reply in accepted_cases {
         let mut raw = Vec::new();
         reply.encode_into(&mut raw);
-        assert_eq!(NodeRpcResponse::decode(&raw), accepted.then_some(reply));
+        assert_eq!(NodeRpcResponse::decode(&raw), Some(reply));
+    }
+    let refused_status = status(most as u8 + 1);
+    let mut raw = Vec::new();
+    refused_status.encode_into(&mut raw);
+    assert_eq!(NodeRpcResponse::decode(&raw), None);
+
+    // Over-limit pending withdrawals in VaultInfo (tag 110).
+    let mut over_vault = vec![110u8];
+    over_vault.extend_from_slice(&[0u8; 32 + 16 + 8 + 8 + 1]);
+    over_vault.push((MAX_VAULT_PENDING_WIRE + 1) as u8);
+    over_vault.extend(std::iter::repeat_n(
+        0u8,
+        (MAX_VAULT_PENDING_WIRE + 1) * (8 + 32 + 16 + 8),
+    ));
+    over_vault.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(NodeRpcResponse::decode(&over_vault), None);
+
+    // Over-limit entries in FinalizedLegacyPage (tag 112).
+    let mut over_page = Vec::new();
+    page(MAX_FINALIZED_LEGACY_PAGE, vec![allocation(1, 0)]).encode_into(&mut over_page);
+    over_page[1 + 4 + 4] = (MAX_FINALIZED_LEGACY_PAGE + 1) as u8;
+    assert_eq!(NodeRpcResponse::decode(&over_page), None);
+
+    // Empty or over-limit allocations inside a FinalizedLegacyEntryWire.
+    for bad_allocs in [0u8, (most + 1) as u8] {
+        let mut bad_page = vec![112u8];
+        bad_page.extend_from_slice(&1u32.to_le_bytes());
+        bad_page.extend_from_slice(&0u32.to_le_bytes());
+        bad_page.push(1); // 1 entry
+        bad_page.extend_from_slice(&[1u8; 32]);
+        bad_page.extend_from_slice(&568_820u64.to_le_bytes());
+        bad_page.extend_from_slice(&[0x77; 32]);
+        bad_page.push(bad_allocs);
+        assert_eq!(NodeRpcResponse::decode(&bad_page), None);
     }
 }
 

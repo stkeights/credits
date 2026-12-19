@@ -42,10 +42,11 @@
 //!
 //! To add an item, add its variant to [`SyncItem`] and one line here with a new tag.
 
+use alloc::vec::Vec;
 use xcr_codec::wire_table;
 use xcr_consensus::COMMITTEE_DECODE_BOUND;
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Epoch, Hash, I64, List32, NonEmptyBytes, Pubkey, U64, Unique32,
+    Addr, Amt, Bundle, Epoch, Hash, I128, List32, NonEmptyBytes, Pubkey, U64, Unique32,
 };
 
 use super::fields::{Account, HandoverCert, Header, Reserves, SEAT, SealCert, SealShares, Share};
@@ -56,7 +57,7 @@ wire_table! {
     1 => Header {
         active_epoch: Epoch, settled_epoch: Epoch, active_epoch_seed: Hash,
         circulating_supply: Amt, total_burned: Amt, endurance_balance: Amt,
-        unsettled_fee_bits: I64, seal_time_unix: U64,
+        unsettled_fee_bits: I128, seal_time_unix: U64,
     },
     2 => CommitteeMember { address: Addr, public_key: Pubkey, weight: U64 },
     3 => ActiveShare { share: Share, author_pubkey: Pubkey, reward_pubkey: Pubkey },
@@ -92,6 +93,7 @@ wire_table! {
 /// The item kept from a newer release, written back exactly as it arrived.
 pub(super) mod unrecognized {
     use super::SyncItem;
+    use alloc::vec::Vec;
 
     pub(crate) fn unrecognized_len(item: &SyncItem) -> usize {
         match item {

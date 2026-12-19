@@ -56,7 +56,13 @@
 //! A credit whose Account does not exist (it may have been archived) is not made: the money
 //! stays held by the pledge and is tried again at every later seal.
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::group_pledges::group_pledge_join_digest;
 use xcr_contracts::key_rotation::may_act;
@@ -68,12 +74,16 @@ use xcr_contracts::milestone_pledges::{
 use xcr_crypto::Signature;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{
-    LedgerState, MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED,
-    MILESTONE_VETOED, StoredMilestonePledge, WalRecord,
+    ArchivedAccountStub, LedgerState, MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN,
+    MILESTONE_REFUNDED, MILESTONE_VETOED, StoredMilestonePledge, WalRecord,
 };
 use xcr_wire_protocol::rpc::{MAX_MILESTONE_PLEDGE_LIST, NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split,
+    debit_balance_checked, reject, require_weight_fee, unchanged,
+};
 
 /// A receipt that is not accepted and not prefixed "rejected:" (a repeated request).
 fn refused(state: &LedgerState, id: Hash32, amount: Amount, message: &str) -> Outcome {
@@ -163,15 +173,12 @@ pub fn create(
     if let Err(e) = validate_deadline(*deadline_unix, ctx.now_unix) {
         return reject(state, id, &e.to_string());
     }
-    if *fee < ctx.min_fee {
-        return reject(state, id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, id, "fee below weight-scaled minimum");
     }
-    let Some(new_balance) = state
-        .accounts
-        .get(creator)
-        .and_then(|p| p.state.balance.checked_sub(*fee))
-    else {
-        return reject(state, id, "creator Pocket missing or short of the fee");
+    let new_balance = match debit_balance_checked(state, creator, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, id, err),
     };
     let split = charge_split(ctx.legacy_supply_floor_bps, *fee);
     // This one record takes the fee from the creator and stores the pledge.
@@ -233,9 +240,9 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         .is_some_and(|s| backer_pubkey.verify(expected.as_bytes(), &s));
     if !may_act(state, backer, backer_pubkey)
         || expected != *pledge_id
-        || !sig_ok
         || amount.is_zero()
-        || *fee < ctx.min_fee
+        || require_weight_fee(req, *fee, ctx).is_err()
+        || !sig_ok
     {
         return reject(state, *pledge_id, "invalid contribution to a group pledge");
     }
@@ -252,11 +259,9 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     let Some(total_cost) = amount.checked_add(*fee) else {
         return reject(state, *pledge_id, "overflow");
     };
-    let Some(balance) = state.accounts.get(backer).map(|p| p.state.balance) else {
-        return reject(state, *pledge_id, "backer Pocket not found");
-    };
-    let Some(new_balance) = balance.checked_sub(total_cost) else {
-        return reject(state, *pledge_id, "insufficient backer balance");
+    let new_balance = match debit_balance_checked(state, backer, total_cost) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *pledge_id, err),
     };
     let mut pledge = pledge.clone();
     if let Err(e) = add_pledge(&mut pledge.pledges, *backer, *amount) {
@@ -345,8 +350,8 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     if !may_act(state, backer, backer_pubkey) || expected != id || !sig_ok {
         return reject(state, id, "invalid veto signature");
     }
-    if *fee < ctx.min_fee {
-        return reject(state, id, "fee below the network minimum");
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, id, "fee below weight-scaled minimum");
     }
     match pledge.status {
         MILESTONE_FUNDED => {}
@@ -380,16 +385,14 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         }
         (Err(at), false) => pledge.vetoes.insert(at, *backer),
     }
-    let Some(balance) = state.accounts.get(backer).map(|p| p.state.balance) else {
-        return reject(state, id, "backer Pocket not found");
-    };
-    let Some(new_balance) = balance.checked_sub(*fee) else {
-        return reject(state, id, "insufficient balance for the fee");
+    let new_balance = match debit_balance_checked(state, backer, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, id, err),
     };
     let pot = pledge.total_pledged();
     let weight = vetoed_weight(&pledge.pledges, &pledge.vetoes);
     let unreleased = Amount::from_bits(pot.bits() - pledge.released_amount().bits());
-    let passes = veto_passes(weight, u128::from(pot.bits()));
+    let passes = veto_passes(weight, pot.bits());
     let message = if passes {
         // Every tranche not yet released is cancelled, one that was due and waiting for the
         // beneficiary's Account included. The refunds are decided here and paid by the
@@ -412,7 +415,7 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         format!(
             "veto recorded on `{}`: {} of {} pledged has vetoed; more than half stops it",
             pledge.title,
-            Amount::from_bits(weight.min(u128::from(u64::MAX)) as u64).format_symbolic(),
+            Amount::from_bits(weight).format_symbolic(),
             pot.format_symbolic()
         )
     };
@@ -512,12 +515,10 @@ fn milestone_pledge_status(
         released_tranches: p.released_tranches,
         total_pledged: pot,
         released_amount: released,
-        held_amount: Amount::from_bits(p.held_bits().min(u128::from(u64::MAX)) as u64),
+        held_amount: Amount::from_bits(p.held_bits()),
         backer_count: p.pledges.len() as u16,
         veto_count: p.vetoes.len() as u16,
-        veto_weight: Amount::from_bits(
-            vetoed_weight(&p.pledges, &p.vetoes).min(u128::from(u64::MAX)) as u64,
-        ),
+        veto_weight: Amount::from_bits(vetoed_weight(&p.pledges, &p.vetoes)),
         veto_refund,
         backer_pledged: backer
             .and_then(|b| pledged_by(&p.pledges, b))
@@ -536,26 +537,37 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::ListMilestonePledges { address } = req else {
         unreachable!("dispatched by request type")
     };
-    let mut found: Vec<(Hash32, String, u8, u8)> = state
-        .milestone_pledges
-        .values()
-        .filter_map(|p| {
-            let relation = u8::from(p.creator == *address)
-                | (u8::from(p.beneficiary == *address) << 1)
-                | (u8::from(p.pledges.iter().any(|(b, _)| b == address)) << 2);
-            (relation != 0).then(|| (p.group_pledge_id, p.title.clone(), p.status, relation))
-        })
-        .collect();
-    // Live first (open, then funded), then the ones that ended; by id within each.
-    found.sort_by_key(|(id, _, status, _)| {
-        (
-            !matches!(*status, MILESTONE_OPEN | MILESTONE_FUNDED),
-            *status,
-            *id,
-        )
-    });
-    let truncated = found.len() > MAX_MILESTONE_PLEDGE_LIST;
-    found.truncate(MAX_MILESTONE_PLEDGE_LIST);
+    let cap = MAX_MILESTONE_PLEDGE_LIST.min(MAX_READ_PAGE_ITEMS);
+    let mut found: Vec<(Hash32, String, u8, u8)> = Vec::with_capacity(cap);
+    let mut truncated = false;
+    for p in state.milestone_pledges.values() {
+        let relation = u8::from(p.creator == *address)
+            | (u8::from(p.beneficiary == *address) << 1)
+            | (u8::from(p.pledges.iter().any(|(b, _)| b == address)) << 2);
+        if relation == 0 {
+            continue;
+        }
+        let item = (p.group_pledge_id, p.title.clone(), p.status, relation);
+        let key = (
+            !matches!(item.2, MILESTONE_OPEN | MILESTONE_FUNDED),
+            item.2,
+            item.0,
+        );
+        let pos = found
+            .binary_search_by_key(&key, |x| {
+                (!matches!(x.2, MILESTONE_OPEN | MILESTONE_FUNDED), x.2, x.0)
+            })
+            .unwrap_or_else(|i| i);
+        if pos < cap {
+            found.insert(pos, item);
+            if found.len() > cap {
+                found.pop();
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
     Outcome::Answer(NodeRpcResponse::MilestonePledgeList {
         pledges: found,
         truncated,
@@ -582,23 +594,19 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
 /// (an Account paid by two pledges at one seal is credited twice), exactly as if each record
 /// were written before the next pledge is looked at.
 pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
-    // Balances the records already returned set, over the state's own.
     let mut written: BTreeMap<Address, Amount> = BTreeMap::new();
-    let balance = |written: &BTreeMap<Address, Amount>, addr: &Address| {
-        state
-            .accounts
-            .get(addr)
-            .map(|p| written.get(addr).copied().unwrap_or(p.state.balance))
-    };
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
     let mut records = Vec::new();
+    let mut processed = 0usize;
     for pledge in state.milestone_pledges.values().filter(|p| p.is_live()) {
+        if processed >= MAX_SWEEP_ITEMS_PER_SEAL {
+            break;
+        }
         let id = pledge.group_pledge_id;
         let mut pledge = pledge.clone();
         let mut credits: Vec<(Address, Amount)> = Vec::new();
         let mut dirty = false;
         if pledge.status == MILESTONE_OPEN && time_unix >= pledge.deadline_unix {
-            // A join that reaches the goal funds the pledge at once, so an open pledge at its
-            // deadline is below its goal.
             pledge.status = MILESTONE_REFUNDED;
             pledge.owed = pledge.pledges.clone();
             dirty = true;
@@ -608,15 +616,26 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
                 let released = usize::from(pledge.released_tranches);
                 let due = tranches_due(&pledge.tranches, time_unix);
                 if due > released {
-                    let pay: u64 = tranche_amounts(pledge.total_pledged(), &pledge.tranches)
+                    let pay: u128 = tranche_amounts(pledge.total_pledged(), &pledge.tranches)
                         [released..due]
                         .iter()
                         .map(|a| a.bits())
                         .sum();
-                    let credited = balance(&written, &pledge.beneficiary)
-                        .and_then(|b| b.checked_add(Amount::from_bits(pay)));
-                    if let Some(new_balance) = credited {
-                        credits.push((pledge.beneficiary, new_balance));
+                    let prev = written.get(&pledge.beneficiary).copied();
+                    if credit_account_or_archived(
+                        state,
+                        &mut written,
+                        &mut stubs,
+                        &pledge.beneficiary,
+                        Amount::from_bits(pay),
+                    )
+                    .is_ok()
+                    {
+                        if let Some(new_balance) = written.get(&pledge.beneficiary).copied()
+                            && Some(new_balance) != prev
+                        {
+                            credits.push((pledge.beneficiary, new_balance));
+                        }
                         pledge.released_tranches = due as u8;
                         if due == pledge.tranches.len() {
                             pledge.status = MILESTONE_COMPLETED;
@@ -627,14 +646,24 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
             }
             MILESTONE_REFUNDED | MILESTONE_VETOED => {
                 let mut still_owed = Vec::new();
-                for (backer, amount) in std::mem::take(&mut pledge.owed) {
-                    let credited = balance(&written, &backer).and_then(|b| b.checked_add(amount));
-                    match credited {
-                        Some(new_balance) => {
+                for (backer, amount) in core::mem::take(&mut pledge.owed) {
+                    if processed >= MAX_SWEEP_ITEMS_PER_SEAL {
+                        still_owed.push((backer, amount));
+                        continue;
+                    }
+                    let prev = written.get(&backer).copied();
+                    if credit_account_or_archived(state, &mut written, &mut stubs, &backer, amount)
+                        .is_ok()
+                    {
+                        if let Some(new_balance) = written.get(&backer).copied()
+                            && Some(new_balance) != prev
+                        {
                             credits.push((backer, new_balance));
-                            dirty = true;
                         }
-                        None => still_owed.push((backer, amount)),
+                        dirty = true;
+                        processed += 1;
+                    } else {
+                        still_owed.push((backer, amount));
                     }
                 }
                 pledge.owed = still_owed;
@@ -647,16 +676,14 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
         if !pledge.is_live() {
             pledge.closed_unix = time_unix;
         }
-        // Writing the record sets these balances, in this order.
-        for (addr, new_balance) in &credits {
-            written.insert(*addr, *new_balance);
-        }
         records.push(WalRecord::UpsertMilestonePledge {
             tx_id: id,
             pledge,
             account_updates: credits,
             fee_burned: Amount::ZERO,
         });
+        processed += 1;
     }
+    records.extend(archive_stub_record(stubs));
     records
 }

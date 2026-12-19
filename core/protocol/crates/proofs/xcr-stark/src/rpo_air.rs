@@ -48,6 +48,7 @@
 use crate::air::{Air, BoundaryConstraint};
 use crate::field::{FieldElement, Fp};
 use crate::rpo::{self, ALPHA, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH, apply_mds};
+use alloc::vec::Vec;
 
 /// Rows per permutation.
 pub const CYCLE: usize = 8;

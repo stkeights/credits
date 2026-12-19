@@ -43,20 +43,25 @@
 //!
 //! To add a message, add its variant to [`P2pMessage`] and one line here with a new tag.
 
+#![allow(deprecated)]
+
+use alloc::vec::Vec;
 use xcr_codec::wire_table;
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Bytes, Epoch, ExactBytes, Hash, Kem, List32, NonEmptyBytes, Pubkey, Raw,
-    Str, U8, U32, U64, Unique32,
+    Addr, Amt, Bundle, Bytes, Epoch, Flag, Hash, Kem, List8, List32, NonEmptyBytes, Pubkey, Raw,
+    U8, U16, U32, U64, Unique32,
 };
 use xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
 
 use super::fields::{
-    BtcHeaders, DagOrderCertCodec, DagOrderVoteCodec, DagVertexCodec, FastTx, FramedItem,
-    GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr, PacketBounded, PacketBoundedBytes,
-    Peer, Proof, Proposal, QuorumCert, RelayReceiptCodec, Reserves, SealCert, SealShares, Share,
-    SockAddr, Vote, VoteV2,
+    BtcHeaders, DagOrderCertCodec, DagOrderVoteCodec, DagVertexCodec, EncryptedEnvelopeCodec,
+    FastTx, GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr, PacketBounded,
+    PacketBoundedBytes, Peer, Proof, Proposal, QuorumCert, RangeU32, RelayReceiptCodec, Reserves,
+    SealCert, SealLinkItem, SealShares, Share, SockAddr, SyncPageItems, SyncRangeItems, Vote,
+    VoteV2,
 };
 use super::*;
+use crate::rpc::fields::AtMost;
 use crate::rpc_node_update::{
     MAX_RELEASE_CHUNK_WIRE_BYTES, MAX_RELEASE_MANIFEST_WIRE_BYTES, MAX_RELEASE_MERKLE_PROOF_LEN,
 };
@@ -80,14 +85,11 @@ wire_table! {
     10 => SyncChunkRequest { snapshot_id: U64, page: U32 },
     11 => SyncChunkResponse {
         snapshot_id: U64, page: U32, total_pages: U32,
-        items: List32(0..=MAX_SYNC_PAGE_ITEMS, FramedItem),
+        items: SyncPageItems,
     } if page < total_pages,
     13 => CommitSummary { recent_tx_ids: List32(0..=64, Hash) },
     14 => RequestCommits { missing_tx_ids: List32(0..=64, Hash) },
     15 => RequestSenderCommits { sender: Addr, from_nonce: U64 },
-    16 => AnnounceGenesisBeacon {
-        btc_block_hash_hex: Str(256), public_headline: Str(512), timestamp_unix: U64,
-    },
     17 => GossipStealthOutput {
         one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, kem_ciphertext: Kem,
     },
@@ -96,7 +98,6 @@ wire_table! {
         kem_ciphertext: Kem,
     },
     21 => ValidatorKeyBundle { bundle: Bundle },
-    22 => GossipStealthAddress { meta_bytes: ExactBytes(STEALTH_META_ADDRESS_BYTES) },
     23 => RequestStealthAddress { id: Hash },
     24 => ReliableGossip { id: U64, payload: GossipPayload },
     25 => GossipAck { id: U64 },
@@ -124,24 +125,20 @@ wire_table! {
     },
     48 => SealHandoverVote { vote: HandoverVoteCodec },
     49 => SealHandover { certificate: HandoverCert },
-    50 => SealLinkProof { link: FramedItem },
+    50 => SealLinkProof { link: SealLinkItem },
     60 => PoolSpendVoteRequest {
         request_id: U64, tx_bytes: NonEmptyBytes(crate::rpc::MAX_PQ_POOL_TX_BYTES),
     },
     61 => PoolSpendCommit { tx_id: Hash, certificate: QuorumCert },
-    62 => SealPoolSpends {
-        spends: Unique32(0..=MAX_SEAL_POOL_SPENDS, Hash),
-        releases: Unique32(0..=MAX_SEAL_POOL_RELEASES, Hash),
-    },
     63 => RequestSealPoolSpends { digest: Hash },
     64 => RequestPoolSpends { ids: Unique32(1..=MAX_REQUESTED_POOL_SPENDS, Hash) },
     65 => GossipSketch {
-        kind: U8, epoch: Epoch, salt_nonce: U64,
-        short_ids: List32(0..=MAX_GOSSIP_SKETCH_IDS, U64),
+        kind: AtMost(1), epoch: Epoch, salt_nonce: U64,
+        short_ids: Unique32(0..=MAX_GOSSIP_SKETCH_IDS, U64),
     },
     66 => RequestSketchMissing {
-        kind: U8, epoch: Epoch, salt_nonce: U64,
-        missing_short_ids: List32(1..=MAX_GOSSIP_SKETCH_IDS, U64),
+        kind: AtMost(1), epoch: Epoch, salt_nonce: U64,
+        missing_short_ids: Unique32(1..=MAX_GOSSIP_SKETCH_IDS, U64),
     },
     67 => SealVoteV2 { vote: VoteV2 },
     68 => AnnounceTransportLocators {
@@ -159,7 +156,26 @@ wire_table! {
         cert: DagOrderCertCodec, ordered_ops: Unique32(0..=MAX_SEAL_OPS, Hash),
     },
     75 => RequestBftDagBatch { epoch: Epoch, wave: U64, batch_digest: Hash },
-    26 | 44 => [Hello, GenesisSeal] via super::message_special,
+    76 => ConsensusTxOp { tx: NonEmptyBytes(MAX_CONSENSUS_TX_BYTES) },
+    77 => EncryptedTxEnvelope { envelope: EncryptedEnvelopeCodec },
+    78 => CompactBlockAnnounce {
+        epoch: Epoch, seal_id: Hash, nonce: U64,
+        short_ids: Unique32(0..=MAX_COMPACT_BLOCK_SHORT_IDS, Raw),
+    },
+    79 => SyncRangeRequest {
+        root: Hash, shard_id: U16, start_key: Hash, end_key: Hash,
+        max_items: RangeU32(1..=MAX_SYNC_RANGE_ITEMS as u32),
+        max_bytes: RangeU32(1..=MAX_SYNC_RANGE_BYTES as u32),
+    } if start_key <= end_key,
+    80 => SyncRangeResponse {
+        root: Hash, items: SyncRangeItems,
+        boundary_proof: Bytes(MAX_SYNC_BOUNDARY_PROOF_BYTES), has_more: Flag,
+    },
+    81 => FinalityCommitCompact {
+        tx: FastTx, fee_worker: Amt, fee_burned: Amt, batch_id: Hash,
+        merkle_proof: List8(0..=MAX_COMPACT_FINALITY_PROOF_DEPTH, Hash),
+    },
+    26 | 44 | 62 => [Hello, GenesisSeal, SealPoolSpends] via super::message_special,
 }
 
 impl P2pMessage {

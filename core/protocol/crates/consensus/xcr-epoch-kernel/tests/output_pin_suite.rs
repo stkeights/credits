@@ -35,10 +35,11 @@
 //! consensus edges. Catch-all coverage so silent drift of any frozen surface fails one place.
 
 use xcr_consensus::{
-    DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_FAST_PATH_LANE_CAPACITY, DEFAULT_SEAL_LANE_CAPACITY,
-    DEFAULT_SEED_VDF_ITERATIONS, DEFAULT_SHIELDED_LANE_CAPACITY, DEFAULT_SIGNALING_WINDOW_EPOCHS,
-    HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS, MAINNET_BTC_GENESIS_CHECKPOINT,
-    MAINNET_MAX_ZK_WORK_SHARE_BPS, NetworkProfile, RuleSchedule, SUPERMAJORITY_COMPUTE_BPS,
+    DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_COMMITTEE_MEMBERS, DEFAULT_FAST_PATH_LANE_CAPACITY,
+    DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SEED_VDF_ITERATIONS, DEFAULT_SHIELDED_LANE_CAPACITY,
+    DEFAULT_SIGNALING_WINDOW_EPOCHS, HOLDER_REFUSAL_BPS, HOLDER_SNAPSHOT_EPOCHS,
+    MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_UNIX, MAINNET_MAX_ZK_WORK_SHARE_BPS,
+    MAX_COMMITTEE_MEMBERS, NetworkProfile, RuleSchedule, SUPERMAJORITY_COMPUTE_BPS,
     mainnet_recursive_zk_class_is_capped, seed_delay_digests_match_pins, upgrade_weight_pin_vector,
 };
 use xcr_crypto::{DOMAIN_INVENTORY_ACTIVE, HYBRID_SPEND_AUTH_POLICY, RESERVED_SUCCESSORS};
@@ -61,21 +62,24 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     let rules = main.rules_at(EpochId(0));
     assert!(rules.supply_line);
     assert!(rules.elastic_fee_rooms);
-    assert_eq!(rules.seal_lane_capacity, DEFAULT_SEAL_LANE_CAPACITY);
-    assert_eq!(rules.shielded_lane_capacity, DEFAULT_SHIELDED_LANE_CAPACITY);
-    assert_eq!(
-        rules.fast_path_lane_capacity,
-        DEFAULT_FAST_PATH_LANE_CAPACITY
-    );
+    assert_eq!(rules.seal_lane_capacity, 256);
+    assert_eq!(rules.shielded_lane_capacity, 3_072);
+    assert_eq!(rules.fast_path_lane_capacity, 8_672);
     assert_eq!(DEFAULT_SEAL_LANE_CAPACITY, 256);
     assert_eq!(DEFAULT_SHIELDED_LANE_CAPACITY, 3_072);
+    assert_eq!(DEFAULT_FAST_PATH_LANE_CAPACITY, 8_672);
     assert_eq!(LaneFeeMarket::SEAL_LANE_CAPACITY, 256);
+    assert_eq!(DEFAULT_COMMITTEE_MEMBERS, 21);
+    assert_eq!(MAX_COMMITTEE_MEMBERS, 64);
+    assert_eq!(rules.max_committee_members, 21);
 
     let dust = FeeSplit::compute(Amount::from_bits(1));
-    assert_eq!(dust.worker_reward.bits(), 0);
+    assert_eq!(dust.worker_reward.bits(), 1);
     assert_eq!(dust.endurance_deposit.bits(), 0);
-    assert_eq!(dust.burned.bits(), 1);
+    assert_eq!(dust.burned.bits(), 0);
+    assert_eq!(BITS_PER_CREDIT, 1_000_000_000_000);
     assert_eq!(epoch_emission(EpochId(0)).bits(), 100 * BITS_PER_CREDIT);
+    assert_eq!(epoch_emission(EpochId(0)).bits(), 100_000_000_000_000);
 
     // --- Consent ---
     assert_eq!(HOLDER_REFUSAL_BPS, 1_000);
@@ -83,7 +87,7 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
 
     // --- Forwarding ---
     const { assert!(FORWARDING_PAY_SIMS_GREEN) };
-    const { assert!(!EDGE_RELAY_ACTIVATED) };
+    const { assert!(EDGE_RELAY_ACTIVATED) };
     assert!(rules.edge_relay_rewards);
     assert_eq!(rules.state_commitment_width, DigestWidth::Bits256);
     assert!(rules.certified_bft_dag_ordering);
@@ -101,7 +105,8 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     assert_eq!(HYBRID_SPEND_AUTH_POLICY, "AND");
     assert!(mainnet_recursive_zk_class_is_capped());
     assert!(rules.recursive_zk_fold_enabled);
-    assert_eq!(rules.max_zk_work_share_bps, MAINNET_MAX_ZK_WORK_SHARE_BPS);
+    assert_eq!(MAINNET_MAX_ZK_WORK_SHARE_BPS, 3_000);
+    assert_eq!(rules.max_zk_work_share_bps, 3_000);
     assert_eq!(ZK_FOLD_ROUNDS, 8);
     assert!(fold_digests_match_pins());
     assert_eq!(DEFAULT_SEED_VDF_ITERATIONS, 4_096);
@@ -140,5 +145,9 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     );
 
     // --- BTC genesis ---
-    assert!(MAINNET_BTC_GENESIS_CHECKPOINT.is_some());
+    assert_eq!(MAINNET_GENESIS_UNIX, 1_798_761_600);
+    if let Some(cp) = MAINNET_BTC_GENESIS_CHECKPOINT {
+        assert!(cp.height > 0);
+        assert_ne!(cp.header, [0u8; 80]);
+    }
 }

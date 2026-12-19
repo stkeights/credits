@@ -34,6 +34,10 @@
 //! **On-chain safety vaults.**
 //!
 //! `VaultState` deposits, queued withdrawals, and a WOTS+ guardian emergency cancel.
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{
     Keypair, OneTimeLeafStore, PublicKey, Signature, SignatureScheme, chain_domain_hash,
 };

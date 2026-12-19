@@ -36,6 +36,8 @@
 //! weight is capped, and the quorum their votes must reach.
 
 use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Active validator elected from the sliding-window Epoch Share-DAG (no staking monopoly).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,26 +48,47 @@ pub struct QuorumMember {
     pub wan_rtt_ms: u16,
 }
 
-/// Largest committee that votes on finality in one epoch (`docs/QUANTUM_READINESS.md` item 7): with
+/// Default genesis committee size that votes on finality in one epoch (`21` members): with
 /// quantum-safe hybrid votes (about 3.4 KB each) a quorum certificate of 21 members still fits
-/// one transport packet.
-pub const MAX_COMMITTEE_MEMBERS: usize = 21;
+/// one 64 KiB transport packet.
+pub const DEFAULT_COMMITTEE_MEMBERS: usize = 21;
 
-/// Continuous unsealed 60-second intervals (`4,320` = 72 hours) before the prolonged-silence
-/// quorum threshold may step down (`SR-20`).
+/// Maximum committee size supported per epoch (`64` members), matching
+/// [`crate::sharding::MIN_SAFE_VALIDATORS_PER_SHARD`] so BFT-safe sharding is reachable.
+pub const MAX_COMMITTEE_MEMBERS: usize = 64;
+
+/// Fixed top-K candidate pool bound (`60` epochs × `192` shares = `11,520`) for deterministic
+/// `O(N log N)` committee selection.
+pub const MAX_ELECTION_CANDIDATES: usize = 11_520;
+
+/// Legacy constant retained as deprecated after deleting the `SR-20` quorum step-down.
+#[deprecated(
+    since = "0.5.7",
+    note = "SR-20 quorum step-down removed; quorum never drops below floor(2W/3)+1"
+)]
 pub const PROLONGED_SILENCE_START_INTERVALS: u64 = 4_320;
 
-/// Unsealed intervals per reduction step (`360` = 6 hours) after
-/// [`PROLONGED_SILENCE_START_INTERVALS`] (`SR-20`).
+/// Legacy constant retained as deprecated after deleting the `SR-20` quorum step-down.
+#[deprecated(
+    since = "0.5.7",
+    note = "SR-20 quorum step-down removed; quorum never drops below floor(2W/3)+1"
+)]
 pub const PROLONGED_SILENCE_STEP_INTERVALS: u64 = 360;
 
-/// Minimum verified PoNC CPU shares required before the prolonged-silence quorum threshold
-/// relaxes below `floor(2 * W / 3) + 1` (`SR-20`).
+/// Legacy constant retained as deprecated after deleting the `SR-20` quorum step-down.
+#[deprecated(
+    since = "0.5.7",
+    note = "SR-20 quorum step-down removed; quorum never drops below floor(2W/3)+1"
+)]
 pub const MIN_PROLONGED_SILENCE_CPU_SHARES: usize = 64;
 
 /// Maximum validator seats admitted from any single public `/16` IPv4 (including IPv4-mapped
-/// IPv6 `::ffff:a.b.c.d`) or `/48` IPv6 routing prefix during committee candidate filtering.
+/// IPv6 `::ffff:a.b.c.d`) or `/32` IPv6 routing prefix during committee candidate filtering.
 pub const MAX_VALIDATORS_PER_SUBNET: usize = 2;
+
+/// Maximum validator seats admitted with unknown/relayed (`None`) IP addresses during committee
+/// candidate filtering so unknown-IP Sybils can never capture a BFT quorum.
+pub const MAX_UNKNOWN_IP_VALIDATORS: usize = 2;
 
 /// Canonical routing-prefix bucket used to cap single-datacenter cloud VM concentration while
 /// exempting local loopback and unspecified addresses.
@@ -73,7 +96,7 @@ pub const MAX_VALIDATORS_PER_SUBNET: usize = 2;
 pub enum IpSubnetBucket {
     Loopback,
     V4Slash16([u8; 2]),
-    V6Slash48([u8; 6]),
+    V6Slash32([u8; 4]),
 }
 
 impl IpSubnetBucket {
@@ -82,58 +105,82 @@ impl IpSubnetBucket {
     ///   [`Self::Loopback`] so local multi-node test setups never throttle.
     /// - IPv4 `a.b.c.d` and IPv4-mapped IPv6 `::ffff:a.b.c.d` (`ip.to_canonical()`) both map to
     ///   [`Self::V4Slash16([a, b])`] so dual-stack cloud hosts cannot double their seat quota.
-    /// - All other IPv6 addresses map to [`Self::V6Slash48`] (first 48 bits, big-endian).
-    pub fn of_ip(ip: std::net::IpAddr) -> Self {
+    /// - All other IPv6 addresses map to [`Self::V6Slash32`] (first 32 bits, big-endian, matching
+    ///   RIR ISP/cloud allocation granularity so a single `/32` cloud block cannot farm `/48`s).
+    pub fn of_ip(ip: core::net::IpAddr) -> Self {
         let canonical = ip.to_canonical();
         if canonical.is_loopback() || canonical.is_unspecified() {
             return Self::Loopback;
         }
         match canonical {
-            std::net::IpAddr::V4(v4) => {
+            core::net::IpAddr::V4(v4) => {
                 let octets = v4.octets();
                 Self::V4Slash16([octets[0], octets[1]])
             }
-            std::net::IpAddr::V6(v6) => {
+            core::net::IpAddr::V6(v6) => {
                 let octets = v6.octets();
-                Self::V6Slash48([
-                    octets[0], octets[1], octets[2], octets[3], octets[4], octets[5],
-                ])
+                Self::V6Slash32([octets[0], octets[1], octets[2], octets[3]])
+            }
+        }
+    }
+}
+
+/// Equalizes every candidate with `weight >= min_weight.max(1)` to `weight = 1` during the
+/// initial launch window (`epoch.0 < launch_equal_seat_epochs`), giving every distinct
+/// PoNC-verified worker one equal lottery ticket and one equal voting seat while leaving epoch
+/// mining rewards untouched.
+///
+/// **Sybil cap:** Callers MUST gate candidates by verified PoNC difficulty (e.g.
+/// [`crate::MAINNET_GENESIS_CPU_ZERO_BITS`] = 13) and subnet diversity
+/// ([`filter_candidates_by_subnet_cap`]); candidates below `min_weight` are zeroed out during the
+/// launch window so dust identities cannot dilute equal seats.
+pub fn equalize_launch_hour_weights_with_floor(
+    epoch: EpochId,
+    launch_equal_seat_epochs: u64,
+    min_weight: u64,
+    candidates: &mut [QuorumMember],
+) {
+    let floor = min_weight.max(1);
+    if epoch.0 < launch_equal_seat_epochs {
+        for m in candidates.iter_mut() {
+            if m.weight >= floor {
+                m.weight = 1;
+            } else {
+                m.weight = 0;
             }
         }
     }
 }
 
 /// Equalizes every positive-weight candidate to `weight = 1` during the initial launch window
-/// (`epoch.0 < launch_equal_seat_epochs`), giving every distinct PoNC-verified worker one equal
-/// lottery ticket and one equal voting seat while leaving epoch mining rewards untouched.
+/// (`epoch.0 < launch_equal_seat_epochs`), delegating to
+/// [`equalize_launch_hour_weights_with_floor`] with `min_weight = 1`.
+///
+/// **Sybil cap:** See [`equalize_launch_hour_weights_with_floor`].
 pub fn equalize_launch_hour_weights(
     epoch: EpochId,
     launch_equal_seat_epochs: u64,
     candidates: &mut [QuorumMember],
 ) {
-    if epoch.0 < launch_equal_seat_epochs {
-        for m in candidates.iter_mut() {
-            if m.weight > 0 {
-                m.weight = 1;
-            }
-        }
-    }
+    equalize_launch_hour_weights_with_floor(epoch, launch_equal_seat_epochs, 1, candidates);
 }
 
-/// Filters committee candidates by public `/16` IPv4 and `/48` IPv6 subnet diversity:
+/// Filters committee candidates by public `/16` IPv4 and `/32` IPv6 subnet diversity:
 /// - Orders candidates deterministically by `(member.weight DESC, member.address ASC)` before
 ///   counting per-subnet admissions, then restores deterministic `address ASC` order.
-/// - Admits all [`IpSubnetBucket::Loopback`] and `None` entries without limit, and at most
-///   `max_per_subnet.max(1)` entries per [`IpSubnetBucket::V4Slash16`] or
-///   [`IpSubnetBucket::V6Slash48`] bucket.
+/// - Admits all [`IpSubnetBucket::Loopback`] entries without limit (local test networks), caps
+///   `None` (unknown/relayed IP) seats at [`MAX_UNKNOWN_IP_VALIDATORS`]` .min(max_per_subnet.max(1))`
+///   so unknown-IP Sybils cannot capture a BFT quorum, and admits at most `max_per_subnet.max(1)`
+///   entries per [`IpSubnetBucket::V4Slash16`] or [`IpSubnetBucket::V6Slash32`] bucket.
 /// - If `candidates.len() >= 3` and strict subnet capping would leave fewer than `3` candidates,
 ///   admits overflow candidates in rank order up to `3` total seats so a small single-LAN
 ///   bootstrap never stalls below the 3-member BFT minimum.
 pub fn filter_candidates_by_subnet_cap(
-    mut candidates: Vec<(QuorumMember, Option<std::net::IpAddr>)>,
+    mut candidates: Vec<(QuorumMember, Option<core::net::IpAddr>)>,
     max_per_subnet: usize,
 ) -> Vec<QuorumMember> {
     let cap = max_per_subnet.max(1);
+    let unknown_cap = MAX_UNKNOWN_IP_VALIDATORS.min(cap);
     let total_candidates = candidates.len();
     candidates.sort_by(|(a, _), (b, _)| {
         b.weight
@@ -141,12 +188,21 @@ pub fn filter_candidates_by_subnet_cap(
             .then_with(|| a.address.cmp(&b.address))
     });
     let mut bucket_counts: BTreeMap<IpSubnetBucket, usize> = BTreeMap::new();
+    let mut unknown_ip_count = 0usize;
     let mut admitted: Vec<QuorumMember> = Vec::with_capacity(total_candidates);
     let mut overflow: Vec<QuorumMember> = Vec::new();
     for (member, maybe_ip) in candidates {
         match maybe_ip.map(IpSubnetBucket::of_ip) {
-            None | Some(IpSubnetBucket::Loopback) => {
+            Some(IpSubnetBucket::Loopback) => {
                 admitted.push(member);
+            }
+            None => {
+                if unknown_ip_count < unknown_cap {
+                    unknown_ip_count += 1;
+                    admitted.push(member);
+                } else {
+                    overflow.push(member);
+                }
             }
             Some(bucket) => {
                 let count = bucket_counts.entry(bucket).or_insert(0);
@@ -167,9 +223,63 @@ pub fn filter_candidates_by_subnet_cap(
     admitted
 }
 
+/// Compact 1-indexed Fenwick tree (Binary Indexed Tree) over `u128` weights for `O(log N)`
+/// deterministic weighted sampling without replacement (no `Vec::remove` `O(kN)` `memmove`).
+struct WeightFenwick {
+    tree: Vec<u128>,
+    highest_bit: usize,
+}
+
+impl WeightFenwick {
+    fn new(weights: &[u64]) -> Self {
+        let n = weights.len();
+        let mut tree = vec![0u128; n + 1];
+        for (i, &w) in weights.iter().enumerate() {
+            let idx = i + 1;
+            tree[idx] += u128::from(w);
+            let parent = idx + idx.isolate_lowest_one();
+            if parent <= n {
+                tree[parent] += tree[idx];
+            }
+        }
+        let highest_bit = if n == 0 {
+            0
+        } else {
+            1usize << (usize::BITS - 1 - n.leading_zeros())
+        };
+        Self { tree, highest_bit }
+    }
+
+    fn sub(&mut self, index: usize, delta: u128) {
+        let n = self.tree.len() - 1;
+        let mut idx = index + 1;
+        while idx <= n {
+            self.tree[idx] = self.tree[idx].saturating_sub(delta);
+            idx += idx.isolate_lowest_one();
+        }
+    }
+
+    /// Returns the smallest 0-based index `i` whose prefix sum `sum(0..=i) > target`.
+    fn find_by_prefix(&self, mut target: u128) -> usize {
+        let n = self.tree.len() - 1;
+        let mut idx = 0usize;
+        let mut bit = self.highest_bit;
+        while bit > 0 {
+            let next = idx + bit;
+            if next <= n && self.tree[next] <= target {
+                target -= self.tree[next];
+                idx = next;
+            }
+            bit >>= 1;
+        }
+        idx.min(n - 1)
+    }
+}
+
 /// Draws up to `max_members` of `candidates` without replacement, each draw in proportion to
-/// weight, deterministically from `seed`. Integer arithmetic only, so every node computes the
-/// same committee.
+/// weight, deterministically from `seed`. Bounds input to the top [`MAX_ELECTION_CANDIDATES`] by
+/// `(weight DESC, address ASC)` via `select_nth_unstable_by` and uses a Fenwick tree for
+/// `O(N log N)` total work with zero `Vec::remove` shifts. Integer arithmetic only.
 fn draw_committee(
     mut candidates: Vec<QuorumMember>,
     epoch: EpochId,
@@ -179,8 +289,19 @@ fn draw_committee(
     if candidates.len() <= max_members {
         return candidates;
     }
+    if candidates.len() > MAX_ELECTION_CANDIDATES {
+        candidates.select_nth_unstable_by(MAX_ELECTION_CANDIDATES - 1, |a, b| {
+            b.weight
+                .cmp(&a.weight)
+                .then_with(|| a.address.cmp(&b.address))
+        });
+        candidates.truncate(MAX_ELECTION_CANDIDATES);
+    }
     candidates.sort_by_key(|m| m.address);
-    let mut remaining: u128 = candidates.iter().map(|m| m.weight as u128).sum();
+    let weights: Vec<u64> = candidates.iter().map(|m| m.weight).collect();
+    let mut remaining: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    let mut fenwick = WeightFenwick::new(&weights);
+    let mut slots: Vec<Option<QuorumMember>> = candidates.into_iter().map(Some).collect();
     let mut chosen = Vec::with_capacity(max_members);
     for round in 0..max_members as u32 {
         if remaining == 0 {
@@ -195,18 +316,14 @@ fn draw_committee(
             ],
         );
         let draw = u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes"));
-        let mut target = draw % remaining;
-        let mut pick = candidates.len() - 1;
-        for (i, m) in candidates.iter().enumerate() {
-            if target < m.weight as u128 {
-                pick = i;
-                break;
-            }
-            target -= m.weight as u128;
+        let target = draw % remaining;
+        let pick = fenwick.find_by_prefix(target);
+        if let Some(member) = slots[pick].take() {
+            let w = u128::from(member.weight);
+            fenwick.sub(pick, w);
+            remaining -= w;
+            chosen.push(member);
         }
-        let member = candidates.remove(pick);
-        remaining -= member.weight as u128;
-        chosen.push(member);
     }
     chosen
 }
@@ -273,7 +390,20 @@ impl QuorumCommittee {
                 false
             }
         });
-        let total_weight_u128: u128 = members.iter().map(|m| u128::from(m.weight)).sum();
+        let mut total_weight_u128: u128 = members.iter().map(|m| u128::from(m.weight)).sum();
+        while total_weight_u128 > u128::from(u64::MAX) {
+            let mut all_one = true;
+            for m in &mut members {
+                m.weight = (m.weight >> 1).max(1);
+                if m.weight > 1 {
+                    all_one = false;
+                }
+            }
+            total_weight_u128 = members.iter().map(|m| u128::from(m.weight)).sum();
+            if all_one {
+                break;
+            }
+        }
         let total_weight = u64::try_from(total_weight_u128).unwrap_or(u64::MAX);
         let threshold_u128 = (total_weight_u128 * 2) / 3 + 1;
         let quorum_latency_ms = if members.is_empty() {
@@ -464,8 +594,7 @@ impl QuorumCommittee {
                 }
             }
         } else {
-            let mut dir_map: HashMap<Address, (PublicKey, u16)> =
-                HashMap::with_capacity(directory.len());
+            let mut dir_map: BTreeMap<Address, (PublicKey, u16)> = BTreeMap::new();
             for &(addr, pk, rtt_ms) in directory {
                 dir_map.entry(addr).or_insert((pk, rtt_ms));
             }
@@ -550,29 +679,41 @@ impl QuorumCommittee {
             && let Some(prev) = prev_committee
         {
             let prev_addrs: BTreeSet<Address> = prev.members().iter().map(|m| m.address).collect();
-            let mut active_incumbents: Vec<(Hash32, QuorumMember)> = Vec::new();
+            let raw_pool_weight: u128 = pool.iter().map(|m| u128::from(m.weight)).sum();
+            let per_miner_cap = (raw_pool_weight / 3).max(1);
+            let total_pool_weight: u128 = pool
+                .iter()
+                .map(|m| u128::from(m.weight).min(per_miner_cap))
+                .sum();
+            // Require retained incumbents to hold at least 1/4 of the average candidate weight
+            // (with each miner's contribution capped at 1/3 of the pool) so >4*cap equal miners
+            // retain cohort stability while 1-dust-share Sybil incumbents cannot cling to seats.
+            let min_incumbent_weight: u128 =
+                (total_pool_weight / (u128::from(pool.len() as u64) * 4)).max(1);
+            let mut eligible_incumbents: Vec<QuorumMember> = Vec::new();
             let mut challengers: Vec<QuorumMember> = Vec::with_capacity(pool.len());
             for m in pool {
-                if prev_addrs.contains(&m.address) {
-                    let score = domain_hash(
-                        "XCR.CONSENSUS.COHORT_ROTATION.V1",
-                        &[
-                            seed.as_bytes(),
-                            &next_epoch.0.to_le_bytes(),
-                            m.address.as_bytes(),
-                        ],
-                    );
-                    active_incumbents.push((score, m));
+                if prev_addrs.contains(&m.address) && u128::from(m.weight) >= min_incumbent_weight {
+                    eligible_incumbents.push(m);
                 } else {
                     challengers.push(m);
                 }
             }
-            active_incumbents.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            for (idx, (_, member)) in active_incumbents.into_iter().enumerate() {
-                if idx < keep_limit {
-                    selected.push(member);
-                } else {
-                    challengers.push(member);
+            let cohort_seed = domain_hash(
+                "XCR.CONSENSUS.COHORT_ROTATION.V1",
+                &[seed.as_bytes(), &next_epoch.0.to_le_bytes()],
+            );
+            let retained = draw_committee(
+                eligible_incumbents.clone(),
+                next_epoch,
+                &cohort_seed,
+                keep_limit,
+            );
+            let retained_addrs: BTreeSet<Address> = retained.iter().map(|m| m.address).collect();
+            selected.extend(retained);
+            for m in eligible_incumbents {
+                if !retained_addrs.contains(&m.address) {
+                    challengers.push(m);
                 }
             }
             pool = challengers;
@@ -638,11 +779,35 @@ impl QuorumCommittee {
         self.total_weight
     }
 
+    /// Byzantine fault-tolerant quorum threshold in `u128`: `floor(2 * W / 3) + 1`.
+    #[inline]
+    pub const fn quorum_threshold_u128(&self) -> u128 {
+        (self.total_weight_u128 * 2) / 3 + 1
+    }
+
     /// Byzantine fault-tolerant quorum threshold: `floor(2 * W / 3) + 1`, computed in `u128`
     /// so large weights `> u64::MAX / 2` never saturate early to `1/3` (`CONS-06`).
     #[inline]
     pub const fn quorum_threshold(&self) -> u64 {
-        let q = (self.total_weight_u128 * 2) / 3 + 1;
+        let q = self.quorum_threshold_u128();
+        if q > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            q as u64
+        }
+    }
+
+    /// Optimistic 1-RTT fast-finality threshold in `u128` (`C-01`): `floor(5 * W / 6) + 1`.
+    #[inline]
+    pub const fn optimistic_quorum_threshold_u128(&self) -> u128 {
+        (self.total_weight_u128 * 5) / 6 + 1
+    }
+
+    /// Optimistic 1-RTT fast-finality threshold (`C-01`): `floor(5 * W / 6) + 1`, computed in
+    /// `u128` so large weights never overflow.
+    #[inline]
+    pub const fn optimistic_quorum_threshold(&self) -> u64 {
+        let q = self.optimistic_quorum_threshold_u128();
         if q > u64::MAX as u128 {
             u64::MAX
         } else {
@@ -656,43 +821,113 @@ impl QuorumCommittee {
         self.quorum_latency_ms
     }
 
-    /// Prolonged-silence quorum threshold (`SR-20`): keeps strict `floor(2 * W / 3) + 1` across
-    /// all normal rounds and partitions shorter than 72 continuous hours (`4,320` unsealed
-    /// intervals) or lacking `64` verified PoNC CPU shares, then steps down every 6 hours (`360`
-    /// intervals) by `max(W / 24, 1)` while staying strictly above half of total committee
-    /// weight (`floor(W / 2) + 1`) so two disjoint groups cannot both certify.
+    /// Strict BFT safety: quorum never drops below `floor(2W/3)+1`; prolonged outages recover via
+    /// `C-03` inactivity leak or social checkpoint.
+    ///
+    /// The legacy `SR-20` time-based quorum step-down has been removed so two conflicting forks
+    /// can never be certified during an extended network partition.
     pub fn quorum_threshold_after_silence(
         &self,
-        silent_intervals: u64,
-        verified_cpu_shares: usize,
+        _silent_intervals: u64,
+        _verified_cpu_shares: usize,
     ) -> u64 {
-        let strict = self.quorum_threshold();
-        if silent_intervals < PROLONGED_SILENCE_START_INTERVALS
-            || verified_cpu_shares < MIN_PROLONGED_SILENCE_CPU_SHARES
-            || self.total_weight() == 0
-        {
-            return strict;
-        }
-        let steps = u128::from(
-            (silent_intervals - PROLONGED_SILENCE_START_INTERVALS)
-                / PROLONGED_SILENCE_STEP_INTERVALS,
-        ) + 1;
-        let step_reduction = u128::from((self.total_weight() / 24).max(1));
-        let reduction = steps.saturating_mul(step_reduction);
-        // Strictly above half, using the same weight the strict quorum uses, so two disjoint
-        // groups cannot both reach it.
-        let floor = self.total_weight_u128 / 2 + 1;
-        let reduced = u128::from(strict).saturating_sub(reduction);
-        let q = reduced.max(floor).min(u128::from(strict));
-        if q > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            q as u64
-        }
+        self.quorum_threshold()
     }
 }
 
+// ---------------------------------------------------------------------------------------------- //
+// C-02: Secret Post-Quantum Hash-Chain VRF Sortition                                             //
+// ---------------------------------------------------------------------------------------------- //
+
+/// Default length of a validator's SHA3-256 hash chain for `C-02` PQ VRF sortition.
+pub const VRF_CHAIN_LEN: u32 = 256;
+
+/// Derives the public VRF anchor `A = H^chain_len(seed)` via iterated SHA3-256 (`C-02`).
+pub fn vrf_anchor_from_seed(seed: &[u8; 32], chain_len: u32) -> [u8; 32] {
+    let mut cur = *seed;
+    for _ in 0..chain_len {
+        cur = xcr_crypto::sha3_256(&cur);
+    }
+    cur
+}
+
+/// Computes the secret reveal `s_slot = H^(chain_len - slot)(seed)` for `slot <= chain_len` (`C-02`).
+pub fn vrf_reveal_for_slot(seed: &[u8; 32], chain_len: u32, slot: u32) -> Option<[u8; 32]> {
+    let steps = chain_len.checked_sub(slot)?;
+    Some(vrf_anchor_from_seed(seed, steps))
+}
+
+/// Verifies that `H^slot(reveal) == anchor` in constant time (`C-02`).
+/// Rejects `slot == 0` and `slot > VRF_CHAIN_LEN`.
+pub fn vrf_verify_reveal(anchor: &[u8; 32], reveal: &[u8; 32], slot: u32) -> bool {
+    if slot == 0 || slot > VRF_CHAIN_LEN {
+        return false;
+    }
+    let computed = vrf_anchor_from_seed(reveal, slot);
+    xcr_crypto::ct_eq_slice(&computed, anchor)
+}
+
+/// Incremental `O(slot - prev_slot)` verification: checks `prev_slot < slot <= VRF_CHAIN_LEN`,
+/// `slot - prev_slot <= VRF_CHAIN_LEN`, and `H^(slot - prev_slot)(reveal) == prev_reveal` in
+/// constant time (`C-02`).
+pub fn vrf_verify_step(
+    prev_reveal: &[u8; 32],
+    prev_slot: u32,
+    reveal: &[u8; 32],
+    slot: u32,
+) -> bool {
+    if slot <= prev_slot || slot > VRF_CHAIN_LEN || (slot - prev_slot) > VRF_CHAIN_LEN {
+        return false;
+    }
+    let delta = slot - prev_slot;
+    let computed = vrf_anchor_from_seed(reveal, delta);
+    xcr_crypto::ct_eq_slice(&computed, prev_reveal)
+}
+
+/// Computes the VRF sortition output `SHA3-256("XCR-VRF-v1" || beacon || share_id || reveal)` (`C-02`).
+pub fn vrf_output(beacon: &Hash32, share_id: &Hash32, reveal: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 10 + 32 + 32 + 32];
+    buf[..10].copy_from_slice(b"XCR-VRF-v1");
+    buf[10..42].copy_from_slice(beacon.as_bytes());
+    buf[42..74].copy_from_slice(share_id.as_bytes());
+    buf[74..106].copy_from_slice(reveal);
+    xcr_crypto::sha3_256(&buf)
+}
+
+/// Exact integer `256`-bit check for `y_top128 * total_weight < target_committee * weight * 2^128`
+/// (`C-02`). Uses zero floating-point arithmetic and never overflows.
+pub fn vrf_is_selected(
+    output: &[u8; 32],
+    weight: u128,
+    total_weight: u128,
+    target_committee: u32,
+) -> bool {
+    if weight == 0 || total_weight == 0 || target_committee == 0 {
+        return false;
+    }
+    let Some(rhs_hi) = u128::from(target_committee).checked_mul(weight) else {
+        // `target_committee * weight >= 2^128` => `rhs >= 2^256 > y_top128 * total_weight`.
+        return true;
+    };
+    let y_top128 = u128::from_be_bytes(output[..16].try_into().expect("16 bytes"));
+    let mask = 0xffff_ffff_ffff_ffffu128;
+    let a_lo = y_top128 & mask;
+    let a_hi = y_top128 >> 64;
+    let b_lo = total_weight & mask;
+    let b_hi = total_weight >> 64;
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+    let (mid, carry1) = lh.overflowing_add(hl);
+    let (_lo, carry2) = ll.overflowing_add(mid << 64);
+    let lhs_hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
+    // Since `rhs = (rhs_hi, 0)`, `(lhs_hi, lhs_lo) < (rhs_hi, 0)` iff `lhs_hi < rhs_hi`.
+    lhs_hi < rhs_hi
+}
+
 #[cfg(test)]
+#[allow(deprecated)]
 mod prolonged_silence_tests {
     use super::*;
 
@@ -747,44 +982,59 @@ mod prolonged_silence_tests {
     }
 
     #[test]
-    fn quorum_threshold_after_silence_steps_down_and_floors_above_half() {
-        let committee = sample_committee(&[120, 120, 120, 120, 120, 120]); // W = 720, W/24 = 30
+    fn quorum_threshold_after_silence_never_drops_below_strict_two_thirds() {
+        let committee = sample_committee(&[120, 120, 120, 120, 120, 120]); // W = 720
         let strict = committee.quorum_threshold(); // 481
-        let floor = (committee.total_weight() / 2) + 1; // 361 (> 360 = W/2)
         assert_eq!(strict, 481);
-        assert_eq!(floor, 361);
 
-        // Step 1 at 72h (4,320 intervals): 481 - 30 = 451.
-        let t0 = committee.quorum_threshold_after_silence(
+        // SR-20 deleted: even after arbitrary prolonged silence, quorum stays strictly floor(2W/3)+1.
+        for intervals in [
+            0,
             PROLONGED_SILENCE_START_INTERVALS,
-            MIN_PROLONGED_SILENCE_CPU_SHARES,
-        );
-        assert_eq!(t0, 451);
-
-        // Step 2 at 78h (4,680 intervals): 481 - 60 = 421.
-        let t1 = committee.quorum_threshold_after_silence(
             PROLONGED_SILENCE_START_INTERVALS + PROLONGED_SILENCE_STEP_INTERVALS,
-            MIN_PROLONGED_SILENCE_CPU_SHARES,
-        );
-        assert_eq!(t1, 421);
-        assert!(t1 < t0);
-
-        // Smooth monotonic descent across 6-hour steps, strictly above half the weight.
-        let mut prev = strict;
-        for step in 0..20u64 {
-            let intervals =
-                PROLONGED_SILENCE_START_INTERVALS + step * PROLONGED_SILENCE_STEP_INTERVALS;
-            let cur = committee
-                .quorum_threshold_after_silence(intervals, MIN_PROLONGED_SILENCE_CPU_SHARES);
-            assert!(cur <= prev);
-            assert!(cur >= floor);
-            assert!(u128::from(cur) * 2 > u128::from(committee.total_weight()));
-            prev = cur;
+            PROLONGED_SILENCE_START_INTERVALS + 1_000_000,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                committee
+                    .quorum_threshold_after_silence(intervals, MIN_PROLONGED_SILENCE_CPU_SHARES),
+                strict
+            );
         }
-        assert_eq!(
-            committee.quorum_threshold_after_silence(u64::MAX, MIN_PROLONGED_SILENCE_CPU_SHARES),
-            floor
-        );
+    }
+
+    #[test]
+    fn pq_hash_chain_vrf_sortition_round_trips_and_selects_exactly() {
+        let seed = [0x42u8; 32];
+        let anchor = vrf_anchor_from_seed(&seed, VRF_CHAIN_LEN);
+        assert!(vrf_reveal_for_slot(&seed, VRF_CHAIN_LEN, VRF_CHAIN_LEN + 1).is_none());
+
+        let r1 = vrf_reveal_for_slot(&seed, VRF_CHAIN_LEN, 1).unwrap();
+        let r5 = vrf_reveal_for_slot(&seed, VRF_CHAIN_LEN, 5).unwrap();
+        assert!(vrf_verify_reveal(&anchor, &r1, 1));
+        assert!(vrf_verify_reveal(&anchor, &r5, 5));
+        assert!(!vrf_verify_reveal(&anchor, &r5, 4));
+        assert!(vrf_verify_step(&r1, 1, &r5, 5));
+        assert!(!vrf_verify_step(&r1, 1, &r1, 1));
+        assert!(!vrf_verify_step(&r5, 5, &r1, 1));
+        assert!(!vrf_verify_reveal(&anchor, &anchor, 0));
+        assert!(!vrf_verify_reveal(&anchor, &r1, VRF_CHAIN_LEN + 1));
+        assert!(!vrf_verify_reveal(&anchor, &r1, u32::MAX));
+        assert!(!vrf_verify_step(&r1, 1, &r5, VRF_CHAIN_LEN + 1));
+        assert!(!vrf_verify_step(&r1, 1, &r5, u32::MAX));
+
+        let out = vrf_output(&Hash32([0xaa; 32]), &Hash32([0xbb; 32]), &r5);
+        assert_ne!(out, [0u8; 32]);
+
+        // Exact boundary checks for 50% selection probability:
+        let mut just_below = [0u8; 32];
+        just_below[..16].copy_from_slice(&((1u128 << 127) - 1).to_be_bytes());
+        let mut exact_half = [0u8; 32];
+        exact_half[..16].copy_from_slice(&(1u128 << 127).to_be_bytes());
+        assert!(vrf_is_selected(&just_below, 1, 2, 1));
+        assert!(!vrf_is_selected(&exact_half, 1, 2, 1));
+        assert!(vrf_is_selected(&[0xff; 32], 1, 1, 1));
+        assert!(!vrf_is_selected(&[0x00; 32], 0, 100, 1));
     }
 
     fn make_member(seed_idx: u16, weight: u64) -> QuorumMember {
@@ -873,11 +1123,10 @@ mod prolonged_silence_tests {
     }
 
     #[test]
-    fn subnet_diversity_cap_throttles_ipv4_ipv4_mapped_v6_and_ipv6_slash48_while_exempting_loopback()
-     {
+    fn subnet_diversity_cap_throttles_ipv4_ipv4_mapped_v6_ipv6_slash32_and_unknown_ips() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-        // 1. Bucket equivalence: IPv4, IPv4-mapped IPv6, IPv6 /48, loopback, and unspecified.
+        // 1. Bucket equivalence: IPv4, IPv4-mapped IPv6, IPv6 /32, loopback, and unspecified.
         assert_eq!(
             IpSubnetBucket::of_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             IpSubnetBucket::Loopback
@@ -911,18 +1160,20 @@ mod prolonged_silence_tests {
             "dual-stack ::ffff:a.b.c.d must share the IPv4 /16 quota"
         );
 
+        // Distinct /48s inside the same /32 cloud allocation MUST share one /32 bucket!
         let v6_a: IpAddr = "2001:0db8:85a3:0001::1".parse().unwrap();
-        let v6_b: IpAddr = "2001:0db8:85a3:ffff::99".parse().unwrap();
-        let v6_other: IpAddr = "2001:0db8:85a4:0001::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:0db8:ffff:0002::99".parse().unwrap();
+        let v6_other: IpAddr = "2001:0db9:85a3:0001::1".parse().unwrap();
         assert_eq!(
             IpSubnetBucket::of_ip(v6_a),
-            IpSubnetBucket::V6Slash48([0x20, 0x01, 0x0d, 0xb8, 0x85, 0xa3])
+            IpSubnetBucket::V6Slash32([0x20, 0x01, 0x0d, 0xb8])
         );
         assert_eq!(IpSubnetBucket::of_ip(v6_a), IpSubnetBucket::of_ip(v6_b));
         assert_ne!(IpSubnetBucket::of_ip(v6_a), IpSubnetBucket::of_ip(v6_other));
 
         // 2. 100 cloud VMs in one `/16` (50 IPv4 + 50 IPv4-mapped IPv6 `::ffff:54.210.x.y`)
-        //    plus 10 cloud VMs in one IPv6 `/48`, plus 3 independent home miners and 4 loopback nodes.
+        //    plus 10 cloud VMs across different `/48`s in one IPv6 `/32`, plus 3 home miners,
+        //    3 loopback nodes, and 15 high-weight unknown-IP (`None`) Sybils.
         let mut candidates: Vec<(QuorumMember, Option<IpAddr>)> = Vec::new();
         for i in 0..100u16 {
             let member = make_member(100 + i, u64::from(1_000 + i)); // highest weights: i=99 (1099), i=98 (1098)
@@ -938,13 +1189,16 @@ mod prolonged_silence_tests {
 
         for i in 0..10u16 {
             let member = make_member(300 + i, u64::from(500 + i));
-            let ip: IpAddr = format!("2600:1f18:2400:{i:04x}::1").parse().unwrap();
+            // Distinct /48 prefixes inside the same 2600:1f18::/32 allocation.
+            let ip: IpAddr = format!("2600:1f18:{:04x}:0001::1", 0x2400 + i)
+                .parse()
+                .unwrap();
             candidates.push((member, Some(ip)));
         }
         let top_v6_a = make_member(300 + 9, 509).address;
         let top_v6_b = make_member(300 + 8, 508).address;
 
-        // 3 distinct residential subnets + 4 loopback/None entries:
+        // 3 distinct residential subnets + 3 loopback entries:
         let home1 = make_member(1, 50);
         let home2 = make_member(2, 60);
         let home3 = make_member(3, 70);
@@ -955,14 +1209,20 @@ mod prolonged_silence_tests {
         let loop_v4 = make_member(4, 10);
         let loop_v6 = make_member(5, 10);
         let loop_mapped = make_member(6, 10);
-        let unknown_ip = make_member(7, 10);
         candidates.push((loop_v4.clone(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST))));
         candidates.push((loop_v6.clone(), Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
         candidates.push((
             loop_mapped.clone(),
             Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())),
         ));
-        candidates.push((unknown_ip.clone(), None));
+
+        // 15 high-weight unknown-IP (`None`) Sybils: at most MAX_UNKNOWN_IP_VALIDATORS (2) admitted!
+        for i in 0..15u16 {
+            candidates.push((make_member(700 + i, u64::from(5_000 + i)), None));
+        }
+        let top_unknown_a = make_member(700 + 14, 5_014).address;
+        let top_unknown_b = make_member(700 + 13, 5_013).address;
+        let blocked_unknown = make_member(700 + 12, 5_012).address;
 
         // Reverse copy must produce the exact same deterministic result regardless of input order:
         let mut reversed = candidates.clone();
@@ -972,8 +1232,8 @@ mod prolonged_silence_tests {
         let filtered_rev = filter_candidates_by_subnet_cap(reversed, MAX_VALIDATORS_PER_SUBNET);
         assert_eq!(filtered, filtered_rev);
 
-        // Expect: 2 from 54.210/16 + 2 from 2600:1f18:2400::/48 + 3 home + 4 loopback/None = 11 total!
-        assert_eq!(filtered.len(), 11);
+        // Expect: 2 from 54.210/16 + 2 from 2600:1f18::/32 + 3 home + 3 loopback + 2 unknown = 12 total!
+        assert_eq!(filtered.len(), 12);
         assert!(filtered.windows(2).all(|w| w[0].address < w[1].address));
         let addrs: BTreeSet<Address> = filtered.iter().map(|m| m.address).collect();
         for expected in [
@@ -987,10 +1247,12 @@ mod prolonged_silence_tests {
             loop_v4.address,
             loop_v6.address,
             loop_mapped.address,
-            unknown_ip.address,
+            top_unknown_a,
+            top_unknown_b,
         ] {
             assert!(addrs.contains(&expected));
         }
+        assert!(!addrs.contains(&blocked_unknown));
 
         // 3. Single-LAN tiny bootstrap fallback: 5 nodes all in `198.51.100.x` (`/16` = `198.51`)
         //    must still admit 3 candidates (in rank order) so BFT minimum 3 never deadlocks!

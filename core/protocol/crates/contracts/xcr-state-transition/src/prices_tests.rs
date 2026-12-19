@@ -51,7 +51,7 @@ const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
 const FEED: &str = "USD";
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -75,6 +75,7 @@ fn ctx(legacy_supply_floor_bps: u16) -> Ctx {
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     Ctx {
         legacy_supply_floor_bps,
+        min_oracle_quorum: 1,
         ..Ctx::new(schedule.rules_at(EpochId(0)), NOW)
     }
 }
@@ -126,20 +127,23 @@ fn message(outcome: Outcome) -> String {
 fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
-    let mut state = with_accounts(&[ALICE, BOB], xcr(10));
-    let first = report(&chain, &ALICE, 2_000_000, NOW);
-    assert!(message(run(&chain, &first, &mut state, &ctx)).contains("2.000000 (1 reporters)"));
+    let mut state = with_accounts(&[ALICE, BOB], xcr(200));
+    let first = report(&chain, &ALICE, 1_800_000, NOW);
+    assert!(message(run(&chain, &first, &mut state, &ctx)).contains("1.800000 (1 reporters)"));
     // Within a minute of the last report: refused.
-    let soon = report(&chain, &ALICE, 4_000_000, NOW + 59);
+    let soon = report(&chain, &ALICE, 2_000_000, NOW + 59);
     assert!(!accepted(&run(&chain, &soon, &mut state, &ctx)));
-    let later = report(&chain, &ALICE, 4_000_000, NOW + 60);
-    assert!(message(run(&chain, &later, &mut state, &ctx)).contains("4.000000 (1 reporters)"));
+    // >15% deviation circuit breaker: refused even after 60s.
+    let spike = report(&chain, &ALICE, 4_000_000, NOW + 60);
+    assert!(!accepted(&run(&chain, &spike, &mut state, &ctx)));
+    let later = report(&chain, &ALICE, 2_000_000, NOW + 60);
+    assert!(message(run(&chain, &later, &mut state, &ctx)).contains("2.000000 (1 reporters)"));
 
-    // 8.00 at 4.000000 a coin is 2 XCR.
+    // 8.00 at 2.000000 a coin is 4 XCR.
     let recipient = account_keypair(&BOB).address();
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let (payer, payer_pubkey, tx_id, signature_bytes) =
-        sign_local_currency_payment(&chain, &ALICE, &recipient, FEED, 800, xcr(3), fee, [9; 16])
+        sign_local_currency_payment(&chain, &ALICE, &recipient, FEED, 800, xcr(5), fee, [9; 16])
             .unwrap();
     let pay = NodeRpcRequest::LocalCurrencyPayment {
         tx_id,
@@ -148,7 +152,7 @@ fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
         recipient,
         feed_id: FEED.to_owned(),
         fiat_cents: 800,
-        max_xcr_spend: xcr(3),
+        max_xcr_spend: xcr(5),
         fee,
         salt: [9; 16],
         signature_bytes,
@@ -157,24 +161,52 @@ fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
         panic!("the payment writes");
     };
     assert_eq!(change.fees, vec![charge_split(5_000, fee)]);
-    assert_eq!(state.accounts[&recipient].state.balance, xcr(12));
-    let report_fee = ctx
-        .min_fee
+    assert_eq!(state.accounts[&recipient].state.balance, xcr(204));
+    let report_fee_1 = crate::weight_min_fee(&first, &ctx)
         .max(Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS));
-    let total_fees = report_fee
-        .checked_add(report_fee)
+    let report_fee_2 = crate::weight_min_fee(&later, &ctx)
+        .max(Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS));
+    let total_fees = report_fee_1
+        .checked_add(report_fee_2)
         .unwrap()
         .checked_add(fee)
         .unwrap();
     assert_eq!(
         state.accounts[&payer].state.balance,
-        xcr(8).checked_sub(total_fees).unwrap()
+        xcr(196).checked_sub(total_fees).unwrap()
     );
 
+    // Default quorum (7) rejects a feed with only 1 reporter.
+    let strict_ctx = Ctx {
+        min_oracle_quorum: xcr_contracts::oracle_feeds::MIN_ORACLE_QUORUM,
+        ..ctx
+    };
+    let (sp, spk, stx, ssig) =
+        sign_local_currency_payment(&chain, &ALICE, &recipient, FEED, 800, xcr(5), fee, [10; 16])
+            .unwrap();
+    let strict_pay = NodeRpcRequest::LocalCurrencyPayment {
+        tx_id: stx,
+        payer: sp,
+        payer_pubkey: spk,
+        recipient,
+        feed_id: FEED.to_owned(),
+        fiat_cents: 800,
+        max_xcr_spend: xcr(5),
+        fee,
+        salt: [10; 16],
+        signature_bytes: ssig,
+    };
+    assert!(!accepted(&run(
+        &chain,
+        &strict_pay,
+        &mut state,
+        &strict_ctx
+    )));
+
     // STATE-08: u64::MAX / far-future squatting (> now_unix + 300) is rejected.
-    let future_squat = report(&chain, &ALICE, 4_000_000, NOW + 301);
+    let future_squat = report(&chain, &ALICE, 2_000_000, NOW + 301);
     assert!(!accepted(&run(&chain, &future_squat, &mut state, &ctx)));
-    let max_squat = report(&chain, &ALICE, 4_000_000, u64::MAX);
+    let max_squat = report(&chain, &ALICE, 2_000_000, u64::MAX);
     assert!(!accepted(&run(&chain, &max_squat, &mut state, &ctx)));
 
     let Some(Outcome::Answer(NodeRpcResponse::PoolsAndPricesSnapshot { feeds, .. })) =
@@ -182,7 +214,7 @@ fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
     else {
         panic!("a snapshot");
     };
-    assert_eq!(feeds, vec![(FEED.to_owned(), 4_000_000, 1, NOW + 60)]);
+    assert_eq!(feeds, vec![(FEED.to_owned(), 2_000_000, 1, NOW + 60)]);
 }
 
 #[test]
@@ -193,17 +225,17 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
 
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let base_ctx = ctx(0);
-    let mut state = with_accounts(&[ALICE, BOB], xcr(10));
+    let mut state = with_accounts(&[ALICE, BOB], xcr(200));
     let alice_addr = account_keypair(&ALICE).address();
 
     // Past skew (> 300s before now_unix) is rejected.
     let too_old = report(&chain, &ALICE, 2_000_000, NOW - 301);
     assert!(!accepted(&run(&chain, &too_old, &mut state, &base_ctx)));
 
-    // Alice and Bob report fresh prices.
+    // Alice and Bob report fresh prices (within 15% circuit breaker).
     assert!(accepted(&run(
         &chain,
-        &report(&chain, &ALICE, 100_000_000, NOW),
+        &report(&chain, &ALICE, 2_200_000, NOW),
         &mut state,
         &base_ctx
     )));
@@ -214,8 +246,8 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
         &base_ctx
     )));
 
-    // Drain Alice below 1 XCR: Alice's outlier report must no longer influence the median!
-    state.accounts.get_mut(&alice_addr).unwrap().state.balance = Amount::from_bits(500_000);
+    // Drain Alice below 100 XCR bond: Alice's report must no longer influence the median!
+    state.accounts.get_mut(&alice_addr).unwrap().state.balance = xcr(50);
     let Some(Outcome::Answer(NodeRpcResponse::PoolsAndPricesSnapshot { feeds, .. })) =
         crate::execute(
             &chain,
@@ -267,7 +299,7 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
         WalRecord::UpsertAccount {
             address: carol_kp.address(),
             public_key: carol_kp.public_key(),
-            state: AccountState::new(xcr(10), xcr(10)),
+            state: AccountState::new(xcr(200), xcr(200)),
         },
         true,
     );

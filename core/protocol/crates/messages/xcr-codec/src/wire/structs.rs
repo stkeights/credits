@@ -63,6 +63,18 @@ macro_rules! struct_codec {
             fn put(&self, value: &$ty, out: &mut Vec<u8>) {
                 $($crate::wire::Codec::put(&$codec, &value.$f, out);)+
             }
+            fn try_put(
+                &self,
+                value: &$ty,
+                out: &mut Vec<u8>,
+            ) -> Result<(), $crate::wire::WireError> {
+                let start = out.len();
+                $(if let Err(err) = $crate::wire::Codec::try_put(&$codec, &value.$f, out) {
+                    out.truncate(start);
+                    return Err(err);
+                })+
+                Ok(())
+            }
             fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<$ty> {
                 $(let $f = $crate::wire::Codec::take(&$codec, bytes, pos)?;)+
                 let value = $ty { $($f),+ };
@@ -73,6 +85,11 @@ macro_rules! struct_codec {
             }
             fn len(&self, value: &$ty) -> usize {
                 0 $(+ $crate::wire::Codec::len(&$codec, &value.$f))+
+            }
+            fn min_encoded_bytes(&self) -> usize {
+                0usize $(.saturating_add(
+                    $crate::wire::min_encoded_bytes_of(|v: &$ty| &v.$f, &$codec)
+                ))+
             }
             fn sample(&self, s: &mut $crate::wire::Sampler) -> $ty {
                 let make = |s: &mut $crate::wire::Sampler| {

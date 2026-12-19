@@ -35,6 +35,8 @@
 //! Catch-up sync items: one piece of ledger state each, their framed bytes, and how items are split into pages.
 
 use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Most bytes of sync items in one catch-up page. The transport fragments large messages, so
 /// a page can be far bigger than one datagram: 48 KiB keeps it well under the transport's
@@ -48,7 +50,7 @@ pub const MAX_SYNC_PAGE_ITEMS: usize = 2_048;
 /// item count.
 pub(super) const SYNC_PAGE_HEADER_BYTES: usize = 1 + 8 + 4 + 4 + 4;
 
-/// Individual bounded state item (`<= 240 bytes` each) streamed across `<1,200B` WAN sync pages.
+/// Individual bounded state item streamed across paginated catch-up sync pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncItem {
     Header {
@@ -58,7 +60,7 @@ pub enum SyncItem {
         circulating_supply: Amount,
         total_burned: Amount,
         endurance_balance: Amount,
-        unsettled_fee_bits: i64,
+        unsettled_fee_bits: i128,
         /// The time of the seal that opened `active_epoch` (zero before the first seal).
         /// Payments certified in the epoch are dated by it.
         seal_time_unix: u64,
@@ -148,10 +150,8 @@ pub const MAX_EPOCH_SEAL_SHARES: usize = 512;
 
 /// Bytes each item's frame adds in a sync page: flags (`u8`) and body length (`u32`).
 pub(super) const SYNC_ITEM_FRAME_BYTES: usize = 1 + 4;
-/// Minimum wire size of `(ComputeShare, PublicKey, PublicKey)` (`125` min share + `33` + `33`).
-pub(super) const MIN_SHARE_TUPLE_WIRE_BYTES: usize = 191;
-/// Wire size of a `Hash32`.
-pub(super) const HASH32_WIRE_BYTES: usize = 32;
+/// Minimum wire size of `(ComputeShare, PublicKey, PublicKey)` (`159` min share + `33` + `33`).
+pub(super) const MIN_SHARE_TUPLE_WIRE_BYTES: usize = 225;
 /// Frame flag: the item holds state an importing node can't do without.
 pub(super) const SYNC_ITEM_CRITICAL: u8 = 0x01;
 impl SyncItem {
@@ -181,16 +181,23 @@ impl SyncItem {
         self.encode_into(out);
     }
 
-    /// Reads one sync-page frame. An unknown tag becomes [`SyncItem::Unrecognized`]; a known
-    /// tag that doesn't decode to exactly the frame's length is corrupt (`None`).
+    /// Reads one sync-page frame. Rejects non-zero reserved flag bits and caps unrecognized items
+    /// at [`MAX_SYNC_CONTRACT_RECORD_BYTES`]. An unknown tag becomes [`SyncItem::Unrecognized`];
+    /// a known tag that doesn't decode to exactly the frame's length is corrupt (`None`).
     pub fn decode_framed(bytes: &[u8], pos: &mut usize) -> Option<Self> {
         let flags = *bytes.get(*pos)?;
+        if flags & !SYNC_ITEM_CRITICAL != 0 {
+            return None;
+        }
         *pos += 1;
         let len = take_u32(bytes, pos)? as usize;
         let body = bytes.get(*pos..pos.checked_add(len)?)?;
         *pos += len;
         let &tag = body.first()?;
         if !sync_item_table::is_known_tag(tag) {
+            if len > MAX_SYNC_CONTRACT_RECORD_BYTES {
+                return None;
+            }
             return Some(Self::Unrecognized {
                 critical: flags & SYNC_ITEM_CRITICAL != 0,
                 body: body.to_vec(),
@@ -202,19 +209,20 @@ impl SyncItem {
     }
 }
 
-/// Packs as many `SyncItem`s starting from `start_index` as fit inside `MAX_WAN_SYNC_CHUNK_BYTES`
-/// (`900 B`), guaranteeing every encrypted UDP packet stays `< 1,200 bytes` over WAN/VPN routers.
-/// Splits `items` into catch-up pages and returns where each page starts, followed by
-/// `items.len()`, so page `p` is `items[starts[p]..starts[p + 1]]`. Every snapshot is split once,
-/// so a joiner can ask for several pages at the same time.
-pub fn paginate_sync_items(items: &[SyncItem]) -> Vec<u32> {
-    let mut starts = vec![0u32];
+/// Splits `items` into catch-up pages bounded by [`MAX_SYNC_PAGE_BYTES`] (48 KiB, with single
+/// oversized items placed on a page of their own) and [`MAX_SYNC_PAGE_ITEMS`].
+///
+/// Returns where each page starts, followed by `items.len()`, so page `p` is
+/// `items[starts[p] as usize..starts[p + 1] as usize]`. Uses `u64` indices so snapshots past
+/// `2^32` items never wrap.
+pub fn paginate_sync_items(items: &[SyncItem]) -> Vec<u64> {
+    let mut starts = vec![0u64];
     let mut used = SYNC_PAGE_HEADER_BYTES;
     let mut in_page = 0usize;
     for (i, item) in items.iter().enumerate() {
         let len = item.framed_len();
         if in_page > 0 && (used + len > MAX_SYNC_PAGE_BYTES || in_page >= MAX_SYNC_PAGE_ITEMS) {
-            starts.push(i as u32);
+            starts.push(i as u64);
             used = SYNC_PAGE_HEADER_BYTES;
             in_page = 0;
         }
@@ -222,7 +230,7 @@ pub fn paginate_sync_items(items: &[SyncItem]) -> Vec<u32> {
         in_page += 1;
     }
     if !items.is_empty() {
-        starts.push(items.len() as u32);
+        starts.push(items.len() as u64);
     }
     starts
 }

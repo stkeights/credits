@@ -105,20 +105,29 @@ mod notes;
 mod viewing_keys;
 
 pub use keys::{
-    AK_DOMAIN, LEGACY_SWEEP_KEY_PREFIX, LK_DOMAIN, LegacySweepKey, NKC_DOMAIN, OWNER_DOMAIN,
-    ShieldedAddress, SpendingKey, compute_legacy_pool_commitment, legacy_auth_key,
-    nullifier_key_commitment, owner_of, spend_auth_key,
+    AK_DOMAIN, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_DOMAIN, LEGACY_SWEEP_KEY_PREFIX, LK_DOMAIN,
+    LegacySweepKey, NKC_DOMAIN, OWNER_DOMAIN, ShieldedAddress, ShieldedPaymentAddress, SpendingKey,
+    compute_legacy_pool_commitment, diversify_owner, legacy_auth_key, nullifier_key_commitment,
+    owner_of, spend_auth_key,
 };
 pub use note_tree::{
-    MAX_NOTE_ERA, MultiEraNoteForest, NoteFrontier, NoteTree, TREE_DEPTH, anchor_key,
-    root_from_path,
+    CLEAN_SET_DEPTH, DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EraCompactionPolicy, MAX_NOTE_ERA,
+    MAX_NOTE_TREE_DEPTH, MultiEraNoteForest, NoteFrontier, NoteTree, NoteTreeError,
+    RETIRED_ERA_ARCHIVE_DOMAIN, RETIRED_ERA_ARCHIVE_ROOT_BYTES, RetiredEraArchiveRoot, TREE_DEPTH,
+    anchor_key, root_from_path, root_from_path_u64,
 };
 pub use notes::{
-    CM_DOMAIN, EncryptedNote, MAX_MEMO_BYTES, MAX_NOTE_VALUE, NF_DOMAIN, Note,
-    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, cheap_kex_view_tag, create_note, digest_bytes,
-    digest_from_bytes, global_position, note_commitment, note_view_tag, nullifier,
-    nullifier_domain, nullifier_in_era,
+    ASSET_CM_DOMAIN, ASSET_ID_DOMAIN, CM_DOMAIN, COMPACT_NOTE_HEADER_BYTES, CompactNoteHeader,
+    DEFAULT_SCRIPT_ROOT, EncryptedNote, MAX_ASSET_MEMO_BYTES, MAX_MEMO_BYTES, MAX_NOTE_VALUE,
+    MAX_OUT_CIPHERTEXT_BYTES, MEMO_PADDED_BYTES, NATIVE_ASSET_ID, NF_DOMAIN,
+    NOTE_HYBRID_SHARED_V3_DOMAIN, NOTE_PLAINTEXT_BYTES, Note, PQ_VIEW_TAG_V3_DOMAIN,
+    RECIPIENT_VIEW_TAG_DOMAIN, VALUE_BITS, asset_digest, cheap_kex_view_tag, compact_view_tag,
+    create_note, create_note_v3, create_note_v3_with_asset, create_note_with_asset,
+    derive_note_shared_secret_v3, digest_bytes, digest_from_bytes, global_position,
+    note_commitment, note_commitment_with_asset, note_view_tag, nullifier, nullifier_domain,
+    nullifier_in_era, pq_view_tag_v3,
 };
+#[cfg(test)]
 #[allow(deprecated)]
 pub use notes::{
     create_note_with_recipient_view_tag, recipient_view_tag, scanner_rejects_recipient_view_tag,
@@ -163,11 +172,11 @@ mod tests {
         let empty_root = tree.root();
         let cms: Vec<Digest> = (0..5u64).map(|i| [Fp::new(i + 1); 4]).collect();
         for cm in &cms {
-            tree.append(*cm);
+            tree.append(*cm).unwrap();
         }
         assert_ne!(tree.root(), empty_root);
         for (i, cm) in cms.iter().enumerate() {
-            let path = tree.path(i as u32).unwrap();
+            let path = tree.path(i as u64).unwrap();
             assert_eq!(path.len(), TREE_DEPTH);
             assert_eq!(root_from_path(cm, i as u32, &path), tree.root());
             assert_ne!(root_from_path(cm, i as u32 ^ 1, &path), tree.root());
@@ -187,7 +196,10 @@ mod frontier_tests {
         assert_eq!(frontier.root(), tree.root());
         for i in 0..40u64 {
             let leaf = [Fp::new(i * 3 + 1), Fp::new(i), Fp::new(7), Fp::new(9)];
-            assert_eq!(frontier.append(leaf), Some(tree.append(leaf)));
+            assert_eq!(
+                frontier.append(leaf),
+                Some(tree.append(leaf).unwrap() as u32)
+            );
             assert_eq!(frontier.root(), tree.root(), "after {} leaves", i + 1);
             assert_eq!(
                 NoteFrontier::from_bytes(&frontier.to_bytes()),

@@ -35,18 +35,31 @@
 //! Script vaults: lock funds under a CredScript and spend them with a witness that satisfies
 //! it.
 
-use std::collections::BTreeMap;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_contracts::credscript::{
-    CredScript, decode_witness_stack, script_vault_lock_digest, script_vault_spend_digest,
+    CredScript, MAX_CREDSCRIPT_COST, MAX_CREDSCRIPT_SIGOPS, analyze_script, decode_witness_stack,
+    script_vault_lock_digest, script_vault_spend_digest,
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
 use xcr_primitives::{Address, Amount, ChainDomain};
-use xcr_state::{LedgerState, StoredScriptVault, WalRecord};
+use xcr_state::{ArchivedAccountStub, LedgerState, StoredScriptVault, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, opened_marker, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, opened_marker, reject,
+    require_weight_fee, unchanged,
+};
+
+/// Maximum number of payout outputs permitted in a single [`NodeRpcRequest::SpendScriptVault`].
+pub const MAX_SCRIPT_VAULT_PAYOUTS: usize = 16;
 
 /// `LockScriptVault`: moves `amount` from the depositor's Account into a vault that only a
 /// witness for the script with `script_hash` can spend, and records that the vault was opened.
@@ -79,20 +92,18 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         .is_some_and(|s| depositor_pubkey.verify(expected_id.as_bytes(), &s));
     if !may_act(state, depositor, depositor_pubkey)
         || expected_id != *vault_id
-        || !sig_ok
         || amount.is_zero()
-        || *fee < ctx.min_fee
+        || require_weight_fee(req, *fee, ctx).is_err()
+        || !sig_ok
     {
         return reject(state, *vault_id, "invalid CredScript vault lock signature");
     }
     let Some(total_debit) = amount.checked_add(*fee) else {
         return reject(state, *vault_id, "amount overflow");
     };
-    let Some(dep_bal) = state.accounts.get(depositor).map(|p| p.state.balance) else {
-        return reject(state, *vault_id, "depositor Pocket not found");
-    };
-    let Some(new_dep_bal) = dep_bal.checked_sub(total_debit) else {
-        return reject(state, *vault_id, "insufficient Pocket balance");
+    let new_dep_bal = match debit_balance_checked(state, depositor, total_debit) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *vault_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     Change::receipt(
@@ -131,6 +142,20 @@ pub fn spend(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     else {
         unreachable!("dispatched by request type")
     };
+    // Check vault existence BEFORE scanning `script_bytes` or deriving mediator keys.
+    let Some(existing) = state.script_vaults.get(vault_id) else {
+        return reject(state, *vault_id, "CredScript vault not found");
+    };
+    if existing.spent {
+        // Not accepted, and not prefixed "rejected:" either.
+        return Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            contract_id: *vault_id,
+            amount: existing.amount,
+            new_state_root: state.state_merkle_root(),
+            message: "CredScript vault already spent".to_owned(),
+        });
+    }
     if !ctx.demo_fiat_mediator_enabled {
         let demo_med_seed = xcr_crypto::domain_hash(
             "XCR.P2P_FIAT.COMMUNITY_MEDIATOR.V1",
@@ -153,34 +178,36 @@ pub fn spend(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             );
         }
     }
-    let Some(existing) = state.script_vaults.get(vault_id) else {
-        return reject(state, *vault_id, "CredScript vault not found");
-    };
-    if existing.spent {
-        // Not accepted, and not prefixed "rejected:" either.
-        return Outcome::Answer(NodeRpcResponse::ContractReceipt {
-            accepted: false,
-            contract_id: *vault_id,
-            amount: existing.amount,
-            new_state_root: state.state_merkle_root(),
-            message: "CredScript vault already spent".to_owned(),
-        });
-    }
     let Some(script) = CredScript::from_bytes(script_bytes) else {
         return reject(state, *vault_id, "malformed CredScript bytecode");
     };
     if script.script_hash() != existing.script_hash {
         return reject(state, *vault_id, "script_hash mismatch against P2SH vault");
     }
+    match analyze_script(&script) {
+        Ok(sc) if sc.cost <= MAX_CREDSCRIPT_COST && sc.sigops <= MAX_CREDSCRIPT_SIGOPS => {}
+        Ok(_) => {
+            return reject(
+                state,
+                *vault_id,
+                "CredScript exceeds maximum cost or sigop budget",
+            );
+        }
+        Err(err) => return reject(state, *vault_id, &err.to_string()),
+    }
     let Some(witness) = decode_witness_stack(witness_bytes) else {
         return reject(state, *vault_id, "malformed CredScript witness");
     };
-    if payouts.is_empty() {
-        return reject(state, *vault_id, "CredScript payouts must not be empty");
+    if payouts.is_empty() || payouts.len() > MAX_SCRIPT_VAULT_PAYOUTS {
+        return reject(
+            state,
+            *vault_id,
+            "CredScript payouts must be between 1 and 16 outputs",
+        );
     }
     let mut sum_payout = Amount::ZERO;
     for (dest, amt) in payouts {
-        if amt.is_zero() || !state.accounts.contains_key(dest) {
+        if amt.is_zero() || (!state.accounts.contains_key(dest) && !state.is_archived(dest)) {
             return reject(state, *vault_id, "unregistered or zero payout recipient");
         }
         let Some(next) = sum_payout.checked_add(*amt) else {
@@ -188,44 +215,45 @@ pub fn spend(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         };
         sum_payout = next;
     }
-    if sum_payout != existing.amount {
+    // `SpendScriptVault` carries no separate fee field; the caller leaves `fee >= ctx.min_fee`
+    // unspent in the vault (`existing.amount - sum_payout`) to pay execution fees.
+    let Some(fee) = existing.amount.checked_sub(sum_payout) else {
+        return reject(state, *vault_id, "payout sum exceeds vault balance");
+    };
+    if fee < ctx.min_fee {
         return reject(
             state,
             *vault_id,
-            "payout sum must equal exact vault balance",
+            "CredScript spend must leave at least min_fee in the vault",
         );
     }
     let spend_digest = script_vault_spend_digest(chain, vault_id, payouts);
     if !script.evaluate_payouts(&witness, &spend_digest, ctx.now_unix, payouts) {
         return reject(state, *vault_id, "CredScript predicate evaluated to false");
     }
-    // An Account paid twice is credited both payouts on one update.
     let mut bal_map: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stub_map: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
     for (dest, amt) in payouts {
-        let held = bal_map
-            .get(dest)
-            .copied()
-            .or_else(|| state.accounts.get(dest).map(|p| p.state.balance));
-        let Some(cur) = held else {
-            return reject(state, *vault_id, "a payout has no Pocket to be paid into");
-        };
-        let Some(next_bal) = cur.checked_add(*amt) else {
-            return reject(state, *vault_id, "CredScript payout balance overflow");
-        };
-        bal_map.insert(*dest, next_bal);
+        if let Err(err) = credit_account_or_archived(state, &mut bal_map, &mut stub_map, dest, *amt)
+        {
+            return reject(state, *vault_id, err);
+        }
     }
     let updates: Vec<_> = bal_map.into_iter().collect();
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     let mut spent_vault = existing.clone();
     spent_vault.spent = true;
+    let mut records = vec![WalRecord::UpsertScriptVault {
+        vault: spent_vault,
+        account_updates: updates,
+        fee_burned: fs.burned,
+    }];
+    records.extend(archive_stub_record(stub_map));
     Change::receipt(
-        vec![WalRecord::UpsertScriptVault {
-            vault: spent_vault,
-            account_updates: updates,
-            fee_burned: Amount::ZERO,
-        }],
-        None,
+        records,
+        Some(fs),
         *vault_id,
-        existing.amount,
+        sum_payout,
         format!(
             "CredScript smart vault spent across {} recipient(s)",
             payouts.len()
@@ -271,7 +299,7 @@ mod state_07_tests {
             &[0x11; 32],
             &script_hash,
             amt,
-            ctx.min_fee,
+            crate::test_fee(&ctx),
             [0x44; 16],
         );
         let lock_req = NodeRpcRequest::LockScriptVault {
@@ -280,7 +308,7 @@ mod state_07_tests {
             depositor_pubkey,
             script_hash,
             amount: amt,
-            fee: ctx.min_fee,
+            fee: crate::test_fee(&ctx),
             salt: [0x44; 16],
             signature_bytes,
         };
@@ -314,12 +342,12 @@ mod state_07_tests {
             other => panic!("expected rejection, got {other:?}"),
         }
 
-        // Paying 100% to bob succeeds.
+        // Paying all minus `ctx.min_fee` to bob succeeds.
         let valid_req = NodeRpcRequest::SpendScriptVault {
             vault_id,
             script_bytes: script.to_bytes(),
             witness_bytes: encode_witness_stack(&[]),
-            payouts: vec![(bob.address(), amt)],
+            payouts: vec![(bob.address(), amt.checked_sub(ctx.min_fee).unwrap())],
         };
         assert!(matches!(
             spend(&chain, &valid_req, &state, &ctx),

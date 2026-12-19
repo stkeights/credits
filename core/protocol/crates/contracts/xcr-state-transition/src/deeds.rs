@@ -34,12 +34,20 @@
 
 //! Deeds: list them, look one up, and issue or transfer one.
 
-use xcr_contracts::deeds::{deed_issue_digest, deed_transfer_digest, verify_deed_sig_in};
+use alloc::format;
+use alloc::vec;
+use xcr_contracts::deeds::{
+    MAX_DEED_COLLECTION_BYTES, MAX_DEED_TITLE_BYTES, deed_issue_digest, deed_transfer_digest,
+    verify_deed_sig_in,
+};
 use xcr_primitives::{Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredDeed, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, Outcome, charge_split, debit_balance_checked, reject,
+    require_weight_fee, unchanged,
+};
 
 /// `GetDeedsAndEndorsements`: up to 32 deeds owned by, and 32 endorsements of or by, an
 /// address (or anyone's), with the address's next sequence number on `lane_id`.
@@ -54,11 +62,12 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let next_lane_seq = owner_or_subject
         .and_then(|o| state.lane_nonces.get(&(o, *lane_id)).copied())
         .unwrap_or(0);
+    let page_cap = 32usize.min(MAX_READ_PAGE_ITEMS);
     let deeds = state
         .deeds
         .values()
         .filter(|a| owner_or_subject.is_none_or(|o| a.owner == o))
-        .take(32)
+        .take(page_cap)
         .map(|a| {
             (
                 a.deed_id,
@@ -74,7 +83,7 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
         .endorsements
         .values()
         .filter(|att| owner_or_subject.is_none_or(|s| att.subject == s || att.endorser == s))
-        .take(32)
+        .take(page_cap)
         .map(|att| {
             (
                 att.endorsement_id,
@@ -170,14 +179,12 @@ pub fn issue_or_transfer_deed(
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(state, *deed_id, Amount::ZERO, "deed op already finalized");
     }
-    if *fee < ctx.min_fee || !state.accounts.contains_key(recipient) {
+    if require_weight_fee(req, *fee, ctx).is_err() || !state.accounts.contains_key(recipient) {
         return reject(state, *tx_id, "invalid fee or recipient");
     }
-    let Some(cur_bal) = state.accounts.get(actor).map(|p| p.state.balance) else {
-        return reject(state, *tx_id, "actor Pocket not found");
-    };
-    let Some(new_bal) = cur_bal.checked_sub(*fee) else {
-        return reject(state, *tx_id, "insufficient fee balance");
+    let new_bal = match debit_balance_checked(state, actor, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *tx_id, err),
     };
 
     let stored_art = if !*is_transfer {
@@ -197,7 +204,9 @@ pub fn issue_or_transfer_deed(
         if expected != *deed_id
             || *tx_id != *deed_id
             || collection.is_empty()
+            || collection.len() > MAX_DEED_COLLECTION_BYTES
             || title.is_empty()
+            || title.len() > MAX_DEED_TITLE_BYTES
             || !verify_deed_sig_in(state, actor_pubkey, actor, deed_id, signature_bytes)
         {
             return reject(state, *deed_id, "invalid deed mint");

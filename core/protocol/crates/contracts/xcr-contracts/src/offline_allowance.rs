@@ -51,6 +51,10 @@
 //! someone else: those are the risks of accepting money offline, and the reason allowances are
 //! small and capped by the network.
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -83,8 +87,8 @@ pub const OFFLINE_PAYMENT_PREFIX: &str = "xcroffline1_";
 /// Largest encoded offline payment (a hybrid signature with its key bundle).
 pub const MAX_OFFLINE_PAYMENT_BYTES: usize = OfflineAllowanceTerms::ENCODED_LEN
     + 4
-    + 8
-    + 8
+    + 16
+    + 16
     + 32
     + 8
     + 2
@@ -106,7 +110,7 @@ pub struct OfflineAllowanceTerms {
 }
 
 impl OfflineAllowanceTerms {
-    pub const ENCODED_LEN: usize = 32 + 33 + 8 + 8 + 8 + 16;
+    pub const ENCODED_LEN: usize = 32 + 33 + 16 + 8 + 16 + 16;
 
     /// The allowance's id: a commitment to every term.
     pub fn id(&self, chain: &ChainDomain) -> Hash32 {
@@ -156,10 +160,10 @@ impl OfflineAllowanceTerms {
                 scheme: SignatureScheme::from_u8(b[32])?,
                 merkle_root: Hash32::from_bytes(b[33..65].try_into().ok()?),
             },
-            amount: Amount::from_bits(u64::from_le_bytes(b[65..73].try_into().ok()?)),
-            pay_until_unix: u64::from_le_bytes(b[73..81].try_into().ok()?),
-            fee: Amount::from_bits(u64::from_le_bytes(b[81..89].try_into().ok()?)),
-            salt: b[89..105].try_into().ok()?,
+            amount: Amount::from_bits(u128::from_le_bytes(b[65..81].try_into().ok()?)),
+            pay_until_unix: u64::from_le_bytes(b[81..89].try_into().ok()?),
+            fee: Amount::from_bits(u128::from_le_bytes(b[89..105].try_into().ok()?)),
+            salt: b[105..121].try_into().ok()?,
         })
     }
 }
@@ -316,14 +320,14 @@ impl OfflinePayment {
         }
         let mut pos = 0usize;
         let terms = OfflineAllowanceTerms::decode_at(bytes, &mut pos)?;
-        let b = bytes.get(pos..pos + 62)?;
-        pos += 62;
+        let b = bytes.get(pos..pos + 78)?;
+        pos += 78;
         let counter = u32::from_le_bytes(b[0..4].try_into().ok()?);
-        let slice_start = Amount::from_bits(u64::from_le_bytes(b[4..12].try_into().ok()?));
-        let amount = Amount::from_bits(u64::from_le_bytes(b[12..20].try_into().ok()?));
-        let recipient = Address::from_bytes(b[20..52].try_into().ok()?);
-        let made_unix = u64::from_le_bytes(b[52..60].try_into().ok()?);
-        let sig_len = u16::from_le_bytes(b[60..62].try_into().ok()?) as usize;
+        let slice_start = Amount::from_bits(u128::from_le_bytes(b[4..20].try_into().ok()?));
+        let amount = Amount::from_bits(u128::from_le_bytes(b[20..36].try_into().ok()?));
+        let recipient = Address::from_bytes(b[36..68].try_into().ok()?);
+        let made_unix = u64::from_le_bytes(b[68..76].try_into().ok()?);
+        let sig_len = u16::from_le_bytes(b[76..78].try_into().ok()?) as usize;
         let sig = bytes.get(pos..pos + sig_len)?.to_vec();
         (pos + sig_len == bytes.len() && !sig.is_empty()).then_some(Self {
             terms,
@@ -532,7 +536,7 @@ mod tests {
 
     const CAP: Amount = Amount::from_bits(100 * xcr_primitives::BITS_PER_CREDIT);
 
-    fn credits(n: u64) -> Amount {
+    fn credits(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 

@@ -5,7 +5,7 @@
 //! malformed certificate, or a window that has not opened. No socket, file, or random source
 //! is used. Pool transactions are not proved.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 use xcr_consensus::{KeyRotationRules, NetworkProfile, RuleSchedule};
 use xcr_contracts::account_registration::sign_account_registration;
@@ -49,7 +49,7 @@ use xcr_contracts::vault::{
     sign_vault_owner, vault_deposit_digest, vault_emergency_cancel_digest,
     vault_queue_withdrawal_digest,
 };
-use xcr_crypto::stealth::{StealthKeypair, one_time_address_for};
+use xcr_crypto::stealth::StealthKeypair;
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_primitives::{
     AccountState, Address, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy,
@@ -76,7 +76,7 @@ const BOB: [u8; 32] = [0xB2; 32];
 const CAROL: [u8; 32] = [0xC3; 32];
 const SALT: [u8; 16] = [0x57; 16];
 const NOW: u64 = 1_800_000_000;
-const FUND: u64 = 50_000_000;
+const FUND: u128 = 50_000_000_000_000_000;
 
 struct World {
     chain: ChainDomain,
@@ -92,11 +92,11 @@ struct World {
 }
 
 fn one() -> Amount {
-    Amount::from_bits(1_000_000)
+    Amount::from_credits(1).unwrap()
 }
 
 fn chip() -> Amount {
-    Amount::from_bits(10_000)
+    Amount::from_bits(10_000_000_000)
 }
 
 fn owner_sig(digest: &Hash32) -> Vec<u8> {
@@ -122,13 +122,14 @@ impl World {
         let bob = bob_kp.address();
         let bob_pk = bob_kp.public_key();
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
-        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), NOW);
+        let mut ctx = Ctx::new(schedule.rules_at(EpochId(0)), NOW);
+        ctx.min_oracle_quorum = 1;
         let mut state = LedgerState::new();
         state.apply_in_memory(upsert_account_record(alice, alice_pk), true);
         state.apply_in_memory(upsert_account_record(bob, bob_pk), true);
         Self {
             chain: NetworkProfile::LocalDevnet.chain_domain(),
-            fee: ctx.min_fee,
+            fee: Amount::from_bits(ctx.min_fee.bits() * 32),
             ctx,
             state,
             alice,
@@ -217,7 +218,7 @@ fn keep(state: &mut LedgerState, outcome: Outcome) {
     }
 }
 
-fn miss(module: &str, decision: &str, err: impl std::fmt::Display) -> String {
+fn miss(module: &str, decision: &str, err: impl core::fmt::Display) -> String {
     format!("ops.{module} {decision} {err}")
 }
 
@@ -413,10 +414,12 @@ fn account(w: &World) -> Result<String, String> {
 
     let stealth = StealthKeypair::from_seed(&[0x5E; 32]);
     let spend_pub = stealth.meta_address().spend_pub;
-    let stealth_tweak = [0x07; 32];
-    let one_time = one_time_address_for(&spend_pub, &stealth_tweak);
+    let (derived, stealth_tweak) =
+        xcr_crypto::derive_stealth_output(&stealth.meta_address(), &[0x07; 32])
+            .ok_or_else(|| format!("ops.{m} stealth_derive"))?;
+    let one_time = derived.one_time_address;
     let mut stealth_state = LedgerState::new();
-    stealth_state.add_stealth_utxo_mem(one_time, Amount::from_bits(2_000_000), true);
+    stealth_state.add_stealth_utxo_mem(one_time, Amount::from_credits(2).unwrap(), true);
     let claimant = account_keypair(&BOB);
     let claimant_account = claimant.address();
     let claim = NodeRpcRequest::ClaimStealthUtxo {
@@ -425,7 +428,9 @@ fn account(w: &World) -> Result<String, String> {
         claimant_pubkey: claimant.public_key(),
         spend_pub,
         stealth_tweak,
-        claim_signature: stealth.sign_claim(&chain, &one_time, &claimant_account),
+        claim_signature: stealth
+            .sign_claim(&chain, &one_time, &claimant_account, &stealth_tweak)
+            .to_bytes(),
     };
     check(
         m,
@@ -462,7 +467,7 @@ fn staged(w: &World) -> Result<String, String> {
         .credit_xcr(&w.bob, chip())
         .map_err(|e| miss(m, "credit", e))?;
     if stage
-        .credit_xcr(&w.bob, Amount::from_bits(u64::MAX))
+        .credit_xcr(&w.bob, Amount::from_bits(u128::MAX))
         .is_ok()
     {
         return Err(format!("ops.{m} credit_overflow"));
@@ -530,7 +535,7 @@ fn token_ops(w: &mut World) -> Result<String, String> {
         issuer: issued.issuer,
         issuer_pubkey: issued.issuer_pubkey,
         ticker: issued.ticker,
-        total_supply: issued.total_supply,
+        total_supply: issued.total_supply as u64,
         decimals: issued.decimals,
         fee: issued.fee,
         salt: issued.salt,
@@ -601,7 +606,15 @@ fn order_ops(w: &mut World) -> Result<String, String> {
         false,
     )?;
     let order = LimitOrder::sign_new(
-        &w.chain, &ALICE, w.asset, false, 20, 10_000, false, w.fee, SALT,
+        &w.chain,
+        &ALICE,
+        w.asset,
+        false,
+        20,
+        chip().bits(),
+        false,
+        w.fee,
+        SALT,
     )
     .map_err(|e| miss(m, "place_sign", e))?;
     let req = NodeRpcRequest::PlaceOrder {
@@ -698,8 +711,9 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
         &smart_order_router::swap(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
+    let swap_in = chip().bits() * 2;
     let (trader, trader_pubkey, tx_id, signature_bytes) =
-        sign_best_price_swap(&w.chain, &ALICE, &w.asset, true, 100_000, 1, w.fee, SALT)
+        sign_best_price_swap(&w.chain, &ALICE, &w.asset, true, swap_in, 1, w.fee, SALT)
             .map_err(|e| miss(m, "swap_sign", e))?;
     let req = NodeRpcRequest::BestPriceSwap {
         tx_id,
@@ -707,7 +721,7 @@ fn swap_ops(w: &mut World) -> Result<String, String> {
         trader_pubkey,
         asset_id: w.asset,
         is_buy_asset: true,
-        amount_in_bits_or_units: 100_000,
+        amount_in_bits_or_units: swap_in,
         min_out_units_or_bits: 1,
         fee: w.fee,
         salt: SALT,
@@ -892,15 +906,16 @@ fn burn_ops(w: &mut World) -> Result<String, String> {
         &burns::burn_with_receipt(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
+    let burn_amt = chip().bits();
     let (burner, burner_pubkey, burn_id, signature_bytes) =
-        sign_burn_receipt_with_fee(&w.chain, &ALICE, None, chip().bits(), "ash", w.fee, SALT)
+        sign_burn_receipt_with_fee(&w.chain, &ALICE, None, burn_amt, "ash", w.fee, SALT)
             .map_err(|e| miss(m, "burn_sign", e))?;
     let req = NodeRpcRequest::BurnWithReceipt {
         burn_id,
         burner,
         burner_pubkey,
         asset_id: None,
-        amount_bits_or_units: chip().bits(),
+        amount_bits_or_units: burn_amt,
         memo: "ash".to_owned(),
         fee: w.fee,
         salt: SALT,
@@ -1132,7 +1147,7 @@ fn filter_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "set_refuse",
-        &deposit_filter::set(&w.chain, &zero, &w.state),
+        &deposit_filter::set(&w.chain, &zero, &w.state, &w.ctx),
         false,
     )?;
     let (owner, owner_pubkey, tx_id, signature_bytes) =
@@ -1148,7 +1163,7 @@ fn filter_ops(w: &mut World) -> Result<String, String> {
         salt: SALT,
         signature_bytes,
     };
-    let out = deposit_filter::set(&w.chain, &req, &w.state);
+    let out = deposit_filter::set(&w.chain, &req, &w.state, &w.ctx);
     check(m, "set_accept", &out, true)?;
     keep(&mut w.state, out);
     Ok(format!("ops.{m} set=accept+empty_sig_refuse"))
@@ -1348,7 +1363,7 @@ fn handle_ops(w: &mut World) -> Result<String, String> {
         target_owner: owner,
         stealth_uri: String::new(),
         fee,
-        salt: SALT,
+        salt: [0u8; 16],
         signature_bytes,
     };
     let out = handles::register_or_transfer(&w.chain, &req, &w.state, &w.ctx);
@@ -1592,6 +1607,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     let alloc = build_direct_legacy_allocation(w.bob, 10_000)
         .ok_or_else(|| format!("ops.{m} allocation"))?;
     let policy = LegacySplitPolicy {
+        version: 1,
         owner: w.alice,
         allocations: vec![alloc],
         inactivity_epochs: w.ctx.legacy_window.min_inactivity_epochs,
@@ -1625,7 +1641,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
     check(
         m,
         "heartbeat_refuse",
-        &inheritance::heartbeat(&w.chain, &ping_zero, &w.state, epoch),
+        &inheritance::heartbeat(&w.chain, &ping_zero, &w.state, &w.ctx, epoch),
         false,
     )?;
     let next_epoch = EpochId(epoch.0 + 1);
@@ -1638,7 +1654,7 @@ fn legacy_ops(w: &mut World) -> Result<String, String> {
         salt: SALT,
         sig: owner_sig(&digest),
     };
-    let out = inheritance::heartbeat(&w.chain, &ping, &w.state, next_epoch);
+    let out = inheritance::heartbeat(&w.chain, &ping, &w.state, &w.ctx, next_epoch);
     check(m, "heartbeat_accept", &out, true)?;
     keep(&mut w.state, out);
     check(
@@ -1683,7 +1699,7 @@ fn limited_ops(w: &mut World) -> Result<String, String> {
     )
     .map_err(|e| miss(m, "issue", e))?;
     let (spend_id, actor_signature_bytes) = grant
-        .sign_session_spend(&w.chain, w.bob, chip(), SALT)
+        .sign_session_spend(&w.chain, w.bob, chip(), w.fee, SALT)
         .map_err(|e| miss(m, "spend_sign", e))?;
     let req = NodeRpcRequest::ExecuteLimitedKey {
         is_revoke: false,
@@ -2048,7 +2064,7 @@ fn script_ops(w: &mut World) -> Result<String, String> {
         vault_id,
         script_bytes: script.to_bytes(),
         witness_bytes: encode_witness_stack(&[]),
-        payouts: vec![(w.bob, chip())],
+        payouts: vec![(w.bob, chip().checked_sub(w.ctx.min_fee).unwrap())],
     };
     let out = script_vaults::spend(&w.chain, &spend, &w.state, &w.ctx);
     check(m, "spend_accept", &out, true)?;

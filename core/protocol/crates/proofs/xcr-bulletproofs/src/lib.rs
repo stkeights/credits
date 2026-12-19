@@ -42,7 +42,10 @@
 //! - Proofs of Innocence (clean fund provenance, checked at the edge) are zero-knowledge STARKs
 //!   bound to the shielded-pool notes a payment spends: `xcr_stark_circuits::association_set_proof`.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod borromean_range;
 pub mod bulletproof;
@@ -55,7 +58,7 @@ pub(crate) mod torsion_vectors;
 pub use borromean_range::{BitOrProof, RangeProof64};
 pub use bulletproof::*;
 pub use confidential_balance::ConfidentialTransferProof;
-pub use iso20022_receipt::{EncryptedIso20022Receipt, Iso20022Memo};
+pub use iso20022_receipt::{EncryptedIso20022Receipt, ISO20022_PADDING_BUCKET_BYTES, Iso20022Memo};
 pub use pedersen::{BlindedCommitment, PedersenCommitment};
 
 #[allow(dead_code, deprecated, unused_imports)]
@@ -69,8 +72,10 @@ pub mod range_proof {
     pub use super::pedersen::*;
 }
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 #[cfg(test)]
@@ -89,8 +94,10 @@ mod tests {
         };
         let view_key = [0x55; 32];
         let wrong_key = [0x66; 32];
-        let receipt = EncryptedIso20022Receipt::encrypt(&memo, &view_key, [0x12; 16]);
-        assert_eq!(receipt.decrypt(&view_key).unwrap(), memo);
-        assert!(receipt.decrypt(&wrong_key).is_none());
+        let aad = b"tx:0001|epoch:7";
+        let receipt = EncryptedIso20022Receipt::encrypt(&memo, &view_key, [0x12; 16], aad).unwrap();
+        assert_eq!(receipt.decrypt(&view_key, aad).unwrap(), memo);
+        assert!(receipt.decrypt(&wrong_key, aad).is_none());
+        assert!(receipt.decrypt(&view_key, b"tx:other|epoch:7").is_none());
     }
 }

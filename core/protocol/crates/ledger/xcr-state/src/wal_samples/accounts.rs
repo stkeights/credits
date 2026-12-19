@@ -113,12 +113,12 @@ pub(super) fn restore_release_handover(m: &mut Maker) -> WalRecord {
         last_epoch,
         day: m.u64(),
         day_seals: m.u64(),
-        day_fee_bits: m.u64(),
+        day_fee_bits: m.u128(),
         qualifying_days: m.u64(),
         fee_run_epochs: m.u64(),
         fee_days: {
             let n = m.many();
-            (0..n).map(|_| m.u64()).collect()
+            (0..n).map(|_| m.u128()).collect()
         },
     };
     let n = m.many();
@@ -327,6 +327,7 @@ pub(super) fn allocation(m: &mut Maker, share_bps: u16, with_kem: bool) -> Legac
     LegacyAllocation {
         destination: m.addr(),
         share_bps,
+        kem_alg: xcr_primitives::KEM_ALG_ML_KEM_768,
         ephemeral_pub: m.arr(),
         view_tag: m.u8(),
         kem_ciphertext: m.s.bytes(kem_len),
@@ -346,6 +347,7 @@ pub(super) fn legacy_state(m: &mut Maker) -> WalRecord {
                 let each = 10_000 / count as u16;
                 let last = 10_000 - each * (count as u16 - 1);
                 LegacySplitPolicy {
+                    version: xcr_primitives::LEGACY_POLICY_VERSION_V1,
                     owner: m.addr(),
                     allocations: (0..count)
                         .map(|i| {
@@ -374,7 +376,7 @@ pub(super) fn estate_escrow(m: &mut Maker) -> WalRecord {
             .expect("shares add up");
     for i in 0..count {
         escrow.claimed[i] = m.flag();
-        escrow.stealth_paid_bits[i] = m.u64();
+        escrow.stealth_paid_bits[i] = m.u128();
     }
     escrow.cascaded = m.flag();
     WalRecord::UpsertEstateEscrow {
@@ -397,6 +399,7 @@ pub(super) fn vault_state(m: &mut Maker) -> WalRecord {
         tx_id: m.opt(Maker::hash),
         owner: m.addr(),
         vault: VaultState {
+            version: xcr_primitives::VAULT_STATE_VERSION_V1,
             balance: m.amt(),
             timelock_ms: m.u64(),
             guardian_threshold: m.u8(),
@@ -427,6 +430,7 @@ pub(super) fn archive_revive(m: &mut Maker) -> WalRecord {
             nonce: m.u64(),
             daily_limit: m.amt(),
             archived_at_epoch: EpochId(m.u64()),
+            archive_seq: m.u64(),
             aux_commitment: xcr_primitives::Hash32::ZERO,
         },
     })
@@ -442,7 +446,7 @@ pub(super) fn archive_snapshot(m: &mut Maker) -> WalRecord {
                 let stub = ArchivedAccountStub {
                     nonce_floor: m.u64(),
                     outstanding: m.u64() as u32,
-                    archived_bits: m.u64(),
+                    archived_bits: m.u128(),
                 };
                 (m.addr(), stub)
             })
@@ -470,7 +474,7 @@ pub(super) fn trailing_fee_ems(m: &mut Maker) -> WalRecord {
     let hi = m.u64() as u128;
     WalRecord::SetTrailingFeeEms {
         trailing_fee_ems_bits: (hi << 64) | lo,
-        unreplenished_archived_bits: m.u64(),
+        unreplenished_archived_bits: m.u128(),
     }
 }
 
@@ -478,12 +482,123 @@ pub(super) fn work_rate(m: &mut Maker) -> WalRecord {
     WalRecord::SetWorkRate {
         work_per_credit_micros_ema: m.u64(),
         last_verified_work: m.u64(),
-        last_distributed_bits: m.u64(),
+        last_distributed_bits: m.u128(),
     }
 }
 
 pub(super) fn forwarding_phi(m: &mut Maker) -> WalRecord {
     WalRecord::SetForwardingPhi {
-        phi_bytes: m.arr::<36>(),
+        phi_bytes: m.arr::<44>(),
     }
+}
+
+pub(super) fn snapshot_pq_pool(m: &mut Maker) -> WalRecord {
+    let n_notes = m.pick(0, 2, 16);
+    WalRecord::SnapshotPqPool {
+        nullifiers: m.hashes(m.many()),
+        notes: (0..n_notes)
+            .map(|_| m.s.bytes(m.pick(0, 64, 256)))
+            .collect(),
+        roots: m.hashes(m.few()),
+        frontier: m.s.bytes(m.pick(0, 32, 128)),
+        pool_balance: m.amt(),
+    }
+}
+
+pub(super) fn record_payout_root(m: &mut Maker) -> WalRecord {
+    WalRecord::RecordPayoutRoot {
+        payouts_root: m.hash(),
+        payout_count: m.u64(),
+        total_bits: m.u128(),
+        epoch: EpochId(m.u64()),
+    }
+}
+
+pub(super) fn record_archived_batch_root(m: &mut Maker) -> WalRecord {
+    WalRecord::RecordArchivedBatchRoot {
+        batch: crate::archival::ArchivedBatchRoot {
+            epoch: EpochId(m.u64()),
+            root: m.hash(),
+            leaf_count: m.u64(),
+            total_archived_bits: m.u128(),
+        },
+    }
+}
+
+pub(super) fn record_extension_entry(m: &mut Maker) -> WalRecord {
+    WalRecord::RecordExtensionEntry {
+        entry: xcr_contracts::extension_rollup::ExtensionRegistryEntry {
+            extension_id: m.hash(),
+            verifier_suite_id: m.u8(),
+            state_root: m.hash(),
+            batch_nonce: m.u64(),
+            owner: m.addr(),
+            bond: m.amt(),
+            paused: m.flag(),
+        },
+    }
+}
+
+pub(super) fn record_holder_tally_root(m: &mut Maker) -> WalRecord {
+    WalRecord::RecordHolderTallyRoot {
+        root: m.hash(),
+        row_count: m.u64(),
+        nullifier_count: m.u64(),
+        epoch: EpochId(m.u64()),
+    }
+}
+
+pub(super) fn upsert_swap_offer(m: &mut Maker) -> WalRecord {
+    let sig_len = m.pick(0, 65, 256);
+    WalRecord::UpsertSwapOffer {
+        offer: xcr_contracts::atomic_swap_offers::AtomicSwapOffer {
+            offer_id: m.hash(),
+            maker_address: m.addr(),
+            maker_pubkey: m.pubkey(),
+            xcr_amount: m.amt(),
+            counter_asset: m.text(1, 24),
+            counter_amount: m.text(1, 32),
+            hashlock: m.hash(),
+            timelock_secs: m.u64(),
+            expiry_unix: m.u64(),
+            signature_bytes: m.s.bytes(sig_len),
+        },
+    }
+}
+
+pub(super) fn remove_swap_offer(m: &mut Maker) -> WalRecord {
+    WalRecord::RemoveSwapOffer { offer_id: m.hash() }
+}
+
+pub(super) fn set_extension_locked(m: &mut Maker) -> WalRecord {
+    WalRecord::SetExtensionLocked {
+        extension_id: m.hash(),
+        asset_id: m.hash(),
+        amount: m.amt(),
+    }
+}
+
+pub(super) fn archive_state_snapshot(m: &mut Maker) -> WalRecord {
+    let n_retired = m.pick(0, 2, 16);
+    let n_frozen = m.pick(0, 2, 16);
+    let n_pending = m.pick(0, 2, 16);
+    WalRecord::Archive(ArchiveRecord::StateSnapshot {
+        root_only_min_post_archive_nonce: m.u64(),
+        root_only_archive_epoch_waterline: EpochId(m.u64()),
+        dust_swept_bits: m.u128(),
+        next_archive_seq: m.u64(),
+        retired_era_archives: (0..n_retired)
+            .map(|i| crate::archival::RetiredEraRecord {
+                era: (m.u64() as u32) ^ (i as u32),
+                frozen_note_root: m.hash(),
+                retired_at_epoch: m.u64(),
+                unspent_archive_root: m.hash(),
+                evicted_nullifier_count: m.u64(),
+            })
+            .collect(),
+        pq_pool_frozen_era_roots: m.hashes(n_frozen),
+        pq_pool_era_retired_at: (0..n_pending)
+            .map(|i| ((m.u64() as u32) ^ (i as u32), m.u64()))
+            .collect(),
+    })
 }

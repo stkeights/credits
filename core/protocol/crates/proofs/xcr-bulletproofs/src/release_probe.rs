@@ -225,7 +225,10 @@ fn bulletproof_line() -> Result<String, String> {
     if ipa.verify(&[], &[], &u, &p, seed) || ipa.verify(&[g], &[h, h], &u, &p, seed) {
         return Err("zk.bulletproof an inner-product proof accepted a bad generator count".into());
     }
-    if ipa.verify(&[g, g], &[h, h], &order_two()?, &p, seed) {
+    if ipa.verify(&[g, g], &[h, h], &order_two()?, &p, seed)
+        || ipa.verify(&[order_two()?, g], &[h, h], &u, &p, seed)
+        || ipa.verify(&[g, g], &[h, order_two()?], &u, &p, seed)
+    {
         return Err("zk.bulletproof an inner-product proof accepted a small-order base".into());
     }
     let one = InnerProductProof::prove(
@@ -355,7 +358,7 @@ fn memo_line() -> Result<String, String> {
         tax_amount: Amount::ZERO,
     };
     let max_tax = Iso20022Memo {
-        tax_amount: Amount::from_bits(u64::MAX),
+        tax_amount: Amount::from_bits(u128::MAX),
         ..memo.clone()
     };
     for item in [&memo, &empty, &max_tax] {
@@ -384,16 +387,21 @@ fn memo_line() -> Result<String, String> {
     let key = [0x55u8; 32];
     let wrong = [0x66u8; 32];
     let nonce = [0x12u8; 16];
-    let receipt = EncryptedIso20022Receipt::encrypt(&memo, &key, nonce);
-    if receipt.decrypt(&key) != Some(memo.clone()) {
+    let aad = b"release-probe-tx";
+    let receipt = EncryptedIso20022Receipt::encrypt(&memo, &key, nonce, aad)
+        .ok_or_else(|| "zk.memo the sample memo failed to encrypt".to_owned())?;
+    if receipt.decrypt(&key, aad) != Some(memo.clone()) {
         return Err("zk.memo a receipt did not open under its key".into());
     }
-    if receipt.decrypt(&wrong).is_some() {
+    if receipt.decrypt(&wrong, aad).is_some() {
         return Err("zk.memo a receipt opened under a different key".into());
     }
+    if receipt.decrypt(&key, b"other-tx").is_some() {
+        return Err("zk.memo a receipt opened under mismatched AAD".into());
+    }
     let mut tag = receipt.clone();
-    tag.auth_tag.0[0] ^= 1;
-    if tag.decrypt(&key).is_some() {
+    tag.auth_tag[0] ^= 1;
+    if tag.decrypt(&key, aad).is_some() {
         return Err("zk.memo a receipt with a flipped tag opened".into());
     }
     let mut body = receipt.clone();
@@ -401,11 +409,15 @@ fn memo_line() -> Result<String, String> {
         return Err("zk.memo the sample memo encrypted to nothing".into());
     }
     body.ciphertext[0] ^= 1;
-    if body.decrypt(&key).is_some() {
+    if body.decrypt(&key, aad).is_some() {
         return Err("zk.memo a receipt with a flipped ciphertext byte opened".into());
     }
-    let blank = EncryptedIso20022Receipt::encrypt(&empty, &key, [0u8; 16]);
-    if blank.decrypt(&key) != Some(empty) {
+    let blank = EncryptedIso20022Receipt::encrypt(&empty, &key, [0u8; 16], aad)
+        .ok_or_else(|| "zk.memo an empty memo failed to encrypt".to_owned())?;
+    if blank.ciphertext.len() != receipt.ciphertext.len() {
+        return Err("zk.memo fixed-bucket padding did not hide short memo length".into());
+    }
+    if blank.decrypt(&key, aad) != Some(empty) {
         return Err("zk.memo an empty memo did not open".into());
     }
     Ok("zk.memo round-trip=accept truncated=refuse wrong-key=refuse".into())

@@ -53,6 +53,8 @@ fn earn_only_shares_round_trip_in_gossip() {
         verified_weight: 31_000,
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
     };
     let msg = P2pMessage::GossipShare {
         share,
@@ -84,6 +86,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             verified_weight: 31_000,
             signal_bits: 0,
             reward: Some(validator.address()),
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         }
     };
     let shares: Vec<_> = (0..3)
@@ -145,6 +149,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
         P2pMessage::RequestStealthFunding {
             one_time_addresses: vec![Address::from_bytes([6u8; 32])],
         },
+        #[allow(deprecated)]
         P2pMessage::ContractOp {
             encoded_rpc: vec![9u8; 40],
         },
@@ -222,7 +227,7 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
         },
         next_epoch_seed: Hash32([8u8; 32]),
         next_committee_root: Hash32([9u8; 32]),
-        endurance_after: Amount::from_bits(u64::MAX),
+        endurance_after: Amount::from_bits(u128::MAX),
     };
     assert!(biggest.encode().len() <= crate::MAX_FRAGMENTED_PACKET_BYTES);
     assert_eq!(P2pMessage::decode(&biggest.encode()), Some(biggest));
@@ -254,7 +259,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
     op_ids.put(&vec![Hash32([1u8; 32]), Hash32([1u8; 32])], &mut twice);
     assert_eq!(op_ids.take(&twice, &mut 0), None);
     let mut too_many = Vec::new();
-    op_ids.put(&vec![Hash32::ZERO; MAX_SEAL_OPS + 1], &mut too_many);
+    too_many.extend_from_slice(&((MAX_SEAL_OPS + 1) as u32).to_le_bytes());
+    too_many.extend(std::iter::repeat_n(0u8, (MAX_SEAL_OPS + 1) * 32));
     assert_eq!(op_ids.take(&too_many, &mut 0), None);
     let everyone = P2pMessage::SealCommit {
         certificate: SealCertificate {
@@ -280,8 +286,8 @@ fn a_seal_with_more_shares_than_the_budget_is_refused() {
             id: Hash32::from_bytes(id),
             epoch: EpochId(0),
             author: author.address(),
-            // Parents make a share bigger without making the list longer.
-            parents: vec![Hash32::from_bytes([9; 32]); 8],
+            // Distinct sorted parents make a share bigger without making the list longer.
+            parents: (1u8..=16).map(|p| Hash32::from_bytes([p; 32])).collect(),
             work: WorkProof::CpuVm {
                 nonce: u64::from(i),
                 digest: Hash32::from_bytes([3; 32]),
@@ -289,6 +295,8 @@ fn a_seal_with_more_shares_than_the_budget_is_refused() {
             verified_weight: 1,
             signal_bits: 0,
             reward: None,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         }
     };
     let one = [(share(0), author.public_key(), author.public_key())];
@@ -312,8 +320,10 @@ fn a_seal_with_more_shares_than_the_budget_is_refused() {
 
 #[test]
 fn hello_round_trips_and_ignores_fields_a_later_release_appends() {
+    let g1 = Hash32::from_bytes([0x11; 32]);
+    let g2 = Hash32::from_bytes([0x22; 32]);
     let hello = P2pMessage::Hello {
-        chain_id_hash: hello_chain_id_hash("xcr-testnet-beta-2027", 2),
+        chain_id_hash: hello_chain_id_hash("xcr-testnet-beta-2027", 2, &g1),
         protocol_version: 1,
         max_known_version: 2,
         build_number: 119,
@@ -329,13 +339,18 @@ fn hello_round_trips_and_ignores_fields_a_later_release_appends() {
     // Truncated: refused.
     assert_eq!(P2pMessage::decode(&bytes[..bytes.len() - 1]), None);
     assert_ne!(
-        hello_chain_id_hash("xcr-mainnet-2027", 1),
-        hello_chain_id_hash("xcr-testnet-beta-2027", 1)
+        hello_chain_id_hash("xcr-mainnet-2027", 1, &g1),
+        hello_chain_id_hash("xcr-testnet-beta-2027", 1, &g1)
     );
     // Two runs of one network are different networks.
     assert_ne!(
-        hello_chain_id_hash("xcr-testnet-beta-2027", 1),
-        hello_chain_id_hash("xcr-testnet-beta-2027", 2)
+        hello_chain_id_hash("xcr-testnet-beta-2027", 1, &g1),
+        hello_chain_id_hash("xcr-testnet-beta-2027", 2, &g1)
+    );
+    // Different genesis hashes produce different commitments.
+    assert_ne!(
+        hello_chain_id_hash("xcr-testnet-beta-2027", 1, &g1),
+        hello_chain_id_hash("xcr-testnet-beta-2027", 1, &g2)
     );
 }
 
@@ -386,8 +401,8 @@ fn reward_bound_shares_round_trip_under_their_own_work_tags() {
         let bytes = msg.encode();
         assert_eq!(bytes.len(), msg.encoded_size_hint());
         assert_eq!(P2pMessage::decode(&bytes), Some(msg));
-        // The work tag sits right after the share's fixed fields and signal bits.
-        let tag_at = 1 + 32 + 8 + 32 + 4 + 8 + 4;
+        // The work tag sits right after the share's fixed fields (including shard_id and vrf_anchor) and signal bits.
+        let tag_at = 1 + 32 + 8 + 2 + 32 + 32 + 4 + 8 + 4;
         assert_eq!(bytes[tag_at], tag);
     }
     // Relabelling a bound share's work tag as unbound leaves the address unread: refused.
@@ -397,7 +412,7 @@ fn reward_bound_shares_round_trip_under_their_own_work_tags() {
         reward_pubkey: wallet.public_key(),
     };
     let mut bytes = msg.encode();
-    bytes[1 + 32 + 8 + 32 + 4 + 8 + 4] = 1;
+    bytes[1 + 32 + 8 + 2 + 32 + 32 + 4 + 8 + 4] = 1;
     assert_eq!(P2pMessage::decode(&bytes), None);
 }
 
@@ -822,6 +837,8 @@ fn gossip_share_rejects_non_canonical_w_tag_2_state_12() {
         verified_weight: 31_000,
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
     };
     let msg = P2pMessage::GossipShare {
         share,
@@ -832,13 +849,14 @@ fn gossip_share_rejects_non_canonical_w_tag_2_state_12() {
     assert_eq!(P2pMessage::decode(&canonical), Some(msg));
 
     // Craft legacy non-canonical w_tag = 2 (omitting the 8-byte zk_nonce):
-    // Header: 1 (msg tag) + 32 (id) + 8 (epoch) + 32 (author) + 4 (p_count=0) + 8 (weight) + 4 (signal) = offset 89.
-    assert_eq!(canonical[89], 4);
+    // Header: 1 (msg tag) + 32 (id) + 8 (epoch) + 2 (shard_id) + 32 (author) + 32 (vrf_anchor) + 4 (p_count=0) + 8 (weight) + 4 (signal) = offset 123.
+    let w_off = 1 + 32 + 8 + 2 + 32 + 32 + 4 + 8 + 4;
+    assert_eq!(canonical[w_off], 4);
     let mut non_canonical = Vec::new();
-    non_canonical.extend_from_slice(&canonical[..89]);
+    non_canonical.extend_from_slice(&canonical[..w_off]);
     non_canonical.push(2); // w_tag = 2
-    non_canonical.extend_from_slice(&canonical[90..94]); // verified_tx_count
-    non_canonical.extend_from_slice(&canonical[102..]); // skip 8-byte zk_nonce, keep roots + pubkeys
+    non_canonical.extend_from_slice(&canonical[w_off + 1..w_off + 5]); // verified_tx_count
+    non_canonical.extend_from_slice(&canonical[w_off + 13..]); // skip 8-byte zk_nonce, keep roots + pubkeys
     assert_eq!(P2pMessage::decode(&non_canonical), None);
 }
 
@@ -861,7 +879,7 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
     let mk_out = |i: u8| StealthTransferOutput {
         to_stealth: Address::from_bytes([0x20 + i; 32]),
         stealth_view_tag: 0x80 + i,
-        amount: Amount::from_bits(1_000 * u64::from(i)),
+        amount: Amount::from_bits(1_000 * u128::from(i)),
     };
 
     let (plain_val, plain_commit) =
@@ -944,11 +962,7 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
     let mut rng = XorShift::new(0x5631_5032_5001);
     for (idx, kind) in kinds.into_iter().enumerate() {
         let id = digests[idx];
-        let tx = Transaction {
-            id,
-            kind,
-            signature_bytes: vec![0xcd; if idx % 2 == 0 { 65 } else { 3_375 }],
-        };
+        let tx = Transaction::new(id, kind, vec![0xcd; if idx % 2 == 0 { 65 } else { 3_375 }]);
         let mut raw_tx = Vec::new();
         wire::encode_fast_tx(&tx, &mut raw_tx);
         assert_eq!(raw_tx.len(), wire::fast_tx_encoded_len(&tx));
@@ -984,50 +998,50 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
 
     // Explicit non-canonical malleability checks on raw fast_tx wire layout:
     // Offsets inside fast_tx:
-    // 0..32 id, 32..64 word1, 64..96 word2, 96 byte_a, 97..105 u64_a,
-    // 105..113 u64_b, 113..121 u64_c, 121..153 hash_d, 153 disc_tag, 154 count (for tag 2).
-    let cancel_tx = Transaction {
-        id: Hash32::from_bytes([1; 32]),
-        kind: TransactionKind::BatchFastTransfer {
+    // 0..32 id, 32..64 word1, 64..96 word2, 96 byte_a, 97..113 u128_a,
+    // 113..129 u128_b, 129..137 u64_c, 137..169 hash_d, 169 disc_tag, 170 count (for tag 2).
+    let cancel_tx = Transaction::new(
+        Hash32::from_bytes([1; 32]),
+        TransactionKind::BatchFastTransfer {
             from: sender,
             outputs: Vec::new(),
             fee: Amount::from_bits(20),
             nonce: 1,
             expires_epoch: EpochId(55),
         },
-        signature_bytes: vec![7; 65],
-    };
+        vec![7; 65],
+    );
     let mut cancel_raw = Vec::new();
     wire::encode_fast_tx(&cancel_tx, &mut cancel_raw);
-    assert_eq!(cancel_raw[153], 2);
-    assert_eq!(cancel_raw[154], 0);
+    assert_eq!(cancel_raw[169], 2);
+    assert_eq!(cancel_raw[170], 0);
 
     // 1. Non-zero padding in hash_d[8..32] on disc_tag == 2 must be rejected:
-    for pad_idx in (121 + 8)..153 {
+    for pad_idx in (137 + 8)..169 {
         let mut dirty = cancel_raw.clone();
         dirty[pad_idx] = 1;
         assert_eq!(wire::decode_fast_tx(&dirty, &mut 0), None);
     }
-    // 2. count == 0 with non-zero word2_addr, byte_a, or u64_a must be rejected:
-    for dirty_idx in [64usize, 95, 96, 97, 104] {
+    // 2. count == 0 with non-zero word2_addr, byte_a, or u128_a must be rejected:
+    for dirty_idx in [64usize, 95, 96, 97, 112] {
         let mut dirty = cancel_raw.clone();
         dirty[dirty_idx] = 1;
         assert_eq!(wire::decode_fast_tx(&dirty, &mut 0), None);
     }
     // 3. count > MAX_BATCH_FAST_OUTPUTS (9) on disc_tag == 2 must be rejected:
     let mut batch9 = Vec::new();
-    batch9.extend_from_slice(&cancel_raw[..154]);
+    batch9.extend_from_slice(&cancel_raw[..170]);
     batch9.push((MAX_BATCH_FAST_OUTPUTS + 1) as u8);
     for _ in 1..=(MAX_BATCH_FAST_OUTPUTS + 1) {
-        batch9.extend_from_slice(&[0xaa; 41]);
+        batch9.extend_from_slice(&[0xaa; 49]);
     }
-    batch9.extend_from_slice(&cancel_raw[155..]);
+    batch9.extend_from_slice(&cancel_raw[171..]);
     assert_eq!(wire::decode_fast_tx(&batch9, &mut 0), None);
 
     // 4. DirectStealthTransfer (disc_tag == 3) rejects byte_a == 0 and byte_a > 2:
-    let direct_tx = Transaction {
-        id: Hash32::from_bytes([2; 32]),
-        kind: TransactionKind::DirectStealthTransfer {
+    let direct_tx = Transaction::new(
+        Hash32::from_bytes([2; 32]),
+        TransactionKind::DirectStealthTransfer {
             input_one_time_address: sender,
             input_amount: Amount::from_bits(510),
             spend_pub: [3; 32],
@@ -1036,32 +1050,32 @@ fn v1_batch_and_direct_stealth_fast_tx_p2p_round_trip_malleability_and_hostile_f
             fee: Amount::from_bits(10),
             expires_epoch: EpochId(99),
         },
-        signature_bytes: vec![8; 65],
-    };
+        vec![8; 65],
+    );
     let mut direct_raw = Vec::new();
     wire::encode_fast_tx(&direct_tx, &mut direct_raw);
-    assert_eq!(direct_raw[153], 3);
+    assert_eq!(direct_raw[169], 3);
     assert_eq!(direct_raw[96], 1);
 
     let mut direct0 = Vec::new();
-    direct0.extend_from_slice(&direct_raw[..154]);
+    direct0.extend_from_slice(&direct_raw[..170]);
     direct0[96] = 0;
-    direct0.extend_from_slice(&direct_raw[154 + 41..]);
+    direct0.extend_from_slice(&direct_raw[170 + 49..]);
     assert_eq!(wire::decode_fast_tx(&direct0, &mut 0), None);
 
     let mut direct3 = Vec::new();
-    direct3.extend_from_slice(&direct_raw[..154]);
+    direct3.extend_from_slice(&direct_raw[..170]);
     direct3[96] = (MAX_DIRECT_STEALTH_OUTPUTS + 1) as u8;
     for _ in 0..=(MAX_DIRECT_STEALTH_OUTPUTS) {
-        direct3.extend_from_slice(&[0xbb; 41]);
+        direct3.extend_from_slice(&[0xbb; 49]);
     }
-    direct3.extend_from_slice(&direct_raw[154 + 41..]);
+    direct3.extend_from_slice(&direct_raw[170 + 49..]);
     assert_eq!(wire::decode_fast_tx(&direct3, &mut 0), None);
 
     // 5. Unknown disc_tag >= 4 rejected:
     for bad_tag in [4u8, 5, 127, 255] {
         let mut unknown = direct_raw.clone();
-        unknown[153] = bad_tag;
+        unknown[169] = bad_tag;
         assert_eq!(wire::decode_fast_tx(&unknown, &mut 0), None);
     }
 }
@@ -1118,14 +1132,16 @@ fn p2p_tags_67_through_75_round_trip_and_enforce_wire_bounds() {
     let raw_loc = loc.encode();
     assert_eq!(raw_loc[0], 68);
     assert_eq!(P2pMessage::decode(&raw_loc), Some(loc));
-    let empty_loc = P2pMessage::AnnounceTransportLocators {
-        record_bytes: Vec::new(),
-    };
-    assert_eq!(P2pMessage::decode(&empty_loc.encode_unchecked()), None);
-    let over_loc = P2pMessage::AnnounceTransportLocators {
-        record_bytes: vec![1; MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1],
-    };
-    assert_eq!(P2pMessage::decode(&over_loc.encode_unchecked()), None);
+    let mut empty_loc = vec![68u8];
+    empty_loc.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(P2pMessage::decode(&empty_loc), None);
+    let mut over_loc = vec![68u8];
+    over_loc.extend_from_slice(&((MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1) as u32).to_le_bytes());
+    over_loc.extend(std::iter::repeat_n(
+        1u8,
+        MAX_TRANSPORT_LOCATOR_RECORD_BYTES + 1,
+    ));
+    assert_eq!(P2pMessage::decode(&over_loc), None);
 
     // Tags 69..=71: RelayAckReceipt, RelayReceiptBundle, RequestRelayReceipts.
     let receipt = SignedRelayReceipt::sign_with_hybrid(
@@ -1150,7 +1166,7 @@ fn p2p_tags_67_through_75_round_trip_and_enforce_wire_bounds() {
     assert_eq!(P2pMessage::decode(&bad_kind), None);
     // Corrupt chain profile tag (offset 1).
     let mut bad_chain = raw_ack;
-    bad_chain[1] = 0;
+    bad_chain[1] = 99;
     assert_eq!(P2pMessage::decode(&bad_chain), None);
 
     let bundle = P2pMessage::RelayReceiptBundle {
@@ -1161,12 +1177,11 @@ fn p2p_tags_67_through_75_round_trip_and_enforce_wire_bounds() {
     let raw_bundle = bundle.encode();
     assert_eq!(raw_bundle[0], 70);
     assert_eq!(P2pMessage::decode(&raw_bundle), Some(bundle));
-    let empty_bundle = P2pMessage::RelayReceiptBundle {
-        epoch: EpochId(12),
-        relay_node: validator.address(),
-        receipts: Vec::new(),
-    };
-    assert_eq!(P2pMessage::decode(&empty_bundle.encode_unchecked()), None);
+    let mut empty_bundle = vec![70u8];
+    empty_bundle.extend_from_slice(&12u64.to_le_bytes());
+    empty_bundle.extend_from_slice(validator.address().as_bytes());
+    empty_bundle.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(P2pMessage::decode(&empty_bundle), None);
 
     let req_relay = P2pMessage::RequestRelayReceipts {
         epoch: EpochId(12),
@@ -1245,4 +1260,337 @@ fn p2p_tags_67_through_75_round_trip_and_enforce_wire_bounds() {
     let raw_req_dag = req_dag.encode();
     assert_eq!(raw_req_dag[0], 75);
     assert_eq!(P2pMessage::decode(&raw_req_dag), Some(req_dag));
+}
+
+#[test]
+fn wave4b_hardening_bounds_and_new_messages() {
+    use crate::frame::{ChannelTag, RelayReceipt, WireFrame};
+    use crate::peer::{PeerDescriptor, decode_socket_addr, decode_socket_addr_allow_loopback};
+    use crate::rpc::{NodeRpcRequest, NodeRpcResponse, PQ_POOL_PAGE_BYTES, consensus_tx_op_id};
+    use crate::rpc_key_rotation::KeyRotationWire;
+    use crate::rpc_node_update::{
+        MAX_RELEASE_CHUNK_WIRE_BYTES, MAX_RELEASE_MANIFEST_WIRE_BYTES, SeedNodeReleaseChunkWire,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use xcr_contracts::consensus_tx::{
+        CONSENSUS_TX_VERSION_V1, ConsensusTx, EncryptedEnvelope, MODE_COMMIT_REVEAL,
+    };
+
+    // 1. SocketAddr filtering (reject port 0, unspecified, multicast, v4-mapped, loopback by default).
+    let bad_addrs = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 0),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 9000),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 9000),
+        SocketAddr::new(IpAddr::V6("ff02::1".parse().unwrap()), 9000),
+        SocketAddr::new(IpAddr::V6("::ffff:203.0.113.1".parse().unwrap()), 9000),
+    ];
+    for addr in bad_addrs {
+        let mut buf = Vec::new();
+        encode_socket_addr(&addr, &mut buf);
+        assert_eq!(decode_socket_addr(&buf, &mut 0), None, "{addr}");
+        assert_eq!(
+            decode_socket_addr_allow_loopback(&buf, &mut 0),
+            None,
+            "{addr}"
+        );
+    }
+    let lo4: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let mut lo_buf = Vec::new();
+    encode_socket_addr(&lo4, &mut lo_buf);
+    assert_eq!(decode_socket_addr(&lo_buf, &mut 0), None);
+    assert_eq!(
+        decode_socket_addr_allow_loopback(&lo_buf, &mut 0),
+        Some(lo4)
+    );
+
+    // 2. WireFrame enforces MAX_FRAGMENTED_PACKET_BYTES (2 MiB) on decode and try_encode.
+    assert_eq!(crate::MAX_FRAGMENTED_PACKET_BYTES, 2 * 1024 * 1024);
+    let oversized_payload = vec![0u8; crate::MAX_FRAGMENTED_PACKET_BYTES + 1];
+    assert!(
+        WireFrame::try_encode_raw_into(
+            ChannelTag::BftDagVertex,
+            &oversized_payload,
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+    let mut forged_frame = Vec::with_capacity(18 + oversized_payload.len());
+    forged_frame.extend_from_slice(&crate::WIRE_MAGIC);
+    forged_frame.push(crate::WIRE_VERSION);
+    forged_frame.push(ChannelTag::BftDagVertex as u8);
+    forged_frame.extend_from_slice(&(oversized_payload.len() as u32).to_le_bytes());
+    forged_frame.extend_from_slice(&oversized_payload);
+    let sum = xcr_crypto::sha256(&forged_frame);
+    forged_frame.extend_from_slice(&sum[..8]);
+    assert_eq!(WireFrame::decode(&forged_frame), None);
+
+    // 3. RelayReceipt::new_in_domain binds ChainDomain.
+    let c1 = ChainDomain::new("xcr-custom-a", Hash32::from_bytes([1; 32]));
+    let c2 = ChainDomain::new("xcr-custom-b", Hash32::from_bytes([1; 32]));
+    let r1 = RelayReceipt::new_in_domain(&c1, EpochId(1), Address::ZERO, &[Hash32::ZERO]);
+    let r2 = RelayReceipt::new_in_domain(&c2, EpochId(1), Address::ZERO, &[Hash32::ZERO]);
+    assert_ne!(r1.receipt_root, r2.receipt_root);
+
+    // 4. PacketBounded enforces max on DiscoverPong (20 peers).
+    let valid_peer = PeerDescriptor::new(
+        Address::from_bytes([1; 32]),
+        [2; 32],
+        "203.0.113.5:9000".parse().unwrap(),
+    );
+    let pong_21 = P2pMessage::DiscoverPong {
+        observed_caller_addr: "203.0.113.6:9000".parse().unwrap(),
+        closest_peers: vec![valid_peer; 21],
+    };
+    assert_eq!(P2pMessage::decode(&pong_21.encode_unchecked()), None);
+
+    // 5. ConsensusTxOp + consensus_tx_op_id delegates to ConsensusTx::tx_id.
+    let ctx = ConsensusTx {
+        version: CONSENSUS_TX_VERSION_V1,
+        opcode: 1,
+        shard_id: 0,
+        chain_id_hash: Hash32::from_bytes([0xaa; 32]),
+        expiry_epoch: EpochId(100),
+        fee_cap: Amount::from_bits(1_000),
+        payload: vec![1, 2, 3, 4],
+        access_list: None,
+        builder_tip: None,
+        paymaster_voucher: None,
+        extensions: Vec::new(),
+    };
+    let ctx_bytes = ctx.encode().unwrap();
+    assert_eq!(consensus_tx_op_id(&c1, &ctx_bytes), Some(ctx.tx_id(&c1)));
+    let ctx_msg = P2pMessage::ConsensusTxOp { tx: ctx_bytes };
+    assert_eq!(P2pMessage::decode(&ctx_msg.encode()), Some(ctx_msg));
+
+    // 6. EncryptedTxEnvelope & CompactBlockAnnounce & FinalityCommitCompact & WireProofEnvelope.
+    let enc_msg = P2pMessage::EncryptedTxEnvelope {
+        envelope: EncryptedEnvelope {
+            mode: MODE_COMMIT_REVEAL,
+            commit_hash: Hash32::from_bytes([0x11; 32]),
+            ciphertext: vec![0x22; 32],
+            bond_fee: Amount::from_bits(50),
+        },
+    };
+    assert_eq!(P2pMessage::decode(&enc_msg.encode()), Some(enc_msg));
+
+    let compact = P2pMessage::CompactBlockAnnounce {
+        epoch: EpochId(7),
+        seal_id: Hash32::from_bytes([0x33; 32]),
+        nonce: 99,
+        short_ids: vec![[1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1]],
+    };
+    assert_eq!(P2pMessage::decode(&compact.encode()), Some(compact));
+
+    let proof_env = WireProofEnvelope {
+        suite_id: 2,
+        payload: vec![0xab; 16],
+    };
+    let mut env_buf = Vec::new();
+    proof_env.encode_into(&mut env_buf);
+    assert_eq!(env_buf.len(), proof_env.encoded_len());
+    assert_eq!(
+        WireProofEnvelope::decode_from(&env_buf, &mut 0),
+        Some(proof_env)
+    );
+    let mut empty_env = Vec::new();
+    WireProofEnvelope {
+        suite_id: 2,
+        payload: Vec::new(),
+    }
+    .encode_into(&mut empty_env);
+    assert_eq!(WireProofEnvelope::decode_from(&empty_env, &mut 0), None);
+
+    // 7. SealHeader V2 round-trip and bad version rejection.
+    let hdr = SealHeader {
+        shard_id: 3,
+        cumulative_ponc_work: u128::from(u64::MAX) + 7,
+        extensions: vec![0xde, 0xad],
+        ..SealHeader::default()
+    };
+    let mut hdr_buf = Vec::new();
+    hdr.encode_into(&mut hdr_buf);
+    assert_eq!(hdr_buf.len(), hdr.encoded_len());
+    assert_eq!(SealHeader::decode_from(&hdr_buf, &mut 0), Some(hdr));
+    hdr_buf[0] = 1; // version 1 rejected
+    assert_eq!(SealHeader::decode_from(&hdr_buf, &mut 0), None);
+
+    // 8. SyncItem::decode_framed rejects reserved flag bits & oversized Unrecognized.
+    let mut bad_flags = Vec::new();
+    SyncItem::FinalizedTx(Hash32::ZERO).encode_framed(&mut bad_flags);
+    bad_flags[0] |= 0x02;
+    assert_eq!(SyncItem::decode_framed(&bad_flags, &mut 0), None);
+    let mut huge_unrec = vec![0u8];
+    let over = MAX_SYNC_CONTRACT_RECORD_BYTES + 1;
+    huge_unrec.extend_from_slice(&(over as u32).to_le_bytes());
+    huge_unrec.push(250);
+    huge_unrec.extend(std::iter::repeat_n(0u8, over - 1));
+    assert_eq!(SyncItem::decode_framed(&huge_unrec, &mut 0), None);
+
+    // 9. SealPoolSpends rejects empty, unsorted, and duplicate lists.
+    for (spends, releases) in [
+        (vec![], vec![]),
+        (
+            vec![Hash32::from_bytes([2; 32]), Hash32::from_bytes([1; 32])],
+            vec![],
+        ),
+        (
+            vec![Hash32::from_bytes([1; 32]), Hash32::from_bytes([1; 32])],
+            vec![],
+        ),
+    ] {
+        let msg = P2pMessage::SealPoolSpends { spends, releases };
+        assert_eq!(P2pMessage::decode(&msg.encode_unchecked()), None);
+    }
+
+    // 10. SealReserves rejects zero stealth, zero relay_count, and zero/oversized dag op_count.
+    let mut zero_stealth = Vec::new();
+    SealReserves {
+        stealth: vec![(Address::from_bytes([1; 32]), Amount::ZERO)],
+        ..SealReserves::default()
+    }
+    .encode_into(&mut zero_stealth);
+    assert_eq!(SealReserves::decode_from(&zero_stealth, &mut 0), None);
+
+    let mut zero_relay = Vec::new();
+    SealReserves::default()
+        .with_relay(SealRelayRef {
+            receipt_bundle_digest: Hash32::ZERO,
+            confirm_ms: 10,
+            relay_count: 0,
+        })
+        .encode_into(&mut zero_relay);
+    assert_eq!(SealReserves::decode_from(&zero_relay, &mut 0), None);
+
+    for bad_ops in [0u32, MAX_SEAL_OPS as u32 + 1] {
+        let mut bad_dag = Vec::new();
+        SealReserves::default()
+            .with_dag_batches(SealDagOrderRef {
+                digest: Hash32::ZERO,
+                wave_count: 1,
+                op_count: bad_ops,
+            })
+            .encode_into(&mut bad_dag);
+        assert_eq!(SealReserves::decode_from(&bad_dag, &mut 0), None);
+    }
+
+    // 11. SealLinkProof rejects non-link items.
+    let bad_link = P2pMessage::SealLinkProof {
+        link: SyncItem::FinalizedTx(Hash32::ZERO),
+    };
+    assert_eq!(P2pMessage::decode(&bad_link.encode_unchecked()), None);
+
+    // 12. SealVoteV2 rejects both extensions being None.
+    let bad_v2 = P2pMessage::SealVoteV2 {
+        vote: SealVote {
+            epoch: EpochId(1),
+            round: 0,
+            kind: xcr_consensus::SealVoteKind::Prevote,
+            seal_id: None,
+            state_root: Hash32::ZERO,
+            validator: Address::ZERO,
+            signature: vec![1; 65],
+            reported_unix: None,
+            wide_state_commitment: None,
+        },
+    };
+    assert_eq!(P2pMessage::decode(&bad_v2.encode_unchecked()), None);
+
+    // 13. Custom ChainDomain round-trips via tag 0.
+    let mut recv = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x79; 32]);
+    let custom_receipt = SignedRelayReceipt::sign_with_hybrid(
+        c1,
+        EpochId(5),
+        Address::from_bytes([2; 32]),
+        RelayTrafficKind::FastPayment,
+        Hash32::from_bytes([3; 32]),
+        &mut recv,
+    )
+    .unwrap();
+    let ack = P2pMessage::RelayAckReceipt {
+        receipt: custom_receipt,
+    };
+    assert_eq!(P2pMessage::decode(&ack.encode()), Some(ack));
+
+    // 14. KeyRotationWire rejects both-None and both-Some.
+    let pk = PublicKey {
+        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+        merkle_root: Hash32::ZERO,
+    };
+    for (out_sig, esc) in [
+        (None, None),
+        (
+            Some(vec![1; 65]),
+            Some((Hash32::ZERO, vec![2; xcr_crypto::FORS_SIGNATURE_BYTES])),
+        ),
+    ] {
+        let req = NodeRpcRequest::RotateAccountKey(KeyRotationWire {
+            account: Address::ZERO,
+            generation: 1,
+            previous_pubkey: pk,
+            new_pubkey: pk,
+            effective_epoch: EpochId(10),
+            outgoing_sig: out_sig,
+            escape: esc,
+            new_key_pop_sig: vec![3; 65],
+        });
+        let mut raw = Vec::new();
+        req.encode_into(&mut raw);
+        assert_eq!(NodeRpcRequest::decode(&raw), None);
+    }
+
+    // 15. WithAdminToken wraps max SeedNodeReleaseChunk (~120.6 KiB) with 128 KiB ADMIN_INNER.
+    let seed_chunk = NodeRpcRequest::SeedNodeReleaseChunk(SeedNodeReleaseChunkWire {
+        manifest_text: "a".repeat(MAX_RELEASE_MANIFEST_WIRE_BYTES),
+        target: "linux-x86_64".to_owned(),
+        chunk_index: 0,
+        total_chunks: 1,
+        chunk_bytes: vec![0x42; MAX_RELEASE_CHUNK_WIRE_BYTES],
+        merkle_proof: Vec::new(),
+    });
+    let wrapped = NodeRpcRequest::WithAdminToken {
+        token: [0x99; 32],
+        inner: Box::new(seed_chunk),
+    };
+    assert_eq!(NodeRpcRequest::decode(&wrapped.encode()), Some(wrapped));
+
+    // 16. PqPoolNotes rejects total bytes > PQ_POOL_PAGE_BYTES (96 KiB).
+    let over_notes = NodeRpcResponse::PqPoolNotes {
+        total_notes: 30,
+        start_index: 0,
+        pool_balance: Amount::ZERO,
+        root: [0; 32],
+        notes: vec![vec![1u8; 4_000]; (PQ_POOL_PAGE_BYTES / 4_000) + 2],
+    };
+    let mut raw_notes = Vec::new();
+    over_notes.encode_into(&mut raw_notes);
+    assert_eq!(NodeRpcResponse::decode(&raw_notes), None);
+}
+
+#[test]
+fn sync_header_unsettled_fee_bits_round_trips_full_i128_range() {
+    for val in [
+        i128::MIN,
+        -i128::from(i64::MAX) - 1_000_000_000_000,
+        0,
+        i128::from(i64::MAX) + 1_000_000_000_000,
+        i128::MAX,
+    ] {
+        let item = SyncItem::Header {
+            active_epoch: EpochId(10),
+            settled_epoch: EpochId(9),
+            active_epoch_seed: Hash32::from_bytes([0xab; 32]),
+            circulating_supply: Amount::from_bits(u128::from(u64::MAX) + 1),
+            total_burned: Amount::from_bits(1_000),
+            endurance_balance: Amount::from_bits(2_000),
+            unsettled_fee_bits: val,
+            seal_time_unix: 1_800_000_000,
+        };
+        let mut framed = Vec::new();
+        item.encode_framed(&mut framed);
+        assert_eq!(framed.len(), item.framed_len());
+        let mut pos = 0;
+        assert_eq!(SyncItem::decode_framed(&framed, &mut pos), Some(item));
+        assert_eq!(pos, framed.len());
+    }
 }

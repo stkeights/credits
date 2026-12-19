@@ -81,7 +81,7 @@ fn issue_request(fee: Amount) -> NodeRpcRequest {
         issuer: m.issuer,
         issuer_pubkey: m.issuer_pubkey,
         ticker: m.ticker,
-        total_supply: m.total_supply,
+        total_supply: m.total_supply as u64,
         decimals: m.decimals,
         fee: m.fee,
         salt: m.salt,
@@ -111,7 +111,7 @@ fn issue_and_send_split_their_fees_by_the_supply_rule() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let split = crate::charge_split(floor, fee);
         let mut state = with_accounts(&[[1; 32], [2; 32]]);
         let issue = issue_request(fee);
@@ -182,7 +182,7 @@ fn issue_and_send_split_their_fees_by_the_supply_rule() {
 fn a_send_to_oneself_keeps_the_units() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[[1; 32]]);
     let issue = issue_request(fee);
     let NodeRpcRequest::IssueToken { asset_id, .. } = issue else {

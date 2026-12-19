@@ -111,7 +111,7 @@ fn lock_splits_its_fee_by_the_supply_rule() {
     let state = with_accounts(&[[1; 32], [2; 32]]);
     for floor in [0, 5_000] {
         let ctx = ctx(floor);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let req = lock_request(fee);
         let Outcome::Write(change) = crate::execute(&chain, &req, &state, &ctx).unwrap() else {
             panic!("a valid lock writes");
@@ -148,7 +148,7 @@ fn refused_or_repeated_locks_write_nothing() {
     let ctx = ctx(0);
     // No recipient Account.
     let state = with_accounts(&[[1; 32]]);
-    let req = lock_request(ctx.min_fee);
+    let req = lock_request(crate::test_fee(&ctx));
     assert!(matches!(
         crate::execute(&chain, &req, &state, &ctx),
         Some(Outcome::Answer(_))

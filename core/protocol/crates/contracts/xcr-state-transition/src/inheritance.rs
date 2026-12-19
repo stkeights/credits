@@ -46,6 +46,11 @@
 //! the Safety Vault's ([`crate::vault`]), through [`execute_at_epoch`] rather than
 //! [`crate::execute`].
 
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::inheritance::{
     HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS, LEGACY_STATUS_QUERY_EPOCH_SLACK,
     heartbeat_ping_digest, legacy_cancel_claim_digest, legacy_set_policy_digest,
@@ -63,7 +68,10 @@ use xcr_wire_protocol::rpc_inheritance::{
 };
 
 use crate::vault::owner_or_guardian_authorizes;
-use crate::{Change, Ctx, Outcome, charge_split, vault};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split,
+    debit_balance_checked, vault,
+};
 
 /// A Safety Vault or inheritance plan request run in the seal of `epoch`, or `None` for any
 /// other request.
@@ -86,7 +94,7 @@ pub fn execute_at_epoch(
             Outcome::Answer(vault::state_info(owner, state, ctx.now_unix))
         }
         NodeRpcRequest::SetLegacySplitPolicy(s) => set_policy(chain, s, state, ctx, epoch),
-        NodeRpcRequest::ProofOfLife(p) => heartbeat(chain, p, state, epoch),
+        NodeRpcRequest::ProofOfLife(p) => heartbeat(chain, p, state, ctx, epoch),
         NodeRpcRequest::CancelLegacyClaim(c) => cancel_claim(chain, c, state, ctx, epoch),
         NodeRpcRequest::GetFinalizedLegacies { start_index } => {
             Outcome::Answer(finalized_legacies(*start_index, state))
@@ -226,23 +234,11 @@ pub fn set_policy(
         Some(pol)
     };
 
-    let Some(account_bal) = state.accounts.get(&s.owner).map(|p| p.state.balance) else {
-        return Outcome::Answer(receipt(
-            state,
-            false,
-            s.tx_id,
-            Amount::ZERO,
-            "owner Pocket not found".to_owned(),
-        ));
-    };
-    let Some(new_account_bal) = account_bal.checked_sub(s.fee) else {
-        return Outcome::Answer(receipt(
-            state,
-            false,
-            s.tx_id,
-            Amount::ZERO,
-            "insufficient Pocket balance for fee".to_owned(),
-        ));
+    let new_account_bal = match debit_balance_checked(state, &s.owner, s.fee) {
+        Ok(b) => b,
+        Err(err) => {
+            return Outcome::Answer(receipt(state, false, s.tx_id, Amount::ZERO, err.to_owned()));
+        }
     };
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, s.fee);
@@ -271,11 +267,12 @@ pub fn set_policy(
 }
 
 /// Runs a `NodeRpcRequest::ProofOfLife` in the seal of `epoch`: the owner checks in, which
-/// ends any claim's grace countdown.
+/// ends any claim's grace countdown and deducts `ctx.min_fee`.
 pub fn heartbeat(
     chain: &ChainDomain,
     p: &ProofOfLifeWire,
     state: &LedgerState,
+    ctx: &Ctx,
     epoch: EpochId,
 ) -> Outcome {
     let mut records = Vec::new();
@@ -348,10 +345,22 @@ pub fn heartbeat(
             "heartbeat already recorded for this epoch".to_owned(),
         ));
     }
+    let fee = ctx.min_fee;
+    let new_owner_bal = match debit_balance_checked(state, &p.owner, fee) {
+        Ok(b) => b,
+        Err(err) => {
+            return Outcome::Answer(receipt(state, false, p.tx_id, Amount::ZERO, err.to_owned()));
+        }
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     st.last_active_epoch = epoch.0.max(st.last_active_epoch);
     st.claim_started_epoch = None;
-    records.push(WalRecord::RecordSpentNullifiers {
-        nullifiers: vec![p.tx_id],
+    records.push(WalRecord::UpsertPriceOrFreeTransfer {
+        tx_id: p.tx_id,
+        oracle_report: None,
+        free_slot: None,
+        account_updates: vec![(p.owner, new_owner_bal)],
+        fee_burned: fs.burned,
     });
     records.push(WalRecord::UpsertLegacyState {
         owner: p.owner,
@@ -359,11 +368,28 @@ pub fn heartbeat(
     });
     Change::receipt(
         records,
-        None,
+        Some(fs),
         p.tx_id,
         Amount::ZERO,
-        format!("heartbeat recorded at epoch {} (0 XCR fee)", epoch.0),
+        format!("heartbeat recorded at epoch {}", epoch.0),
     )
+}
+
+/// Bounded per-seal sweep that starts the grace countdown for up to [`MAX_SWEEP_ITEMS_PER_SEAL`]
+/// inactive legacy plans due at `epoch`.
+pub fn begin_claim_due(state: &LedgerState, epoch: EpochId) -> Vec<WalRecord> {
+    let mut records = Vec::new();
+    for (&owner, st) in &state.legacy_states {
+        if records.len() >= MAX_SWEEP_ITEMS_PER_SEAL {
+            break;
+        }
+        if !st.is_claim_in_grace() && st.can_start_claim(epoch.0) {
+            let mut next = st.clone();
+            next.claim_started_epoch = Some(epoch.0);
+            records.push(WalRecord::UpsertLegacyState { owner, state: next });
+        }
+    }
+    records
 }
 
 /// Starts the grace countdown of `target_owner`'s plan at `epoch` if its inactivity window has
@@ -588,20 +614,23 @@ pub fn own_status(
 /// A page of finalized plans from `start_index`. Strict "Never Inform While Alive" rule: only
 /// plans with `finalized_epoch.is_some()` are ever listed.
 pub fn finalized_legacies(start_index: u32, state: &LedgerState) -> NodeRpcResponse {
-    let finalized = state.finalized_legacies();
-    let total_finalized = finalized.len().min(u32::MAX as usize) as u32;
-    let start = (start_index as usize).min(finalized.len());
-    let entries = finalized_legacy_page(finalized.into_iter().skip(start).filter_map(|st| {
-        let (Some(fin_ep), Some(pol)) = (st.finalized_epoch, &st.policy) else {
-            return None;
-        };
-        Some(FinalizedLegacyEntryWire {
-            deceased_owner: pol.owner,
-            finalized_epoch: fin_ep,
-            pool_owner_commitment: pol.pool_owner_commitment,
-            allocations: pol.allocations.clone(),
-        })
-    }));
+    let total_finalized = state.finalized_legacy_owners.len().min(u32::MAX as usize) as u32;
+    let start = (start_index as usize).min(state.finalized_legacy_owners.len());
+    let entries =
+        finalized_legacy_page(state.finalized_legacy_owners.iter().skip(start).filter_map(
+            |owner| {
+                let st = state.legacy_states.get(owner)?;
+                let (Some(fin_ep), Some(pol)) = (st.finalized_epoch, &st.policy) else {
+                    return None;
+                };
+                Some(FinalizedLegacyEntryWire {
+                    deceased_owner: pol.owner,
+                    finalized_epoch: fin_ep,
+                    pool_owner_commitment: pol.pool_owner_commitment,
+                    allocations: pol.allocations.clone(),
+                })
+            },
+        ));
     NodeRpcResponse::FinalizedLegacyPage {
         total_finalized,
         start_index: start as u32,
@@ -610,15 +639,15 @@ pub fn finalized_legacies(start_index: u32, state: &LedgerState) -> NodeRpcRespo
 }
 
 /// One page of finalized legacies, taken from the front of `entries`: at most
-/// [`MAX_FINALIZED_LEGACY_PAGE`] of them and at most [`MAX_FINALIZED_LEGACY_PAGE_BYTES`], so
-/// the reply always fits one packet. A page always holds its first entry, so a reader that
-/// asks again from where the page ended always moves forward.
+/// `MAX_FINALIZED_LEGACY_PAGE.min(MAX_READ_PAGE_ITEMS)` of them and at most
+/// [`MAX_FINALIZED_LEGACY_PAGE_BYTES`], so the reply always fits one packet.
 pub fn finalized_legacy_page(
     entries: impl Iterator<Item = FinalizedLegacyEntryWire>,
 ) -> Vec<FinalizedLegacyEntryWire> {
+    let cap = MAX_FINALIZED_LEGACY_PAGE.min(MAX_READ_PAGE_ITEMS);
     let mut page = Vec::new();
     let mut used = 0usize;
-    for entry in entries.take(MAX_FINALIZED_LEGACY_PAGE) {
+    for entry in entries.take(cap) {
         used += entry.wire_len();
         if !page.is_empty() && used > MAX_FINALIZED_LEGACY_PAGE_BYTES {
             break;

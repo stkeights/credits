@@ -35,9 +35,10 @@
 //! Field codecs for the domain types (addresses, hashes, amounts, keys, signatures), plus
 //! everything in [`xcr_codec::wire`]. Message and record tables import from here.
 
+use alloc::vec::Vec;
 use xcr_crypto::{
-    HYBRID_KEY_BUNDLE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES, HybridKeyBundle, Keypair, PublicKey,
-    STEALTH_KEM_CT_BYTES, SignatureScheme,
+    HYBRID_KEY_BUNDLE_BYTES, HybridKeyBundle, Keypair, PublicKey, STEALTH_KEM_CT_BYTES,
+    SignatureScheme,
 };
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
@@ -53,6 +54,9 @@ impl Codec<Address> for Addr {
         take_n(bytes, pos).map(Address::from_bytes)
     }
     fn len(&self, _: &Address) -> usize {
+        32
+    }
+    fn min_encoded_bytes(&self) -> usize {
         32
     }
     fn sample(&self, s: &mut Sampler) -> Address {
@@ -72,25 +76,31 @@ impl Codec<Hash32> for Hash {
     fn len(&self, _: &Hash32) -> usize {
         32
     }
+    fn min_encoded_bytes(&self) -> usize {
+        32
+    }
     fn sample(&self, s: &mut Sampler) -> Hash32 {
         Hash32::from_bytes(Raw.sample(s))
     }
 }
 
-/// An amount, as its `u64` bits.
+/// An amount, as its `u128` bits (12 decimal places, little-endian).
 pub struct Amt;
 impl Codec<Amount> for Amt {
     fn put(&self, value: &Amount, out: &mut Vec<u8>) {
         out.extend_from_slice(&value.bits().to_le_bytes());
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Amount> {
-        U64.take(bytes, pos).map(Amount::from_bits)
+        U128.take(bytes, pos).map(Amount::from_bits)
     }
     fn len(&self, _: &Amount) -> usize {
-        8
+        16
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        16
     }
     fn sample(&self, s: &mut Sampler) -> Amount {
-        Amount::from_bits(s.next())
+        Amount::from_bits(U128.sample(s))
     }
 }
 
@@ -104,6 +114,9 @@ impl Codec<EpochId> for Epoch {
         U64.take(bytes, pos).map(EpochId)
     }
     fn len(&self, _: &EpochId) -> usize {
+        8
+    }
+    fn min_encoded_bytes(&self) -> usize {
         8
     }
     fn sample(&self, s: &mut Sampler) -> EpochId {
@@ -150,6 +163,9 @@ impl Codec<PublicKey> for Pubkey {
     fn len(&self, _: &PublicKey) -> usize {
         33
     }
+    fn min_encoded_bytes(&self) -> usize {
+        33
+    }
     fn sample(&self, s: &mut Sampler) -> PublicKey {
         PublicKey {
             scheme: Scheme.sample(s),
@@ -159,23 +175,32 @@ impl Codec<PublicKey> for Pubkey {
 }
 
 /// An account signature: 65 bytes for Schnorr keys, 3,375 or 5,359 bytes for hybrid
-/// Schnorr + ML-DSA-65 keys (`docs/QUANTUM_READINESS.md` item 6).
+/// Schnorr + ML-DSA-65 keys (`docs/QUANTUM_READINESS.md` item 6), or larger PQ suites
+/// (up to `MAX_ACCOUNT_SIG_BYTES`).
+pub const MAX_ACCOUNT_SIG_BYTES: usize = xcr_crypto::SLH_DSA_SHAKE_128S_SIG_BYTES + 64;
+
 pub struct Sig;
 impl Codec<Vec<u8>> for Sig {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        Bytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).put(value, out);
+        Bytes(MAX_ACCOUNT_SIG_BYTES).put(value, out);
+    }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        Bytes(MAX_ACCOUNT_SIG_BYTES).try_put(value, out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-        Bytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).take(bytes, pos)
+        Bytes(MAX_ACCOUNT_SIG_BYTES).take(bytes, pos)
     }
     fn len(&self, value: &Vec<u8>) -> usize {
         4 + value.len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4
     }
     fn sample(&self, s: &mut Sampler) -> Vec<u8> {
         let len = match s.mode {
             SampleMode::Smallest => 0,
             SampleMode::Typical => 65,
-            SampleMode::Largest => HYBRID_SIGNATURE_WITH_KEY_BYTES,
+            SampleMode::Largest => MAX_ACCOUNT_SIG_BYTES,
         };
         s.bytes(len)
     }
@@ -187,11 +212,17 @@ impl Codec<Vec<u8>> for Kem {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         ExactBytes(STEALTH_KEM_CT_BYTES).put(value, out);
     }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        ExactBytes(STEALTH_KEM_CT_BYTES).try_put(value, out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         ExactBytes(STEALTH_KEM_CT_BYTES).take(bytes, pos)
     }
     fn len(&self, value: &Vec<u8>) -> usize {
         4 + value.len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4 + STEALTH_KEM_CT_BYTES
     }
     fn sample(&self, s: &mut Sampler) -> Vec<u8> {
         s.bytes(STEALTH_KEM_CT_BYTES)
@@ -210,6 +241,9 @@ impl Codec<HybridKeyBundle> for Bundle {
         HybridKeyBundle::from_bytes(&raw)
     }
     fn len(&self, _: &HybridKeyBundle) -> usize {
+        HYBRID_KEY_BUNDLE_BYTES
+    }
+    fn min_encoded_bytes(&self) -> usize {
         HYBRID_KEY_BUNDLE_BYTES
     }
     fn sample(&self, s: &mut Sampler) -> HybridKeyBundle {

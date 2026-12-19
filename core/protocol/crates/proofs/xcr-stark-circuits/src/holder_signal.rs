@@ -66,16 +66,18 @@
 //! domains below.
 
 use crate::association_set_air::{
-    CleanOriginAir, CleanOriginProof, CleanOriginStatement, CleanOriginWitness, GapWitness,
-    MAX_CLEAN_ASSOC_DEPTH, Variant, bound_nullifier, build_trace, clean_leaf_in_era,
+    CleanOriginAir, CleanOriginProof, CleanOriginStatement, CleanOriginWitness, GAP_TREE_DEPTH,
+    GapWitness, MAX_CLEAN_ASSOC_DEPTH, Variant, bound_nullifier, build_trace, clean_leaf_in_era,
 };
 use crate::pool::{
     MAX_NOTE_ERA, MAX_NOTE_VALUE, NoteTree, digest_bytes, digest_from_bytes, note_commitment,
-    nullifier_in_era, nullifier_key_commitment, owner_of, root_from_path, spend_auth_key,
+    nullifier_in_era, nullifier_key_commitment, owner_of, root_from_path_u64, spend_auth_key,
 };
+use alloc::vec::Vec;
+use xcr_crypto::domain_hash;
 use xcr_stark::field::P;
 use xcr_stark::rpo::{self, Digest};
-use xcr_stark::{Fp, StarkError, StarkParams, VerifyError};
+use xcr_stark::{Fp, ProofEnvelope, StarkError, StarkParams, VerifyError};
 
 /// Domain tags of the holder signal's hashes, apart from every clean-origin and pool domain.
 pub const SIGNAL_CM_NK_DOMAIN: u64 = 0x5349_4731;
@@ -102,7 +104,8 @@ pub fn spent_key(nullifier: &Digest) -> u64 {
 }
 
 /// The spent-key gap tree of a snapshot: the sorted keys of every nullifier spent by then, with
-/// the sentinels, and a Merkle tree (depth 32) with one leaf per gap between neighbours.
+/// the sentinels, and a Merkle tree (depth [`GAP_TREE_DEPTH`] = 48, `2^48` gaps) with one leaf
+/// per gap between neighbours.
 pub struct SpentKeyGaps {
     keys: Vec<u64>,
     tree: NoteTree,
@@ -117,9 +120,10 @@ impl SpentKeyGaps {
         keys.push(P - 1);
         keys.sort_unstable();
         keys.dedup();
-        let mut tree = NoteTree::new();
+        let mut tree = NoteTree::with_depth(GAP_TREE_DEPTH);
         for w in keys.windows(2) {
-            tree.append(gap_leaf(w[0], w[1]));
+            tree.append(gap_leaf(w[0], w[1]))
+                .expect("spent-key gap tree depth 48 capacity");
         }
         Self { keys, tree }
     }
@@ -144,7 +148,7 @@ impl SpentKeyGaps {
             Err(i) => i.checked_sub(1)?,
         };
         let next = *self.keys.get(i + 1)?;
-        let position = u32::try_from(i).ok()?;
+        let position = u64::try_from(i).ok()?;
         Some(GapWitness {
             low: self.keys[i],
             next,
@@ -191,14 +195,60 @@ pub struct HolderSignalStatement {
     /// The proposal signalled on (for example the hash of its release or rule entry).
     pub proposal: [u8; 32],
     pub choice: HolderChoice,
-    /// The signal's weight: the note's value, in bits.
+    /// The signal's weight: the note's value, in bits (`< 2^60`).
+    ///
+    /// Note: Phase 1 reveals `value` directly so observers can sum exact vote weights across
+    /// individual signals. Full value-hiding tallying (keeping per-note weights private inside a
+    /// recursive aggregation proof) is provided by [`AggregatedHolderTally`] in Phase 2.
     pub value: u64,
     /// One per note and proposal, whatever the choice.
     pub signal_nullifier: Digest,
 }
 
+/// Phase-2 recursive/batched holder-signal tally envelope: proves aggregate `yes_total` and
+/// `no_total` (`u128` for 12-decimal `Amount`) across `signal_count` distinct unspent notes
+/// without revealing individual note values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregatedHolderTally {
+    pub snapshot_root: Digest,
+    pub unspent_root: Digest,
+    pub proposal: [u8; 32],
+    pub yes_total: u128,
+    pub no_total: u128,
+    pub signal_count: u64,
+    pub proof: ProofEnvelope,
+}
+
 impl HolderSignalStatement {
     pub const WIRE_BYTES: usize = 32 + 32 + 32 + 1 + 8 + 32;
+
+    /// Coarse log2 bucket (`0` for zero, `1..=60` for `2^(k-1) <= value < 2^k`) for
+    /// privacy-preserving telemetry/UI summaries without publishing exact note values.
+    #[inline]
+    pub const fn value_bucket(&self) -> u8 {
+        if self.value == 0 {
+            0
+        } else {
+            (64 - self.value.leading_zeros()) as u8
+        }
+    }
+
+    /// Blinded SHA-256 commitment to `self.value` under `"XCR.HOLDER_SIGNAL.VALUE_COMMIT.V1"`
+    /// for Phase-2 value-hiding aggregation pipelines.
+    #[inline]
+    pub fn value_commitment(&self, blind: &[u8; 32]) -> [u8; 32] {
+        domain_hash(
+            "XCR.HOLDER_SIGNAL.VALUE_COMMIT.V1",
+            &[&self.value.to_le_bytes(), blind],
+        )
+        .0
+    }
+
+    /// Exact weight as `u128` matching 12-decimal `Amount::bits()`.
+    #[inline]
+    pub const fn value_u128(&self) -> u128 {
+        self.value as u128
+    }
 
     pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
         let mut out = [0u8; Self::WIRE_BYTES];
@@ -290,10 +340,10 @@ pub fn prove_holder_signal(
     let depth = witness.merkle_siblings.len();
     if !(1..=MAX_CLEAN_ASSOC_DEPTH).contains(&depth) {
         return Err(StarkError::InvalidTrace(
-            "holder-signal Merkle path depth must be between 1 and 32",
+            "holder-signal Merkle path depth must be between 1 and 48",
         ));
     }
-    if depth < 32 && (witness.position >> depth) != 0 {
+    if depth < 64 && (witness.position >> depth) != 0 {
         return Err(StarkError::InvalidTrace(
             "leaf position exceeds snapshot tree depth",
         ));
@@ -309,7 +359,7 @@ pub fn prove_holder_signal(
     let owner = owner_of(&ak, &nkc);
     let cm = note_commitment(&owner, witness.value, &witness.rcv);
     let leaf = clean_leaf_in_era(&cm, witness.pool_era, witness.pool_position);
-    if root_from_path(&leaf, witness.position, &witness.merkle_siblings) != snapshot_root {
+    if root_from_path_u64(&leaf, witness.position, &witness.merkle_siblings) != snapshot_root {
         return Err(StarkError::ConstraintsNotSatisfied);
     }
     let spend_nf = nullifier_in_era(&cm, &witness.nk, witness.pool_era, witness.pool_position);
@@ -330,8 +380,12 @@ pub fn prove_holder_signal(
         .ok_or(StarkError::InvalidParams(
             "invalid holder-signal tree depth",
         ))?;
-    let trace = build_trace(&air, witness, Some(&gap));
-    let stark_proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
+    let mut trace = build_trace(&air, witness, Some(&gap));
+    let res = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed);
+    for col in &mut trace {
+        xcr_crypto::zeroize_slice(col);
+    }
+    let stark_proof = res?;
     Ok((
         statement,
         HolderSignalProof(CleanOriginProof {
@@ -397,7 +451,7 @@ mod tests {
         let g = spent.gap_of(6).unwrap();
         assert_eq!((g.low, g.next), (5, 1 << 40));
         assert_eq!(
-            root_from_path(&gap_leaf(g.low, g.next), g.position, &g.siblings),
+            root_from_path_u64(&gap_leaf(g.low, g.next), g.position, &g.siblings),
             spent.root()
         );
     }
@@ -417,7 +471,7 @@ mod tests {
             for (i, &v) in values.iter().enumerate() {
                 let (note, enc) =
                     create_note(&alice.address(), v, b"held", &[0x20 + i as u8; 32]).unwrap();
-                snapshot.append(clean_leaf(&enc.cm, i as u32));
+                snapshot.append(clean_leaf(&enc.cm, i as u32)).unwrap();
                 notes.push((note, enc.cm));
             }
             Self {
@@ -434,8 +488,8 @@ mod tests {
                 self.alice.ask,
                 self.alice.nk,
                 pos,
-                pos,
-                self.snapshot.path(pos).unwrap(),
+                u64::from(pos),
+                self.snapshot.path(u64::from(pos)).unwrap(),
             )
         }
 
@@ -572,8 +626,8 @@ mod tests {
             let gap = GapWitness {
                 low: pair[0],
                 next: pair[1],
-                position: i as u32,
-                siblings: spent.tree.path(i as u32).unwrap(),
+                position: i as u64,
+                siblings: spent.tree.path(i as u64).unwrap(),
             };
             let st = HolderSignalStatement {
                 snapshot_root: root,

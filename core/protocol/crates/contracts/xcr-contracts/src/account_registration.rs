@@ -37,6 +37,7 @@
 //! asks for (test networks only) and the network ([`ChainDomain`]). Nobody else can create a
 //! Account for someone else's key, or choose its daily limit for them.
 
+use alloc::vec::Vec;
 use xcr_crypto::{Keypair, PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -104,7 +105,7 @@ pub fn verify_account_registration(
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `account_registration_digest` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -118,7 +119,7 @@ pub fn pocket_registration_digest(
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `sign_account_registration` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -132,7 +133,7 @@ pub fn sign_pocket_registration(
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `sign_account_registration_with_key` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -146,7 +147,7 @@ pub fn sign_pocket_registration_with_key(
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `verify_account_registration` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]

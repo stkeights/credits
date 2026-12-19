@@ -156,18 +156,19 @@ fn pool() -> Result<String, String> {
         tree.is_empty() && tree.path(0).is_none(),
         "stark.pool an empty tree opened a path",
     )?;
-    let pos = tree.append(small.commitment());
+    let pos = tree.append(small.commitment()).unwrap();
     let path = tree
         .path(pos)
         .ok_or("stark.pool the appended leaf had no path")?;
     yes(
-        path.len() == TREE_DEPTH && root_from_path(&small.commitment(), pos, &path) == tree.root(),
+        path.len() == TREE_DEPTH
+            && root_from_path(&small.commitment(), pos as u32, &path) == tree.root(),
         "stark.pool the path did not rebuild the root",
     )?;
     let mut bad_path = path.clone();
     bad_path[0][0] += Fp::ONE;
     yes(
-        root_from_path(&small.commitment(), pos, &bad_path) != tree.root(),
+        root_from_path(&small.commitment(), pos as u32, &bad_path) != tree.root(),
         "stark.pool a tampered sibling still rebuilt the root",
     )?;
     yes(
@@ -309,6 +310,9 @@ fn bare_tx(outputs: Vec<EncryptedNote>, fee: u64) -> PoolTx {
     PoolTx {
         root: [Fp::ZERO; 4],
         era: 0,
+        pool_shard_id: 0,
+        proof_suite_id: xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        asset_id: Hash32::ZERO,
         nullifiers: Vec::new(),
         outputs,
         fee,
@@ -316,6 +320,7 @@ fn bare_tx(outputs: Vec<EncryptedNote>, fee: u64) -> PoolTx {
         withdrawal: None,
         legacy_sweep: None,
         proof: empty_proof(),
+        proof_384: None,
     }
 }
 
@@ -525,6 +530,7 @@ fn proofs() -> Result<String, String> {
     let bad_spend = SpendStatement {
         root: [Fp::ONE; 4],
         era: 0,
+        asset_id: Hash32::ZERO,
         nullifiers: vec![[Fp::ONE; 4]; 3],
         commitments: vec![[Fp::ONE; 4]],
         value_balance: 0,
@@ -548,6 +554,8 @@ fn proofs() -> Result<String, String> {
         value: MAX_NOTE_VALUE + 1,
         r: [Fp::ZERO; 3],
         memo: Vec::new(),
+        asset_id: [0; 32],
+        script_root: [0; 32],
     };
     yes(
         matches!(
@@ -561,6 +569,8 @@ fn proofs() -> Result<String, String> {
         value: 1,
         r: [Fp::ONE; 3],
         memo: Vec::new(),
+        asset_id: [0; 32],
+        script_root: [0; 32],
     };
     yes(
         spend_trace([Fp::ONE; 4], &[], &[small], [0; 32]).is_ok(),
@@ -579,6 +589,8 @@ fn proofs() -> Result<String, String> {
             value: 1,
             r: [Fp::ZERO; 3],
             memo: Vec::new(),
+            asset_id: [0; 32],
+            script_root: [0; 32],
         },
         EncryptedNote {
             cm: [Fp::ZERO; 4],
@@ -587,6 +599,9 @@ fn proofs() -> Result<String, String> {
             kem_ciphertext: Vec::new(),
             payload: Vec::new(),
             mac: [0; 32],
+            pq_view_tag: false,
+            scan_hint: [0; 4],
+            out_ciphertext: Vec::new(),
         },
     );
     yes(
@@ -728,6 +743,7 @@ fn proofs() -> Result<String, String> {
                 &CHAIN,
                 &bare_tx(Vec::new(), 0),
                 &PoolInnocence { proofs: Vec::new() },
+                0,
                 &[]
             ),
             Err(CarryError::Innocence(InnocenceError::NoShieldedInputs))
@@ -776,7 +792,7 @@ fn proofs() -> Result<String, String> {
         "stark.pq_reserves a changed balance still matched the root",
     )?;
     let mut lied_sib_sum = entries[0].clone();
-    lied_sib_sum.siblings[0].sum_bits = 0;
+    lied_sib_sum.siblings[0].sum_bits ^= 1;
     yes(
         !lied_sib_sum.verify_against_root(&root),
         "stark.pq_reserves a changed sibling sum still matched the root",
@@ -789,7 +805,7 @@ fn proofs() -> Result<String, String> {
     )?;
     yes(
         matches!(
-            prove_pq_solvency(&tree, 9, &[0; 32]),
+            prove_pq_solvency(&tree, 9, 1, 1, [0; 32], &[0; 32]),
             Err(StarkError::InvalidTrace(_))
         ),
         "stark.pq_reserves an insolvent statement started a proof",
@@ -799,7 +815,10 @@ fn proofs() -> Result<String, String> {
             statement: PqSolvencyStatement {
                 customer_tree_root: root,
                 liability_commitment: [Fp::ONE; 4],
-                public_assets_bits: MAX_NOTE_VALUE + 1,
+                public_assets_bits: u128::from(MAX_NOTE_VALUE) + 1,
+                timestamp_unix: 1,
+                epoch: 1,
+                custodian_id: [0; 32],
             },
             stark_proof: empty_proof(),
         }) == Err(VerifyError::BadStatement),
@@ -811,6 +830,9 @@ fn proofs() -> Result<String, String> {
                 customer_tree_root: root,
                 liability_commitment: [Fp::ONE; 4],
                 public_assets_bits: 1,
+                timestamp_unix: 1,
+                epoch: 1,
+                custodian_id: [0; 32],
             },
             stark_proof: empty_proof(),
         }) == Err(VerifyError::Malformed),

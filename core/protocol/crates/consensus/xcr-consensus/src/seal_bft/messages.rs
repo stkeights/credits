@@ -36,6 +36,7 @@
 //! member voted twice. Each checks its own signature and has one byte layout.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// A proposer's signed nomination of one seal for one round.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,12 +63,23 @@ impl SealProposal {
 
     /// `true` if the proposer is a member of `committee` and signed this proposal.
     pub fn verify_signature(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
+        self.verify_signature_cached(chain, committee, None)
+    }
+
+    /// [`Self::verify_signature`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    pub fn verify_signature_cached(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> bool {
         committee.epoch == self.epoch
-            && verify_member_signature(
+            && verify_member_signature_cached(
                 committee,
                 &self.proposer,
                 &self.signing_message(chain),
                 &self.signature,
+                cache,
             )
             .is_some()
     }
@@ -170,13 +182,29 @@ impl SealVote {
 
     /// The validator's weight if it is a member of `committee` and signed this vote.
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
+        self.verify_cached(chain, committee, None)
+    }
+
+    /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    pub fn verify_cached(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> Option<u64> {
         if committee.epoch != self.epoch
             || matches!(self.wide_state_commitment, Some(StateCommitment::V1_256(_)))
         {
             return None;
         }
         let message = self.signing_bytes(chain);
-        verify_member_signature_bytes(committee, &self.validator, &message, &self.signature)
+        verify_member_signature_bytes_cached(
+            committee,
+            &self.validator,
+            &message,
+            &self.signature,
+            cache,
+        )
     }
 
     /// Plain V1 wire layout (byte-identical when `reported_unix` and `wide_state_commitment` are `None`):
@@ -281,6 +309,16 @@ impl SealCertificate {
     /// optional extensions are `None`, or under [`VOTE_TAG_V3`] otherwise), and the signers'
     /// weight reaches [`QuorumCommittee::quorum_threshold`].
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
+        self.verify_cached(chain, committee, None)
+    }
+
+    /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    pub fn verify_cached(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> bool {
         if committee.epoch != self.epoch
             || self.precommits.is_empty()
             || self.precommits.len() > committee.members().len()
@@ -308,11 +346,12 @@ impl SealCertificate {
                 precommit.reported_unix,
                 precommit.wide_state_commitment,
             );
-            match verify_member_signature_bytes(
+            match verify_member_signature_bytes_cached(
                 committee,
                 &precommit.validator,
                 &message,
                 &precommit.signature,
+                cache,
             ) {
                 Some(w) => weight += u128::from(w),
                 None => return false,
@@ -322,7 +361,7 @@ impl SealCertificate {
     }
 
     /// [`Self::verify`] together with protocol-rule policy checks for median-clock samples
-    /// and state-commitment digest width.
+    /// and state-commitment digest width (policy is checked *before* ML-DSA-65 verification).
     pub fn verify_with_policy(
         &self,
         chain: &ChainDomain,
@@ -330,12 +369,14 @@ impl SealCertificate {
         require_clock_samples: bool,
         expected_width: DigestWidth,
     ) -> bool {
-        if !self.verify(chain, committee) {
-            return false;
-        }
-        self.precommits
+        if !self
+            .precommits
             .iter()
             .all(|p| p.matches_policy(require_clock_samples, expected_width))
+        {
+            return false;
+        }
+        self.verify(chain, committee)
     }
 
     /// Computes the committee-weighted median Unix timestamp across this certificate's precommit

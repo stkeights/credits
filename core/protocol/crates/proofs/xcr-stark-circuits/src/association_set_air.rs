@@ -59,11 +59,13 @@
 //! (`docs/ZK_COMPLIANCE.md` §4 item 6) without a duplicate commitment inheriting the claim.
 
 use crate::pool::{
-    AK_DOMAIN, CM_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NF_DOMAIN, NKC_DOMAIN, Note, OWNER_DOMAIN,
-    TREE_DEPTH, VALUE_BITS, digest_bytes, digest_from_bytes, global_position, note_commitment,
-    nullifier_domain, nullifier_in_era, nullifier_key_commitment, owner_of, root_from_path,
-    spend_auth_key, zeroize_fp4,
+    AK_DOMAIN, CLEAN_SET_DEPTH, CM_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NF_DOMAIN, NKC_DOMAIN,
+    Note, OWNER_DOMAIN, VALUE_BITS, digest_bytes, digest_from_bytes, global_position,
+    note_commitment, nullifier_domain, nullifier_in_era, nullifier_key_commitment, owner_of,
+    root_from_path_u64, spend_auth_key, zeroize_fp4,
 };
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_stark::air::{Air, BoundaryConstraint};
 use xcr_stark::field::{FieldElement, Fp};
 use xcr_stark::proof::{MAX_PROOF_BYTES, StarkProof};
@@ -100,8 +102,8 @@ pub fn clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Digest {
     )
 }
 
-/// Maximum supported RPO Merkle tree depth for a clean association set (`2^32` leaves).
-pub const MAX_CLEAN_ASSOC_DEPTH: usize = TREE_DEPTH;
+/// Maximum supported RPO Merkle tree depth for a clean association set (`2^48` leaves).
+pub const MAX_CLEAN_ASSOC_DEPTH: usize = CLEAN_SET_DEPTH;
 
 const NK: usize = 12;
 const CMR: usize = 16;
@@ -152,8 +154,8 @@ const HS_SELECTORS: usize = 5;
 /// ([`crate::holder_signal::GAP_SENTINEL_STEP`]), so both differences fit; a key outside its gap
 /// makes one of them at least `3 * 2^62 - 2^32`.
 pub(crate) const GAP_BITS: usize = 62;
-/// Depth of the spent-key gap tree (`2^32` gaps).
-pub const GAP_TREE_DEPTH: usize = TREE_DEPTH;
+/// Depth of the spent-key gap tree (`2^48` gaps).
+pub const GAP_TREE_DEPTH: usize = CLEAN_SET_DEPTH;
 
 /// Bijectively encodes a 32-byte `tx_binding` into 8 canonical Goldilocks elements (`u32` limbs).
 #[inline]
@@ -273,8 +275,8 @@ pub struct CleanOriginWitness {
     /// The note-tree era the note sits in (0 unless the pool has rolled over; see
     /// [`CleanOriginWitness::in_pool_era`]).
     pub pool_era: u32,
-    /// The note's leaf position in the clean association set.
-    pub position: u32,
+    /// The note's leaf position in the clean association set (up to `2^48 - 1`).
+    pub position: u64,
     pub merkle_siblings: Vec<Digest>,
 }
 
@@ -299,7 +301,7 @@ impl CleanOriginWitness {
         ask: [Fp; 4],
         nk: [Fp; 4],
         pool_position: u32,
-        position: u32,
+        position: u64,
         merkle_siblings: Vec<Digest>,
     ) -> Self {
         Self {
@@ -842,7 +844,7 @@ impl Air for CleanOriginAir {
 pub(crate) struct GapWitness {
     pub low: u64,
     pub next: u64,
-    pub position: u32,
+    pub position: u64,
     pub siblings: Vec<Digest>,
 }
 
@@ -1006,10 +1008,10 @@ pub fn prove_clean_origin(
     let depth = witness.merkle_siblings.len();
     if !(1..=MAX_CLEAN_ASSOC_DEPTH).contains(&depth) {
         return Err(StarkError::InvalidTrace(
-            "clean-origin Merkle path depth must be between 1 and 32",
+            "clean-origin Merkle path depth must be between 1 and 48",
         ));
     }
-    if depth < 32 && (witness.position >> depth) != 0 {
+    if depth < 64 && (witness.position >> depth) != 0 {
         return Err(StarkError::InvalidTrace(
             "leaf position exceeds association tree depth",
         ));
@@ -1027,7 +1029,7 @@ pub fn prove_clean_origin(
     let cm = note_commitment(&owner, witness.value, &witness.rcv);
 
     let leaf = clean_leaf_in_era(&cm, witness.pool_era, witness.pool_position);
-    if root_from_path(&leaf, witness.position, &witness.merkle_siblings) != association_root {
+    if root_from_path_u64(&leaf, witness.position, &witness.merkle_siblings) != association_root {
         return Err(StarkError::ConstraintsNotSatisfied);
     }
 
@@ -1042,8 +1044,12 @@ pub fn prove_clean_origin(
     };
     let air = CleanOriginAir::new(statement.clone(), depth)
         .ok_or(StarkError::InvalidParams("invalid clean-origin tree depth"))?;
-    let trace = build_trace(&air, witness, None);
-    let stark_proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
+    let mut trace = build_trace(&air, witness, None);
+    let res = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed);
+    for col in &mut trace {
+        xcr_crypto::zeroize_slice(col);
+    }
+    let stark_proof = res?;
     Ok((
         statement,
         CleanOriginProof {
@@ -1132,9 +1138,9 @@ mod tests {
         let (_, decoy2) = create_note(&bob.address(), 900, b"decoy-2", &[0x12; 32]).unwrap();
 
         // Leaves name each pool note at its position (0, 1, 2 in the pool as in the set).
-        tree.append(clean_leaf(&decoy0.cm, 0));
-        let pos = tree.append(clean_leaf(&clean_enc.cm, 1));
-        tree.append(clean_leaf(&decoy2.cm, 2));
+        tree.append(clean_leaf(&decoy0.cm, 0)).unwrap();
+        let pos = tree.append(clean_leaf(&clean_enc.cm, 1)).unwrap() as u32;
+        tree.append(clean_leaf(&decoy2.cm, 2)).unwrap();
         assert_eq!(pos, 1);
 
         let association_root = tree.root();
@@ -1144,8 +1150,8 @@ mod tests {
             alice.ask,
             alice.nk,
             pos,
-            pos,
-            tree.path(pos).unwrap(),
+            u64::from(pos),
+            tree.path(u64::from(pos)).unwrap(),
         );
         let tx_binding = [0x7a; 32];
 

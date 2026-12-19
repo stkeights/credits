@@ -34,6 +34,8 @@
 
 //! UpsertHandle and ReleaseHandle.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;

@@ -42,6 +42,12 @@
 //! - **Composable multi-output splits:** Spending a `CredScript` vault can atomically distribute
 //!   exact payouts across multiple recipients (e.g. `60% / 40%` revenue split or arbiter release).
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash, sha256};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -49,8 +55,75 @@ use xcr_codec::hex::{hex_decode, hex_encode};
 
 pub const MAX_CREDSCRIPT_OPS: usize = 64;
 pub const MAX_CREDSCRIPT_STACK: usize = 32;
+pub const MAX_CREDSCRIPT_COST: u32 = 2_000;
+pub const MAX_CREDSCRIPT_SIGOPS: u32 = 16;
+pub const COST_CHECKSIG: u32 = 100;
+pub const COST_SHA256: u32 = 10;
+pub const COST_P2SH_VERIFY: u32 = 50;
+pub const COST_BASE_OP: u32 = 1;
+pub const MAX_REPEAT_COUNT: u8 = 32;
+pub const MAX_REPEAT_DEPTH: u8 = 2;
+pub const MAX_REDEEM_SCRIPT_BYTES: usize = 16_384;
+/// Bounded covenant opcode tag: verifies `covenant_ctx.recipient == expected`.
+pub const OP_CHECK_RECIPIENT: u8 = 22;
+/// Bounded covenant opcode tag: verifies `covenant_ctx.amount_bits >= min_amount_bits`.
+pub const OP_CHECK_MIN_AMOUNT: u8 = 23;
+/// Bounded covenant opcode tag: verifies `covenant_ctx.current_epoch >= unlock_epoch`.
+pub const OP_CHECK_LOCK_EPOCHS: u8 = 24;
+/// Bounded covenant opcode tag: verifies `oracle_price_bits` is present and within `[min, max]`.
+pub const OP_CHECK_ORACLE_PRICE: u8 = 25;
+/// Maximum canonical encoded length in bytes of a [`CredScript`] (`MAX_CREDSCRIPT_OPS` worst-case ops).
+const MAX_CREDSCRIPT_RAW_BYTES: usize = 1 + MAX_CREDSCRIPT_OPS * (3 + 16 * 33);
 
-/// Pure, loop-free predicate instruction set.
+/// Static worst-case resource budget returned by [`analyze_script`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptCost {
+    pub cost: u32,
+    pub sigops: u32,
+}
+
+/// Error returned by [`analyze_script`], [`CredScript::try_to_bytes`], or
+/// [`try_encode_witness_stack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredScriptError {
+    Empty,
+    TooManyOps,
+    InvalidThreshold,
+    InvalidRepeat,
+    RepeatDepthExceeded,
+    SigopsExceeded { sigops: u32, max: u32 },
+    CostExceeded { cost: u32, max: u32 },
+    EncodingOverflow,
+}
+
+impl fmt::Display for CredScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("CredScript must contain at least 1 instruction"),
+            Self::TooManyOps => write!(f, "CredScript exceeds {MAX_CREDSCRIPT_OPS} instructions"),
+            Self::InvalidThreshold => {
+                f.write_str("CheckThreshold requires 1 <= k <= keys.len() <= 16")
+            }
+            Self::InvalidRepeat => f.write_str(
+                "Repeat requires 1 <= count <= 32, body_len >= 1, and in-bounds body slice",
+            ),
+            Self::RepeatDepthExceeded => {
+                write!(f, "Repeat nesting depth exceeds {MAX_REPEAT_DEPTH}")
+            }
+            Self::SigopsExceeded { sigops, max } => {
+                write!(f, "CredScript sigops {sigops} exceeds maximum {max}")
+            }
+            Self::CostExceeded { cost, max } => {
+                write!(f, "CredScript cost {cost} exceeds maximum {max}")
+            }
+            Self::EncodingOverflow => f.write_str("CredScript or witness item exceeds wire limit"),
+        }
+    }
+}
+
+impl core::error::Error for CredScriptError {}
+
+/// Pure, statically bounded predicate instruction set (`CredScript v2`, `E-02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredOp {
     PushTrue,
@@ -73,14 +146,191 @@ pub enum CredOp {
     Not,
     And,
     Or,
+    // --- CredScript v2 introspection (`E-02`) ---
+    /// Pushes `tx.epoch >= min_epoch`.
+    TxEpoch(u64),
+    /// Pushes `tx.in_amount >= min_amount`.
+    MinInAmount(Amount),
+    /// Pushes `tx.in_asset == asset`.
+    RequireInAsset(Hash32),
+    /// Pushes `tx.outputs.len() >= min_count`.
+    MinOutCount(u8),
+    /// Pushes `tx.outputs.len() <= max_count`.
+    MaxOutCount(u8),
+    /// Pushes `tx.outputs[index].amount >= min` (or `false` if out of bounds).
+    OutAmountAtLeast {
+        index: u8,
+        min: Amount,
+    },
+    /// Pushes `tx.outputs[index].asset == asset` (or `false` if out of bounds).
+    OutAssetEq {
+        index: u8,
+        asset: Hash32,
+    },
+    /// Pushes `tx.outputs[index].script_hash == hash` (or `false` if out of bounds).
+    OutScriptHashEq {
+        index: u8,
+        hash: Hash32,
+    },
+    /// Statically bounded repetition of the immediately following `body_len` instructions `count`
+    /// times (`1 <= count <= 32`, `body_len >= 1`, nesting depth `<= 2`).
+    Repeat {
+        count: u8,
+        body_len: u8,
+    },
+    /// P2SH sub-script reuse: consumes [`CredWitnessItem::RedeemScript`], checks its
+    /// [`CredScript::script_hash`] equals the expected hash, and evaluates it (no nested
+    /// `P2shVerify`).
+    P2shVerify(Hash32),
+    // --- Native bounded covenant opcodes (Stage-2 #8, loop-free, <= 64 ops) ---
+    /// Covenant check (`OP_CHECK_RECIPIENT`): pushes `covenant.recipient == expected` (fails closed without [`CovenantEvalCtx`]).
+    CheckRecipient(Address),
+    /// Covenant check (`OP_CHECK_MIN_AMOUNT`): pushes `covenant.amount_bits >= min_bits` (fails closed without [`CovenantEvalCtx`]).
+    CheckMinAmount(u128),
+    /// Covenant check (`OP_CHECK_LOCK_EPOCHS`): pushes `covenant.current_epoch >= unlock_epoch` (fails closed without [`CovenantEvalCtx`]).
+    CheckLockEpochs(u64),
+    /// Covenant check (`OP_CHECK_ORACLE_PRICE`): fails closed if [`CovenantEvalCtx`] or
+    /// `oracle_price_bits` is absent or `min_price_bits > max_price_bits`; otherwise pushes
+    /// `min_price_bits <= price <= max_price_bits`.
+    CheckOraclePrice {
+        min_price_bits: u128,
+        max_price_bits: u128,
+    },
 }
 
-/// Witness items consumed sequentially by `CheckSig`, `CheckThreshold`, and `Sha256Eq`.
+/// Witness items consumed sequentially by `CheckSig`, `CheckThreshold`, `Sha256Eq`, and `P2shVerify`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredWitnessItem {
     SignatureBytes(Vec<u8>),
     ThresholdSigs(Vec<(u8, Vec<u8>)>),
     Preimage32([u8; 32]),
+    /// Canonical encoded redeem script consumed by [`CredOp::P2shVerify`].
+    RedeemScript(Vec<u8>),
+}
+
+/// Output descriptor exposed to `CredScript v2` introspection opcodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredScriptOutput {
+    pub recipient: Address,
+    pub amount: Amount,
+    pub asset: Hash32,
+    pub script_hash: Hash32,
+}
+
+/// Optional transaction introspection context for `CredScript v2` (`E-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredScriptTxContext<'a> {
+    pub epoch: u64,
+    pub in_amount: Amount,
+    pub in_asset: Hash32,
+    pub outputs: &'a [CredScriptOutput],
+}
+
+/// Computes the exact worst-case cost and sigop count of `script` in `O(|script|)` time.
+///
+/// Charges `CheckThreshold` for all `keys.len()` sigops, multiplies each `Repeat` body by `count`,
+/// enforces `Repeat` nesting depth `<= MAX_REPEAT_DEPTH`, and rejects scripts exceeding
+/// [`MAX_CREDSCRIPT_SIGOPS`] or [`MAX_CREDSCRIPT_COST`].
+pub fn analyze_script(script: &CredScript) -> Result<ScriptCost, CredScriptError> {
+    if script.ops.is_empty() {
+        return Err(CredScriptError::Empty);
+    }
+    if script.ops.len() > MAX_CREDSCRIPT_OPS {
+        return Err(CredScriptError::TooManyOps);
+    }
+    analyze_slice(&script.ops, 0)
+}
+
+fn analyze_slice(ops: &[CredOp], depth: u8) -> Result<ScriptCost, CredScriptError> {
+    let mut total_cost = 0u32;
+    let mut total_sigops = 0u32;
+    let mut i = 0usize;
+    while i < ops.len() {
+        let (op_cost, op_sigops, advance) = match &ops[i] {
+            CredOp::CheckSig(_) => (COST_CHECKSIG, 1u32, 1usize),
+            CredOp::CheckThreshold { k, keys } => {
+                if *k == 0 || (*k as usize) > keys.len() || keys.len() > 16 {
+                    return Err(CredScriptError::InvalidThreshold);
+                }
+                let n = keys.len() as u32;
+                let cost = n
+                    .checked_mul(COST_CHECKSIG)
+                    .ok_or(CredScriptError::CostExceeded {
+                        cost: u32::MAX,
+                        max: MAX_CREDSCRIPT_COST,
+                    })?;
+                (cost, n, 1)
+            }
+            CredOp::Sha256Eq(_) => (COST_SHA256, 0, 1),
+            CredOp::P2shVerify(_) => (COST_P2SH_VERIFY, 0, 1),
+            CredOp::Repeat { count, body_len } => {
+                if depth >= MAX_REPEAT_DEPTH {
+                    return Err(CredScriptError::RepeatDepthExceeded);
+                }
+                if *count == 0 || *count > MAX_REPEAT_COUNT || *body_len == 0 {
+                    return Err(CredScriptError::InvalidRepeat);
+                }
+                let blen = *body_len as usize;
+                let body_start = i + 1;
+                let body_end = body_start
+                    .checked_add(blen)
+                    .ok_or(CredScriptError::InvalidRepeat)?;
+                if body_end > ops.len() {
+                    return Err(CredScriptError::InvalidRepeat);
+                }
+                let inner = analyze_slice(&ops[body_start..body_end], depth + 1)?;
+                let c = u32::from(*count);
+                let cost = inner
+                    .cost
+                    .checked_mul(c)
+                    .and_then(|v| v.checked_add(COST_BASE_OP))
+                    .ok_or(CredScriptError::CostExceeded {
+                        cost: u32::MAX,
+                        max: MAX_CREDSCRIPT_COST,
+                    })?;
+                let sigops =
+                    inner
+                        .sigops
+                        .checked_mul(c)
+                        .ok_or(CredScriptError::SigopsExceeded {
+                            sigops: u32::MAX,
+                            max: MAX_CREDSCRIPT_SIGOPS,
+                        })?;
+                (cost, sigops, 1 + blen)
+            }
+            _ => (COST_BASE_OP, 0, 1),
+        };
+        total_sigops =
+            total_sigops
+                .checked_add(op_sigops)
+                .ok_or(CredScriptError::SigopsExceeded {
+                    sigops: u32::MAX,
+                    max: MAX_CREDSCRIPT_SIGOPS,
+                })?;
+        if total_sigops > MAX_CREDSCRIPT_SIGOPS {
+            return Err(CredScriptError::SigopsExceeded {
+                sigops: total_sigops,
+                max: MAX_CREDSCRIPT_SIGOPS,
+            });
+        }
+        total_cost = total_cost
+            .checked_add(op_cost)
+            .ok_or(CredScriptError::CostExceeded {
+                cost: u32::MAX,
+                max: MAX_CREDSCRIPT_COST,
+            })?;
+        if total_cost > MAX_CREDSCRIPT_COST {
+            return Err(CredScriptError::CostExceeded {
+                cost: total_cost,
+                max: MAX_CREDSCRIPT_COST,
+            });
+        }
+        i += advance;
+    }
+    Ok(ScriptCost {
+        cost: total_cost,
+        sigops: total_sigops,
+    })
 }
 
 /// Deterministic evaluation context passed into `CredScript::evaluate`.
@@ -89,6 +339,17 @@ pub struct CredEvalContext {
     pub spend_digest: Hash32,
     pub now_unix: u64,
     pub primary_recipient: Address,
+}
+
+/// Deterministic covenant evaluation context passed into [`CredScript::evaluate_with_covenant`]
+/// for [`OP_CHECK_RECIPIENT`], [`OP_CHECK_MIN_AMOUNT`], [`OP_CHECK_LOCK_EPOCHS`], and
+/// [`OP_CHECK_ORACLE_PRICE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CovenantEvalCtx {
+    pub recipient: Address,
+    pub amount_bits: u128,
+    pub current_epoch: u64,
+    pub oracle_price_bits: Option<u128>,
 }
 
 /// Bounded deterministic smart-vault predicate program (`xcrscript1_<hex>`).
@@ -101,17 +362,27 @@ impl CredScript {
     pub const PREFIX: &'static str = "xcrscript1_";
 
     pub fn new(ops: Vec<CredOp>) -> Result<Self, &'static str> {
-        if ops.is_empty() || ops.len() > MAX_CREDSCRIPT_OPS {
-            return Err("CredScript must contain 1..=64 instructions");
-        }
-        for op in &ops {
-            if let CredOp::CheckThreshold { k, keys } = op
-                && (*k == 0 || (*k as usize) > keys.len() || keys.len() > 16)
-            {
-                return Err("CheckThreshold requires 1 <= k <= keys.len() <= 16");
+        let script = Self { ops };
+        match analyze_script(&script) {
+            Ok(_) => Ok(script),
+            Err(CredScriptError::Empty | CredScriptError::TooManyOps) => {
+                Err("CredScript must contain 1..=64 instructions")
             }
+            Err(CredScriptError::InvalidThreshold) => {
+                Err("CheckThreshold requires 1 <= k <= keys.len() <= 16")
+            }
+            Err(CredScriptError::InvalidRepeat) => {
+                Err("Repeat requires 1 <= count <= 32, body_len >= 1, and in-bounds body")
+            }
+            Err(CredScriptError::RepeatDepthExceeded) => Err("Repeat nesting depth exceeds 2"),
+            Err(CredScriptError::SigopsExceeded { .. }) => {
+                Err("CredScript exceeds maximum 16 sigops")
+            }
+            Err(CredScriptError::CostExceeded { .. }) => {
+                Err("CredScript exceeds maximum cost budget")
+            }
+            Err(CredScriptError::EncodingOverflow) => Err("CredScript encoding overflow"),
         }
-        Ok(Self { ops })
     }
 
     /// Ready-made **Dead-Man's Switch / Inheritance Vault**:
@@ -144,11 +415,34 @@ impl CredScript {
         domain_hash("XCR.CREDSCRIPT.HASH.V1", &[&self.to_bytes()])
     }
 
-    /// Deterministically evaluates `self` in `O(ops.len())` time with zero dynamic loops.
+    /// Deterministically evaluates `self` in bounded time using [`analyze_script`] AOT checks.
     pub fn evaluate(&self, witness: &[CredWitnessItem], ctx: &CredEvalContext) -> bool {
-        self.evaluate_inner(witness, &ctx.spend_digest, ctx.now_unix, |expected| {
-            ctx.primary_recipient == *expected
-        })
+        self.evaluate_inner(
+            witness,
+            &ctx.spend_digest,
+            ctx.now_unix,
+            None,
+            None,
+            |expected| ctx.primary_recipient == *expected,
+        )
+    }
+
+    /// Deterministically evaluates `self` with native covenant context ([`CovenantEvalCtx`]) in
+    /// bounded `O(1)` time (`<= MAX_CREDSCRIPT_OPS`, zero loops).
+    pub fn evaluate_with_covenant(
+        &self,
+        witness: &[CredWitnessItem],
+        ctx: &CredEvalContext,
+        covenant: &CovenantEvalCtx,
+    ) -> bool {
+        self.evaluate_inner(
+            witness,
+            &ctx.spend_digest,
+            ctx.now_unix,
+            None,
+            Some(covenant),
+            |expected| ctx.primary_recipient == *expected,
+        )
     }
 
     /// Evaluates `self` against the full payout slice (`STATE-07`), requiring `!payouts.is_empty()`
@@ -163,7 +457,24 @@ impl CredScript {
         if payouts.is_empty() {
             return false;
         }
-        self.evaluate_inner(witness, spend_digest, now_unix, |expected| {
+        self.evaluate_inner(witness, spend_digest, now_unix, None, None, |expected| {
+            payouts.iter().all(|(dest, _)| dest == expected)
+        })
+    }
+
+    /// Evaluates `self` with optional `CredScript v2` transaction introspection context (`E-02`).
+    pub fn evaluate_payouts_v2(
+        &self,
+        witness: &[CredWitnessItem],
+        spend_digest: &Hash32,
+        now_unix: u64,
+        payouts: &[(Address, Amount)],
+        tx_ctx: Option<&CredScriptTxContext<'_>>,
+    ) -> bool {
+        if payouts.is_empty() {
+            return false;
+        }
+        self.evaluate_inner(witness, spend_digest, now_unix, tx_ctx, None, |expected| {
             payouts.iter().all(|(dest, _)| dest == expected)
         })
     }
@@ -173,94 +484,49 @@ impl CredScript {
         witness: &[CredWitnessItem],
         spend_digest: &Hash32,
         now_unix: u64,
+        tx_ctx: Option<&CredScriptTxContext<'_>>,
+        covenant_ctx: Option<&CovenantEvalCtx>,
         recipient_matches: impl Fn(&Address) -> bool,
     ) -> bool {
-        if self.ops.is_empty() || self.ops.len() > MAX_CREDSCRIPT_OPS {
+        let Ok(base_cost) = analyze_script(self) else {
             return false;
-        }
+        };
+        let mut remaining_cost = MAX_CREDSCRIPT_COST.saturating_sub(base_cost.cost);
+        let mut remaining_sigops = MAX_CREDSCRIPT_SIGOPS.saturating_sub(base_cost.sigops);
         let mut stack: Vec<bool> = Vec::with_capacity(16);
         let mut wit_idx = 0usize;
-
-        for op in &self.ops {
-            let push_val = match op {
-                CredOp::PushTrue => Some(true),
-                CredOp::PushFalse => Some(false),
-                CredOp::CheckSig(pk) => {
-                    let Some(CredWitnessItem::SignatureBytes(sig_bytes)) = witness.get(wit_idx)
-                    else {
-                        return false;
-                    };
-                    wit_idx += 1;
-                    let ok = Signature::from_bytes(sig_bytes)
-                        .is_some_and(|sig| pk.verify(spend_digest.as_bytes(), &sig));
-                    Some(ok)
-                }
-                CredOp::CheckThreshold { k, keys } => {
-                    if *k == 0 || (*k as usize) > keys.len() || keys.len() > 16 {
-                        return false;
-                    }
-                    let Some(CredWitnessItem::ThresholdSigs(pairs)) = witness.get(wit_idx) else {
-                        return false;
-                    };
-                    wit_idx += 1;
-                    let mut used_mask = 0u16;
-                    let mut valid_count = 0u8;
-                    for (idx, sig_bytes) in pairs {
-                        let i = *idx as usize;
-                        if i >= keys.len() || (used_mask & (1u16 << i)) != 0 {
-                            return false;
-                        }
-                        used_mask |= 1u16 << i;
-                        if let Some(sig) = Signature::from_bytes(sig_bytes)
-                            && keys[i].verify(spend_digest.as_bytes(), &sig)
-                        {
-                            valid_count = valid_count.saturating_add(1);
-                        }
-                    }
-                    Some(valid_count >= *k)
-                }
-                CredOp::Sha256Eq(expected) => {
-                    let Some(CredWitnessItem::Preimage32(pre)) = witness.get(wit_idx) else {
-                        return false;
-                    };
-                    wit_idx += 1;
-                    Some(Hash32(sha256(pre)) == *expected)
-                }
-                CredOp::AfterUnix(ts) => Some(now_unix >= *ts),
-                CredOp::BeforeUnix(ts) => Some(now_unix <= *ts),
-                CredOp::RequireRecipient(addr) => Some(recipient_matches(addr)),
-                CredOp::Not => {
-                    let Some(a) = stack.pop() else {
-                        return false;
-                    };
-                    Some(!a)
-                }
-                CredOp::And => {
-                    let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
-                        return false;
-                    };
-                    Some(a && b)
-                }
-                CredOp::Or => {
-                    let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
-                        return false;
-                    };
-                    Some(a || b)
-                }
-            };
-            if let Some(v) = push_val {
-                if stack.len() >= MAX_CREDSCRIPT_STACK {
-                    return false;
-                }
-                stack.push(v);
-            }
+        if !eval_slice(
+            &self.ops,
+            witness,
+            &mut wit_idx,
+            &mut stack,
+            spend_digest,
+            now_unix,
+            tx_ctx,
+            covenant_ctx,
+            &recipient_matches,
+            0,
+            true,
+            &mut remaining_cost,
+            &mut remaining_sigops,
+        ) {
+            return false;
         }
         wit_idx == witness.len() && stack.len() == 1 && stack[0]
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Checked canonical encoding rejecting oversized op or key counts instead of truncating.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, CredScriptError> {
+        if self.ops.is_empty() {
+            return Err(CredScriptError::Empty);
+        }
+        if self.ops.len() > MAX_CREDSCRIPT_OPS {
+            return Err(CredScriptError::TooManyOps);
+        }
+        let op_count =
+            u8::try_from(self.ops.len()).map_err(|_| CredScriptError::EncodingOverflow)?;
         let mut out = Vec::with_capacity(1 + self.ops.len() * 16);
-        out.push(self.ops.len() as u8);
+        out.push(op_count);
         for op in &self.ops {
             match op {
                 CredOp::PushTrue => out.push(1),
@@ -271,9 +537,14 @@ impl CredScript {
                     out.extend_from_slice(pk.merkle_root.as_bytes());
                 }
                 CredOp::CheckThreshold { k, keys } => {
+                    if *k == 0 || usize::from(*k) > keys.len() || keys.len() > 16 {
+                        return Err(CredScriptError::InvalidThreshold);
+                    }
+                    let n =
+                        u8::try_from(keys.len()).map_err(|_| CredScriptError::EncodingOverflow)?;
                     out.push(4);
                     out.push(*k);
-                    out.push(keys.len() as u8);
+                    out.push(n);
                     for pk in keys {
                         out.push(pk.scheme as u8);
                         out.extend_from_slice(pk.merkle_root.as_bytes());
@@ -298,9 +569,78 @@ impl CredScript {
                 CredOp::Not => out.push(9),
                 CredOp::And => out.push(10),
                 CredOp::Or => out.push(11),
+                CredOp::TxEpoch(ep) => {
+                    out.push(12);
+                    out.extend_from_slice(&ep.to_le_bytes());
+                }
+                CredOp::MinInAmount(amt) => {
+                    out.push(13);
+                    out.extend_from_slice(&amt.bits().to_le_bytes());
+                }
+                CredOp::RequireInAsset(asset) => {
+                    out.push(14);
+                    out.extend_from_slice(asset.as_bytes());
+                }
+                CredOp::MinOutCount(n) => {
+                    out.push(15);
+                    out.push(*n);
+                }
+                CredOp::MaxOutCount(n) => {
+                    out.push(16);
+                    out.push(*n);
+                }
+                CredOp::OutAmountAtLeast { index, min } => {
+                    out.push(17);
+                    out.push(*index);
+                    out.extend_from_slice(&min.bits().to_le_bytes());
+                }
+                CredOp::OutAssetEq { index, asset } => {
+                    out.push(18);
+                    out.push(*index);
+                    out.extend_from_slice(asset.as_bytes());
+                }
+                CredOp::OutScriptHashEq { index, hash } => {
+                    out.push(19);
+                    out.push(*index);
+                    out.extend_from_slice(hash.as_bytes());
+                }
+                CredOp::Repeat { count, body_len } => {
+                    out.push(20);
+                    out.push(*count);
+                    out.push(*body_len);
+                }
+                CredOp::P2shVerify(h) => {
+                    out.push(21);
+                    out.extend_from_slice(h.as_bytes());
+                }
+                CredOp::CheckRecipient(addr) => {
+                    out.push(OP_CHECK_RECIPIENT);
+                    out.extend_from_slice(addr.as_bytes());
+                }
+                CredOp::CheckMinAmount(min_bits) => {
+                    out.push(OP_CHECK_MIN_AMOUNT);
+                    out.extend_from_slice(&min_bits.to_le_bytes());
+                }
+                CredOp::CheckLockEpochs(unlock_epoch) => {
+                    out.push(OP_CHECK_LOCK_EPOCHS);
+                    out.extend_from_slice(&unlock_epoch.to_le_bytes());
+                }
+                CredOp::CheckOraclePrice {
+                    min_price_bits,
+                    max_price_bits,
+                } => {
+                    out.push(OP_CHECK_ORACLE_PRICE);
+                    out.extend_from_slice(&min_price_bits.to_le_bytes());
+                    out.extend_from_slice(&max_price_bits.to_le_bytes());
+                }
             }
         }
-        out
+        Ok(out)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .expect("CredScript exceeds canonical encoding bounds")
     }
 
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
@@ -369,6 +709,102 @@ impl CredScript {
                 9 => CredOp::Not,
                 10 => CredOp::And,
                 11 => CredOp::Or,
+                12 => {
+                    let ep = u64::from_le_bytes(raw.get(pos..pos + 8)?.try_into().ok()?);
+                    pos += 8;
+                    CredOp::TxEpoch(ep)
+                }
+                13 => {
+                    let bits = u128::from_le_bytes(raw.get(pos..pos + 16)?.try_into().ok()?);
+                    pos += 16;
+                    CredOp::MinInAmount(Amount::from_bits(bits))
+                }
+                14 => {
+                    let a: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
+                    pos += 32;
+                    CredOp::RequireInAsset(Hash32::from_bytes(a))
+                }
+                15 => {
+                    let n = *raw.get(pos)?;
+                    pos += 1;
+                    CredOp::MinOutCount(n)
+                }
+                16 => {
+                    let n = *raw.get(pos)?;
+                    pos += 1;
+                    CredOp::MaxOutCount(n)
+                }
+                17 => {
+                    let index = *raw.get(pos)?;
+                    pos += 1;
+                    let bits = u128::from_le_bytes(raw.get(pos..pos + 16)?.try_into().ok()?);
+                    pos += 16;
+                    CredOp::OutAmountAtLeast {
+                        index,
+                        min: Amount::from_bits(bits),
+                    }
+                }
+                18 => {
+                    let index = *raw.get(pos)?;
+                    pos += 1;
+                    let a: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
+                    pos += 32;
+                    CredOp::OutAssetEq {
+                        index,
+                        asset: Hash32::from_bytes(a),
+                    }
+                }
+                19 => {
+                    let index = *raw.get(pos)?;
+                    pos += 1;
+                    let h: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
+                    pos += 32;
+                    CredOp::OutScriptHashEq {
+                        index,
+                        hash: Hash32::from_bytes(h),
+                    }
+                }
+                20 => {
+                    let count = *raw.get(pos)?;
+                    let body_len = *raw.get(pos + 1)?;
+                    pos += 2;
+                    if count == 0 || count > MAX_REPEAT_COUNT || body_len == 0 {
+                        return None;
+                    }
+                    CredOp::Repeat { count, body_len }
+                }
+                21 => {
+                    let h: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
+                    pos += 32;
+                    CredOp::P2shVerify(Hash32::from_bytes(h))
+                }
+                OP_CHECK_RECIPIENT => {
+                    let a: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
+                    pos += 32;
+                    CredOp::CheckRecipient(Address::from_bytes(a))
+                }
+                OP_CHECK_MIN_AMOUNT => {
+                    let bits = u128::from_le_bytes(raw.get(pos..pos + 16)?.try_into().ok()?);
+                    pos += 16;
+                    CredOp::CheckMinAmount(bits)
+                }
+                OP_CHECK_LOCK_EPOCHS => {
+                    let ep = u64::from_le_bytes(raw.get(pos..pos + 8)?.try_into().ok()?);
+                    pos += 8;
+                    CredOp::CheckLockEpochs(ep)
+                }
+                OP_CHECK_ORACLE_PRICE => {
+                    let min_price_bits =
+                        u128::from_le_bytes(raw.get(pos..pos + 16)?.try_into().ok()?);
+                    pos += 16;
+                    let max_price_bits =
+                        u128::from_le_bytes(raw.get(pos..pos + 16)?.try_into().ok()?);
+                    pos += 16;
+                    CredOp::CheckOraclePrice {
+                        min_price_bits,
+                        max_price_bits,
+                    }
+                }
                 _ => return None,
             };
             ops.push(op);
@@ -382,21 +818,312 @@ impl CredScript {
 
     pub fn from_uri(uri: &str) -> Option<Self> {
         let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
+        if hex_part.len() > MAX_CREDSCRIPT_RAW_BYTES * 2 {
+            return None;
+        }
         Self::from_bytes(&hex_decode(hex_part)?)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_slice(
+    ops: &[CredOp],
+    witness: &[CredWitnessItem],
+    wit_idx: &mut usize,
+    stack: &mut Vec<bool>,
+    spend_digest: &Hash32,
+    now_unix: u64,
+    tx_ctx: Option<&CredScriptTxContext<'_>>,
+    covenant_ctx: Option<&CovenantEvalCtx>,
+    recipient_matches: &dyn Fn(&Address) -> bool,
+    depth: u8,
+    allow_p2sh: bool,
+    remaining_cost: &mut u32,
+    remaining_sigops: &mut u32,
+) -> bool {
+    let mut i = 0usize;
+    while i < ops.len() {
+        let mut advance = 1usize;
+        let push_val = match &ops[i] {
+            CredOp::PushTrue => Some(true),
+            CredOp::PushFalse => Some(false),
+            CredOp::CheckSig(pk) => {
+                let Some(CredWitnessItem::SignatureBytes(sig_bytes)) = witness.get(*wit_idx) else {
+                    return false;
+                };
+                *wit_idx += 1;
+                let ok = Signature::from_bytes(sig_bytes)
+                    .is_some_and(|sig| pk.verify(spend_digest.as_bytes(), &sig));
+                Some(ok)
+            }
+            CredOp::CheckThreshold { k, keys } => {
+                if *k == 0 || (*k as usize) > keys.len() || keys.len() > 16 {
+                    return false;
+                }
+                let Some(CredWitnessItem::ThresholdSigs(pairs)) = witness.get(*wit_idx) else {
+                    return false;
+                };
+                *wit_idx += 1;
+                // First validate indices are in bounds and distinct (O(pairs.len()), zero crypto).
+                let mut used_mask = 0u16;
+                for (idx, _) in pairs {
+                    let key_i = *idx as usize;
+                    if key_i >= keys.len() || (used_mask & (1u16 << key_i)) != 0 {
+                        return false;
+                    }
+                    used_mask |= 1u16 << key_i;
+                }
+                // Short-circuit as soon as quorum is met or mathematically unreachable.
+                let needed = *k as usize;
+                let mut valid_count = 0usize;
+                for (pos, (idx, sig_bytes)) in pairs.iter().enumerate() {
+                    let remaining = pairs.len() - pos;
+                    if valid_count >= needed || valid_count + remaining < needed {
+                        break;
+                    }
+                    if let Some(sig) = Signature::from_bytes(sig_bytes)
+                        && keys[*idx as usize].verify(spend_digest.as_bytes(), &sig)
+                    {
+                        valid_count += 1;
+                    }
+                }
+                Some(valid_count >= needed)
+            }
+            CredOp::Sha256Eq(expected) => {
+                let Some(CredWitnessItem::Preimage32(pre)) = witness.get(*wit_idx) else {
+                    return false;
+                };
+                *wit_idx += 1;
+                Some(Hash32(sha256(pre)) == *expected)
+            }
+            CredOp::AfterUnix(ts) => Some(now_unix >= *ts),
+            CredOp::BeforeUnix(ts) => Some(now_unix <= *ts),
+            CredOp::RequireRecipient(addr) => Some(recipient_matches(addr)),
+            CredOp::Not => {
+                let Some(a) = stack.pop() else {
+                    return false;
+                };
+                Some(!a)
+            }
+            CredOp::And => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                Some(a && b)
+            }
+            CredOp::Or => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                Some(a || b)
+            }
+            CredOp::TxEpoch(min_epoch) => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(ctx.epoch >= *min_epoch)
+            }
+            CredOp::MinInAmount(min) => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(ctx.in_amount >= *min)
+            }
+            CredOp::RequireInAsset(asset) => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(ctx.in_asset == *asset)
+            }
+            CredOp::MinOutCount(min) => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(ctx.outputs.len() >= *min as usize)
+            }
+            CredOp::MaxOutCount(max) => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(ctx.outputs.len() <= *max as usize)
+            }
+            CredOp::OutAmountAtLeast { index, min } => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(
+                    ctx.outputs
+                        .get(*index as usize)
+                        .is_some_and(|o| o.amount >= *min),
+                )
+            }
+            CredOp::OutAssetEq { index, asset } => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(
+                    ctx.outputs
+                        .get(*index as usize)
+                        .is_some_and(|o| o.asset == *asset),
+                )
+            }
+            CredOp::OutScriptHashEq { index, hash } => {
+                let Some(ctx) = tx_ctx else {
+                    return false;
+                };
+                Some(
+                    ctx.outputs
+                        .get(*index as usize)
+                        .is_some_and(|o| o.script_hash == *hash),
+                )
+            }
+            CredOp::Repeat { count, body_len } => {
+                if depth >= MAX_REPEAT_DEPTH
+                    || *count == 0
+                    || *count > MAX_REPEAT_COUNT
+                    || *body_len == 0
+                {
+                    return false;
+                }
+                let blen = *body_len as usize;
+                let Some(body_end) = (i + 1).checked_add(blen) else {
+                    return false;
+                };
+                let Some(body) = ops.get(i + 1..body_end) else {
+                    return false;
+                };
+                for _ in 0..*count {
+                    if !eval_slice(
+                        body,
+                        witness,
+                        wit_idx,
+                        stack,
+                        spend_digest,
+                        now_unix,
+                        tx_ctx,
+                        covenant_ctx,
+                        recipient_matches,
+                        depth + 1,
+                        allow_p2sh,
+                        remaining_cost,
+                        remaining_sigops,
+                    ) {
+                        return false;
+                    }
+                }
+                advance = 1 + blen;
+                None
+            }
+            CredOp::P2shVerify(expected_hash) => {
+                if !allow_p2sh {
+                    return false;
+                }
+                let Some(CredWitnessItem::RedeemScript(raw)) = witness.get(*wit_idx) else {
+                    return false;
+                };
+                *wit_idx += 1;
+                if raw.len() > MAX_REDEEM_SCRIPT_BYTES {
+                    return false;
+                }
+                if domain_hash("XCR.CREDSCRIPT.HASH.V1", &[raw]) != *expected_hash {
+                    return false;
+                }
+                let Some(sub_script) = CredScript::from_bytes(raw) else {
+                    return false;
+                };
+                let Ok(sub_cost) = analyze_script(&sub_script) else {
+                    return false;
+                };
+                let Some(next_cost) = remaining_cost.checked_sub(sub_cost.cost) else {
+                    return false;
+                };
+                let Some(next_sigops) = remaining_sigops.checked_sub(sub_cost.sigops) else {
+                    return false;
+                };
+                *remaining_cost = next_cost;
+                *remaining_sigops = next_sigops;
+                let mut sub_stack = Vec::with_capacity(8);
+                if !eval_slice(
+                    &sub_script.ops,
+                    witness,
+                    wit_idx,
+                    &mut sub_stack,
+                    spend_digest,
+                    now_unix,
+                    tx_ctx,
+                    covenant_ctx,
+                    recipient_matches,
+                    depth,
+                    false,
+                    remaining_cost,
+                    remaining_sigops,
+                ) || sub_stack.len() != 1
+                {
+                    return false;
+                }
+                Some(sub_stack[0])
+            }
+            CredOp::CheckRecipient(expected) => {
+                let Some(cov) = covenant_ctx else {
+                    return false;
+                };
+                Some(cov.recipient == *expected)
+            }
+            CredOp::CheckMinAmount(min_bits) => {
+                let Some(cov) = covenant_ctx else {
+                    return false;
+                };
+                Some(cov.amount_bits >= *min_bits)
+            }
+            CredOp::CheckLockEpochs(unlock_epoch) => {
+                let Some(cov) = covenant_ctx else {
+                    return false;
+                };
+                Some(cov.current_epoch >= *unlock_epoch)
+            }
+            CredOp::CheckOraclePrice {
+                min_price_bits,
+                max_price_bits,
+            } => {
+                let Some(cov) = covenant_ctx else {
+                    return false;
+                };
+                let Some(price) = cov.oracle_price_bits else {
+                    return false;
+                };
+                if *min_price_bits > *max_price_bits {
+                    return false;
+                }
+                Some(price >= *min_price_bits && price <= *max_price_bits)
+            }
+        };
+        if let Some(v) = push_val {
+            if stack.len() >= MAX_CREDSCRIPT_STACK {
+                return false;
+            }
+            stack.push(v);
+        }
+        i += advance;
+    }
+    true
+}
+
 /// Witness signatures are length-prefixed (`u16` LE): 65 bytes for Schnorr keys, up to 5,359 for
 /// hybrid keys with an embedded key bundle.
-fn push_witness_sig(out: &mut Vec<u8>, sig: &[u8]) {
-    out.extend_from_slice(&(sig.len() as u16).to_le_bytes());
+fn try_push_witness_sig(out: &mut Vec<u8>, sig: &[u8]) -> Result<(), CredScriptError> {
+    if sig.len() > crate::wire::MAX_ACCOUNT_SIG_BYTES {
+        return Err(CredScriptError::EncodingOverflow);
+    }
+    let len = u16::try_from(sig.len()).map_err(|_| CredScriptError::EncodingOverflow)?;
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(sig);
+    Ok(())
 }
 
 fn take_witness_sig(raw: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let len = u16::from_le_bytes(raw.get(*pos..*pos + 2)?.try_into().ok()?) as usize;
     *pos += 2;
-    if len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+    if len > crate::wire::MAX_ACCOUNT_SIG_BYTES {
         return None;
     }
     let sig = raw.get(*pos..*pos + len)?.to_vec();
@@ -404,30 +1131,53 @@ fn take_witness_sig(raw: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     Some(sig)
 }
 
-pub fn encode_witness_stack(items: &[CredWitnessItem]) -> Vec<u8> {
+/// Checked witness-stack encoding rejecting oversized item counts or signature lengths.
+pub fn try_encode_witness_stack(items: &[CredWitnessItem]) -> Result<Vec<u8>, CredScriptError> {
+    if items.len() > MAX_CREDSCRIPT_OPS {
+        return Err(CredScriptError::EncodingOverflow);
+    }
+    let count = u8::try_from(items.len()).map_err(|_| CredScriptError::EncodingOverflow)?;
     let mut out = Vec::new();
-    out.push(items.len() as u8);
+    out.push(count);
     for item in items {
         match item {
             CredWitnessItem::SignatureBytes(s) => {
                 out.push(1);
-                push_witness_sig(&mut out, s);
+                try_push_witness_sig(&mut out, s)?;
             }
             CredWitnessItem::ThresholdSigs(pairs) => {
+                if pairs.len() > 16 {
+                    return Err(CredScriptError::EncodingOverflow);
+                }
+                let n = u8::try_from(pairs.len()).map_err(|_| CredScriptError::EncodingOverflow)?;
                 out.push(2);
-                out.push(pairs.len() as u8);
+                out.push(n);
                 for (idx, s) in pairs {
                     out.push(*idx);
-                    push_witness_sig(&mut out, s);
+                    try_push_witness_sig(&mut out, s)?;
                 }
             }
             CredWitnessItem::Preimage32(p) => {
                 out.push(3);
                 out.extend_from_slice(p);
             }
+            CredWitnessItem::RedeemScript(script_bytes) => {
+                if script_bytes.len() > MAX_REDEEM_SCRIPT_BYTES {
+                    return Err(CredScriptError::EncodingOverflow);
+                }
+                let len = u16::try_from(script_bytes.len())
+                    .map_err(|_| CredScriptError::EncodingOverflow)?;
+                out.push(4);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(script_bytes);
+            }
         }
     }
-    out
+    Ok(out)
+}
+
+pub fn encode_witness_stack(items: &[CredWitnessItem]) -> Vec<u8> {
+    try_encode_witness_stack(items).expect("CredScript witness stack exceeds canonical bounds")
 }
 
 pub fn decode_witness_stack(raw: &[u8]) -> Option<Vec<CredWitnessItem>> {
@@ -465,6 +1215,16 @@ pub fn decode_witness_stack(raw: &[u8]) -> Option<Vec<CredWitnessItem>> {
                 pos += 32;
                 out.push(CredWitnessItem::Preimage32(p));
             }
+            4 => {
+                let len = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?) as usize;
+                pos += 2;
+                if len > MAX_REDEEM_SCRIPT_BYTES {
+                    return None;
+                }
+                let s = raw.get(pos..pos + len)?.to_vec();
+                pos += len;
+                out.push(CredWitnessItem::RedeemScript(s));
+            }
             _ => return None,
         }
     }
@@ -499,7 +1259,7 @@ pub fn script_vault_spend_digest(
     vault_id: &Hash32,
     payouts: &[(Address, Amount)],
 ) -> Hash32 {
-    let mut flat = Vec::with_capacity(payouts.len() * 40);
+    let mut flat = Vec::with_capacity(payouts.len() * 48);
     for (addr, amt) in payouts {
         flat.extend_from_slice(addr.as_bytes());
         flat.extend_from_slice(&amt.bits().to_le_bytes());
@@ -584,5 +1344,280 @@ mod tests {
                 primary_recipient: heir.address(),
             }
         ));
+    }
+
+    #[test]
+    fn credscript_v2_introspection_repeat_p2sh_and_aot_cost() {
+        let mut kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x44; 32]);
+        let pk = kp.public_key();
+        let asset = Hash32([0xab; 32]);
+        let out_hash = Hash32([0xcd; 32]);
+        let out_addr = kp.address();
+        let sub = CredScript::new(vec![
+            CredOp::TxEpoch(100),
+            CredOp::MinInAmount(Amount::from_bits(50)),
+            CredOp::And,
+        ])
+        .unwrap();
+        let script = CredScript::new(vec![
+            CredOp::P2shVerify(sub.script_hash()),
+            CredOp::RequireInAsset(asset),
+            CredOp::And,
+            CredOp::MinOutCount(1),
+            CredOp::MaxOutCount(2),
+            CredOp::And,
+            CredOp::And,
+            CredOp::OutAmountAtLeast {
+                index: 0,
+                min: Amount::from_bits(25),
+            },
+            CredOp::OutAssetEq { index: 0, asset },
+            CredOp::OutScriptHashEq {
+                index: 0,
+                hash: out_hash,
+            },
+            CredOp::And,
+            CredOp::And,
+            CredOp::And,
+            CredOp::Repeat {
+                count: 2,
+                body_len: 1,
+            },
+            CredOp::Not,
+        ])
+        .unwrap();
+        let roundtrip = CredScript::from_bytes(&script.try_to_bytes().unwrap()).unwrap();
+        assert_eq!(roundtrip, script);
+        let cost = analyze_script(&script).unwrap();
+        assert!(cost.cost <= MAX_CREDSCRIPT_COST);
+        assert_eq!(cost.sigops, 0);
+
+        let outputs = [CredScriptOutput {
+            recipient: out_addr,
+            amount: Amount::from_bits(30),
+            asset,
+            script_hash: out_hash,
+        }];
+        let tx_ctx = CredScriptTxContext {
+            epoch: 100,
+            in_amount: Amount::from_bits(50),
+            in_asset: asset,
+            outputs: &outputs,
+        };
+        let wit = vec![CredWitnessItem::RedeemScript(sub.to_bytes())];
+        let enc_wit = try_encode_witness_stack(&wit).unwrap();
+        assert_eq!(decode_witness_stack(&enc_wit).unwrap(), wit);
+        let digest = Hash32([0x77; 32]);
+        assert!(script.evaluate_payouts_v2(
+            &wit,
+            &digest,
+            1_000,
+            &[(out_addr, Amount::from_bits(30))],
+            Some(&tx_ctx),
+        ));
+        // Without tx_ctx, v2 introspection rejects cleanly.
+        assert!(!script.evaluate_payouts(
+            &wit,
+            &digest,
+            1_000,
+            &[(out_addr, Amount::from_bits(30))],
+        ));
+
+        // Repeat multiplying CheckSig past MAX_CREDSCRIPT_SIGOPS (16) is rejected statically.
+        let over_sigops = CredScript {
+            ops: vec![
+                CredOp::Repeat {
+                    count: 17,
+                    body_len: 1,
+                },
+                CredOp::CheckSig(pk),
+            ],
+        };
+        assert!(matches!(
+            analyze_script(&over_sigops),
+            Err(CredScriptError::SigopsExceeded {
+                sigops: 17,
+                max: 16
+            })
+        ));
+
+        // Repeat depth > 2 rejected statically.
+        let deep = CredScript {
+            ops: vec![
+                CredOp::Repeat {
+                    count: 1,
+                    body_len: 3,
+                },
+                CredOp::Repeat {
+                    count: 1,
+                    body_len: 2,
+                },
+                CredOp::Repeat {
+                    count: 1,
+                    body_len: 1,
+                },
+                CredOp::PushTrue,
+            ],
+        };
+        assert_eq!(
+            analyze_script(&deep),
+            Err(CredScriptError::RepeatDepthExceeded)
+        );
+
+        // Short-circuiting CheckThreshold works with k valid sigs and rejects duplicate indices.
+        let mut kp2 = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x45; 32]);
+        let thr = CredScript::new(vec![CredOp::CheckThreshold {
+            k: 1,
+            keys: vec![pk, kp2.public_key()],
+        }])
+        .unwrap();
+        assert_eq!(analyze_script(&thr).unwrap().sigops, 2);
+        let s1 = kp.sign(digest.as_bytes()).to_bytes();
+        let _ = kp2.sign(digest.as_bytes());
+        assert!(thr.evaluate(
+            &[CredWitnessItem::ThresholdSigs(vec![
+                (0, s1.clone()),
+                (1, vec![0u8; 3])
+            ])],
+            &CredEvalContext {
+                spend_digest: digest,
+                now_unix: 0,
+                primary_recipient: out_addr
+            },
+        ));
+        assert!(!thr.evaluate(
+            &[CredWitnessItem::ThresholdSigs(vec![
+                (0, s1.clone()),
+                (0, s1)
+            ])],
+            &CredEvalContext {
+                spend_digest: digest,
+                now_unix: 0,
+                primary_recipient: out_addr
+            },
+        ));
+    }
+
+    #[test]
+    fn credscript_covenants_enforce_recipient_amount_lock_and_oracle_fail_closed() {
+        let recipient = Address::from_bytes([0x31; 32]);
+        let wrong_recipient = Address::from_bytes([0x32; 32]);
+        let script = CredScript::new(vec![
+            CredOp::CheckRecipient(recipient),
+            CredOp::CheckMinAmount(1_000_000),
+            CredOp::And,
+            CredOp::CheckLockEpochs(500),
+            CredOp::And,
+            CredOp::CheckOraclePrice {
+                min_price_bits: 95_000,
+                max_price_bits: 105_000,
+            },
+            CredOp::And,
+        ])
+        .unwrap();
+
+        // Canonical encode/decode roundtrip preserves all 4 covenant opcodes.
+        let encoded = script.try_to_bytes().unwrap();
+        assert_eq!(CredScript::from_bytes(&encoded), Some(script.clone()));
+
+        let eval_ctx = CredEvalContext {
+            spend_digest: Hash32([0x55; 32]),
+            now_unix: 1_700_000_000,
+            primary_recipient: recipient,
+        };
+        let valid_cov = CovenantEvalCtx {
+            recipient,
+            amount_bits: 1_000_000,
+            current_epoch: 500,
+            oracle_price_bits: Some(100_000),
+        };
+
+        // All four covenant checks pass when satisfied.
+        assert!(script.evaluate_with_covenant(&[], &eval_ctx, &valid_cov));
+
+        // Legacy `evaluate` without CovenantEvalCtx fails closed.
+        assert!(!script.evaluate(&[], &eval_ctx));
+
+        // Wrong recipient fails closed.
+        assert!(!script.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                recipient: wrong_recipient,
+                ..valid_cov
+            }
+        ));
+
+        // Amount below minimum fails closed.
+        assert!(!script.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                amount_bits: 999_999,
+                ..valid_cov
+            }
+        ));
+
+        // Epoch before lock expiry fails closed.
+        assert!(!script.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                current_epoch: 499,
+                ..valid_cov
+            }
+        ));
+
+        // Oracle price below band, above band, or absent (None) fails closed.
+        assert!(!script.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                oracle_price_bits: Some(94_999),
+                ..valid_cov
+            }
+        ));
+        assert!(!script.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                oracle_price_bits: Some(105_001),
+                ..valid_cov
+            }
+        ));
+        assert!(!script.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                oracle_price_bits: None,
+                ..valid_cov
+            }
+        ));
+
+        // Even wrapped in `Not`, missing oracle price still fails closed!
+        let negated_oracle = CredScript::new(vec![
+            CredOp::CheckOraclePrice {
+                min_price_bits: 100,
+                max_price_bits: 200,
+            },
+            CredOp::Not,
+        ])
+        .unwrap();
+        assert!(!negated_oracle.evaluate_with_covenant(
+            &[],
+            &eval_ctx,
+            &CovenantEvalCtx {
+                oracle_price_bits: None,
+                ..valid_cov
+            }
+        ));
+
+        // Inverted oracle price band (min > max) fails closed.
+        let inverted = CredScript::new(vec![CredOp::CheckOraclePrice {
+            min_price_bits: 200,
+            max_price_bits: 100,
+        }])
+        .unwrap();
+        assert!(!inverted.evaluate_with_covenant(&[], &eval_ctx, &valid_cov));
     }
 }

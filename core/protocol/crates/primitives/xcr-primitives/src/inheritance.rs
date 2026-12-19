@@ -35,6 +35,7 @@
 //! A legacy (inheritance) split: who receives what share, and the limits on it.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// Maximum recipients (`people, charities, foundations, organisations`) in one `LegacySplitPolicy`.
 pub const MAX_LEGACY_RECIPIENTS: usize = 32;
@@ -49,8 +50,20 @@ pub const LEGACY_NOTE_PLAIN_BYTES: usize = 512;
 /// of every per-recipient quantum-encrypted personal note, hiding whether a note was written.
 pub const LEGACY_NOTE_SEALED_BYTES: usize = 540;
 
+/// Current schema version for [`LegacySplitPolicy`].
+pub const LEGACY_POLICY_VERSION_V1: u8 = 1;
+
+/// KEM algorithm tag for ML-KEM-768 (`1,088`-byte ciphertext).
+pub const KEM_ALG_ML_KEM_768: u8 = 1;
+
+/// KEM algorithm tag for ML-KEM-1024 (`1,568`-byte ciphertext).
+pub const KEM_ALG_ML_KEM_1024: u8 = 2;
+
 /// ML-KEM-768 ciphertext byte length when a legacy allocation uses stealth/post-quantum wrapping.
 pub const LEGACY_KEM_CT_BYTES: usize = 1_088;
+
+/// ML-KEM-1024 ciphertext byte length when a legacy allocation uses ML-KEM-1024 wrapping.
+pub const LEGACY_KEM_CT_ML_KEM_1024_BYTES: usize = 1_568;
 
 /// Validation errors for a [`LegacySplitPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +74,11 @@ pub enum LegacyPolicyError {
     ShareBpsSumMismatch { actual_sum: u32 },
     InvalidDeedsRecipientIndex,
     InvalidKemCiphertextLen,
+    UnsupportedKemAlgorithm { kem_alg: u8 },
+    UnexpectedStealthMetadataWithoutKem,
+    DuplicateDestination,
+    SelfDestination,
+    ZeroDestination,
     InactivityWindowOutOfBounds,
     GraceWindowOutOfBounds,
 }
@@ -84,7 +102,22 @@ impl fmt::Display for LegacyPolicyError {
                 f.write_str("deeds_recipient_index is out of bounds for allocations")
             }
             Self::InvalidKemCiphertextLen => {
-                f.write_str("legacy kem_ciphertext must be empty or 1,088 bytes (ML-KEM-768)")
+                f.write_str("legacy kem_ciphertext length does not match kem_alg")
+            }
+            Self::UnsupportedKemAlgorithm { kem_alg } => {
+                write!(f, "unsupported legacy kem_alg tag ({kem_alg})")
+            }
+            Self::UnexpectedStealthMetadataWithoutKem => f.write_str(
+                "legacy allocation has non-zero ephemeral_pub or view_tag without kem_ciphertext",
+            ),
+            Self::DuplicateDestination => {
+                f.write_str("legacy policy contains duplicate recipient destinations")
+            }
+            Self::SelfDestination => {
+                f.write_str("legacy policy recipient destination cannot equal policy owner")
+            }
+            Self::ZeroDestination => {
+                f.write_str("legacy policy recipient destination cannot be the zero address")
             }
             Self::InactivityWindowOutOfBounds => {
                 f.write_str("legacy inactivity_epochs is outside the network's allowed bounds")
@@ -99,20 +132,23 @@ impl fmt::Display for LegacyPolicyError {
 /// One recipient entry in a multi-recipient [`LegacySplitPolicy`].
 ///
 /// When derived from a recipient's stealth address (`address/private:`) or `@handle.xcr`, `destination`
-/// is a fresh one-time stealth address (`kem_ciphertext` = 1,088 bytes) so **nobody on-chain can
-/// tell who is in the plan or what percentage they receive while the owner is alive**, and wallets
-/// strictly ignore unfinalized policies until distribution completes.
+/// is a fresh one-time stealth address (`kem_ciphertext` = 1,088 bytes for ML-KEM-768 or 1,568 bytes
+/// for ML-KEM-1024) so **nobody on-chain can tell who is in the plan or what percentage they receive
+/// while the owner is alive**, and wallets strictly ignore unfinalized policies until distribution
+/// completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyAllocation {
     /// One-time stealth destination address (recommended) or direct Account / multisig `Address`.
     pub destination: Address,
     /// Exact share in basis points (`1..=10,000`, summing to `10,000` across the policy).
     pub share_bps: u16,
+    /// Post-quantum KEM algorithm tag (default [`KEM_ALG_ML_KEM_768`] = `1`).
+    pub kem_alg: u8,
     /// X25519 ephemeral public key (`[0; 32]` when targeting a direct non-stealth Account).
     pub ephemeral_pub: [u8; 32],
     /// 1-byte stealth view tag (`0` when targeting a direct non-stealth Account).
     pub view_tag: u8,
-    /// Optional 1,088-byte ML-KEM-768 ciphertext wrapping both stealth shared secret and note key.
+    /// Optional KEM ciphertext wrapping both stealth shared secret and note key.
     pub kem_ciphertext: Vec<u8>,
     /// Fixed `540`-byte ChaCha20-Poly1305 ciphertext (`12B` nonce + `512B` padded UTF-8 + `16B` tag).
     pub sealed_note: [u8; LEGACY_NOTE_SEALED_BYTES],
@@ -121,6 +157,7 @@ pub struct LegacyAllocation {
 /// On-chain Heartbeat Legacy Split configuration attached to an owner's `Account` / `Vault`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacySplitPolicy {
+    pub version: u8,
     pub owner: Address,
     pub allocations: Vec<LegacyAllocation>,
     pub inactivity_epochs: u64,
@@ -156,12 +193,37 @@ impl LegacySplitPolicy {
             return Err(LegacyPolicyError::GraceWindowOutOfBounds);
         }
         let mut sum: u32 = 0;
-        for a in &self.allocations {
+        for (i, a) in self.allocations.iter().enumerate() {
+            if a.destination == Address::ZERO {
+                return Err(LegacyPolicyError::ZeroDestination);
+            }
+            if a.destination == self.owner {
+                return Err(LegacyPolicyError::SelfDestination);
+            }
+            if self.allocations[..i]
+                .iter()
+                .any(|prev| prev.destination == a.destination)
+            {
+                return Err(LegacyPolicyError::DuplicateDestination);
+            }
             if a.share_bps == 0 {
                 return Err(LegacyPolicyError::ZeroShareBps);
             }
-            if !a.kem_ciphertext.is_empty() && a.kem_ciphertext.len() != LEGACY_KEM_CT_BYTES {
-                return Err(LegacyPolicyError::InvalidKemCiphertextLen);
+            if a.kem_ciphertext.is_empty() {
+                if a.ephemeral_pub != [0u8; 32] || a.view_tag != 0 {
+                    return Err(LegacyPolicyError::UnexpectedStealthMetadataWithoutKem);
+                }
+            } else {
+                let expected_len = match a.kem_alg {
+                    KEM_ALG_ML_KEM_768 => LEGACY_KEM_CT_BYTES,
+                    KEM_ALG_ML_KEM_1024 => LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+                    other => {
+                        return Err(LegacyPolicyError::UnsupportedKemAlgorithm { kem_alg: other });
+                    }
+                };
+                if a.kem_ciphertext.len() != expected_len {
+                    return Err(LegacyPolicyError::InvalidKemCiphertextLen);
+                }
             }
             sum += u32::from(a.share_bps);
         }
@@ -186,9 +248,10 @@ impl LegacySplitPolicy {
     }
 }
 
-/// Deterministically divides `total_bits` across `bps_list` (`sum == 10,000`) using 128-bit math
-/// so no overflow can occur and `out.iter().sum::<u64>() == total_bits` holds unconditionally.
-pub fn split_bits_by_bps(total_bits: u64, bps_list: &[u16]) -> Option<Vec<u64>> {
+/// Deterministically divides `total_bits` across `bps_list` (`sum == 10,000`) using overflow-free
+/// exact division so `out.iter().sum::<u128>() == total_bits` holds unconditionally up to
+/// `u128::MAX`.
+pub fn split_bits_by_bps(total_bits: u128, bps_list: &[u16]) -> Option<Vec<u128>> {
     if bps_list.is_empty() || bps_list.len() > MAX_LEGACY_RECIPIENTS {
         return None;
     }
@@ -202,11 +265,14 @@ pub fn split_bits_by_bps(total_bits: u64, bps_list: &[u16]) -> Option<Vec<u64>> 
     if bps_sum != u32::from(LEGACY_BPS_TOTAL) {
         return None;
     }
+    let denom = u128::from(LEGACY_BPS_TOTAL);
+    let q = total_bits / denom;
+    let r = total_bits % denom;
     let mut out = Vec::with_capacity(bps_list.len());
-    let mut distributed: u64 = 0;
+    let mut distributed: u128 = 0;
     for &bps in bps_list {
-        let part =
-            ((u128::from(total_bits) * u128::from(bps)) / u128::from(LEGACY_BPS_TOTAL)) as u64;
+        let num = u128::from(bps);
+        let part = q * num + (r * num) / denom;
         distributed = distributed.checked_add(part)?;
         out.push(part);
     }

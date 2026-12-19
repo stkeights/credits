@@ -34,6 +34,7 @@
 
 //! UpsertGroupPledge.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::ledger_state::LedgerState;
@@ -51,11 +52,7 @@ impl LedgerState {
     ) {
         let cid = group_pledge.group_pledge_id;
         let new_pledged_u128: u128 = if group_pledge.status == 0 {
-            group_pledge
-                .pledges
-                .iter()
-                .map(|(_, a)| a.bits() as u128)
-                .sum()
+            group_pledge.pledges.iter().map(|(_, a)| a.bits()).sum()
         } else {
             0
         };
@@ -65,7 +62,7 @@ impl LedgerState {
         let old_pledged_u128: u128 = old
             .as_ref()
             .filter(|o| o.status == 0)
-            .map_or(0, |o| o.pledges.iter().map(|(_, a)| a.bits() as u128).sum());
+            .map_or(0, |o| o.pledges.iter().map(|(_, a)| a.bits()).sum());
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_pledged_u128 + new_pledged_u128;
         if update_acc {

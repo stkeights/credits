@@ -35,6 +35,7 @@
 //! Wire encodings for Vault guardian key registration and lookup (`GuardianRegistrationWire`,
 //! `GuardianKeyWire`).
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Flag01, Hash, Pubkey, Sig, U32, U64};
 use xcr_crypto::PublicKey;

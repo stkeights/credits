@@ -39,7 +39,7 @@
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::account_registration::sign_account_registration;
 use xcr_contracts::keys::account_keypair;
-use xcr_crypto::stealth::{StealthKeypair, one_time_address_for};
+use xcr_crypto::stealth::StealthKeypair;
 use xcr_primitives::{
     AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, MIN_BASE_FEE_BITS,
 };
@@ -51,7 +51,7 @@ use crate::{Change, Ctx, Outcome, Reply, charge_split};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -145,8 +145,9 @@ fn a_registration_signed_for_another_limit_is_refused() {
 fn a_claim_at_a_seal_takes_what_was_reserved_and_gives_the_rest_back() {
     let stealth = StealthKeypair::from_seed(&[0x5E; 32]);
     let spend_pub = stealth.meta_address().spend_pub;
-    let stealth_tweak = [0x07; 32];
-    let one_time_address = one_time_address_for(&spend_pub, &stealth_tweak);
+    let (derived, stealth_tweak) =
+        xcr_crypto::derive_stealth_output(&stealth.meta_address(), &[0x07; 32]).unwrap();
+    let one_time_address = derived.one_time_address;
     let claimant = account_keypair(&ALICE);
     let claimant_account = claimant.address();
     let mut state = LedgerState::new();
@@ -157,7 +158,14 @@ fn a_claim_at_a_seal_takes_what_was_reserved_and_gives_the_rest_back() {
         claimant_pubkey: claimant.public_key(),
         spend_pub,
         stealth_tweak,
-        claim_signature: stealth.sign_claim(&chain(), &one_time_address, &claimant_account),
+        claim_signature: stealth
+            .sign_claim(
+                &chain(),
+                &one_time_address,
+                &claimant_account,
+                &stealth_tweak,
+            )
+            .to_bytes(),
     };
 
     // A seal that reserved nothing of the output for this claim.
@@ -205,6 +213,108 @@ fn a_claim_at_a_seal_takes_what_was_reserved_and_gives_the_rest_back() {
         &change.records[..],
         [WalRecord::ClaimStealthUtxo { .. }]
     ));
+    assert!(
+        state
+            .stealth_utxos
+            .get(&one_time_address)
+            .is_none_or(|a| a.is_zero())
+    );
+}
+
+#[test]
+fn stealth_v3_announce_and_claim_dispatch_and_hostile_inputs() {
+    let stealth = StealthKeypair::from_seed(&[0x9A; 32]);
+    let (derived, shared_secret) =
+        xcr_crypto::derive_stealth_output(&stealth.meta_address(), &[0x9B; 32]).unwrap();
+    let one_time_address = derived.one_time_address;
+    let claimant = account_keypair(&ALICE);
+    let claimant_account = claimant.address();
+    let mut state = LedgerState::new();
+    let c = ctx(0);
+
+    // Valid V3 announcement is accepted via top-level execute dispatcher.
+    let announce = NodeRpcRequest::AnnounceStealthOutputV3 {
+        output_bytes: derived.to_bytes(),
+        encrypted_memo: vec![0x22; 16],
+    };
+    assert!(matches!(
+        crate::execute(&chain(), &announce, &state, &c),
+        Some(Outcome::Answer(NodeRpcResponse::AckStealthAnnounce))
+    ));
+
+    // Hostile V3 announcements: wrong version, truncated, low-order ephemeral_pub, oversized memo.
+    let mut bad_ver = derived.to_bytes();
+    bad_ver[0] = 2;
+    for bad_req in [
+        NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: bad_ver,
+            encrypted_memo: Vec::new(),
+        },
+        NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: derived.to_bytes()[..100].to_vec(),
+            encrypted_memo: Vec::new(),
+        },
+        NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: {
+                let mut b = derived.to_bytes();
+                b[1..33].fill(0);
+                b
+            },
+            encrypted_memo: Vec::new(),
+        },
+        NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: derived.to_bytes(),
+            encrypted_memo: vec![0; xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES + 1],
+        },
+    ] {
+        assert!(matches!(
+            crate::execute(&chain(), &bad_req, &state, &c),
+            Some(Outcome::Answer(NodeRpcResponse::Error(_)))
+        ));
+    }
+
+    // Fund stealth output and claim via V3 unlinkable claim (no spend_pub / stealth_tweak).
+    state.add_stealth_utxo_mem(one_time_address, xcr(5), true);
+    let claim_bytes = stealth
+        .sign_claim(
+            &chain(),
+            &one_time_address,
+            &claimant_account,
+            &shared_secret,
+        )
+        .to_bytes();
+
+    // Corrupted claim bytes are rejected.
+    let mut bad_claim = claim_bytes.clone();
+    bad_claim[10] ^= 0xFF;
+    let bad_claim_req = NodeRpcRequest::ClaimStealthUtxoV3 {
+        one_time_address,
+        claimant_account,
+        claimant_pubkey: claimant.public_key(),
+        claim_bytes: bad_claim,
+    };
+    assert!(matches!(
+        crate::execute(&chain(), &bad_claim_req, &state, &c),
+        Some(Outcome::Answer(NodeRpcResponse::StealthClaimReceipt {
+            accepted: false,
+            ..
+        }))
+    ));
+
+    // Valid V3 claim succeeds via execute dispatcher and settles full balance minus fee.
+    let claim_req = NodeRpcRequest::ClaimStealthUtxoV3 {
+        one_time_address,
+        claimant_account,
+        claimant_pubkey: claimant.public_key(),
+        claim_bytes,
+    };
+    let out = crate::execute(&chain(), &claim_req, &state, &c).expect("ClaimStealthUtxoV3 handled");
+    write(out, &mut state);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    assert_eq!(
+        state.accounts[&claimant_account].state.balance,
+        xcr(5).checked_sub(fee).unwrap()
+    );
     assert!(
         state
             .stealth_utxos

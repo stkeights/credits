@@ -4,17 +4,13 @@
 //! The bytes drawn from the operating system are then wiped. They are not compared, they
 //! are not printed, and they are not part of the report.
 
-use std::io;
-
-use crate::{fill_bytes, random_32, wipe_bytes, wipe_slice, wipe_vec};
+use crate::{
+    CsprngError, OS_RNG_CONTRACT, fill_bytes, random_32, wipe_bytes, wipe_slice, wipe_vec,
+};
 
 fn fail(what: &str) -> Result<(), String> {
     Err(what.to_owned())
 }
-
-/// Freeze-adjacent OS RNG contract (SHOULD S-C7): secrets only from this crate; crypto wipe via
-/// the same crate; no weaker fallback if the OS generator fails.
-pub const OS_RNG_CONTRACT: &str = "xcr_csprng_only_no_weaker_fallback";
 
 /// The operating-system generator's pre-sign report.
 pub fn release_probe() -> Result<Vec<String>, String> {
@@ -143,7 +139,7 @@ fn filled(len: usize, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn fill_error(what: &str, err: &io::Error) -> String {
+fn fill_error(what: &str, err: &CsprngError) -> String {
     format!("xcr-csprng {what} failed ({})", err.kind())
 }
 

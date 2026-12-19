@@ -34,6 +34,9 @@
 
 //! Parallel lane payments. Moving a lane forward is [`advance`].
 
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
 use xcr_contracts::lanes::{
     MAX_LANE_ID, check_lane_pay_not_before, next_lane_seq, parallel_lane_pay_digest,
     parallel_lane_pay_v2_digest, verify_lane_sig_in,
@@ -43,7 +46,10 @@ use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
 use crate::staged_ledger::StagedLedger;
-use crate::{Change, Ctx, Outcome, already_done, charge_split, reject};
+use crate::{
+    Change, Ctx, Outcome, already_done, charge_split, debit_balance_checked, reject,
+    require_weight_fee,
+};
 
 /// The fields of a lane payment, whichever way it was signed.
 struct LanePay<'a> {
@@ -117,11 +123,12 @@ pub fn lane_pay(
         },
         _ => unreachable!("dispatched by request type"),
     };
-    settle_lane_pay(chain, &pay, state, ctx)
+    settle_lane_pay(chain, req, &pay, state, ctx)
 }
 
 fn settle_lane_pay(
     chain: &ChainDomain,
+    req: &NodeRpcRequest,
     pay: &LanePay<'_>,
     state: &LedgerState,
     ctx: &Ctx,
@@ -138,7 +145,12 @@ fn settle_lane_pay(
         not_before_unix,
         signature_bytes,
     } = *pay;
-    if state.spent_nullifiers.contains(tx_id) {
+    let expected_seq = state
+        .lane_nonces
+        .get(&(*sender, lane_id))
+        .copied()
+        .unwrap_or(0);
+    if lane_seq < expected_seq {
         return already_done(
             state,
             *tx_id,
@@ -146,11 +158,9 @@ fn settle_lane_pay(
             "parallel lane payment already settled",
         );
     }
-    let expected_seq = state
-        .lane_nonces
-        .get(&(*sender, lane_id))
-        .copied()
-        .unwrap_or(0);
+    if require_weight_fee(req, fee, ctx).is_err() {
+        return reject(state, *tx_id, "fee below weight-scaled minimum");
+    }
     // The two ways of signing have different domains, so a signature for one is never a
     // signature for the other.
     let expected_id = match not_before_unix {
@@ -191,10 +201,13 @@ fn settle_lane_pay(
     if let Err(e) = state.check_deposit_filter_allowed(sender, recipient, amount) {
         return reject(state, *tx_id, e);
     }
-    let mut stage = StagedLedger::new(state);
     let Some(tot) = amount.checked_add(fee) else {
         return reject(state, *tx_id, "overflow");
     };
+    if let Err(e) = debit_balance_checked(state, sender, tot) {
+        return reject(state, *tx_id, e);
+    }
+    let mut stage = StagedLedger::new(state);
     if let Err(e) = stage.debit_xcr(sender, tot) {
         return reject(state, *tx_id, e);
     }
@@ -202,16 +215,24 @@ fn settle_lane_pay(
         return reject(state, *tx_id, e);
     }
     let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
-    let (order_updates, asset_updates, account_updates) = stage.into_deltas();
+    let ((order_updates, asset_updates, account_updates), archive_rec) =
+        stage.into_deltas_with_archive();
+    // Monotonic 2D `(sender, lane_id)` sequence prevents replay; use a single fixed
+    // domain-separated sentinel so `apply_upsert_lane_or_bundle` never grows `spent_nullifiers`
+    // per lane payment and never collides with `Hash32::ZERO` or any real transaction digest.
+    let mut records = vec![WalRecord::UpsertLaneOrBundle {
+        tx_id: lane_no_nullifier_sentinel(),
+        lane_update: Some((*sender, lane_id, next_seq)),
+        order_updates,
+        asset_updates,
+        account_updates,
+        fee_burned: fs.burned,
+    }];
+    if let Some(rec) = archive_rec {
+        records.push(rec);
+    }
     Change::receipt(
-        vec![WalRecord::UpsertLaneOrBundle {
-            tx_id: *tx_id,
-            lane_update: Some((*sender, lane_id, next_seq)),
-            order_updates,
-            asset_updates,
-            account_updates,
-            fee_burned: fs.burned,
-        }],
+        records,
         Some(fs),
         *tx_id,
         amount,
@@ -220,6 +241,14 @@ fn settle_lane_pay(
             amount.format_symbolic()
         ),
     )
+}
+
+/// Single fixed sentinel passed as `tx_id` on lane WAL records so
+/// `LedgerState::apply_upsert_lane_or_bundle` keeps `spent_nullifiers` O(1) across all lane
+/// transactions (replay is prevented by the monotonic 2D `(sender, lane_id)` sequence) without
+/// polluting `Hash32::ZERO` or any real transaction digest.
+pub(crate) fn lane_no_nullifier_sentinel() -> Hash32 {
+    xcr_crypto::domain_hash("XCR.LANE.NO_NULLIFIER.V1", &[])
 }
 
 mod advance;

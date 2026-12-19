@@ -34,8 +34,129 @@
 
 //! Trimmed-median oracle price feeds (`compute_trimmed_median_micros`, `price_report_digest`).
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, ChainDomain, EpochId, Hash32};
+
+/// Minimum distinct reporter signatures required for an [`AggregatedOracleReport`] (`E-04`).
+pub const MIN_ORACLE_QUORUM: usize = 7;
+
+/// Default Oracle Security Module (OSM) delay in epochs before a newly accepted price takes effect.
+pub const DEFAULT_OSM_DELAY_EPOCHS: u64 = 5;
+
+/// Maximum single-update price deviation in basis points (`1,500 bps = 15%`).
+pub const MAX_ORACLE_DEVIATION_BPS: u16 = 1_500;
+
+/// Minimum reporter bond denominated in whole `XCR`.
+pub const ORACLE_REPORTER_BOND_XCR: u128 = 100;
+
+/// Minimum reporter bond denominated in base `bits` (`100 * 10^12`).
+pub const ORACLE_REPORTER_BOND_BITS: u128 = ORACLE_REPORTER_BOND_XCR * BITS_PER_CREDIT;
+
+/// One reporter's signature inside an [`AggregatedOracleReport`] or [`OracleCurse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleReporterSig {
+    pub reporter: Address,
+    pub pubkey: PublicKey,
+    pub signature_bytes: Vec<u8>,
+}
+
+/// Quorum-signed median oracle report (`E-04`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregatedOracleReport {
+    pub feed_id: String,
+    pub median_price_micros: u64,
+    pub timestamp_unix: u64,
+    pub epoch: EpochId,
+    pub reporter_count: u16,
+    pub reporter_sigs: Vec<OracleReporterSig>,
+}
+
+/// Risk-management-network (RMN) emergency curse / circuit-breaker pausing a compromised feed (`E-04`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleCurse {
+    pub feed_id: String,
+    pub reason_code: u16,
+    pub pause_epochs: u64,
+    pub epoch: EpochId,
+    pub rmn_sigs: Vec<OracleReporterSig>,
+}
+
+/// Compact attested oracle snapshot consumed by downstream contracts (`E-04`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleAttestation {
+    pub feed_id: String,
+    pub price_micros: u64,
+    pub epoch: EpochId,
+    pub expiry_epoch: EpochId,
+    pub attestation_digest: Hash32,
+}
+
+impl AggregatedOracleReport {
+    /// Canonical domain-separated digest signed by `reporter_sigs` (excluding `reporter_sigs`).
+    pub fn digest(&self, chain: &ChainDomain) -> Hash32 {
+        chain_domain_hash(
+            "XCR.ORACLE.AGGREGATED_REPORT.V1",
+            chain,
+            &[
+                self.feed_id.as_bytes(),
+                &self.median_price_micros.to_le_bytes(),
+                &self.timestamp_unix.to_le_bytes(),
+                &self.epoch.0.to_le_bytes(),
+                &self.reporter_count.to_le_bytes(),
+            ],
+        )
+    }
+}
+
+impl OracleCurse {
+    /// Canonical domain-separated digest signed by `rmn_sigs` (excluding `rmn_sigs`).
+    pub fn digest(&self, chain: &ChainDomain) -> Hash32 {
+        chain_domain_hash(
+            "XCR.ORACLE.CURSE.V1",
+            chain,
+            &[
+                self.feed_id.as_bytes(),
+                &self.reason_code.to_le_bytes(),
+                &self.pause_epochs.to_le_bytes(),
+                &self.epoch.0.to_le_bytes(),
+            ],
+        )
+    }
+}
+
+impl OracleAttestation {
+    /// Canonical domain-separated digest committing to the attestation payload (excluding
+    /// `attestation_digest`).
+    pub fn digest(&self, chain: &ChainDomain) -> Hash32 {
+        chain_domain_hash(
+            "XCR.ORACLE.ATTESTATION.V1",
+            chain,
+            &[
+                self.feed_id.as_bytes(),
+                &self.price_micros.to_le_bytes(),
+                &self.epoch.0.to_le_bytes(),
+                &self.expiry_epoch.0.to_le_bytes(),
+            ],
+        )
+    }
+}
+
+/// Returns `true` when `new_price_micros` deviates from `prev_price_micros` by at most
+/// `max_deviation_bps` basis points (using exact `u128` arithmetic).
+pub const fn oracle_deviation_within_bounds(
+    prev_price_micros: u64,
+    new_price_micros: u64,
+    max_deviation_bps: u16,
+) -> bool {
+    if prev_price_micros == 0 || new_price_micros == 0 {
+        return false;
+    }
+    let diff = prev_price_micros.abs_diff(new_price_micros) as u128;
+    let limit = (prev_price_micros as u128) * (max_deviation_bps as u128) / 10_000;
+    diff <= limit
+}
 
 /// Validates canonical feed tickers (`"USD/XCR"`, `"EUR/XCR"`, `"BTC/USD"`, `"CPI-BASKET"`).
 pub fn is_valid_feed_id(feed_id: &str) -> bool {
@@ -68,16 +189,19 @@ pub fn compute_trimmed_median_micros(observations: &[u64]) -> Option<u64> {
 }
 
 /// Converts `fiat_cents` (e.g. `1500` = `\$15.00`) into exact `XCR` given `fiat_micros_per_xcr`
-/// (e.g. `2_500_000` = `\$2.50` per `1.000000 XCR` -> returns `6.000000 XCR`).
+/// (e.g. `2_500_000` = `\$2.50` per `1.000000000000 XCR` -> returns `6.000000000000 XCR`).
 pub fn fiat_cents_to_xcr(fiat_cents: u64, fiat_micros_per_xcr: u64) -> Option<Amount> {
     if fiat_cents == 0 || fiat_micros_per_xcr == 0 {
         return None;
     }
-    // fiat_micros = fiat_cents * 10_000; xcr_bits = (fiat_micros * 1_000_000) / fiat_micros_per_xcr
-    let total_micros = (fiat_cents as u128).checked_mul(10_000)?;
-    let xcr_bits = total_micros.checked_mul(1_000_000)? / (fiat_micros_per_xcr as u128);
-    let bits_u64 = u64::try_from(xcr_bits).ok()?;
-    (bits_u64 > 0).then_some(Amount::from_bits(bits_u64))
+    // fiat_micros = fiat_cents * 10_000; xcr_bits = (fiat_micros * BITS_PER_CREDIT) / fiat_micros_per_xcr
+    let total_micros = u128::from(fiat_cents).checked_mul(10_000)?;
+    let xcr_bits = crate::amm_pools::mul_div_floor_u128(
+        total_micros,
+        BITS_PER_CREDIT,
+        u128::from(fiat_micros_per_xcr),
+    )?;
+    (xcr_bits > 0).then_some(Amount::from_bits(xcr_bits))
 }
 
 pub fn price_report_digest(

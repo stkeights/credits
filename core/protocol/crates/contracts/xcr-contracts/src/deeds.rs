@@ -36,8 +36,15 @@
 //! A unique, one-of-a-kind bearer item (an event seat, a warranty, a licence, a bill of
 //! lading) with an immutable `content_hash`. Only the holder can move it: there is no
 //! "approve someone else to move it" permission for a drainer to abuse.
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+
+/// Maximum UTF-8 byte length of a deed collection identifier.
+pub const MAX_DEED_COLLECTION_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length of a deed title.
+pub const MAX_DEED_TITLE_BYTES: usize = 128;
 #[allow(clippy::too_many_arguments)]
 pub fn deed_issue_digest(
     chain: &ChainDomain,

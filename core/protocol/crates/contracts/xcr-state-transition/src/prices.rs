@@ -40,21 +40,31 @@
 //! reference price, up to the payer's limit. [`NodeRpcRequest::GetPoolsAndPrices`] lists the
 //! liquidity pools and the feeds' reference prices.
 
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use xcr_contracts::amm_pools::resolve_base_asset_and_tier;
 use xcr_contracts::fiat_indexed_pay::local_currency_pay_digest;
 use xcr_contracts::oracle_feeds::{
-    compute_trimmed_median_micros, fiat_cents_to_xcr, is_valid_feed_id, price_report_digest,
+    MAX_ORACLE_DEVIATION_BPS, ORACLE_REPORTER_BOND_BITS, compute_trimmed_median_micros,
+    fiat_cents_to_xcr, is_valid_feed_id, oracle_deviation_within_bounds, price_report_digest,
     verify_price_sig_in,
 };
-use xcr_primitives::{Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_state::ledger_apply::{
     MAX_ACTIVE_PRICE_FEEDS, MAX_ORACLE_AGE_SECS, MAX_REPORTERS_PER_FEED,
-    ORACLE_MIN_REPORTER_BALANCE_BITS,
 };
-use xcr_state::{LedgerState, WalRecord};
+use xcr_state::{ArchivedAccountStub, LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, MAX_READ_PAGE_ITEMS, Outcome, charge_split, debit_balance_checked, reject,
+    require_weight_fee, unchanged, weight_min_fee,
+};
 
 /// Answers a [`NodeRpcRequest::GetPoolsAndPrices`]: up to 24 pools with liquidity and up to
 /// 24 feeds with their reference price.
@@ -71,9 +81,10 @@ pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             .map(|p| {
                 let ticker = if let Some(tok) = state.tokens.get(&p.asset_id) {
                     tok.ticker.clone()
-                } else if let Some((base_id, tier_bps)) =
-                    resolve_base_asset_and_tier(&p.asset_id, state.tokens.keys())
-                {
+                } else if let Some((base_id, tier_bps)) = resolve_base_asset_and_tier(
+                    &p.asset_id,
+                    state.tokens.keys().take(MAX_READ_PAGE_ITEMS),
+                ) {
                     format!("{}@{}bps", state.tokens[&base_id].ticker, tier_bps)
                 } else {
                     "ASSET".to_owned()
@@ -91,18 +102,24 @@ pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             .price_feeds
             .iter()
             .filter_map(|(fid, reps)| {
-                let funded_max_ts = reps
-                    .iter()
-                    .filter(|&(rep, &(_, ts))| state.is_oracle_reporter_active(rep, ts, 0))
-                    .map(|(_, &(_, ts))| ts)
-                    .max()?;
-                let active_prices: Vec<u64> = reps
-                    .iter()
-                    .filter(|&(rep, &(_, ts))| {
-                        state.is_oracle_reporter_active(rep, ts, funded_max_ts)
-                    })
-                    .map(|(_, &(p, _))| p)
-                    .collect();
+                let funded_max_ts =
+                    reps.iter()
+                        .filter(|&(rep, &(_, ts))| {
+                            state.accounts.get(rep).is_some_and(|a| {
+                                a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS
+                            }) && state.is_oracle_reporter_active(rep, ts, 0)
+                        })
+                        .map(|(_, &(_, ts))| ts)
+                        .max()?;
+                let active_prices: Vec<u64> =
+                    reps.iter()
+                        .filter(|&(rep, &(_, ts))| {
+                            state.accounts.get(rep).is_some_and(|a| {
+                                a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS
+                            }) && state.is_oracle_reporter_active(rep, ts, funded_max_ts)
+                        })
+                        .map(|(_, &(p, _))| p)
+                        .collect();
                 let med = compute_trimmed_median_micros(&active_prices)?;
                 Some((fid.clone(), med, active_prices.len() as u32, funded_max_ts))
             })
@@ -150,61 +167,63 @@ pub fn submit_report(
         {
             return reject(state, *tx_id, "invalid price report signature");
         }
-        if ctx.now_unix > 0 {
-            if *timestamp_unix
-                > ctx
-                    .now_unix
-                    .saturating_add(MAX_PRICE_REPORT_FUTURE_SKEW_SECS)
-            {
-                return reject(
-                    state,
-                    *tx_id,
-                    "price report timestamp exceeds maximum future skew (300s)",
-                );
-            }
-            if *timestamp_unix < ctx.now_unix.saturating_sub(MAX_PRICE_REPORT_PAST_SKEW_SECS) {
-                return reject(
-                    state,
-                    *tx_id,
-                    "price report timestamp exceeds maximum past skew (300s)",
-                );
-            }
+        if ctx.now_unix == 0 {
+            return reject(
+                state,
+                *tx_id,
+                "seal timestamp must be non-zero for oracle reports",
+            );
+        }
+        if *timestamp_unix
+            > ctx
+                .now_unix
+                .saturating_add(MAX_PRICE_REPORT_FUTURE_SKEW_SECS)
+        {
+            return reject(
+                state,
+                *tx_id,
+                "price report timestamp exceeds maximum future skew (300s)",
+            );
+        }
+        if *timestamp_unix < ctx.now_unix.saturating_sub(MAX_PRICE_REPORT_PAST_SKEW_SECS) {
+            return reject(
+                state,
+                *tx_id,
+                "price report timestamp exceeds maximum past skew (300s)",
+            );
         }
         let Some(rep_account) = state.accounts.get(reporter) else {
             return reject(
                 state,
                 *tx_id,
-                "a price reporter's Pocket must hold >= 1.000000 XCR",
+                "a price reporter's Pocket must hold >= 100 XCR bond",
             );
         };
         let rep_bal = rep_account.state.balance;
-        if rep_bal.bits() < ORACLE_MIN_REPORTER_BALANCE_BITS {
+        if rep_bal.bits() < ORACLE_REPORTER_BOND_BITS {
             return reject(
                 state,
                 *tx_id,
-                "a price reporter's Pocket must hold >= 1.000000 XCR",
+                "a price reporter's Pocket must hold >= 100 XCR bond",
             );
         }
-        let fee = ctx
-            .min_fee
-            .max(Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS));
-        let Some(new_rep_bal) = rep_bal.checked_sub(fee) else {
-            return reject(
-                state,
-                *tx_id,
-                "insufficient Pocket balance for price report fee",
-            );
+        let fee =
+            weight_min_fee(req, ctx).max(Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS));
+        let new_rep_bal = match debit_balance_checked(state, reporter, fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *tx_id, err),
         };
-        if new_rep_bal.bits() < ORACLE_MIN_REPORTER_BALANCE_BITS {
+        if new_rep_bal.bits() < ORACLE_REPORTER_BOND_BITS {
             return reject(
                 state,
                 *tx_id,
-                "a price reporter's Pocket must keep >= 1.000000 XCR after the report fee",
+                "a price reporter's Pocket must keep >= 100 XCR bond after the report fee",
             );
         }
+        // Always use `ctx.now_unix` (never reporter's `timestamp_unix`) for eviction checks.
         if !state.price_feeds.contains_key(feed_id)
             && state.price_feeds.len() >= MAX_ACTIVE_PRICE_FEEDS
-            && state.evictable_oracle_feed(*timestamp_unix).is_none()
+            && state.evictable_oracle_feed(ctx.now_unix).is_none()
         {
             return reject(state, *tx_id, "maximum active price feeds reached");
         }
@@ -213,7 +232,7 @@ pub fn submit_report(
             .get(feed_id)
             .is_some_and(|m| !m.contains_key(reporter) && m.len() >= MAX_REPORTERS_PER_FEED)
             && state
-                .evictable_oracle_reporter(feed_id, *timestamp_unix)
+                .evictable_oracle_reporter(feed_id, ctx.now_unix)
                 .is_none()
         {
             return reject(state, *tx_id, "maximum reporters for feed reached");
@@ -231,6 +250,33 @@ pub fn submit_report(
                 "stale or rate-limited price report (min 60s between updates)",
             );
         }
+        // Enforce 15% deviation circuit breaker when an active prior median exists.
+        if let Some(existing_reps) = state.price_feeds.get(feed_id) {
+            let prev_prices: Vec<u64> = existing_reps
+                .iter()
+                .filter(|&(rep, &(_, ts))| {
+                    state
+                        .accounts
+                        .get(rep)
+                        .is_some_and(|a| a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS)
+                        && ctx.now_unix.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
+                })
+                .map(|(_, &(p, _))| p)
+                .collect();
+            if let Some(prev_med) = compute_trimmed_median_micros(&prev_prices)
+                && !oracle_deviation_within_bounds(
+                    prev_med,
+                    *price_micros,
+                    MAX_ORACLE_DEVIATION_BPS,
+                )
+            {
+                return reject(
+                    state,
+                    *tx_id,
+                    "price report exceeds maximum 15% deviation circuit breaker",
+                );
+            }
+        }
         let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
         records.push(WalRecord::UpsertPriceOrFreeTransfer {
             tx_id: *tx_id,
@@ -244,21 +290,24 @@ pub fn submit_report(
         let mut reports = state.price_feeds.get(feed_id).cloned().unwrap_or_default();
         if !reports.contains_key(reporter)
             && reports.len() >= MAX_REPORTERS_PER_FEED
-            && let Some(victim) = state.evictable_oracle_reporter(feed_id, *timestamp_unix)
+            && let Some(victim) = state.evictable_oracle_reporter(feed_id, ctx.now_unix)
         {
             reports.remove(&victim);
         }
         reports.insert(*reporter, (*price_micros, *timestamp_unix));
-        let ref_ts = ctx.now_unix.max(*timestamp_unix);
+        let ref_ts = ctx.now_unix;
         let prices: Vec<u64> = reports
             .iter()
             .filter(|&(rep, &(_, ts))| {
-                if rep == reporter {
-                    new_rep_bal.bits() >= ORACLE_MIN_REPORTER_BALANCE_BITS
-                        && ref_ts.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
+                let funded = if rep == reporter {
+                    new_rep_bal.bits() >= ORACLE_REPORTER_BOND_BITS
                 } else {
-                    state.is_oracle_reporter_active(rep, ts, ref_ts)
-                }
+                    state
+                        .accounts
+                        .get(rep)
+                        .is_some_and(|a| a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS)
+                };
+                funded && ref_ts.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
             })
             .map(|(_, &(p, _))| p)
             .collect();
@@ -286,7 +335,6 @@ pub fn local_currency_payment(
     ctx: &Ctx,
 ) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
-    let min_fee = ctx.min_fee;
     let NodeRpcRequest::LocalCurrencyPayment {
         tx_id,
         payer,
@@ -317,28 +365,32 @@ pub fn local_currency_payment(
             salt,
         );
         if expected != *tx_id
+            || require_weight_fee(req, *fee, ctx).is_err()
             || !verify_price_sig_in(state, payer_pubkey, payer, tx_id, signature_bytes)
-            || *fee < min_fee
         {
             return reject(state, *tx_id, "invalid LocalCurrencyPayment signature");
+        }
+        if ctx.now_unix == 0 {
+            return reject(state, *tx_id, "seal timestamp must be non-zero");
         }
         let Some(reps) = state.price_feeds.get(feed_id) else {
             return reject(state, *tx_id, "price feed not found");
         };
-        let ref_ts = if ctx.now_unix > 0 {
-            ctx.now_unix
-        } else {
-            reps.iter()
-                .filter(|&(rep, &(_, ts))| state.is_oracle_reporter_active(rep, ts, 0))
-                .map(|(_, &(_, ts))| ts)
-                .max()
-                .unwrap_or(0)
-        };
+        let ref_ts = ctx.now_unix;
         let prices: Vec<u64> = reps
             .iter()
-            .filter(|&(rep, &(_, ts))| state.is_oracle_reporter_active(rep, ts, ref_ts))
+            .filter(|&(rep, &(_, ts))| {
+                state
+                    .accounts
+                    .get(rep)
+                    .is_some_and(|a| a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS)
+                    && ref_ts.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
+            })
             .map(|(_, &(p, _))| p)
             .collect();
+        if prices.len() < ctx.min_oracle_quorum {
+            return reject(state, *tx_id, "insufficient oracle reporter quorum");
+        }
         let Some(med_micros) = compute_trimmed_median_micros(&prices) else {
             return reject(state, *tx_id, "no current price reports");
         };
@@ -355,26 +407,33 @@ pub fn local_currency_payment(
         if let Err(reason) = state.check_deposit_filter_allowed(payer, recipient, xcr_due) {
             return reject(state, *tx_id, reason);
         }
-        let Some(tot) = xcr_due.checked_add(*fee) else {
-            return reject(state, *tx_id, "overflow");
-        };
-        let Some(p_cur) = state.accounts.get(payer).map(|p| p.state.balance) else {
-            return reject(state, *tx_id, "payer Pocket not found");
-        };
-        let Some(p_new) = p_cur.checked_sub(tot) else {
-            return reject(state, *tx_id, "insufficient payer balance");
-        };
-        let account_updates = if payer == recipient {
-            vec![(*payer, p_cur.checked_sub(*fee).unwrap_or(p_new))]
+        let net_payer_debit = if payer == recipient {
+            *fee
         } else {
-            let Some(r_cur) = state.accounts.get(recipient).map(|p| p.state.balance) else {
-                return reject(state, *tx_id, "recipient Pocket not found");
+            let Some(tot) = xcr_due.checked_add(*fee) else {
+                return reject(state, *tx_id, "overflow");
             };
-            let Some(r_new) = r_cur.checked_add(xcr_due) else {
-                return reject(state, *tx_id, "recipient overflow");
-            };
-            vec![(*payer, p_new), (*recipient, r_new)]
+            tot
         };
+        let p_new = match debit_balance_checked(state, payer, net_payer_debit) {
+            Ok(b) => b,
+            Err(err) => return reject(state, *tx_id, err),
+        };
+        let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+        let mut archived_stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+        accounts.insert(*payer, p_new);
+        if payer != recipient
+            && let Err(err) = credit_account_or_archived(
+                state,
+                &mut accounts,
+                &mut archived_stubs,
+                recipient,
+                xcr_due,
+            )
+        {
+            return reject(state, *tx_id, err);
+        }
+        let account_updates: Vec<(Address, Amount)> = accounts.into_iter().collect();
         let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
         records.push(WalRecord::UpsertPriceOrFreeTransfer {
             tx_id: *tx_id,
@@ -383,6 +442,7 @@ pub fn local_currency_payment(
             account_updates,
             fee_burned: fs.burned,
         });
+        records.extend(archive_stub_record(archived_stubs));
         Change::receipt(
             records,
             Some(fs),

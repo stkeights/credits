@@ -49,24 +49,29 @@ fn pool_rpcs_round_trip_within_bounds() {
     for req in [
         tx.clone(),
         NodeRpcRequest::GetPqPoolNotes { start_index: 42 },
+        NodeRpcRequest::GetPqPoolNotes {
+            start_index: u64::from(u32::MAX) + 1_000_000,
+        },
         NodeRpcRequest::CheckPqNullifiers {
             nullifiers: vec![[3; 32]; MAX_PQ_NULLIFIER_QUERY],
         },
     ] {
         assert_eq!(NodeRpcRequest::decode(&req.encode()), Some(req));
     }
-    let too_big = NodeRpcRequest::PqPoolTransact {
-        tx_bytes: vec![0; MAX_PQ_POOL_TX_BYTES + 1],
-    };
-    assert_eq!(NodeRpcRequest::decode(&too_big.encode()), None);
-    let too_many = NodeRpcRequest::CheckPqNullifiers {
-        nullifiers: vec![[0; 32]; MAX_PQ_NULLIFIER_QUERY + 1],
-    };
-    assert_eq!(NodeRpcRequest::decode(&too_many.encode()), None);
+    let mut empty = vec![67u8];
+    empty.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(NodeRpcRequest::decode(&empty), None);
+    let mut too_big = vec![67u8];
+    too_big.extend_from_slice(&((MAX_PQ_POOL_TX_BYTES + 1) as u32).to_le_bytes());
+    too_big.extend(std::iter::repeat_n(0u8, MAX_PQ_POOL_TX_BYTES + 1));
+    assert_eq!(NodeRpcRequest::decode(&too_big), None);
+    let mut too_many = vec![69u8, (MAX_PQ_NULLIFIER_QUERY + 1) as u8];
+    too_many.extend(std::iter::repeat_n(0u8, 32 * (MAX_PQ_NULLIFIER_QUERY + 1)));
+    assert_eq!(NodeRpcRequest::decode(&too_many), None);
 
     let page = NodeRpcResponse::PqPoolNotes {
-        total_notes: 100,
-        start_index: 24,
+        total_notes: u64::from(u32::MAX) + 50_000,
+        start_index: u64::from(u32::MAX) + 24,
         pool_balance: Amount::from_credits(5).unwrap(),
         root: [9; 32],
         // As full as the node fills a page: 64 notes, or 96 KiB of them.
@@ -83,14 +88,18 @@ fn pool_rpcs_round_trip_within_bounds() {
 
     // A pool transaction (and any hybrid-signed contract RPC) now survives gossip; the old
     // 800-byte cap dropped them all.
+    #[allow(deprecated)]
     let gossip = P2pMessage::ContractOp {
         encoded_rpc: tx.encode(),
     };
     assert_eq!(P2pMessage::decode(&gossip.encode()), Some(gossip));
-    let huge = P2pMessage::ContractOp {
-        encoded_rpc: vec![0; MAX_GOSSIPED_CONTRACT_RPC_BYTES + 1],
-    };
-    assert_eq!(P2pMessage::decode(&huge.encode()), None);
+    let mut huge = vec![45u8];
+    huge.extend_from_slice(&((MAX_GOSSIPED_CONTRACT_RPC_BYTES + 1) as u32).to_le_bytes());
+    huge.extend(std::iter::repeat_n(
+        0u8,
+        MAX_GOSSIPED_CONTRACT_RPC_BYTES + 1,
+    ));
+    assert_eq!(P2pMessage::decode(&huge), None);
 }
 
 #[test]
@@ -115,16 +124,13 @@ fn contract_sync_items_round_trip() {
         assert_eq!(out.len(), item.encoded_len());
     }
     // An oversized or empty record is refused.
-    let mut empty = Vec::new();
-    SyncItem::ContractRecord(Vec::new()).encode_into(&mut empty);
+    let mut empty = vec![13u8];
+    empty.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(SyncItem::decode_from(&empty, &mut 0), None);
-    let mut out = Vec::new();
-    SyncItem::ContractRecord(vec![
-        0;
-        xcr_wire_protocol::p2p::MAX_SYNC_CONTRACT_RECORD_BYTES
-            + 1
-    ])
-    .encode_into(&mut out);
+    let mut out = vec![13u8];
+    let over = xcr_wire_protocol::p2p::MAX_SYNC_CONTRACT_RECORD_BYTES + 1;
+    out.extend_from_slice(&(over as u32).to_le_bytes());
+    out.extend(std::iter::repeat_n(0u8, over));
     let mut pos = 0;
     assert_eq!(SyncItem::decode_from(&out, &mut pos), None);
 }

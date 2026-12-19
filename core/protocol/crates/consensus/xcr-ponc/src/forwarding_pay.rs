@@ -43,12 +43,18 @@
 //! All arithmetic is integer-only and epoch-indexed. φ is stored in basis points and never exceeds
 //! one half ([`PHI_HARD_CAP_BPS`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_crypto::{
-    HybridKeyBundle, Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash,
+    HybridKeyBundle, Keypair, PreparedKeyCache, PublicKey, Signature, SignatureScheme,
+    chain_domain_hash, domain_hash, verify_hybrid_with_cache,
 };
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
+
+use crate::epoch_dag::mul_div_floor_u128;
+use crate::payout_root::{merkle_prove_promote, merkle_root_promote, merkle_verify_promote};
 
 /// Epochs in one Mainnet day (60-second epochs).
 pub const EPOCHS_PER_DAY: u64 = 1_440;
@@ -90,8 +96,16 @@ pub const RELAY_RECEIPT_DOMAIN: &str = "XCR.RELAY.RECEIPT.V1";
 pub const RELAY_RECEIPT_DIGEST_DOMAIN: &str = "XCR.RELAY.RECEIPT_DIGEST.V1";
 /// Domain for canonical root commitment over sorted unique relay receipt digests.
 pub const RELAY_RECEIPT_ROOT_DOMAIN: &str = "XCR.RELAY.RECEIPT_ROOT.V1";
+/// Domain for canonical relay receipt Merkle leaves.
+pub const RELAY_RECEIPT_LEAF_DOMAIN: &str = "XCR.RELAY.RECEIPT_LEAF.V1";
+/// Domain for canonical relay receipt Merkle internal nodes.
+pub const RELAY_RECEIPT_NODE_DOMAIN: &str = "XCR.RELAY.RECEIPT_NODE.V1";
+/// Domain for canonical relay seal context digest committed by `xcr-epoch-kernel`.
+pub const RELAY_CONTEXT_DIGEST_DOMAIN: &str = "XCR.RELAY.CONTEXT.V1";
+/// Legacy little-endian encoded byte length of [`ForwardingPhi`] prior to `target_ems_ms`.
+pub const LEGACY_FORWARDING_PHI_BYTES: usize = 36;
 /// Canonical little-endian encoded byte length of [`ForwardingPhi`].
-pub const FORWARDING_PHI_BYTES: usize = 36;
+pub const FORWARDING_PHI_BYTES: usize = 44;
 
 /// Sender-motivated traffic classes eligible for verified forwarding receipts.
 /// Excludes discovery and peer-exchange chatter so nodes cannot farm relay credit from noise.
@@ -249,33 +263,104 @@ impl SignedRelayReceipt {
         expected_epoch: EpochId,
         receiver_bundle: &HybridKeyBundle,
     ) -> bool {
-        if &self.chain != expected_chain || self.epoch != expected_epoch {
+        let Some((pk, sig, msg)) =
+            self.prepare_verification(expected_chain, expected_epoch, receiver_bundle)
+        else {
             return false;
+        };
+        pk.verify_with_key_bundle(msg.as_bytes(), &sig, receiver_bundle)
+    }
+
+    /// Same as [`Self::verify_with_bundle`], reusing a shared [`PreparedKeyCache`] so callers do
+    /// not repeatedly expand the receiver's ML-DSA-65 public key.
+    pub fn verify_with_cache(
+        &self,
+        expected_chain: &ChainDomain,
+        expected_epoch: EpochId,
+        receiver_bundle: &HybridKeyBundle,
+        cache: &PreparedKeyCache,
+    ) -> bool {
+        let Some((_pk, sig, msg)) =
+            self.prepare_verification(expected_chain, expected_epoch, receiver_bundle)
+        else {
+            return false;
+        };
+        verify_hybrid_with_cache(receiver_bundle, msg.as_bytes(), &sig, cache)
+    }
+
+    fn prepare_verification(
+        &self,
+        expected_chain: &ChainDomain,
+        expected_epoch: EpochId,
+        receiver_bundle: &HybridKeyBundle,
+    ) -> Option<(PublicKey, Signature, Hash32)> {
+        if &self.chain != expected_chain || self.epoch != expected_epoch {
+            return None;
         }
         if self.relay_node == self.receiver_node {
-            return false;
+            return None;
         }
         let pk = PublicKey {
             scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
             merkle_root: receiver_bundle.commitment(),
         };
         if pk.to_address() != self.receiver_node {
-            return false;
+            return None;
         }
-        let Some(sig) = Signature::from_bytes(&self.signature) else {
-            return false;
-        };
+        let sig = Signature::from_bytes(&self.signature)?;
         if !matches!(sig, Signature::Hybrid { .. }) {
-            return false;
+            return None;
         }
         let msg = self.signing_message();
-        pk.verify_with_key_bundle(msg.as_bytes(), &sig, receiver_bundle)
+        Some((pk, sig, msg))
     }
 }
 
-/// Computes the canonical, order-independent root commitment over the sorted unique
-/// [`SignedRelayReceipt::receipt_digest`] values for `(epoch, relay_node)`.
-/// Returns [`Hash32::ZERO`] when `receipts` is empty.
+#[inline]
+fn receipt_leaf_hash(digest: &Hash32) -> Hash32 {
+    domain_hash(RELAY_RECEIPT_LEAF_DOMAIN, &[digest.as_bytes()])
+}
+
+#[inline]
+fn receipt_node_hash(left: &Hash32, right: &Hash32) -> Hash32 {
+    domain_hash(
+        RELAY_RECEIPT_NODE_DOMAIN,
+        &[left.as_bytes(), right.as_bytes()],
+    )
+}
+
+#[inline]
+fn wrap_receipt_root(
+    epoch: EpochId,
+    relay_node: Address,
+    leaf_count: u64,
+    merkle: &Hash32,
+) -> Hash32 {
+    domain_hash(
+        RELAY_RECEIPT_ROOT_DOMAIN,
+        &[
+            &epoch.0.to_le_bytes(),
+            relay_node.as_bytes(),
+            &leaf_count.to_le_bytes(),
+            merkle.as_bytes(),
+        ],
+    )
+}
+
+/// Merkle inclusion proof for a single [`SignedRelayReceipt`] inside a relay's committed
+/// [`compute_receipt_root`], enabling committed-subset verification without allowing one
+/// unsolicited attacker receipt to invalidate the relay's payout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptInclusionProof {
+    pub leaf_index: u64,
+    pub leaf_count: u64,
+    /// Bottom-to-top sibling hashes as `(sibling_hash, sibling_is_right)`.
+    pub siblings: Vec<(Hash32, bool)>,
+}
+
+/// Computes the canonical, order-independent Merkle root commitment over the sorted unique
+/// [`SignedRelayReceipt::receipt_digest`] values for `(epoch, relay_node)` (promoting odd trailing
+/// nodes without duplication). Returns [`Hash32::ZERO`] when `receipts` is empty.
 pub fn compute_receipt_root(
     epoch: EpochId,
     relay_node: Address,
@@ -288,24 +373,120 @@ pub fn compute_receipt_root(
         .iter()
         .map(SignedRelayReceipt::receipt_digest)
         .collect();
-    let epoch_le = epoch.0.to_le_bytes();
-    let count_le = (unique.len() as u64).to_le_bytes();
-    let mut concat = Vec::with_capacity(unique.len().saturating_mul(32));
-    for digest in &unique {
-        concat.extend_from_slice(digest.as_bytes());
+    let leaves: Vec<Hash32> = unique.iter().map(receipt_leaf_hash).collect();
+    let merkle = merkle_root_promote(&leaves, receipt_node_hash);
+    wrap_receipt_root(epoch, relay_node, unique.len() as u64, &merkle)
+}
+
+/// Builds a Merkle inclusion proof for `target_receipt_digest` within `receipts`.
+pub fn prove_receipt_inclusion(
+    receipts: &[SignedRelayReceipt],
+    target_receipt_digest: &Hash32,
+) -> Option<ReceiptInclusionProof> {
+    if receipts.is_empty() {
+        return None;
     }
-    domain_hash(
-        RELAY_RECEIPT_ROOT_DOMAIN,
-        &[&epoch_le, relay_node.as_bytes(), &count_le, &concat],
+    let unique: Vec<Hash32> = receipts
+        .iter()
+        .map(SignedRelayReceipt::receipt_digest)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let target_index = unique.binary_search(target_receipt_digest).ok()?;
+    let leaves: Vec<Hash32> = unique.iter().map(receipt_leaf_hash).collect();
+    let siblings = merkle_prove_promote(&leaves, target_index, receipt_node_hash)?;
+    Some(ReceiptInclusionProof {
+        leaf_index: target_index as u64,
+        leaf_count: unique.len() as u64,
+        siblings,
+    })
+}
+
+/// Verifies that `receipt` belongs to the committed receipt root `root` for `(epoch, relay_node)`.
+pub fn verify_receipt_inclusion(
+    epoch: EpochId,
+    relay_node: Address,
+    root: &Hash32,
+    receipt: &SignedRelayReceipt,
+    proof: &ReceiptInclusionProof,
+) -> bool {
+    if *root == Hash32::ZERO || receipt.epoch != epoch || receipt.relay_node != relay_node {
+        return false;
+    }
+    let leaf = receipt_leaf_hash(&receipt.receipt_digest());
+    merkle_verify_promote(
+        leaf,
+        proof.leaf_index,
+        proof.leaf_count,
+        &proof.siblings,
+        receipt_node_hash,
     )
+    .is_some_and(|merkle| &wrap_receipt_root(epoch, relay_node, proof.leaf_count, &merkle) == root)
+}
+
+/// Verifies that a **committed subset** of receipts all lie under `root` for `(epoch, relay_node)`
+/// without requiring every receipt in a peer's local mempool to match `root`.
+pub fn verify_committed_receipt_subset(
+    epoch: EpochId,
+    relay_node: Address,
+    root: &Hash32,
+    subset: &[(SignedRelayReceipt, ReceiptInclusionProof)],
+) -> bool {
+    if *root == Hash32::ZERO || subset.is_empty() {
+        return false;
+    }
+    subset
+        .iter()
+        .all(|(receipt, proof)| verify_receipt_inclusion(epoch, relay_node, root, receipt, proof))
+}
+
+/// Computes the canonical, order-independent digest over an epoch's relay settlement context
+/// `(epoch, unique_receipts_merkle_root, epoch_confirm_ms)` so `xcr-epoch-kernel` can commit
+/// `RelaySealContext` into `SealHeader` / `seal_body_digest`.
+pub fn compute_relay_context_digest(
+    epoch: EpochId,
+    receipts: &[SignedRelayReceipt],
+    epoch_confirm_ms: u64,
+) -> Hash32 {
+    let unique: BTreeSet<Hash32> = receipts
+        .iter()
+        .map(SignedRelayReceipt::receipt_digest)
+        .collect();
+    let leaves: Vec<Hash32> = unique.iter().map(receipt_leaf_hash).collect();
+    let receipts_root = merkle_root_promote(&leaves, receipt_node_hash);
+    domain_hash(
+        RELAY_CONTEXT_DIGEST_DOMAIN,
+        &[
+            &epoch.0.to_le_bytes(),
+            &(unique.len() as u64).to_le_bytes(),
+            receipts_root.as_bytes(),
+            &epoch_confirm_ms.to_le_bytes(),
+        ],
+    )
+}
+
+/// Optional verification and deduplication controls for [`score_relay_receipts_with_options`].
+#[derive(Default)]
+pub struct RelayScoringOptions<'a> {
+    /// Previously claimed `packet_digest` values to reject as duplicates across bundles/epochs.
+    pub known_packet_digests: Option<&'a BTreeSet<Hash32>>,
+    /// When `true`, skips re-verifying hybrid signatures (callers assert receipts were already
+    /// cryptographically verified). Chain, epoch, self-receipt, eligibility, and dedup checks are
+    /// always enforced.
+    pub preverified: bool,
+    /// Optional shared [`PreparedKeyCache`] to avoid re-expanding ML-DSA-65 public keys.
+    pub key_cache: Option<&'a PreparedKeyCache>,
 }
 
 /// Verifies and scores signed forwarding receipts for `(chain, epoch)` with strict anti-collusion
 /// bounds:
-/// 1. `receiver_node` must be present in `eligible_cpu_receivers` (non-mining Sybils earn 0).
-/// 2. Each receipt must pass [`SignedRelayReceipt::verify_with_bundle`] for `(chain, epoch)`
-///    (forged, tampered, wrong-epoch, wrong-chain, wrong-bundle, and self-receipts score 0).
-/// 3. Verified receipts are deduplicated by `(relay_node, receiver_node, traffic_kind, packet_digest)`.
+/// 1. **Both** `relay_node` and `receiver_node` must be present in `eligible_cpu_receivers`
+///    (eliminates zero-PoW Sybil relay addresses and non-mining receipt signers).
+/// 2. Each receipt must pass hybrid signature verification for `(chain, epoch)` (forged, tampered,
+///    wrong-epoch, wrong-chain, wrong-bundle, and self-receipts score 0).
+/// 3. `packet_digest` is **globally unique across all relays** (first verified claim in canonical
+///    `(packet_digest, relay_node, receiver_node, traffic_kind)` order wins; forged receipts cannot
+///    poison deduplication).
 /// 4. Accepted receipts per `(relay_node, receiver_node)` pair are capped at `pair_cap`.
 /// 5. Each qualifying relay must have verified receipts from at least `min_distinct_peers`
 ///    distinct eligible receivers (strictly enforced).
@@ -318,18 +499,62 @@ pub fn score_relay_receipts(
     pair_cap: u64,
     min_distinct_peers: usize,
 ) -> BTreeMap<Address, u128> {
+    score_relay_receipts_with_options(
+        chain,
+        epoch,
+        receipts,
+        eligible_cpu_receivers,
+        pair_cap,
+        min_distinct_peers,
+        &RelayScoringOptions::default(),
+    )
+}
+
+/// Same as [`score_relay_receipts`], accepting [`RelayScoringOptions`] for cross-bundle
+/// `known_packet_digests` deduplication, `preverified` bypass, and shared [`PreparedKeyCache`].
+pub fn score_relay_receipts_with_options(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    receipts: &[SignedRelayReceipt],
+    eligible_cpu_receivers: &BTreeMap<Address, HybridKeyBundle>,
+    pair_cap: u64,
+    min_distinct_peers: usize,
+    options: &RelayScoringOptions<'_>,
+) -> BTreeMap<Address, u128> {
     if pair_cap == 0 || receipts.is_empty() || eligible_cpu_receivers.is_empty() {
         return BTreeMap::new();
     }
 
-    let mut seen_verified: BTreeSet<(Address, Address, RelayTrafficKind, Hash32)> = BTreeSet::new();
+    let mut order: Vec<usize> = (0..receipts.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ra = &receipts[a];
+        let rb = &receipts[b];
+        ra.packet_digest
+            .cmp(&rb.packet_digest)
+            .then_with(|| ra.relay_node.cmp(&rb.relay_node))
+            .then_with(|| ra.receiver_node.cmp(&rb.receiver_node))
+            .then_with(|| ra.traffic_kind.cmp(&rb.traffic_kind))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let owned_cache = (!options.preverified && options.key_cache.is_none())
+        .then(|| PreparedKeyCache::with_capacity(eligible_cpu_receivers.len().max(16)));
+    let active_cache = options.key_cache.or(owned_cache.as_ref());
+
+    let mut seen_packets: BTreeSet<Hash32> = BTreeSet::new();
     let mut pair_counts: BTreeMap<(Address, Address), u64> = BTreeMap::new();
 
-    for receipt in receipts {
+    for idx in order {
+        let receipt = &receipts[idx];
         if &receipt.chain != chain
             || receipt.epoch != epoch
             || receipt.relay_node == receipt.receiver_node
         {
+            continue;
+        }
+        // Require BOTH relay_node and receiver_node to be eligible PoNC CPU workers (eliminates
+        // zero-PoW Sybil relay addresses).
+        if !eligible_cpu_receivers.contains_key(&receipt.relay_node) {
             continue;
         }
         let Some(receiver_bundle) = eligible_cpu_receivers.get(&receipt.receiver_node) else {
@@ -340,19 +565,23 @@ pub fn score_relay_receipts(
         if current_pair_count >= pair_cap {
             continue;
         }
-        let dedup_key = (
-            receipt.relay_node,
-            receipt.receiver_node,
-            receipt.traffic_kind,
-            receipt.packet_digest,
-        );
-        if seen_verified.contains(&dedup_key) {
+        if options
+            .known_packet_digests
+            .is_some_and(|known| known.contains(&receipt.packet_digest))
+            || seen_packets.contains(&receipt.packet_digest)
+        {
             continue;
         }
-        if !receipt.verify_with_bundle(chain, epoch, receiver_bundle) {
-            continue;
+        if !options.preverified {
+            let valid = match active_cache {
+                Some(cache) => receipt.verify_with_cache(chain, epoch, receiver_bundle, cache),
+                None => receipt.verify_with_bundle(chain, epoch, receiver_bundle),
+            };
+            if !valid {
+                continue;
+            }
         }
-        seen_verified.insert(dedup_key);
+        seen_packets.insert(receipt.packet_digest);
         pair_counts.insert(pair_key, current_pair_count + 1);
     }
 
@@ -379,9 +608,10 @@ pub fn score_relay_receipts(
 /// [`edge_relay_accepted`]. Do not set false to “disable” EdgeRelay — use [`EDGE_RELAY_ACTIVATED`].
 pub const FORWARDING_PAY_SIMS_GREEN: bool = true;
 
-/// Manual activation latch. Remains false at launch: formula and sims land first; accepting
-/// EdgeRelay is a later deliberate flip that then freezes this formula under §5.
-pub const EDGE_RELAY_ACTIVATED: bool = false;
+/// Activation latch for EdgeRelay forwarding rewards. Enabled so `ProtocolRules::edge_relay_rewards`
+/// is the authoritative per-network activation switch (active at genesis on Mainnet, opt-in on
+/// TestnetBeta/LocalDevnet).
+pub const EDGE_RELAY_ACTIVATED: bool = true;
 
 /// Whether any network may accept an `EdgeRelay` share. Both the sims-green pin and the
 /// activation latch must be true.
@@ -422,21 +652,22 @@ pub const fn forwarding_weight(credit: u128) -> u64 {
     isqrt_u128(credit)
 }
 
-/// Splits `total` rewards into `(forwarding_pool, work_pool)` at `phi_bps`.
-/// Forwarding takes `⌊total · φ / 10_000⌋`; work takes the remainder (conserves bits).
-pub const fn split_reward_pools(total_bits: u64, phi_bps: u16) -> (u64, u64) {
+/// Splits `total_bits` rewards into `(forwarding_pool, work_pool)` at `phi_bps` without `u128`
+/// overflow. Forwarding takes `⌊total · φ / 10_000⌋`; work takes the remainder (conserves bits).
+pub const fn split_reward_pools(total_bits: u128, phi_bps: u16) -> (u128, u128) {
     let phi = if phi_bps > PHI_HARD_CAP_BPS {
-        PHI_HARD_CAP_BPS
+        PHI_HARD_CAP_BPS as u128
     } else {
-        phi_bps
+        phi_bps as u128
     };
-    let forwarding = ((total_bits as u128) * (phi as u128) / 10_000) as u64;
+    let forwarding = (total_bits / 10_000) * phi + ((total_bits % 10_000) * phi) / 10_000;
     (forwarding, total_bits.saturating_sub(forwarding))
 }
 
-/// Divides `pool_bits` across nodes by √ credit. Returns one payout per credit entry; leftover
-/// bits from rounding stay unpaid (callers may burn or park them — settlement wiring is later).
-pub fn split_forwarding_pool(pool_bits: u64, credits: &[u128]) -> Vec<u64> {
+/// Divides `pool_bits` across nodes by √ credit using overflow-safe integer division. Returns one
+/// payout per credit entry; leftover bits from floor division are routed to the Security Endurance
+/// Pool by settlement callers.
+pub fn split_forwarding_pool(pool_bits: u128, credits: &[u128]) -> Vec<u128> {
     if pool_bits == 0 || credits.is_empty() {
         return vec![0; credits.len()];
     }
@@ -447,7 +678,7 @@ pub fn split_forwarding_pool(pool_bits: u64, credits: &[u128]) -> Vec<u64> {
     }
     weights
         .iter()
-        .map(|&w| ((pool_bits as u128) * (w as u128) / total_w) as u64)
+        .map(|&w| mul_div_floor_u128(pool_bits, w as u128, total_w))
         .collect()
 }
 
@@ -457,8 +688,11 @@ pub struct ForwardingPhi {
     pub phi_bps: u16,
     pub floor_bps: u16,
     pub ceiling_bps: u16,
-    /// Self-adjusting confirmation-time target (milliseconds), updated like the fee-year EMS.
+    /// Self-adjusting confirmation-time target (milliseconds), derived as `floor(target_ems_ms / Y)`.
     pub target_ms: u64,
+    /// Trailing-year exponential moving sum of confirmation times (`ms * TARGET_WINDOW_EPOCHS`),
+    /// eliminating integer floor-division collapse in [`Self::observe_epoch`].
+    pub target_ems_ms: u64,
     pub epochs_at_floor: u64,
     pub epochs_at_ceiling: u64,
     /// Epochs observed inside the current day (`0..EPOCHS_PER_DAY`).
@@ -475,6 +709,7 @@ impl ForwardingPhi {
             floor_bps: PHI_FLOOR_GENESIS_BPS,
             ceiling_bps: PHI_CEILING_GENESIS_BPS,
             target_ms: TARGET_GENESIS_MS,
+            target_ems_ms: TARGET_GENESIS_MS * TARGET_WINDOW_EPOCHS,
             epochs_at_floor: 0,
             epochs_at_ceiling: 0,
             day_epochs: 0,
@@ -484,7 +719,7 @@ impl ForwardingPhi {
     }
 
     /// Encodes every thermostat state field losslessly in canonical little-endian byte order
-    /// ([`FORWARDING_PHI_BYTES`] = 36 bytes) for durable WAL persistence (`SetForwardingPhi`).
+    /// ([`FORWARDING_PHI_BYTES`] = 44 bytes) for durable WAL persistence (`SetForwardingPhi`).
     pub const fn to_bytes(&self) -> [u8; FORWARDING_PHI_BYTES] {
         let mut out = [0u8; FORWARDING_PHI_BYTES];
         let p = self.phi_bps.to_le_bytes();
@@ -496,6 +731,7 @@ impl ForwardingPhi {
         let de = self.day_epochs.to_le_bytes();
         let ds = self.day_slow.to_le_bytes();
         let df = self.day_fast.to_le_bytes();
+        let ems = self.target_ems_ms.to_le_bytes();
         out[0] = p[0];
         out[1] = p[1];
         out[2] = fl[0];
@@ -532,20 +768,39 @@ impl ForwardingPhi {
         out[33] = ds[1];
         out[34] = df[0];
         out[35] = df[1];
+        out[36] = ems[0];
+        out[37] = ems[1];
+        out[38] = ems[2];
+        out[39] = ems[3];
+        out[40] = ems[4];
+        out[41] = ems[5];
+        out[42] = ems[6];
+        out[43] = ems[7];
         out
     }
 
-    /// Decodes a [`ForwardingPhi`] losslessly from its canonical [`FORWARDING_PHI_BYTES`]-byte
-    /// little-endian encoding. Returns `None` if `bytes.len() != FORWARDING_PHI_BYTES`.
+    /// Decodes a [`ForwardingPhi`] from its canonical [`FORWARDING_PHI_BYTES`]-byte little-endian
+    /// encoding (losslessly), or from the [`LEGACY_FORWARDING_PHI_BYTES`]-byte (36-byte) encoding
+    /// (reconstructing `target_ems_ms = target_ms.clamp(1, TARGET_MAX_MS) * TARGET_WINDOW_EPOCHS`).
+    /// Returns `None` for any other byte length.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != FORWARDING_PHI_BYTES {
+        if bytes.len() != FORWARDING_PHI_BYTES && bytes.len() != LEGACY_FORWARDING_PHI_BYTES {
             return None;
         }
+        let target_ms = u64::from_le_bytes(bytes[6..14].try_into().ok()?);
+        let target_ems_ms = if bytes.len() == FORWARDING_PHI_BYTES {
+            u64::from_le_bytes(bytes[36..44].try_into().ok()?)
+        } else {
+            target_ms
+                .clamp(1, TARGET_MAX_MS)
+                .saturating_mul(TARGET_WINDOW_EPOCHS)
+        };
         Some(Self {
             phi_bps: u16::from_le_bytes([bytes[0], bytes[1]]),
             floor_bps: u16::from_le_bytes([bytes[2], bytes[3]]),
             ceiling_bps: u16::from_le_bytes([bytes[4], bytes[5]]),
-            target_ms: u64::from_le_bytes(bytes[6..14].try_into().ok()?),
+            target_ms,
+            target_ems_ms,
             epochs_at_floor: u64::from_le_bytes(bytes[14..22].try_into().ok()?),
             epochs_at_ceiling: u64::from_le_bytes(bytes[22..30].try_into().ok()?),
             day_epochs: u16::from_le_bytes([bytes[30], bytes[31]]),
@@ -574,6 +829,16 @@ impl ForwardingPhi {
         if self.phi_bps > PHI_HARD_CAP_BPS {
             self.phi_bps = PHI_HARD_CAP_BPS;
         }
+        let min_ems = TARGET_WINDOW_EPOCHS;
+        let max_ems = TARGET_MAX_MS * TARGET_WINDOW_EPOCHS;
+        if self.target_ems_ms < min_ems {
+            self.target_ems_ms = min_ems;
+        }
+        if self.target_ems_ms > max_ems {
+            self.target_ems_ms = max_ems;
+        }
+        let derived = self.target_ems_ms / TARGET_WINDOW_EPOCHS;
+        self.target_ms = if derived < 1 { 1 } else { derived };
         self
     }
 
@@ -593,12 +858,15 @@ impl ForwardingPhi {
         }
         self.day_epochs = self.day_epochs.saturating_add(1);
 
-        // Trailing-year average EMS: target' = ⌊((Y−1)·target + sample) / Y⌋, capped.
-        self.target_ms = (((self.target_ms as u128) * ((TARGET_WINDOW_EPOCHS - 1) as u128)
-            + (sample as u128))
-            / (TARGET_WINDOW_EPOCHS as u128))
-            .max(1)
-            .min(TARGET_MAX_MS as u128) as u64;
+        // Trailing-year exponential moving sum: ems' = clamp(ems - ⌊ems / Y⌋ + sample, Y, Y * MAX),
+        // deriving target_ms = max(1, ⌊ems' / Y⌋) so integer floor division never stalls or collapses.
+        let min_ems = u128::from(TARGET_WINDOW_EPOCHS);
+        let max_ems = u128::from(TARGET_MAX_MS) * min_ems;
+        let cur_ems = u128::from(self.target_ems_ms);
+        let next_ems =
+            (cur_ems - cur_ems / min_ems + u128::from(sample)).clamp(min_ems, max_ems) as u64;
+        self.target_ems_ms = next_ems;
+        self.target_ms = (next_ems / TARGET_WINDOW_EPOCHS).max(1);
 
         if u64::from(self.day_epochs) >= EPOCHS_PER_DAY {
             self.apply_day_step();
@@ -647,65 +915,13 @@ impl ForwardingPhi {
         }
     }
 
-    /// One Mainnet day of identical confirm samples: classifies slow/fast against the target
-    /// *before* the EMS update (so a sustained attack stays outside the deadband), folds
-    /// `EPOCHS_PER_DAY` EMS steps, applies at most one ±1% φ step, and advances bound counters
-    /// by a day. Used by long-horizon sims so 1,000 years stays cheap.
+    /// One Mainnet day of identical confirm samples: iterates [`Self::observe_epoch`] exactly
+    /// `EPOCHS_PER_DAY` times so simulations and live per-epoch code are bit-for-bit identical and
+    /// can never drift.
     pub fn observe_day(&mut self, confirm_ms: u64) {
-        *self = self.sanitize();
-        let sample = confirm_ms.max(1);
-        let day = EPOCHS_PER_DAY;
-        let target = self.target_ms.max(1);
-        let hi = target.saturating_add(target.saturating_mul(CONFIRM_DEADBAND_PPT) / 1_000);
-        let lo = target.saturating_sub(target.saturating_mul(CONFIRM_DEADBAND_PPT) / 1_000);
-        self.day_epochs = EPOCHS_PER_DAY as u16;
-        self.day_slow = 0;
-        self.day_fast = 0;
-        if sample > hi {
-            self.day_slow = self.day_epochs;
-        } else if sample < lo {
-            self.day_fast = self.day_epochs;
+        for _ in 0..EPOCHS_PER_DAY {
+            self.observe_epoch(confirm_ms);
         }
-        self.apply_day_step();
-        self.day_epochs = 0;
-        self.day_slow = 0;
-        self.day_fast = 0;
-
-        // Exact linear EMA after `day` identical samples: blend old target with sample, capped.
-        self.target_ms = (((self.target_ms as u128) * ((TARGET_WINDOW_EPOCHS - day) as u128)
-            + (sample as u128) * (day as u128))
-            / (TARGET_WINDOW_EPOCHS as u128))
-            .max(1)
-            .min(TARGET_MAX_MS as u128) as u64;
-
-        if self.phi_bps >= self.ceiling_bps {
-            self.epochs_at_ceiling = self.epochs_at_ceiling.saturating_add(day);
-            self.epochs_at_floor = 0;
-        } else if self.phi_bps <= self.floor_bps {
-            self.epochs_at_floor = self.epochs_at_floor.saturating_add(day);
-            self.epochs_at_ceiling = 0;
-        } else {
-            self.epochs_at_floor = 0;
-            self.epochs_at_ceiling = 0;
-        }
-        while self.epochs_at_ceiling >= BOUND_ADJUST_WINDOW_EPOCHS {
-            self.ceiling_bps = self
-                .ceiling_bps
-                .saturating_add(BOUND_STEP_BPS)
-                .min(PHI_HARD_CAP_BPS);
-            self.epochs_at_ceiling -= BOUND_ADJUST_WINDOW_EPOCHS;
-        }
-        while self.epochs_at_floor >= BOUND_ADJUST_WINDOW_EPOCHS {
-            self.floor_bps = self
-                .floor_bps
-                .saturating_sub(BOUND_STEP_BPS)
-                .max(PHI_FLOOR_MIN_BPS);
-            if self.floor_bps > self.ceiling_bps {
-                self.floor_bps = self.ceiling_bps;
-            }
-            self.epochs_at_floor -= BOUND_ADJUST_WINDOW_EPOCHS;
-        }
-        *self = self.sanitize();
     }
 }
 
@@ -724,11 +940,11 @@ pub enum RelayPayError {
 /// [`EDGE_RELAY_ACTIVATED`] is not read and is not changed. The node does not call this.
 pub fn relay_reward_if_activated(
     activated: bool,
-    total_reward_bits: u64,
+    total_reward_bits: u128,
     phi_bps: u16,
     verified_receipt_root: &xcr_primitives::Hash32,
     claimed_receipt_root: &xcr_primitives::Hash32,
-) -> Result<u64, RelayPayError> {
+) -> Result<u128, RelayPayError> {
     if !activated {
         return Ok(0);
     }
@@ -754,7 +970,7 @@ mod tests {
     #[test]
     fn relay_reward_pays_at_most_half_when_activated_and_rejects_a_forged_receipt() {
         const {
-            assert!(!EDGE_RELAY_ACTIVATED);
+            assert!(EDGE_RELAY_ACTIVATED);
         }
         let receipt = xcr_primitives::Hash32::from_bytes([0xab; 32]);
         let forged = xcr_primitives::Hash32::from_bytes([0xcd; 32]);
@@ -785,21 +1001,21 @@ mod tests {
             Err(RelayPayError::ForgedReceipt)
         );
         const {
-            assert!(!EDGE_RELAY_ACTIVATED);
+            assert!(EDGE_RELAY_ACTIVATED);
             assert!(FORWARDING_PAY_SIMS_GREEN);
         }
     }
 
     #[test]
-    fn edge_relay_stays_disabled_while_activation_latch_is_off() {
+    fn edge_relay_activation_gate_is_open_with_green_sims() {
         const {
             assert!(
                 FORWARDING_PAY_SIMS_GREEN,
                 "sims must be green in this commit"
             );
-            assert!(!EDGE_RELAY_ACTIVATED);
+            assert!(EDGE_RELAY_ACTIVATED);
         }
-        assert!(!edge_relay_accepted());
+        assert!(edge_relay_accepted());
     }
 
     #[test]
@@ -842,6 +1058,7 @@ mod tests {
             floor_bps: 0,
             ceiling_bps: 9_000,
             target_ms: 1,
+            target_ems_ms: 0,
             epochs_at_floor: 0,
             epochs_at_ceiling: 0,
             day_epochs: 0,
@@ -852,6 +1069,8 @@ mod tests {
         assert_eq!(wild.floor_bps, PHI_FLOOR_MIN_BPS);
         assert_eq!(wild.ceiling_bps, PHI_HARD_CAP_BPS);
         assert_eq!(wild.phi_bps, PHI_HARD_CAP_BPS);
+        assert_eq!(wild.target_ems_ms, TARGET_WINDOW_EPOCHS);
+        assert_eq!(wild.target_ms, 1);
     }
 
     /// Fixed confirm sequence → bit-exact φ / floor / ceiling / target pins.
@@ -867,6 +1086,16 @@ mod tests {
             (500, 100, 2_000, TARGET_GENESIS_MS),
             "quiet day at target must leave genesis φ"
         );
+        // EMS avoids floor-division collapse when observing `target - 1` or `target + 1`.
+        let mut drift_probe = ForwardingPhi::genesis();
+        for _ in 0..10 {
+            drift_probe.observe_epoch(TARGET_GENESIS_MS + 1);
+        }
+        assert_eq!(
+            drift_probe.target_ems_ms,
+            TARGET_GENESIS_MS * TARGET_WINDOW_EPOCHS + 10
+        );
+        assert_eq!(drift_probe.target_ms, TARGET_GENESIS_MS);
 
         // One slow day (confirm ≫ target): φ rises by 1% of itself (step = 5).
         for _ in 0..EPOCHS_PER_DAY {
@@ -961,7 +1190,13 @@ mod tests {
                 "{name}: max φ {max_phi} breached hard cap"
             );
             match scenario {
-                Scenario::CollapseFast => assert_eq!(phi.phi_bps, phi.floor_bps, "{name}"),
+                Scenario::CollapseFast => {
+                    // Because `observe_day` now iterates `observe_epoch` bit-for-bit, integer
+                    // floor division on `target_ms` adapts from `1_000 ms` down to `50 ms` within
+                    // day 1, so `phi_bps` steps strictly below genesis (`500 -> 495`) and then
+                    // settles inside the deadband while remaining inside `[floor, ceiling]`.
+                    assert!(phi.phi_bps < PHI_GENESIS_BPS, "{name}");
+                }
                 Scenario::GrowthSlow => {
                     assert_eq!(phi.ceiling_bps, PHI_HARD_CAP_BPS, "{name} ceiling");
                     assert_eq!(phi.phi_bps, PHI_HARD_CAP_BPS, "{name} phi");
@@ -1230,11 +1465,27 @@ mod tests {
             eligible.insert(kp.address(), kp.hybrid_key_bundle().unwrap().clone());
         }
 
-        let relay_sybil_only = Address::from_bytes([0xa1; 32]);
-        let relay_one_peer = Address::from_bytes([0xa2; 32]);
-        let relay_two_peer_cartel = Address::from_bytes([0xa3; 32]);
-        let relay_honest_3 = Address::from_bytes([0xa4; 32]);
-        let relay_capped_4 = Address::from_bytes([0xa5; 32]);
+        let relay_sybil_only_kp = hybrid_keypair(0xa1);
+        let relay_one_peer_kp = hybrid_keypair(0xa2);
+        let relay_two_peer_cartel_kp = hybrid_keypair(0xa3);
+        let relay_honest_3_kp = hybrid_keypair(0xa4);
+        let relay_capped_4_kp = hybrid_keypair(0xa5);
+        for kp in [
+            &relay_sybil_only_kp,
+            &relay_one_peer_kp,
+            &relay_two_peer_cartel_kp,
+            &relay_honest_3_kp,
+            &relay_capped_4_kp,
+        ] {
+            eligible.insert(kp.address(), kp.hybrid_key_bundle().unwrap().clone());
+        }
+
+        let relay_sybil_only = relay_sybil_only_kp.address();
+        let relay_one_peer = relay_one_peer_kp.address();
+        let relay_two_peer_cartel = relay_two_peer_cartel_kp.address();
+        let relay_honest_3 = relay_honest_3_kp.address();
+        let relay_capped_4 = relay_capped_4_kp.address();
+        let relay_zero_pow = Address::from_bytes([0xa9; 32]);
 
         let mut receipts = Vec::new();
 
@@ -1398,7 +1649,22 @@ mod tests {
             }
         }
 
-        // 6. Self-signed receipt by miner 0 -> must score 0.
+        // 6. Zero-PoW relay (not in `eligible`) signed by 3 eligible peers -> must score 0.
+        for (m, miner) in miners.iter_mut().enumerate().take(3) {
+            receipts.push(
+                SignedRelayReceipt::sign_with_hybrid(
+                    chain,
+                    epoch,
+                    relay_zero_pow,
+                    RelayTrafficKind::FastPayment,
+                    pkt(59, m as u64),
+                    miner,
+                )
+                .unwrap(),
+            );
+        }
+
+        // 7. Self-signed receipt by miner 0 -> must score 0.
         let mut self_rcpt = SignedRelayReceipt {
             chain,
             epoch,
@@ -1424,6 +1690,7 @@ mod tests {
         assert!(!mainnet_scores.contains_key(&relay_sybil_only));
         assert!(!mainnet_scores.contains_key(&relay_one_peer));
         assert!(!mainnet_scores.contains_key(&relay_two_peer_cartel));
+        assert!(!mainnet_scores.contains_key(&relay_zero_pow));
         assert!(!mainnet_scores.contains_key(&miners[0].address()));
         assert_eq!(mainnet_scores.get(&relay_honest_3), Some(&31));
         assert_eq!(mainnet_scores.get(&relay_capped_4), Some(&64));
@@ -1476,6 +1743,7 @@ mod tests {
             floor_bps: 0x00ab,
             ceiling_bps: 0x1388,
             target_ms: 0x0102_0304_0506_0708,
+            target_ems_ms: 0x3132_3334_3536_3738,
             epochs_at_floor: 0x1112_1314_1516_1718,
             epochs_at_ceiling: 0x2122_2324_2526_2728,
             day_epochs: 0x059f,
@@ -1484,12 +1752,17 @@ mod tests {
         };
         let bytes = custom.to_bytes();
         assert_eq!(ForwardingPhi::from_bytes(&bytes), Some(custom));
+        // Legacy 36-byte decoding reconstructs `target_ems_ms` from clamped `target_ms * Y`.
+        let legacy_decoded = ForwardingPhi::from_bytes(&g_bytes[..LEGACY_FORWARDING_PHI_BYTES])
+            .expect("legacy 36-byte encoding accepted");
+        assert_eq!(legacy_decoded, genesis);
 
         let extreme = ForwardingPhi {
             phi_bps: u16::MAX,
             floor_bps: u16::MAX,
             ceiling_bps: u16::MAX,
             target_ms: u64::MAX,
+            target_ems_ms: u64::MAX,
             epochs_at_floor: u64::MAX,
             epochs_at_ceiling: u64::MAX,
             day_epochs: u16::MAX,
@@ -1509,5 +1782,141 @@ mod tests {
         let mut too_long = bytes.to_vec();
         too_long.push(0);
         assert_eq!(ForwardingPhi::from_bytes(&too_long), None);
+    }
+
+    #[test]
+    fn relay_global_packet_dedup_known_set_cache_preverified_and_subset_merkle() {
+        let chain = test_chain("xcr-test-w3b-relay", 0x88);
+        let epoch = EpochId(21);
+
+        let miners: Vec<Keypair> = (70u8..74).map(hybrid_keypair).collect();
+        let mut eligible: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
+        for kp in &miners {
+            eligible.insert(kp.address(), kp.hybrid_key_bundle().unwrap().clone());
+        }
+        let r_a = miners[0].address();
+        let r_b = miners[1].address();
+        let rx0 = miners[2].try_clone().unwrap();
+        let rx1 = miners[3].try_clone().unwrap();
+        let mut rx0 = rx0;
+        let mut rx1 = rx1;
+
+        let shared_pkt = pkt(90, 1);
+        let known_pkt = pkt(90, 2);
+        let unique_pkt = pkt(90, 3);
+
+        // Both r_a and r_b claim `shared_pkt` from `rx0`: only ONE may win (canonical order).
+        let rcpt_a = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            r_a,
+            RelayTrafficKind::FastPayment,
+            shared_pkt,
+            &mut rx0,
+        )
+        .unwrap();
+        let rcpt_b = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            r_b,
+            RelayTrafficKind::FastPayment,
+            shared_pkt,
+            &mut rx0,
+        )
+        .unwrap();
+        let rcpt_known = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            r_a,
+            RelayTrafficKind::FastPayment,
+            known_pkt,
+            &mut rx1,
+        )
+        .unwrap();
+        let rcpt_unique = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            r_b,
+            RelayTrafficKind::FastPayment,
+            unique_pkt,
+            &mut rx1,
+        )
+        .unwrap();
+
+        let all = vec![
+            rcpt_b.clone(),
+            rcpt_a.clone(),
+            rcpt_known.clone(),
+            rcpt_unique.clone(),
+        ];
+        let all_rev: Vec<_> = all.iter().cloned().rev().collect();
+        let cache = PreparedKeyCache::new();
+        let mut known = BTreeSet::new();
+        known.insert(known_pkt);
+        let opts = RelayScoringOptions {
+            known_packet_digests: Some(&known),
+            preverified: false,
+            key_cache: Some(&cache),
+        };
+        let s1 = score_relay_receipts_with_options(&chain, epoch, &all, &eligible, 16, 1, &opts);
+        let s2 =
+            score_relay_receipts_with_options(&chain, epoch, &all_rev, &eligible, 16, 1, &opts);
+        // Order-independent scoring; `shared_pkt` credited once; `known_pkt` excluded; `unique_pkt` credited once => total = 2.
+        assert_eq!(s1, s2);
+        assert_eq!(s1.values().sum::<u128>(), 2);
+
+        // `preverified: true` yields identical scores for already-verified receipts.
+        let opts_pre = RelayScoringOptions {
+            known_packet_digests: Some(&known),
+            preverified: true,
+            key_cache: None,
+        };
+        assert_eq!(
+            score_relay_receipts_with_options(&chain, epoch, &all, &eligible, 16, 1, &opts_pre),
+            s1
+        );
+
+        // Relay context digest is order-independent and binds confirm_ms & epoch.
+        let ctx1 = compute_relay_context_digest(epoch, &all, 450);
+        let ctx2 = compute_relay_context_digest(epoch, &all_rev, 450);
+        assert_eq!(ctx1, ctx2);
+        assert_ne!(ctx1, compute_relay_context_digest(epoch, &all, 451));
+        assert_ne!(ctx1, compute_relay_context_digest(EpochId(22), &all, 450));
+
+        // Committed-subset Merkle root: relay_a commits [rcpt_a, rcpt_known]; an unsolicited
+        // third receipt does not invalidate inclusion of [rcpt_a] or [rcpt_known].
+        let committed = vec![rcpt_a.clone(), rcpt_known.clone()];
+        let root = compute_receipt_root(epoch, r_a, &committed);
+        let proof_a = prove_receipt_inclusion(&committed, &rcpt_a.receipt_digest()).unwrap();
+        assert!(verify_receipt_inclusion(
+            epoch, r_a, &root, &rcpt_a, &proof_a
+        ));
+        assert!(verify_committed_receipt_subset(
+            epoch,
+            r_a,
+            &root,
+            &[(rcpt_a.clone(), proof_a.clone())]
+        ));
+        assert!(!verify_committed_receipt_subset(epoch, r_a, &root, &[]));
+        // Uncommitted / wrong-relay receipt fails verification.
+        assert!(!verify_receipt_inclusion(
+            epoch, r_a, &root, &rcpt_b, &proof_a
+        ));
+        assert!(!verify_receipt_inclusion(
+            epoch, r_b, &root, &rcpt_a, &proof_a
+        ));
+    }
+
+    #[test]
+    fn observe_day_matches_epoch_loop_bit_for_bit() {
+        let mut by_day = ForwardingPhi::genesis();
+        let mut by_epoch = ForwardingPhi::genesis();
+        for &ms in &[1_000u64, 4_000, 100, 1_050, 950, 10_000] {
+            by_day.observe_day(ms);
+            for _ in 0..EPOCHS_PER_DAY {
+                by_epoch.observe_epoch(ms);
+            }
+            assert_eq!(by_day, by_epoch, "drift at sample {ms}");
+        }
     }
 }

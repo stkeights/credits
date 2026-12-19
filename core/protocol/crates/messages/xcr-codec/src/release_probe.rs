@@ -315,7 +315,10 @@ fn wire_fields() -> Result<(), String> {
     round_trip("bytes one", &Bytes(4), &vec![0xff])?;
     round_trip("bytes max", &Bytes(2), &vec![1, 2])?;
     let mut over = Vec::new();
-    Bytes(2).put(&vec![1, 2, 3], &mut over);
+    Bytes(3).put(&vec![1, 2, 3], &mut over);
+    if Bytes(2).try_put(&vec![1, 2, 3], &mut Vec::new()).is_ok() {
+        return fail("bytes try_put accepted a length above its maximum");
+    }
     if take_at(&Bytes(2), &over).is_some() {
         return fail("bytes accepted a length above its maximum");
     }
@@ -334,7 +337,10 @@ fn wire_fields() -> Result<(), String> {
 
     round_trip("nonempty one", &NonEmptyBytes(4), &vec![1])?;
     let mut empty_payload = Vec::new();
-    NonEmptyBytes(4).put(&vec![], &mut empty_payload);
+    Bytes(4).put(&vec![], &mut empty_payload);
+    if NonEmptyBytes(4).try_put(&vec![], &mut Vec::new()).is_ok() {
+        return fail("non-empty bytes try_put accepted an empty payload");
+    }
     if take_at(&NonEmptyBytes(4), &empty_payload).is_some()
         || take_at(&NonEmptyBytes(0), &empty_payload).is_some()
     {
@@ -348,9 +354,16 @@ fn wire_fields() -> Result<(), String> {
     round_trip("exact two", &ExactBytes(2), &vec![9, 8])?;
     round_trip("exact empty", &ExactBytes(0), &vec![])?;
     let mut shorter = Vec::new();
-    ExactBytes(2).put(&vec![9], &mut shorter);
+    Bytes(4).put(&vec![9], &mut shorter);
     let mut longer = Vec::new();
-    ExactBytes(2).put(&vec![9, 8, 7], &mut longer);
+    Bytes(4).put(&vec![9, 8, 7], &mut longer);
+    if ExactBytes(2).try_put(&vec![9], &mut Vec::new()).is_ok()
+        || ExactBytes(2)
+            .try_put(&vec![9, 8, 7], &mut Vec::new())
+            .is_ok()
+    {
+        return fail("exact bytes try_put accepted a different length");
+    }
     if take_at(&ExactBytes(2), &shorter).is_some() || take_at(&ExactBytes(2), &longer).is_some() {
         return fail("exact bytes accepted a different length");
     }
@@ -366,7 +379,10 @@ fn wire_fields() -> Result<(), String> {
     round_trip("bytes16 one", &Bytes16(1), &vec![7])?;
     round_trip("bytes16 max", &Bytes16(2), &vec![1, 2])?;
     let mut over16 = Vec::new();
-    Bytes16(1).put(&vec![1, 2], &mut over16);
+    Bytes16(2).put(&vec![1, 2], &mut over16);
+    if Bytes16(1).try_put(&vec![1, 2], &mut Vec::new()).is_ok() {
+        return fail("bytes16 try_put accepted a length above its maximum");
+    }
     if take_at(&Bytes16(1), &over16).is_some() {
         return fail("bytes16 accepted a length above its maximum");
     }
@@ -385,7 +401,10 @@ fn wire_fields() -> Result<(), String> {
     round_trip("text one", &Str(4), &"a".to_owned())?;
     round_trip("text wide", &Str(4), &"é".to_owned())?;
     let mut too_long = Vec::new();
-    Str(1).put(&"ab".to_owned(), &mut too_long);
+    Str(2).put(&"ab".to_owned(), &mut too_long);
+    if Str(1).try_put(&"ab".to_owned(), &mut Vec::new()).is_ok() {
+        return fail("text try_put accepted more bytes than its maximum");
+    }
     if take_at(&Str(1), &too_long).is_some() {
         return fail("text accepted more bytes than its maximum");
     }
@@ -403,7 +422,10 @@ fn wire_fields() -> Result<(), String> {
     round_trip("list8 one", &list, &vec![7u8])?;
     round_trip("list8 max", &list, &vec![1u8, 2])?;
     let mut three = Vec::new();
-    list.put(&vec![1u8, 2, 3], &mut three);
+    List8(0..=3, U8).put(&vec![1u8, 2, 3], &mut three);
+    if list.try_put(&vec![1u8, 2, 3], &mut Vec::new()).is_ok() {
+        return fail("list8 try_put accepted a count above its range");
+    }
     if take_at(&list, &three).is_some() {
         return fail("a list accepted a count above its range");
     }
@@ -437,7 +459,10 @@ fn wire_fields() -> Result<(), String> {
     round_trip("list16 empty", &list16, &Vec::<u8>::new())?;
     round_trip("list16 one", &list16, &vec![4u8])?;
     let mut two16 = Vec::new();
-    list16.put(&vec![1u8, 2], &mut two16);
+    List16(0..=2, U8).put(&vec![1u8, 2], &mut two16);
+    if list16.try_put(&vec![1u8, 2], &mut Vec::new()).is_ok() {
+        return fail("list16 try_put accepted a count above its range");
+    }
     if take_at(&list16, &two16).is_some() || take_at(&list16, &[1]).is_some() {
         return fail("list16 accepted a count above its range or a short count");
     }
@@ -453,7 +478,10 @@ fn wire_fields() -> Result<(), String> {
     round_trip("list32 empty", &list32, &Vec::<u8>::new())?;
     round_trip("list32 one", &list32, &vec![4u8])?;
     let mut two32 = Vec::new();
-    list32.put(&vec![1u8, 2], &mut two32);
+    List32(0..=2, U8).put(&vec![1u8, 2], &mut two32);
+    if list32.try_put(&vec![1u8, 2], &mut Vec::new()).is_ok() {
+        return fail("list32 try_put accepted a count above its range");
+    }
     if take_at(&list32, &two32).is_some() || take_at(&list32, &[1, 0, 0]).is_some() {
         return fail("list32 accepted a count above its range or a short count");
     }
@@ -471,7 +499,10 @@ fn wire_fields() -> Result<(), String> {
     let mut dup = Vec::new();
     unique.put(&vec![1u8, 1], &mut dup);
     let mut unique_three = Vec::new();
-    unique.put(&vec![1u8, 2, 3], &mut unique_three);
+    Unique32(0..=3, U8).put(&vec![1u8, 2, 3], &mut unique_three);
+    if unique.try_put(&vec![1u8, 2, 3], &mut Vec::new()).is_ok() {
+        return fail("unique32 try_put accepted a count above its range");
+    }
     if take_at(&unique, &dup).is_some() {
         return fail("a unique list accepted a repeated item");
     }

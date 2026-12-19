@@ -35,6 +35,10 @@
 //! **The money-rule report** a node compares before it installs a release
 //! (`docs/UPGRADES.md` §12 item 1).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Appending new report lines is forward-compatible, whereas mutating or
+//!   removing existing lines breaks automated self-update verification on running nodes.
+//!
 //! A release answers a random challenge with [`money_report`]: the emission it computes for
 //! 4,096 epochs, how it splits fees drawn from the challenge, whether its money guard
 //! ([`crate::money`]) refuses settlements built to break the money rules, and every entry of its
@@ -45,9 +49,20 @@
 //!
 //! The report is plain text, one fact per line, so a node can compare a release of any later
 //! version: lines it does not know are ignored, lines it knows must be there and agree.
+//!
+//! **Security scope:** `constitution.rs` is a regression and accidental-fork-safety guard between
+//! honest releases. It is **not** a substitute for threshold-signed, reproducible builds against a
+//! malicious binary (a compromised binary could fabricate a compliant report while running
+//! divergent rules).
 
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
 
 use xcr_consensus::{
     Activation, CancelWindowRules, HandleExpiryRules, KeyRotationRules, LegacyWindowRules,
@@ -84,6 +99,68 @@ pub const NETWORKS: [(NetworkProfile, &str); 3] = [
     (NetworkProfile::TestnetBeta, "testnet"),
     (NetworkProfile::LocalDevnet, "devnet"),
 ];
+
+/// Probe balance (in bits) used by [`pool_turnstile_guard_refuses`] and
+/// [`verify_pool_turnstile_guards`] to exercise the shielded-pool turnstile conservation check.
+pub const POOL_TURNSTILE_PROBE_BALANCE_BITS: u128 = 1_000_000;
+
+/// Probe transaction ID used by [`pool_turnstile_guard_refuses`].
+pub const POOL_TURNSTILE_PROBE_TX_ID: Hash32 = Hash32([0x51; 32]);
+
+/// Returns whether [`xcr_state::LedgerState::check_pq_pool_record`] refuses a shielded-pool
+/// record that changes the pool balance by `pays_out` bits relative to
+/// [`POOL_TURNSTILE_PROBE_BALANCE_BITS`] (`+1` creates 1 bit out of thin air and must be refused;
+/// `-1` stays within the pool and must be accepted).
+pub fn pool_turnstile_guard_refuses(pays_out: i128) -> bool {
+    let mut state = xcr_state::LedgerState::new();
+    state.pq_pool_balance = Amount::from_bits(POOL_TURNSTILE_PROBE_BALANCE_BITS);
+    let record = xcr_state::WalRecord::UpsertPqPool {
+        tx_id: POOL_TURNSTILE_PROBE_TX_ID,
+        nullifiers: Vec::new(),
+        notes: Vec::new(),
+        roots: Vec::new(),
+        frontier: Vec::new(),
+        new_pool_balance: Amount::from_bits(
+            POOL_TURNSTILE_PROBE_BALANCE_BITS.saturating_add_signed(pays_out),
+        ),
+        account_updates: Vec::new(),
+        fee_burned: Amount::ZERO,
+    };
+    state.check_pq_pool_record(&record).is_err()
+}
+
+/// Formats the canonical two shielded-pool turnstile guard lines appended to
+/// `--constitution-report` (`xcr_wire_protocol::update_abi::format_pool_guard_lines`).
+pub fn pool_turnstile_guard_lines() -> [String; 2] {
+    xcr_wire_protocol::update_abi::format_pool_guard_lines(
+        pool_turnstile_guard_refuses(1),
+        pool_turnstile_guard_refuses(-1),
+    )
+}
+
+/// Verifies the canonical shielded-pool turnstile guard vectors (`WalRecord::UpsertPqPool`
+/// `pays_out = +1` refused, `pays_out = -1` accepted) and confirms the formatted constitution
+/// lines match the frozen [`xcr_wire_protocol::update_abi`] constants.
+pub fn verify_pool_turnstile_guards() -> Result<(), &'static str> {
+    let creates_one_bit_refused = pool_turnstile_guard_refuses(1);
+    if !creates_one_bit_refused {
+        return Err("shielded-pool turnstile guard failed to refuse +1 bit creation");
+    }
+    let keeps_within_pool_refused = pool_turnstile_guard_refuses(-1);
+    if keeps_within_pool_refused {
+        return Err("shielded-pool turnstile guard wrongly refused -1 bit in-bounds update");
+    }
+    let [creates_line, keeps_line] = xcr_wire_protocol::update_abi::format_pool_guard_lines(
+        creates_one_bit_refused,
+        keeps_within_pool_refused,
+    );
+    if creates_line != xcr_wire_protocol::update_abi::CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT
+        || keeps_line != xcr_wire_protocol::update_abi::CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL
+    {
+        return Err("shielded-pool turnstile guard lines drifted from frozen update ABI");
+    }
+    Ok(())
+}
 
 fn network_name(network: NetworkProfile) -> &'static str {
     NETWORKS
@@ -349,6 +426,16 @@ fn activation_fields(activation: &Activation) -> Vec<(&'static str, String)> {
             ("activation.epoch", epoch.0.to_string()),
             ("activation.reason", (*reason).to_owned()),
         ],
+        Activation::PauseModule {
+            epoch,
+            module_id,
+            reason,
+        } => vec![
+            ("activation.kind", "pause_module".to_owned()),
+            ("activation.epoch", epoch.0.to_string()),
+            ("activation.module_id", module_id.to_string()),
+            ("activation.reason", (*reason).to_owned()),
+        ],
         Activation::Signalled {
             bit,
             start_epoch,
@@ -393,7 +480,7 @@ fn split_line(kind: &str, input: &str, s: FeeSplit) -> String {
     )
 }
 
-fn supply_line_split_line(input: &str, s: FeeSplit, relief: u64) -> String {
+fn supply_line_split_line(input: &str, s: FeeSplit, relief: u128) -> String {
     format!(
         "feesplit with_supply_line {input} = {} {} {} {} relief={}",
         s.total.bits(),
@@ -409,18 +496,9 @@ fn guard_probes(challenge: &Hash32) -> Vec<(String, bool)> {
     let epoch = EpochId(1 + draw(challenge, "guard.epoch", 0) % (50 * HALVING_EPOCHS));
     let prev = EpochId(epoch.0 - 1);
     let emission = epoch_emission(epoch);
-    let settled = IssuedBefore {
-        issued_bits: issuance_cap(prev),
-        latest_epoch: prev,
-    };
-    let after = IssuedBefore {
-        issued_bits: issuance_cap(epoch),
-        latest_epoch: epoch,
-    };
-    let over = IssuedBefore {
-        issued_bits: issuance_cap(prev) + 1,
-        latest_epoch: prev,
-    };
+    let settled = IssuedBefore::settled(issuance_cap(prev), prev);
+    let after = IssuedBefore::settled(issuance_cap(epoch), epoch);
+    let over = IssuedBefore::settled(issuance_cap(prev) + 1, prev);
     let refused =
         |network, before, e, minted| check_settlement_mint(network, before, e, minted).is_err();
     let mut out = Vec::new();
@@ -481,11 +559,14 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
             issuance_cap(EpochId(epoch))
         ));
     }
+    let draw_u128 = |what: &str, i: u64| -> u128 {
+        (u128::from(draw(challenge, what, i.saturating_mul(2))) << 64)
+            | u128::from(draw(challenge, what, i.saturating_mul(2).saturating_add(1)))
+    };
     for i in 0..FEE_PROBES as u64 {
-        let fee =
-            Amount::from_bits(draw(challenge, "fee", i) >> (draw(challenge, "fee.shift", i) % 40));
-        let circulating = Amount::from_bits(draw(challenge, "circ", i) >> 4);
-        let floor = Amount::from_bits(draw(challenge, "floor", i) >> 4);
+        let fee = Amount::from_bits(draw_u128("fee", i) >> (draw(challenge, "fee.shift", i) % 96));
+        let circulating = Amount::from_bits(draw_u128("circ", i) >> 8);
+        let floor = Amount::from_bits(draw_u128("floor", i) >> 8);
         out.push(split_line(
             "compute",
             &fee.bits().to_string(),
@@ -508,10 +589,10 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
             &format!("{}:{}:{}", fee.bits(), circulating.bits(), floor.bits()),
             FeeSplit::compute_with_legacy_supply_floor(fee, circulating, floor),
         ));
-        let emission = Amount::from_bits(draw(challenge, "line.emission", i) >> 20);
-        let live = u128::from(draw(challenge, "line.live", i));
-        let line = u128::from(draw(challenge, "line.ems", i));
-        let archived = draw(challenge, "line.archived", i) >> 16;
+        let emission = Amount::from_bits(draw_u128("line.emission", i) >> 48);
+        let live = draw_u128("line.live", i);
+        let line = draw_u128("line.ems", i);
+        let archived = draw_u128("line.archived", i) >> 32;
         let (line_split, relief) =
             FeeSplit::compute_with_supply_line(fee, emission, live, line, archived);
         out.push(supply_line_split_line(
@@ -558,7 +639,7 @@ pub fn money_report(challenge: &Hash32) -> Vec<String> {
         ));
     }
     let restate_epoch = EpochId(1 + draw(challenge, "guard.restate", 0) % (50 * HALVING_EPOCHS));
-    let restate_cap = Amount::from_bits(issuance_cap(restate_epoch).min(u64::MAX as u128) as u64);
+    let restate_cap = Amount::from_bits(issuance_cap(restate_epoch));
     for (network, name) in NETWORKS {
         let ok_exact = check_restated_issuance(network, restate_epoch, restate_cap).is_err();
         let over_cap = check_restated_issuance(
@@ -635,7 +716,7 @@ impl fmt::Display for ConstitutionViolation {
     }
 }
 
-impl std::error::Error for ConstitutionViolation {}
+impl core::error::Error for ConstitutionViolation {}
 
 /// The key of a report line: everything that names the fact, without its value. Lines of one
 /// key state one fact.
@@ -680,13 +761,13 @@ pub fn check_successor_report(
                 .iter()
                 .find(|l| line_key(l) == run_key)
                 .map(String::as_str);
+    let rule_prefix = format!("rule {name} ");
+    let rules_key = format!("rules {name}");
     for line in own {
         let key = line_key(line);
-        if restarts
-            && (key.starts_with("rule")
-                || key.starts_with("feesplit")
-                || key.starts_with("network_run"))
-        {
+        // Only skip `testnet` rule and run lines during a `TestnetBeta` restart; never skip
+        // `mainnet` or `devnet` rule tables or global `feesplit` invariants.
+        if restarts && (key.starts_with(&rule_prefix) || key == rules_key || key == run_key) {
             continue;
         }
         let found = their_facts.get(&key);
@@ -728,9 +809,239 @@ pub fn check_successor_report(
     Ok(())
 }
 
-/// Entries a release adds after the running node's on its own network: never genesis, a fixed
-/// one only from a day after the node first saw the release, and on public networks a signalled
-/// one only with at least [`MIN_NOTICE_EPOCHS`] notice (`CONS-14`).
+fn digest_width_rank(s: &str) -> Option<u8> {
+    match s {
+        "Bits256" => Some(1),
+        "Bits384" => Some(2),
+        "Bits512" => Some(3),
+        _ => None,
+    }
+}
+
+/// Validates every [`ProtocolRules`] field present on a newly appended Mainnet rule entry so no
+/// successor release can silently weaken PoNC difficulty, committee BFT bounds, supply-line
+/// accounting, PQ-hybrid accounts, or constitution invariants (nor omit a known rule field).
+fn check_mainnet_entry_rules(
+    name: &str,
+    index: usize,
+    is_pause_module: bool,
+    value: &dyn Fn(usize, &str) -> Option<String>,
+) -> Result<(), ConstitutionViolation> {
+    let bad = |reason| ConstitutionViolation::BadNewEntry {
+        network: name.to_owned(),
+        index,
+        reason,
+    };
+    let genesis_schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let genesis_rules = genesis_schedule.rules_at(EpochId(0));
+    let expected_fields = rules_fields(genesis_rules);
+
+    // Every field known to this release must be explicitly stated on the new entry.
+    let mut vals: BTreeMap<&'static str, String> = BTreeMap::new();
+    for (field, _) in &expected_fields {
+        let Some(v) = value(index, field) else {
+            return Err(bad(
+                "a new mainnet entry omits a required protocol rule field",
+            ));
+        };
+        vals.insert(*field, v);
+    }
+
+    let get = |k: &str| vals.get(k).map(String::as_str).unwrap_or("");
+    let parse_u128 = |k: &str| get(k).parse::<u128>().ok();
+    let parse_u64 = |k: &str| get(k).parse::<u64>().ok();
+    let parse_u32 = |k: &str| get(k).parse::<u32>().ok();
+    let parse_u16 = |k: &str| get(k).parse::<u16>().ok();
+    let parse_usize = |k: &str| get(k).parse::<usize>().ok();
+    let parse_bool = |k: &str| get(k).parse::<bool>().ok();
+
+    let version = parse_u16("version").ok_or_else(|| bad("invalid version"))?;
+    if version < 1 {
+        return Err(bad("version must be >= 1"));
+    }
+    if index > 0
+        && let Some(prev_v) = value(index - 1, "version").and_then(|v| v.parse::<u16>().ok())
+        && version < prev_v
+    {
+        return Err(bad("version must not decrease"));
+    }
+
+    let min_base_fee =
+        parse_u128("min_base_fee_bits").ok_or_else(|| bad("invalid min_base_fee_bits"))?;
+    if min_base_fee == 0 {
+        return Err(bad("min_base_fee_bits must be >= 1"));
+    }
+    let max_comm =
+        parse_usize("max_committee_members").ok_or_else(|| bad("invalid max_committee_members"))?;
+    if !(4..=xcr_consensus::MAX_COMMITTEE_MEMBERS).contains(&max_comm) {
+        return Err(bad(
+            "max_committee_members must be in [4, MAX_COMMITTEE_MEMBERS]",
+        ));
+    }
+    let min_cpu = parse_u32("min_cpu_zero_bits").ok_or_else(|| bad("invalid min_cpu_zero_bits"))?;
+    if min_cpu < xcr_consensus::MAINNET_GENESIS_CPU_ZERO_BITS {
+        return Err(bad("min_cpu_zero_bits lowered below mainnet genesis floor"));
+    }
+    if get("ponc_vm").is_empty() {
+        return Err(bad("ponc_vm must not be empty"));
+    }
+    if get("os_rng_contract") != xcr_crypto::OS_RNG_CONTRACT {
+        return Err(bad("os_rng_contract was altered"));
+    }
+    if get("room_quiet_floor_bits") != "1"
+        || get("min_base_fee_bits_vs_room_1bit") != "intentional_signalable_premium"
+    {
+        return Err(bad("fee room floor contract was altered"));
+    }
+
+    // Core safety booleans that must never be weakened on Mainnet.
+    if parse_bool("hybrid_accounts_only") != Some(true) {
+        return Err(bad("hybrid_accounts_only cannot be disabled on mainnet"));
+    }
+    if parse_bool("supply_line") != Some(true) {
+        return Err(bad("supply_line cannot be disabled on mainnet"));
+    }
+    if parse_bool("reward_bound_shares") != Some(true) {
+        return Err(bad("reward_bound_shares cannot be disabled on mainnet"));
+    }
+    if parse_bool("demo_fiat_mediator_enabled") != Some(false) {
+        return Err(bad(
+            "demo_fiat_mediator_enabled cannot be enabled on mainnet",
+        ));
+    }
+    if parse_bool("dynamic_ponc_difficulty") != Some(true) {
+        return Err(bad("dynamic_ponc_difficulty cannot be disabled on mainnet"));
+    }
+    if parse_bool("seal_time_cap") != Some(true) {
+        return Err(bad("seal_time_cap cannot be disabled on mainnet"));
+    }
+    if parse_bool("records_release_handover") != Some(true) {
+        return Err(bad(
+            "records_release_handover cannot be disabled on mainnet",
+        ));
+    }
+    if parse_bool("certified_bft_dag_ordering") != Some(true) {
+        return Err(bad(
+            "certified_bft_dag_ordering cannot be disabled on mainnet",
+        ));
+    }
+    if parse_bool("median_seal_clock") != Some(true) {
+        return Err(bad("median_seal_clock cannot be disabled on mainnet"));
+    }
+
+    // Remaining boolean toggles must be valid booleans.
+    for b in [
+        "polls_enabled",
+        "recursive_zk_fold_enabled",
+        "stateless_guardian_keys",
+        "pool_note_eras",
+        "shielded_pool_deposits",
+        "fast_pool_spends",
+        "elastic_fee_rooms",
+        "cohort_committee_rotation",
+        "edge_relay_rewards",
+        "records_work_rate",
+        "key_rotation.enabled",
+        "key_rotation.escape_signed_only",
+    ] {
+        if parse_bool(b).is_none() {
+            return Err(bad("invalid boolean protocol rule field"));
+        }
+    }
+
+    let max_zk_bps =
+        parse_u16("max_zk_work_share_bps").ok_or_else(|| bad("invalid max_zk_work_share_bps"))?;
+    if max_zk_bps > xcr_consensus::MAINNET_MAX_ZK_WORK_SHARE_BPS {
+        return Err(bad("max_zk_work_share_bps raised above 3000 bps cap"));
+    }
+
+    if parse_u128("max_offline_allowance_bits").is_none()
+        || parse_u64("launch_equal_seat_epochs").is_none()
+        || parse_u64("handle_expiry.dormancy_epochs").is_none()
+        || parse_u64("handle_expiry.grace_epochs").is_none()
+        || parse_u64("key_rotation.max_future_epochs").is_none()
+        || parse_u64("key_rotation.max_age_epochs").is_none()
+        || parse_u128("state_hygiene.order_storage_bond_bits").is_none()
+        || parse_u128("state_hygiene.token_issue_bond_bits").is_none()
+        || parse_u128("state_hygiene.minimum_lp_liquidity").is_none()
+        || parse_u64("state_hygiene.launch_handle_dutch_epochs").is_none()
+        || parse_u64("state_hygiene.dust_handle_max_dormancy_epochs").is_none()
+        || parse_u64("state_hygiene.pocket_archive_dormancy_epochs").is_none()
+        || parse_u64("state_hygiene.empty_pocket_archival_epochs").is_none()
+    {
+        return Err(bad("invalid numeric protocol rule field"));
+    }
+    let retention_bps = parse_u16("state_hygiene.early_cancel_retention_bps")
+        .ok_or_else(|| bad("invalid early_cancel_retention_bps"))?;
+    if retention_bps > 10_000 {
+        return Err(bad("early_cancel_retention_bps exceeds 10000"));
+    }
+    if parse_u64("heir_claim_window_epochs").unwrap_or(0) == 0 {
+        return Err(bad("heir_claim_window_epochs must be > 0"));
+    }
+    if parse_u32("seal_lane_capacity").unwrap_or(0) == 0
+        || parse_u32("shielded_lane_capacity").unwrap_or(0) == 0
+        || parse_u32("fast_path_lane_capacity").unwrap_or(0) == 0
+    {
+        return Err(bad("lane capacities must be > 0"));
+    }
+    let cw_min =
+        parse_u64("cancel_window.min_secs").ok_or_else(|| bad("invalid cancel_window.min_secs"))?;
+    let cw_max =
+        parse_u64("cancel_window.max_secs").ok_or_else(|| bad("invalid cancel_window.max_secs"))?;
+    if cw_min > cw_max || parse_u64("cancel_window.settle_grace_secs").is_none() {
+        return Err(bad("invalid cancel_window bounds"));
+    }
+    let lw_min_inact = parse_u64("legacy_window.min_inactivity_epochs")
+        .ok_or_else(|| bad("invalid legacy_window.min_inactivity_epochs"))?;
+    let lw_max_inact = parse_u64("legacy_window.max_inactivity_epochs")
+        .ok_or_else(|| bad("invalid legacy_window.max_inactivity_epochs"))?;
+    let lw_min_grace = parse_u64("legacy_window.min_grace_epochs")
+        .ok_or_else(|| bad("invalid legacy_window.min_grace_epochs"))?;
+    let lw_max_grace = parse_u64("legacy_window.max_grace_epochs")
+        .ok_or_else(|| bad("invalid legacy_window.max_grace_epochs"))?;
+    if lw_min_inact > lw_max_inact || lw_min_grace > lw_max_grace {
+        return Err(bad("invalid legacy_window bounds"));
+    }
+
+    let width_rank = digest_width_rank(get("state_commitment_width"))
+        .ok_or_else(|| bad("invalid state_commitment_width"))?;
+    if index > 0
+        && let Some(prev_rank) =
+            value(index - 1, "state_commitment_width").and_then(|s| digest_width_rank(&s))
+        && width_rank < prev_rank
+    {
+        return Err(bad("state_commitment_width must not narrow on mainnet"));
+    }
+
+    // A `PauseModule` circuit breaker is pause-only: it must not modify core monetary/consensus
+    // parameters relative to the preceding entry.
+    if is_pause_module && index > 0 {
+        for pinned in [
+            "min_base_fee_bits",
+            "max_committee_members",
+            "min_cpu_zero_bits",
+            "ponc_vm",
+            "max_zk_work_share_bps",
+            "max_offline_allowance_bits",
+            "state_commitment_width",
+        ] {
+            if value(index - 1, pinned).as_deref() != Some(get(pinned)) {
+                return Err(bad(
+                    "a pause_module entry cannot alter core consensus or fee parameters",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Entries a release adds after the running node's on its own network: never genesis; on Mainnet
+/// only `signalled` (with at least [`MIN_NOTICE_EPOCHS`] notice, `CONS-14`) or pre-sunset
+/// non-core `pause_module` (never `fixed`); on non-Mainnet networks a `fixed` entry only from a
+/// day after the node first saw the release. On Mainnet, every [`ProtocolRules`] field of each
+/// appended entry is inspected against constitutional invariants.
 fn check_new_entries(
     own: &[String],
     their_facts: &BTreeMap<String, &String>,
@@ -756,6 +1067,7 @@ fn check_new_entries(
             index,
             reason,
         };
+        let mut is_pause_module = false;
         match value(index, "activation.kind").as_deref() {
             Some("signalled") => {
                 let bit_str = value(index, "activation.bit")
@@ -788,6 +1100,11 @@ fn check_new_entries(
                 }
             }
             Some("fixed") => {
+                if network == NetworkProfile::Mainnet {
+                    return Err(bad(
+                        "a fixed-epoch entry is forbidden on mainnet; use signalled or pause_module",
+                    ));
+                }
                 let epoch: u64 = value(index, "activation.epoch")
                     .and_then(|v| v.parse().ok())
                     .ok_or_else(|| bad("a fixed entry without an epoch"))?;
@@ -797,8 +1114,33 @@ fn check_new_entries(
                     ));
                 }
             }
+            Some("pause_module") => {
+                is_pause_module = true;
+                let epoch: u64 = value(index, "activation.epoch")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("a pause_module entry without an epoch"))?;
+                let module_id: u16 = value(index, "activation.module_id")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("a pause_module entry without a module_id"))?;
+                if value(index, "activation.reason").is_none_or(|r| r.is_empty()) {
+                    return Err(bad("a pause_module entry without a reason"));
+                }
+                if network == NetworkProfile::Mainnet {
+                    if epoch > xcr_consensus::BOOTSTRAP_SUNSET_EPOCHS {
+                        return Err(bad(
+                            "a pause_module entry activates past BOOTSTRAP_SUNSET_EPOCHS",
+                        ));
+                    }
+                    if xcr_consensus::is_core_module(module_id) {
+                        return Err(bad("a pause_module entry targets a core module"));
+                    }
+                }
+            }
             Some("genesis") => return Err(bad("a second genesis entry")),
             _ => return Err(bad("an entry with no activation")),
+        }
+        if network == NetworkProfile::Mainnet {
+            check_mainnet_entry_rules(name, index, is_pause_module, &value)?;
         }
     }
     Ok(())
@@ -917,7 +1259,7 @@ mod tests {
         // A fee split that keeps a bit for someone.
         let fee = edit(&|l| l.starts_with("feesplit compute "), &|l| {
             let (k, v) = l.split_once(" = ").unwrap();
-            let mut n: Vec<u64> = v.split(' ').map(|x| x.parse().unwrap()).collect();
+            let mut n: Vec<u128> = v.split(' ').map(|x| x.parse().unwrap()).collect();
             n[1] += 1;
             format!("{k} = {} {} {} {}", n[0], n[1], n[2], n[3])
         });
@@ -944,25 +1286,141 @@ mod tests {
             refuse(money_report(&challenge(8))),
             ConstitutionViolation::NotAnAnswer
         );
-        // A fixed-epoch entry without a day's notice, and a second genesis.
-        let with_entry = |kind: &str, epoch: u64| -> Vec<String> {
-            let mut t = edit(&|l| l == "rules mainnet entries=1", &|_| {
-                "rules mainnet entries=2".to_owned()
-            });
-            t.push(format!("rule mainnet 1 activation.kind={kind}"));
-            t.push(format!("rule mainnet 1 activation.epoch={epoch}"));
+        // Helper cloning entry 0's rule fields into a newly appended entry with overrides.
+        let with_entry = |net: &str, overrides: &[(&str, &str)]| -> Vec<String> {
+            let count_prefix = format!("rules {net} entries=");
+            let mut new_idx = 0usize;
+            let mut t: Vec<String> = own
+                .iter()
+                .map(|l| {
+                    if let Some(rest) = l.strip_prefix(&count_prefix) {
+                        new_idx = rest.parse().unwrap_or(0);
+                        format!("{count_prefix}{}", new_idx + 1)
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect();
+            let base_prefix = format!("rule {net} 0 ");
+            let override_keys: BTreeSet<&str> = overrides.iter().map(|(k, _)| *k).collect();
+            for l in &own {
+                if let Some(rest) = l.strip_prefix(&base_prefix)
+                    && let Some((k, v)) = rest.split_once('=')
+                    && !k.starts_with("activation.")
+                    && !override_keys.contains(k)
+                {
+                    t.push(format!("rule {net} {new_idx} {k}={v}"));
+                }
+            }
+            for (k, v) in overrides {
+                t.push(format!("rule {net} {new_idx} {k}={v}"));
+            }
             t
         };
+        // A fixed-epoch entry is forbidden on Mainnet regardless of notice, as is a second genesis.
         assert!(matches!(
-            refuse(with_entry("fixed", 100 + FIXED_ENTRY_NOTICE_EPOCHS - 1)),
+            refuse(with_entry(
+                "mainnet",
+                &[
+                    ("activation.kind", "fixed"),
+                    (
+                        "activation.epoch",
+                        &(100 + FIXED_ENTRY_NOTICE_EPOCHS).to_string()
+                    ),
+                ],
+            )),
             ConstitutionViolation::BadNewEntry { .. }
         ));
         assert!(matches!(
-            refuse(with_entry("genesis", 0)),
+            refuse(with_entry("mainnet", &[("activation.kind", "genesis")])),
             ConstitutionViolation::BadNewEntry { .. }
         ));
-        // Whereas a release that only adds an entry with notice, or a new fact, is fine.
-        let mut fine = with_entry("fixed", 100 + FIXED_ENTRY_NOTICE_EPOCHS);
+        // On TestnetBeta, fixed entries are still permitted with >= FIXED_ENTRY_NOTICE_EPOCHS.
+        let soon_tn = with_entry(
+            "testnet",
+            &[
+                ("activation.kind", "fixed"),
+                (
+                    "activation.epoch",
+                    &(100 + FIXED_ENTRY_NOTICE_EPOCHS - 1).to_string(),
+                ),
+            ],
+        );
+        assert!(matches!(
+            check_successor_report(&own, &soon_tn, NetworkProfile::TestnetBeta, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+        let noticed_tn = with_entry(
+            "testnet",
+            &[
+                ("activation.kind", "fixed"),
+                (
+                    "activation.epoch",
+                    &(100 + FIXED_ENTRY_NOTICE_EPOCHS).to_string(),
+                ),
+            ],
+        );
+        assert_eq!(
+            check_successor_report(&own, &noticed_tn, NetworkProfile::TestnetBeta, 100),
+            Ok(())
+        );
+        // PauseModule on Mainnet: valid pre-sunset non-core module is accepted; core module and
+        // post-sunset epoch are rejected.
+        let pause_ok = with_entry(
+            "mainnet",
+            &[
+                ("activation.kind", "pause_module"),
+                ("activation.epoch", "500"),
+                ("activation.module_id", "32"),
+                ("activation.reason", "emergency pause"),
+            ],
+        );
+        assert_eq!(
+            check_successor_report(&own, &pause_ok, NetworkProfile::Mainnet, 100),
+            Ok(())
+        );
+        assert_eq!(
+            first_new_rule_epoch(&own, &pause_ok, NetworkProfile::Mainnet),
+            Some(500)
+        );
+        assert!(matches!(
+            refuse(with_entry(
+                "mainnet",
+                &[
+                    ("activation.kind", "pause_module"),
+                    ("activation.epoch", "500"),
+                    ("activation.module_id", "1"),
+                    ("activation.reason", "core pause"),
+                ],
+            )),
+            ConstitutionViolation::BadNewEntry { .. }
+        ));
+        assert!(matches!(
+            refuse(with_entry(
+                "mainnet",
+                &[
+                    ("activation.kind", "pause_module"),
+                    (
+                        "activation.epoch",
+                        &(xcr_consensus::BOOTSTRAP_SUNSET_EPOCHS + 1).to_string(),
+                    ),
+                    ("activation.module_id", "32"),
+                    ("activation.reason", "late pause"),
+                ],
+            )),
+            ConstitutionViolation::BadNewEntry { .. }
+        ));
+        // Whereas a release that adds a compliant signalled entry (or a new unknown fact) is fine.
+        let mut fine = with_entry(
+            "mainnet",
+            &[
+                ("activation.kind", "signalled"),
+                ("activation.bit", "1"),
+                ("activation.start_epoch", "100"),
+                ("activation.window_epochs", &MIN_NOTICE_EPOCHS.to_string()),
+                ("activation.grace_epochs", "0"),
+            ],
+        );
         fine.push("rule mainnet 0 a_new_field=false".to_owned());
         assert_eq!(
             check_successor_report(&own, &fine, NetworkProfile::Mainnet, 100),
@@ -970,12 +1428,39 @@ mod tests {
         );
         assert_eq!(
             first_new_rule_epoch(&own, &fine, NetworkProfile::Mainnet),
-            Some(100 + FIXED_ENTRY_NOTICE_EPOCHS)
+            Some(100 + MIN_NOTICE_EPOCHS)
         );
         assert_eq!(
             first_new_rule_epoch(&own, &own, NetworkProfile::Mainnet),
             None
         );
+        // Weakening any constitutional field on a new Mainnet entry is rejected.
+        for bad_override in [
+            ("min_cpu_zero_bits", "12"),
+            ("max_committee_members", "3"),
+            ("max_zk_work_share_bps", "3001"),
+            ("supply_line", "false"),
+            ("hybrid_accounts_only", "false"),
+            ("seal_time_cap", "false"),
+            ("median_seal_clock", "false"),
+            ("demo_fiat_mediator_enabled", "true"),
+        ] {
+            let weakened = with_entry(
+                "mainnet",
+                &[
+                    ("activation.kind", "signalled"),
+                    ("activation.bit", "1"),
+                    ("activation.start_epoch", "100"),
+                    ("activation.window_epochs", &MIN_NOTICE_EPOCHS.to_string()),
+                    ("activation.grace_epochs", "0"),
+                    bad_override,
+                ],
+            );
+            assert!(
+                matches!(refuse(weakened), ConstitutionViolation::BadNewEntry { .. }),
+                "expected rejection for mainnet override {bad_override:?}"
+            );
+        }
     }
 
     #[test]
@@ -999,6 +1484,17 @@ mod tests {
         );
         // Mainnet never restarts: the same change is refused there.
         assert!(check_successor_report(&own, &theirs, NetworkProfile::Mainnet, 0).is_err());
+        // Even during a TestnetBeta restart, altering mainnet or devnet rule lines is refused!
+        let mut tampered_mainnet = theirs.clone();
+        for l in &mut tampered_mainnet {
+            if l.starts_with("rule mainnet 0 supply_line=") {
+                *l = "rule mainnet 0 supply_line=false".to_owned();
+            }
+        }
+        assert!(
+            check_successor_report(&own, &tampered_mainnet, NetworkProfile::TestnetBeta, 0)
+                .is_err()
+        );
         // And the emission still has to agree on a new run.
         let mut more = theirs.clone();
         let first = more
@@ -1023,6 +1519,13 @@ mod tests {
                     }
                 })
                 .collect();
+            for l in &own {
+                if let Some(rest) = l.strip_prefix("rule mainnet 0 ")
+                    && !rest.starts_with("activation.")
+                {
+                    t.push(format!("rule mainnet 1 {rest}"));
+                }
+            }
             t.push("rule mainnet 1 activation.kind=signalled".to_owned());
             t.push(format!("rule mainnet 1 activation.bit={bit}"));
             t.push(format!("rule mainnet 1 activation.start_epoch={start}"));
@@ -1088,5 +1591,22 @@ mod tests {
             check_successor_report(&own, &broken_restated, NetworkProfile::Mainnet, 100),
             Err(ConstitutionViolation::Differs { .. })
         ));
+    }
+
+    #[test]
+    fn pool_turnstile_guards_refuse_inflation_accept_in_bounds_and_match_abi() {
+        assert!(pool_turnstile_guard_refuses(1));
+        assert!(!pool_turnstile_guard_refuses(0));
+        assert!(!pool_turnstile_guard_refuses(-1));
+        assert_eq!(verify_pool_turnstile_guards(), Ok(()));
+        let [creates_line, keeps_line] = pool_turnstile_guard_lines();
+        assert_eq!(
+            creates_line,
+            xcr_wire_protocol::update_abi::CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT
+        );
+        assert_eq!(
+            keeps_line,
+            xcr_wire_protocol::update_abi::CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL
+        );
     }
 }

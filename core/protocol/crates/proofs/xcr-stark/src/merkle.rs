@@ -37,11 +37,119 @@
 //! Hash-based, so a quantum computer only gains Grover/BHT speedups: about 128-bit preimage and
 //! 85-bit collision resistance against a quantum attacker.
 
-use xcr_crypto::domain_hash;
+use alloc::vec;
+use alloc::vec::Vec;
+use xcr_crypto::{domain_hash, domain_hash_384};
 use xcr_primitives::Hash32;
+
+use crate::transcript::FiatShamirTranscript;
 
 const LEAF_TAG: &str = "XCR.STARK.MERKLE.LEAF.V1";
 const NODE_TAG: &str = "XCR.STARK.MERKLE.NODE.V1";
+const LEAF_TAG_384: &str = "XCR.STARK.MERKLE.LEAF.SHA3_384.V1";
+const NODE_TAG_384: &str = "XCR.STARK.MERKLE.NODE.SHA3_384.V1";
+
+/// 384-bit SHA3-384 Merkle digest (128-bit post-quantum BHT collision resistance).
+pub type Digest384 = [u8; 48];
+
+/// Crate-internal abstraction over [`MerkleTree`] (SHA-256, suite `0x01`) and
+/// [`MerkleTree384`] (SHA3-384, suite `0x02`) so prover and verifier share one implementation.
+pub(crate) trait DigestTree {
+    type Digest: Copy + Send + Sync;
+
+    fn hash_leaf(bytes: &[u8]) -> Self::Digest;
+    fn new(leaves: Vec<Self::Digest>) -> Self;
+    fn root(&self) -> Self::Digest;
+    fn root_bytes(digest: &Self::Digest) -> &[u8];
+    fn absorb_digest<T: FiatShamirTranscript>(digest: &Self::Digest, transcript: &mut T) {
+        transcript.absorb(Self::root_bytes(digest));
+    }
+    fn prove_batch(&self, indices: &[usize]) -> Vec<Self::Digest>;
+    fn verify_batch(
+        root: &Self::Digest,
+        depth: usize,
+        leaves: &[(usize, &[u8])],
+        proof: &[Self::Digest],
+    ) -> bool;
+}
+
+impl DigestTree for MerkleTree {
+    type Digest = Hash32;
+
+    #[inline]
+    fn hash_leaf(bytes: &[u8]) -> Self::Digest {
+        hash_leaf(bytes)
+    }
+
+    #[inline]
+    fn new(leaves: Vec<Self::Digest>) -> Self {
+        Self::new(leaves)
+    }
+
+    #[inline]
+    fn root(&self) -> Self::Digest {
+        self.root()
+    }
+
+    #[inline]
+    fn root_bytes(digest: &Self::Digest) -> &[u8] {
+        digest.as_bytes()
+    }
+
+    #[inline]
+    fn prove_batch(&self, indices: &[usize]) -> Vec<Self::Digest> {
+        self.prove_batch(indices)
+    }
+
+    #[inline]
+    fn verify_batch(
+        root: &Self::Digest,
+        depth: usize,
+        leaves: &[(usize, &[u8])],
+        proof: &[Self::Digest],
+    ) -> bool {
+        verify_batch(root, depth, leaves, proof)
+    }
+}
+
+impl DigestTree for MerkleTree384 {
+    type Digest = Digest384;
+
+    #[inline]
+    fn hash_leaf(bytes: &[u8]) -> Self::Digest {
+        hash_leaf_384(bytes)
+    }
+
+    #[inline]
+    fn new(leaves: Vec<Self::Digest>) -> Self {
+        Self::new(leaves)
+    }
+
+    #[inline]
+    fn root(&self) -> Self::Digest {
+        self.root()
+    }
+
+    #[inline]
+    fn root_bytes(digest: &Self::Digest) -> &[u8] {
+        digest.as_slice()
+    }
+
+    #[inline]
+    fn prove_batch(&self, indices: &[usize]) -> Vec<Self::Digest> {
+        self.prove_batch(indices)
+    }
+
+    #[inline]
+    fn verify_batch(
+        root: &Self::Digest,
+        depth: usize,
+        leaves: &[(usize, &[u8])],
+        proof: &[Self::Digest],
+    ) -> bool {
+        verify_batch_384(root, depth, leaves, proof)
+    }
+}
 
 pub fn hash_leaf(bytes: &[u8]) -> Hash32 {
     domain_hash(LEAF_TAG, &[bytes])
@@ -174,6 +282,143 @@ pub fn verify_path(root: &Hash32, mut index: usize, leaf_bytes: &[u8], path: &[H
     acc == *root
 }
 
+/// SHA3-384 leaf digest for 128-bit quantum BHT collision-resistant Merkle commitments.
+pub fn hash_leaf_384(bytes: &[u8]) -> Digest384 {
+    domain_hash_384(LEAF_TAG_384, &[bytes])
+}
+
+fn hash_node_384(left: &Digest384, right: &Digest384) -> Digest384 {
+    domain_hash_384(NODE_TAG_384, &[left, right])
+}
+
+/// Complete binary Merkle tree over SHA3-384 (`48 B` digests; 128-bit quantum BHT collision
+/// resistance).
+pub struct MerkleTree384 {
+    layers: Vec<Vec<Digest384>>,
+}
+
+impl MerkleTree384 {
+    pub fn new(leaves: Vec<Digest384>) -> Self {
+        assert!(
+            leaves.len().is_power_of_two(),
+            "leaf count must be a power of two"
+        );
+        let mut layers = vec![leaves];
+        while layers.last().unwrap().len() > 1 {
+            let prev = layers.last().unwrap();
+            let next = prev
+                .chunks(2)
+                .map(|p| hash_node_384(&p[0], &p[1]))
+                .collect();
+            layers.push(next);
+        }
+        Self { layers }
+    }
+
+    pub fn root(&self) -> Digest384 {
+        self.layers.last().unwrap()[0]
+    }
+
+    pub fn prove(&self, mut index: usize) -> Vec<Digest384> {
+        let mut path = Vec::with_capacity(self.layers.len() - 1);
+        for layer in &self.layers[..self.layers.len() - 1] {
+            path.push(layer[index ^ 1]);
+            index >>= 1;
+        }
+        path
+    }
+
+    pub fn prove_batch(&self, indices: &[usize]) -> Vec<Digest384> {
+        let mut proof = Vec::new();
+        let mut level: Vec<usize> = indices.to_vec();
+        for layer in &self.layers[..self.layers.len() - 1] {
+            let mut next = Vec::with_capacity(level.len());
+            let mut i = 0;
+            while i < level.len() {
+                let idx = level[i];
+                if idx & 1 == 0 && level.get(i + 1) == Some(&(idx + 1)) {
+                    i += 2;
+                } else {
+                    proof.push(layer[idx ^ 1]);
+                    i += 1;
+                }
+                next.push(idx >> 1);
+            }
+            level = next;
+        }
+        proof
+    }
+}
+
+/// Checks a [`MerkleTree384::prove_batch`] proof.
+pub fn verify_batch_384(
+    root: &Digest384,
+    depth: usize,
+    leaves: &[(usize, &[u8])],
+    proof: &[Digest384],
+) -> bool {
+    if depth >= usize::BITS as usize
+        || leaves.is_empty()
+        || !leaves.windows(2).all(|w| w[0].0 < w[1].0)
+        || leaves.last().unwrap().0 >> depth != 0
+    {
+        return false;
+    }
+    let mut level: Vec<(usize, Digest384)> =
+        leaves.iter().map(|(i, b)| (*i, hash_leaf_384(b))).collect();
+    let mut siblings = proof.iter();
+    for _ in 0..depth {
+        let mut next = Vec::with_capacity(level.len());
+        let mut i = 0;
+        while i < level.len() {
+            let (idx, h) = level[i];
+            let parent = if idx & 1 == 0 {
+                match level.get(i + 1) {
+                    Some(&(j, right)) if j == idx + 1 => {
+                        i += 1;
+                        hash_node_384(&h, &right)
+                    }
+                    _ => match siblings.next() {
+                        Some(s) => hash_node_384(&h, s),
+                        None => return false,
+                    },
+                }
+            } else {
+                match siblings.next() {
+                    Some(s) => hash_node_384(s, &h),
+                    None => return false,
+                }
+            };
+            i += 1;
+            next.push((idx >> 1, parent));
+        }
+        level = next;
+    }
+    siblings.next().is_none() && level.len() == 1 && level[0].1 == *root
+}
+
+/// Checks that `leaf_bytes` is leaf `index` of a SHA3-384 Merkle tree of depth `path.len()`.
+pub fn verify_path_384(
+    root: &Digest384,
+    mut index: usize,
+    leaf_bytes: &[u8],
+    path: &[Digest384],
+) -> bool {
+    if path.len() >= usize::BITS as usize || index >> path.len() != 0 {
+        return false;
+    }
+    let mut acc = hash_leaf_384(leaf_bytes);
+    for sibling in path {
+        acc = if index & 1 == 0 {
+            hash_node_384(&acc, sibling)
+        } else {
+            hash_node_384(sibling, &acc)
+        };
+        index >>= 1;
+    }
+    acc == *root
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +459,23 @@ mod tests {
             longer.push(tree.root());
             assert!(!verify_batch(&tree.root(), 3, &opened, &longer));
         }
+    }
+
+    #[test]
+    fn sha3_384_paths_and_batches_verify() {
+        let leaves: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 7]).collect();
+        let tree = MerkleTree384::new(leaves.iter().map(|l| hash_leaf_384(l)).collect());
+        for (i, leaf) in leaves.iter().enumerate() {
+            let path = tree.prove(i);
+            assert!(verify_path_384(&tree.root(), i, leaf, &path));
+            assert!(!verify_path_384(&tree.root(), i ^ 1, leaf, &path));
+        }
+        let set = [1usize, 4, 5];
+        let proof = tree.prove_batch(&set);
+        let opened: Vec<(usize, &[u8])> = set.iter().map(|&i| (i, &leaves[i][..])).collect();
+        assert!(verify_batch_384(&tree.root(), 3, &opened, &proof));
+        let mut bad = opened;
+        bad[0].1 = &[0xff; 7];
+        assert!(!verify_batch_384(&tree.root(), 3, &bad, &proof));
     }
 }

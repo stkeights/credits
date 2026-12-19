@@ -38,6 +38,8 @@
 //! out-of-domain point, DEEP and FRI coefficients) are drawn from the 192-bit extension so that
 //! the probability of a lucky challenge stays far below 2^-128 for any trace this crate proves.
 
+use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 

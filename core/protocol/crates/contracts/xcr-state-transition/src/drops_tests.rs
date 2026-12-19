@@ -49,7 +49,7 @@ const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
 const SECRET: [u8; 32] = [0x5E; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -111,7 +111,7 @@ fn claim(chain: &ChainDomain, drop_id: &xcr_primitives::Hash32, seed: &[u8; 32])
 fn a_drop_pays_each_account_once_and_the_rest_back_after_expiry() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(5_000);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ALICE], xcr(10));
     let expiry = NOW + 60;
     let (creator, creator_pubkey, drop_id, claim_key_root, _, signature_bytes) =
@@ -176,7 +176,7 @@ fn a_drop_pays_each_account_once_and_the_rest_back_after_expiry() {
 fn creator_who_self_claims_one_share_can_still_reclaim_remaining_shares_after_expiry_h1() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ALICE], xcr(10));
     let expiry = NOW + 60;
     let (creator, creator_pubkey, drop_id, claim_key_root, _, signature_bytes) =
@@ -225,7 +225,7 @@ fn creator_who_self_claims_one_share_can_still_reclaim_remaining_shares_after_ex
         run(&chain, &reclaim, &mut state, &late),
         Outcome::Write(_)
     ));
-    assert_eq!(state.drops[&drop_id].remaining_claims, 0);
+    assert!(!state.drops.contains_key(&drop_id));
     assert_eq!(
         state.accounts[&creator].state.balance,
         funded.checked_add(xcr(3)).unwrap()

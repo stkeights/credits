@@ -34,6 +34,10 @@
 
 //! **Zero-Foundation Supermajority Compute Ratification (`UpgradeGovernanceEngine`)**.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Unilateral edits to thresholds, voting windows, grace delays, or
+//!   zombie-lag decay fork mainnet; changes are safe ONLY via built-in governed activation.
+//!
 //! Enables Credits (`XCR`) to evolve over decades (e.g., adding next-generation post-quantum
 //! signature schemes or tuning protocol bounds) with **zero admin keys, zero foundation multisig,
 //! and zero coin-whale plutocracy**:
@@ -42,7 +46,8 @@
 //! - Once locked in, a mandatory **`grace_delay_epochs` (default `43,200` epochs = 30 days)**
 //!   elapses before activation so every node operator and user has ample time to audit or upgrade.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
 
 use xcr_primitives::{EpochId, Hash32};
 
@@ -107,13 +112,49 @@ pub struct UpgradeProposal {
     pub state: ProposalState,
 }
 
-impl UpgradeProposal {
-    /// Returns the cumulative PoNC Share-DAG approval ratio in basis points (`0..=10_000`).
-    pub fn approval_bps(&self) -> u64 {
-        if self.total_compute_weight == 0 {
-            return 0;
+/// Overflow-safe exact `floor(yes * 10_000 / total)` in basis points (`0..=10_000`).
+/// Never overflows or panics even when `yes` and `total` approach `u128::MAX`.
+pub const fn compute_bps_u128(yes: u128, total: u128) -> u64 {
+    if total == 0 || yes == 0 {
+        return 0;
+    }
+    if yes >= total {
+        return 10_000;
+    }
+    if let Some(num) = yes.checked_mul(10_000) {
+        return (num / total) as u64;
+    }
+    // Exact 144-bit wide comparison: find largest `b` in `0..=10_000` with `b * total <= yes * 10_000`.
+    let (y_hi, y_lo) = mul_u128_u16(yes, 10_000);
+    let mut lo: u16 = 0;
+    let mut hi: u16 = 10_000;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let (t_hi, t_lo) = mul_u128_u16(total, mid);
+        if t_hi < y_hi || (t_hi == y_hi && t_lo <= y_lo) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        ((self.yes_compute_weight * 10_000) / self.total_compute_weight) as u64
+    }
+    lo as u64
+}
+
+#[inline]
+const fn mul_u128_u16(x: u128, m: u16) -> (u128, u128) {
+    let m = m as u128;
+    let lo_prod = (x & 0xffff_ffff_ffff_ffff) * m;
+    let hi_prod = (x >> 64) * m + (lo_prod >> 64);
+    let hi = hi_prod >> 64;
+    let lo = (hi_prod << 64) | (lo_prod & 0xffff_ffff_ffff_ffff);
+    (hi, lo)
+}
+
+impl UpgradeProposal {
+    /// Returns the cumulative PoNC Share-DAG approval ratio in basis points (`0..=10_000`),
+    /// computed without intermediate `u128` overflow.
+    pub fn approval_bps(&self) -> u64 {
+        compute_bps_u128(self.yes_compute_weight, self.total_compute_weight)
     }
 }
 
@@ -217,6 +258,132 @@ impl UpgradeGovernanceEngine {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- //
+// G-01: Bounded RiskSteward Tunable Parameters                                                   //
+// ---------------------------------------------------------------------------------------------- //
+
+/// Maximum per-window relative parameter change permitted for [`TunableParams`] (`1,000 bps` = 10%).
+pub const RISK_STEWARD_MAX_DELTA_BPS: u16 = 1_000;
+
+/// Minimum/maximum clamp bounds for [`TunableParams`] (`G-01`).
+pub const TARGET_WEIGHT_PER_EPOCH_MIN: u64 = 1_000;
+pub const TARGET_WEIGHT_PER_EPOCH_MAX: u64 = 100_000_000;
+pub const FREE_TRANSFER_CAP_BPS_MIN: u16 = 0;
+pub const FREE_TRANSFER_CAP_BPS_MAX: u16 = 2_000;
+pub const STORAGE_DEPOSIT_PER_BYTE_MIN: u128 = 1_000;
+pub const STORAGE_DEPOSIT_PER_BYTE_MAX: u128 = 100_000_000_000;
+pub const ORACLE_DEVIATION_BPS_MIN: u16 = 10;
+pub const ORACLE_DEVIATION_BPS_MAX: u16 = 1_000;
+pub const VDF_ITERATIONS_MIN: u32 = 1_024;
+pub const VDF_ITERATIONS_MAX: u32 = 1_048_576;
+
+/// Bounded operational parameters tunable within strict `(min, max)` clamps and at most
+/// [`RISK_STEWARD_MAX_DELTA_BPS`] (10%) step per governance window (`G-01`).
+///
+/// Constitutional parameters (emission, 0% premine, quorum fraction, absence of freeze/clawback)
+/// are intentionally excluded and can never be modified here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TunableParams {
+    pub target_weight_per_epoch: u64,
+    pub free_transfer_cap_bps: u16,
+    pub storage_deposit_per_byte: u128,
+    pub oracle_deviation_bps: u16,
+    pub vdf_iterations: u32,
+}
+
+fn within_delta_bps(old: u128, new: u128, max_delta_bps: u16) -> bool {
+    if old == new {
+        return true;
+    }
+    if old == 0 {
+        return false;
+    }
+    let diff = old.abs_diff(new);
+    match (
+        diff.checked_mul(10_000),
+        old.checked_mul(u128::from(max_delta_bps)),
+    ) {
+        (Some(lhs), Some(rhs)) => lhs <= rhs,
+        _ => {
+            // Fall back to dividing first if `diff` or `old` is near `u128::MAX`.
+            let max_step = (old / 10_000) * u128::from(max_delta_bps)
+                + ((old % 10_000) * u128::from(max_delta_bps)) / 10_000;
+            diff <= max_step
+        }
+    }
+}
+
+impl TunableParams {
+    /// Checks that every parameter lies within its constitutional `(min, max)` clamp.
+    pub const fn validate_bounds(&self) -> Result<(), &'static str> {
+        if self.target_weight_per_epoch < TARGET_WEIGHT_PER_EPOCH_MIN
+            || self.target_weight_per_epoch > TARGET_WEIGHT_PER_EPOCH_MAX
+        {
+            return Err("target_weight_per_epoch out of bounds");
+        }
+        if self.free_transfer_cap_bps > FREE_TRANSFER_CAP_BPS_MAX {
+            return Err("free_transfer_cap_bps out of bounds");
+        }
+        if self.storage_deposit_per_byte < STORAGE_DEPOSIT_PER_BYTE_MIN
+            || self.storage_deposit_per_byte > STORAGE_DEPOSIT_PER_BYTE_MAX
+        {
+            return Err("storage_deposit_per_byte out of bounds");
+        }
+        if self.oracle_deviation_bps < ORACLE_DEVIATION_BPS_MIN
+            || self.oracle_deviation_bps > ORACLE_DEVIATION_BPS_MAX
+        {
+            return Err("oracle_deviation_bps out of bounds");
+        }
+        if self.vdf_iterations < VDF_ITERATIONS_MIN || self.vdf_iterations > VDF_ITERATIONS_MAX {
+            return Err("vdf_iterations out of bounds");
+        }
+        Ok(())
+    }
+
+    /// Validates a transition from `old` to `new` under `(min, max)` clamps and the
+    /// [`RISK_STEWARD_MAX_DELTA_BPS`] (10%) per-window rate limit.
+    pub fn validate_transition(old: &Self, new: &Self) -> Result<(), &'static str> {
+        old.validate_bounds()?;
+        new.validate_bounds()?;
+        if !within_delta_bps(
+            u128::from(old.target_weight_per_epoch),
+            u128::from(new.target_weight_per_epoch),
+            RISK_STEWARD_MAX_DELTA_BPS,
+        ) {
+            return Err("target_weight_per_epoch step exceeds 10% limit");
+        }
+        if !within_delta_bps(
+            u128::from(old.free_transfer_cap_bps),
+            u128::from(new.free_transfer_cap_bps),
+            RISK_STEWARD_MAX_DELTA_BPS,
+        ) {
+            return Err("free_transfer_cap_bps step exceeds 10% limit");
+        }
+        if !within_delta_bps(
+            old.storage_deposit_per_byte,
+            new.storage_deposit_per_byte,
+            RISK_STEWARD_MAX_DELTA_BPS,
+        ) {
+            return Err("storage_deposit_per_byte step exceeds 10% limit");
+        }
+        if !within_delta_bps(
+            u128::from(old.oracle_deviation_bps),
+            u128::from(new.oracle_deviation_bps),
+            RISK_STEWARD_MAX_DELTA_BPS,
+        ) {
+            return Err("oracle_deviation_bps step exceeds 10% limit");
+        }
+        if !within_delta_bps(
+            u128::from(old.vdf_iterations),
+            u128::from(new.vdf_iterations),
+            RISK_STEWARD_MAX_DELTA_BPS,
+        ) {
+            return Err("vdf_iterations step exceeds 10% limit");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +453,31 @@ mod tests {
         assert_eq!(effective_governance_weight(1_000, 5, 8, 3), 1_000);
         // Version 1 ("zombie solar rig" 7 versions behind) decays by `2^(7 - 3) = 16x` -> 62:
         assert_eq!(effective_governance_weight(1_000, 1, 8, 3), 62);
+    }
+
+    #[test]
+    fn approval_bps_never_overflows_near_u128_max() {
+        let mk = |yes: u128, total: u128| UpgradeProposal {
+            id: Hash32::ZERO,
+            title: String::new(),
+            specification_hash: Hash32::ZERO,
+            grace_delay_epochs: 0,
+            yes_compute_weight: yes,
+            total_compute_weight: total,
+            state: ProposalState::Signaling {
+                start_epoch: EpochId(0),
+                end_epoch: EpochId(1),
+            },
+        };
+        assert_eq!(mk(0, 0).approval_bps(), 0);
+        assert_eq!(mk(u128::MAX, u128::MAX).approval_bps(), 10_000);
+        assert_eq!(mk(u128::MAX / 2, u128::MAX).approval_bps(), 4_999);
+        assert_eq!(mk(u128::MAX / 2, u128::MAX - 1).approval_bps(), 5_000);
+        // 85% of a huge u128 total (exceeding u128::MAX / 10_000 by >1000x):
+        let big_total = u128::MAX - (u128::MAX % 10_000);
+        let yes_85 = (big_total / 10_000) * 8_500;
+        assert_eq!(mk(yes_85, big_total).approval_bps(), 8_500);
+        assert_eq!(mk(yes_85 - 1, big_total).approval_bps(), 8_499);
+        assert_eq!(mk(yes_85 + 1, big_total).approval_bps(), 8_500);
     }
 }

@@ -34,6 +34,10 @@
 
 //! Wallet/UI address text: a word, a value, and a checksum that binds the two.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: Off-chain wallet/UI address text format (never on L1 wire or consensus),
+//!   but changing prefixes or `XCR.ADDRESS.TEXT.V1` checksums breaks wallets, QR codes, and parsers.
+//!
 //! Printed forms (never on the wire):
 //! - public payable: `address:` + 64 hex + 8-hex checksum
 //! - private stealth: `address/private:` + stealth bytes as hex + checksum
@@ -46,6 +50,8 @@
 //! (for example `node` → `address`) fails the check. Protocol messages still carry only the
 //! raw value bytes.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use xcr_primitives::{Address, decode_hex_array, decode_hex_vec, hex_encode_into};
 
 use crate::constant_time::ct_eq_slice;
@@ -128,20 +134,31 @@ pub fn is_node_address_text(text: &str) -> bool {
         || t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("node_"))
 }
 
-/// Parses a public payable address: `address:…checksum`, or raw 64 hex (existing product form).
+/// Parses a public payable address (`address:<64-hex><8-hex checksum>`).
+///
+/// Rejects raw unchecksummed 64-hex strings (`U-04` strict checksum enforcement) and `node:`
+/// identity strings. Use [`parse_raw_hex_unchecksummed`] only for legacy/internal migration code.
 pub fn parse_payable_address(text: &str) -> Option<Address> {
     let t = text.trim();
     if is_node_address_text(t) {
         return None;
     }
-    if let Some(bytes) = parse_address_text(WORD_ADDRESS, t) {
-        let arr: [u8; 32] = bytes.try_into().ok()?;
-        return Some(Address::from_bytes(arr));
-    }
+    let bytes = parse_address_text(WORD_ADDRESS, t)?;
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    Some(Address::from_bytes(arr))
+}
+
+/// Parses a raw, **unchecksummed** 64-hex-character address.
+///
+/// Prefer [`parse_payable_address`] for all user-facing payment inputs; a single-character typo
+/// in raw hex is undetectable and permanently burns funds.
+pub fn parse_raw_hex_unchecksummed(text: &str) -> Option<Address> {
+    let t = text.trim();
     if t.len() == 64 {
-        return decode_hex_array::<32>(t).map(Address::from_bytes);
+        decode_hex_array::<32>(t).map(Address::from_bytes)
+    } else {
+        None
     }
-    None
 }
 
 /// Parses a node identity string. Payments must not call this for recipients.
@@ -205,11 +222,17 @@ mod tests {
     }
 
     #[test]
-    fn raw_64_hex_still_parses_as_payable() {
+    fn raw_64_hex_is_rejected_by_parse_payable_address() {
         let addr = Address::from_bytes([0xcd; 32]);
         let hex = xcr_primitives::hex_encode(addr.as_bytes());
-        assert_eq!(parse_payable_address(&hex), Some(addr));
-        assert_eq!(parse_payable_address(&hex.to_ascii_uppercase()), Some(addr));
+        assert!(parse_payable_address(&hex).is_none());
+        assert!(parse_payable_address(&hex.to_ascii_uppercase()).is_none());
+        assert_eq!(parse_raw_hex_unchecksummed(&hex), Some(addr));
+        assert_eq!(
+            parse_raw_hex_unchecksummed(&hex.to_ascii_uppercase()),
+            Some(addr)
+        );
+        assert!(parse_raw_hex_unchecksummed(&hex[..63]).is_none());
     }
 
     #[test]

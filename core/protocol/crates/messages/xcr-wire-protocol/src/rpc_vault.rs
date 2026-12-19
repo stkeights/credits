@@ -37,8 +37,9 @@
 //! This file holds the records those messages carry and the layout of each. The messages
 //! themselves are lines of `rpc/request_table.rs` and `rpc/response_table.rs`.
 
+use alloc::vec::Vec;
 use xcr_codec::struct_codec;
-use xcr_contracts::wire::{Addr, Amt, Bytes, Flag01, Hash, List8, Pubkey, Raw, U64};
+use xcr_contracts::wire::{Addr, Amt, Flag01, Hash, List8, NonEmptyBytes, Pubkey, Raw, U64};
 use xcr_crypto::PublicKey;
 use xcr_primitives::{Address, Amount, Hash32};
 
@@ -102,7 +103,7 @@ pub struct VaultInfoWire {
 }
 
 /// A signature on a vault action: the owner's, a guardian's WOTS+ signature or a multisig.
-const VAULT_SIG: Bytes = Bytes(MAX_VAULT_OR_LEGACY_SIG_BYTES);
+const VAULT_SIG: NonEmptyBytes = NonEmptyBytes(MAX_VAULT_OR_LEGACY_SIG_BYTES);
 
 struct_codec! {
     pub(crate) Deposit for VaultDepositWire {

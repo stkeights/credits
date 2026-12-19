@@ -37,12 +37,16 @@
 use super::{
     ACC, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE, Digest, FieldElement,
     Fp, K_AK, K_CM, K_NF, K_NKC, K_OUT, K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA,
-    MAX_NOTE_VALUE, NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS, RB, RC, RC_END, RC_WIN,
-    STATE_WIDTH, StarkError, StarkParams, StarkProof, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH,
-    digest_bytes, konst, nf_base, nullifier_in_era, nullifier_key_commitment, owner_of, push_era,
-    round_constraints, round_periodic_columns, rpo, schedule,
+    MAX_NOTE_VALUE, NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS,
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, RB, RC,
+    RC_END, RC_WIN, STATE_WIDTH, StarkError, StarkParams, StarkProof, StarkProof384, TREE_DEPTH,
+    VALUE_BITS, VerifyError, WIDTH, digest_bytes, konst, nf_base, nullifier_in_era,
+    nullifier_key_commitment, owner_of, push_era, round_constraints, round_periodic_columns, rpo,
+    schedule,
 };
 use crate::pool::{LK_DOMAIN, legacy_auth_key};
+use alloc::vec;
+use alloc::vec::Vec;
 
 // =============================================================================================
 // Branch B: Estate / Legacy Sweep Circuit (`LegacySweepAir`)
@@ -156,7 +160,7 @@ impl Air for LegacySweepAir {
             let t = CYCLE * c;
             if c > 0 {
                 let k = match kind {
-                    Kind::Dummy => None,
+                    Kind::Dummy | Kind::AssetBindIn(_) | Kind::AssetBindOut(_) => None,
                     Kind::Out(_) => Some(K_OUT),
                     Kind::Ak(_) => Some(K_AK),
                     Kind::Nkc(_) => Some(K_NKC),
@@ -357,16 +361,19 @@ pub fn prove_legacy_sweep(
     prove_legacy_sweep_in_era(0, root, inputs, zero_output, binding, seed)
 }
 
-/// [`prove_legacy_sweep`] for inputs in note-tree era `era` (`root` is a root of that era).
-pub fn prove_legacy_sweep_in_era(
+fn legacy_sweep_trace_in_era(
     era: u32,
     root: Digest,
     inputs: &[LegacySweepInput],
     zero_output: &Note,
     binding: [u8; 32],
-    seed: [u8; 32],
-) -> Result<(LegacySweepStatement, StarkProof), StarkError> {
+) -> Result<(LegacySweepAir, Vec<Vec<Fp>>), StarkError> {
     let bad = StarkError::InvalidTrace;
+    if !zero_output.is_native_standard() || inputs.iter().any(|i| !i.note.is_native_standard()) {
+        return Err(bad(
+            "non-native asset_id or custom script_root requires Phase-2 multi-asset AIR",
+        ));
+    }
     if era > MAX_NOTE_ERA {
         return Err(bad("note era out of range"));
     }
@@ -428,7 +435,7 @@ pub fn prove_legacy_sweep_in_era(
             s[CAPACITY_START + 1] = domain;
         };
         match *kind {
-            Kind::Dummy => {}
+            Kind::Dummy | Kind::AssetBindIn(_) | Kind::AssetBindOut(_) => {}
             Kind::Out(_) => {
                 set(
                     &zero_output.owner,
@@ -492,15 +499,83 @@ pub fn prove_legacy_sweep_in_era(
         }
         prev = s;
     }
+    Ok((air, t))
+}
+
+/// [`prove_legacy_sweep`] for inputs in note-tree era `era` (`root` is a root of that era).
+pub fn prove_legacy_sweep_in_era(
+    era: u32,
+    root: Digest,
+    inputs: &[LegacySweepInput],
+    zero_output: &Note,
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(LegacySweepStatement, StarkProof), StarkError> {
+    let (air, t) = legacy_sweep_trace_in_era(era, root, inputs, zero_output, binding)?;
     let proof = xcr_stark::prove(&air, &t, &StarkParams::DEFAULT, seed)?;
     Ok((air.statement, proof))
 }
 
-/// Verifies a Branch-B legacy sweep STARK proof against its public statement.
+/// Proves a Branch-B legacy estate sweep using suite `0x02` (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`)
+/// and [`StarkParams::PQ_128`] (128-bit quantum BHT collision resistance).
+pub fn prove_legacy_sweep_pq128(
+    root: Digest,
+    inputs: &[LegacySweepInput],
+    zero_output: &Note,
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(LegacySweepStatement, StarkProof384), StarkError> {
+    prove_legacy_sweep_pq128_in_era(0, root, inputs, zero_output, binding, seed)
+}
+
+/// [`prove_legacy_sweep_pq128`] for inputs in note-tree era `era`.
+pub fn prove_legacy_sweep_pq128_in_era(
+    era: u32,
+    root: Digest,
+    inputs: &[LegacySweepInput],
+    zero_output: &Note,
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(LegacySweepStatement, StarkProof384), StarkError> {
+    let (air, t) = legacy_sweep_trace_in_era(era, root, inputs, zero_output, binding)?;
+    let proof = xcr_stark::prove_384(&air, &t, &StarkParams::PQ_128, seed)?;
+    Ok((air.statement, proof))
+}
+
+/// Verifies a suite `0x01` Branch-B legacy sweep STARK proof against its public statement.
 pub fn verify_legacy_sweep(
     statement: &LegacySweepStatement,
     proof: &StarkProof,
 ) -> Result<(), VerifyError> {
     let air = LegacySweepAir::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
     xcr_stark::verify(&air, proof, &StarkParams::DEFAULT)
+}
+
+/// Verifies a suite `0x02` (`StarkParams::PQ_128`, SHA3-384) Branch-B legacy sweep STARK proof.
+pub fn verify_legacy_sweep_pq128(
+    statement: &LegacySweepStatement,
+    proof: &StarkProof384,
+) -> Result<(), VerifyError> {
+    let air = LegacySweepAir::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
+    xcr_stark::verify_384(&air, proof, &StarkParams::PQ_128)
+}
+
+/// Verifies a versioned [`ProofEnvelope`] legacy sweep proof (`0x01` or `0x02`).
+pub fn verify_legacy_sweep_envelope(
+    statement: &LegacySweepStatement,
+    envelope: &ProofEnvelope,
+) -> Result<(), VerifyError> {
+    let air = LegacySweepAir::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
+    match envelope.suite_id {
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
+            let proof = StarkProof::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            xcr_stark::verify(&air, &proof, &StarkParams::DEFAULT)
+        }
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+            let proof =
+                StarkProof384::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            xcr_stark::verify_384(&air, &proof, &StarkParams::PQ_128)
+        }
+        _ => Err(VerifyError::BadStatement),
+    }
 }

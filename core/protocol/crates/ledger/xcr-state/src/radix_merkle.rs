@@ -48,17 +48,52 @@
 //! SHA-256 hashes for uniform digests), `root()` is `O(1)`, and the root is 100% invariant under
 //! arbitrary insertion/removal permutations.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::num::NonZeroU64;
 
-use xcr_crypto::domain_hash;
+use xcr_crypto::{domain_hash, domain_hash_384};
 use xcr_primitives::Hash32;
 
-const NONE: u32 = u32::MAX;
+/// 1-based slab arena node handle (`slot + 1`). Wrapping in [`Option`] eliminates any sentinel
+/// collision with valid indices while supporting up to `u64::MAX - 1` (`~1.84 * 10^19`) nodes.
+type NodeIdx = NonZeroU64;
+
+#[inline]
+const fn to_slot(idx: NodeIdx) -> usize {
+    (idx.get() - 1) as usize
+}
+
+#[inline]
+fn to_node_idx(slot: usize) -> Option<NodeIdx> {
+    let raw = u64::try_from(slot).ok()?.checked_add(1)?;
+    NonZeroU64::new(raw)
+}
+
+/// Error returned when a [`RadixMerkleSet`] or [`RadixMerkleSet384`] node arena reaches its
+/// `u64::MAX - 1` slot capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadixArenaOverflow;
+
+impl fmt::Display for RadixArenaOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RadixMerkleSet node arena capacity exceeded")
+    }
+}
+
+impl core::error::Error for RadixArenaOverflow {}
 
 #[derive(Clone, Copy, Debug)]
 enum NodeKind {
-    Leaf { key: Hash32 },
-    Branch { bit_idx: u8, left: u32, right: u32 },
+    Leaf {
+        key: Hash32,
+    },
+    Branch {
+        bit_idx: u8,
+        left: NodeIdx,
+        right: NodeIdx,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,17 +185,94 @@ impl RadixInclusionProof {
     }
 }
 
+/// Compact `O(log N)` Merkle non-membership proof for an absent leaf inside a [`RadixMerkleSet`]
+/// (`G-03`, ICS-23-compatible self-describing proof).
+///
+/// Exploits the crit-bit divergence property of a compressed binary radix trie: walking from the
+/// root along `key`'s directional bits reaches either an empty tree (`witness_key: None`) or a
+/// unique leaf `witness_key != key` that shares every branch split bit along the path with `key`.
+/// Because `witness_key` is a leaf with no further branching below it, `key` cannot exist anywhere
+/// in the trie.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadixNonMembershipProof {
+    /// Representative leaf reached along `key`'s search path, or `None` when the tree is empty.
+    pub witness_key: Option<Hash32>,
+    /// Bottom-up branch steps from `witness_key`'s parent up to the root.
+    pub steps: Vec<RadixProofStep>,
+}
+
+impl RadixNonMembershipProof {
+    /// Verifies that `key` is **absent** from the [`RadixMerkleSet`] with root `expected_root`.
+    pub fn verify(&self, key: &Hash32, expected_root: &Hash32) -> bool {
+        let Some(witness) = &self.witness_key else {
+            return *expected_root == Hash32::ZERO && self.steps.is_empty();
+        };
+        if *expected_root == Hash32::ZERO || witness == key {
+            return false;
+        }
+        let mut cur = smt_leaf_hash(witness);
+        let mut prev_bit: Option<u8> = None;
+        for step in &self.steps {
+            if let Some(child_bit) = prev_bit
+                && step.bit_idx >= child_bit
+            {
+                return false;
+            }
+            let witness_goes_right = bit_at(witness, step.bit_idx);
+            let key_goes_right = bit_at(key, step.bit_idx);
+            if witness_goes_right != step.sibling_is_left || key_goes_right != step.sibling_is_left
+            {
+                return false;
+            }
+            cur = if witness_goes_right {
+                smt_branch_hash(step.bit_idx, &step.sibling_hash, &cur)
+            } else {
+                smt_branch_hash(step.bit_idx, &cur, &step.sibling_hash)
+            };
+            prev_bit = Some(step.bit_idx);
+        }
+        &cur == expected_root
+    }
+}
+
+/// Self-describing membership or non-membership proof against a [`RadixMerkleSet`] root (`G-03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateProof {
+    Membership(RadixInclusionProof),
+    NonMembership(RadixNonMembershipProof),
+}
+
+impl StateProof {
+    /// Verifies this proof for `key` against `expected_root`.
+    pub fn verify(&self, key: &Hash32, expected_root: &Hash32) -> bool {
+        match self {
+            Self::Membership(p) => p.verify(key, expected_root),
+            Self::NonMembership(p) => p.verify(key, expected_root),
+        }
+    }
+}
+
+/// Recorded leaf mutation in a [`RadixMerkleSet`] for `O(k log N)` undo rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RadixUndoOp {
+    Inserted(Hash32),
+    Removed(Hash32),
+}
+
 /// Order-independent 256-bit Compressed Binary Radix Merkle Set backed by a contiguous slab arena.
 ///
-/// The arena (`nodes`) is held behind an [`Arc`] so [`Clone`] is `O(1)` until the first mutating
-/// insert/remove (`Arc::make_mut`). Seal-path ledger staging relies on this so a full
-/// [`crate::LedgerState`] checkpoint does not deep-copy the merkle arena.
+/// Both `nodes` and `free_list` are held behind an [`Arc`] so [`Clone`] and [`Self::clear`] are
+/// strictly `O(1)` without triggering a deep copy of a shared arena.
 #[derive(Clone, Debug)]
 pub struct RadixMerkleSet {
     nodes: Arc<Vec<Node>>,
-    free_list: Vec<u32>,
-    root_idx: u32,
+    free_list: Arc<Vec<NodeIdx>>,
+    root_idx: Option<NodeIdx>,
     len: usize,
+    recording: bool,
+    mutation_log: Vec<Hash32>,
+    undo_recording: bool,
+    undo_log: Vec<RadixUndoOp>,
 }
 
 impl Default for RadixMerkleSet {
@@ -184,9 +296,13 @@ impl RadixMerkleSet {
     pub fn new() -> Self {
         Self {
             nodes: Arc::new(Vec::new()),
-            free_list: Vec::new(),
-            root_idx: NONE,
+            free_list: Arc::new(Vec::new()),
+            root_idx: None,
             len: 0,
+            recording: false,
+            mutation_log: Vec::new(),
+            undo_recording: false,
+            undo_log: Vec::new(),
         }
     }
 
@@ -195,9 +311,61 @@ impl RadixMerkleSet {
         let node_cap = leaf_capacity.saturating_mul(2);
         Self {
             nodes: Arc::new(Vec::with_capacity(node_cap)),
-            free_list: Vec::new(),
-            root_idx: NONE,
+            free_list: Arc::new(Vec::new()),
+            root_idx: None,
             len: 0,
+            recording: false,
+            mutation_log: Vec::new(),
+            undo_recording: false,
+            undo_log: Vec::new(),
+        }
+    }
+
+    /// Enables or disables recording of mutated leaf keys into the internal log, returning the
+    /// previous setting.
+    #[inline]
+    pub(crate) fn set_mutation_recording(&mut self, enabled: bool) -> bool {
+        let prev = self.recording;
+        self.recording = enabled;
+        prev
+    }
+
+    /// Drains all leaf keys recorded since the last drain.
+    #[inline]
+    pub(crate) fn drain_recorded_mutations(&mut self) -> alloc::vec::Drain<'_, Hash32> {
+        self.mutation_log.drain(..)
+    }
+
+    /// Enables or disables recording of invertible leaf operations (`Inserted`/`Removed`) for
+    /// `O(k log N)` undo rollback, returning the previous setting.
+    #[inline]
+    pub(crate) fn set_undo_recording(&mut self, enabled: bool) -> bool {
+        let prev = self.undo_recording;
+        self.undo_recording = enabled;
+        prev
+    }
+
+    /// Drains all recorded undo operations since the last drain.
+    #[inline]
+    pub(crate) fn drain_undo_ops(&mut self) -> alloc::vec::Drain<'_, RadixUndoOp> {
+        self.undo_log.drain(..)
+    }
+
+    /// Visits every live leaf key in this set in deterministic ascending key order.
+    pub fn for_each_leaf(&self, mut f: impl FnMut(Hash32)) {
+        let Some(root) = self.root_idx else {
+            return;
+        };
+        let mut stack = Vec::with_capacity(64);
+        stack.push(root);
+        while let Some(idx) = stack.pop() {
+            match self.nodes[to_slot(idx)].kind {
+                NodeKind::Leaf { key } => f(key),
+                NodeKind::Branch { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
         }
     }
 
@@ -215,10 +383,9 @@ impl RadixMerkleSet {
     /// Returns the canonical 256-bit Merkle root in `O(1)`.
     #[inline]
     pub fn root(&self) -> Hash32 {
-        if self.root_idx == NONE {
-            Hash32::ZERO
-        } else {
-            self.nodes[self.root_idx as usize].hash
+        match self.root_idx {
+            None => Hash32::ZERO,
+            Some(idx) => self.nodes[to_slot(idx)].hash,
         }
     }
 
@@ -234,22 +401,26 @@ impl RadixMerkleSet {
         self.len == 0
     }
 
-    /// Removes all leaves from the set, resetting `root()` to [`Hash32::ZERO`].
+    /// Removes all leaves from the set in `O(1)`, resetting `root()` to [`Hash32::ZERO`].
+    ///
+    /// Replaces the backing `Arc` allocations instead of calling `Arc::make_mut`, so clearing a
+    /// cloned handle never deep-copies the shared arena.
     pub fn clear(&mut self) {
-        self.nodes_mut().clear();
-        self.free_list.clear();
-        self.root_idx = NONE;
+        self.nodes = Arc::new(Vec::new());
+        self.free_list = Arc::new(Vec::new());
+        self.root_idx = None;
         self.len = 0;
+        self.mutation_log.clear();
+        self.undo_log.clear();
     }
 
     /// Checks whether `key` is present in `O(log N)` bit tests (zero hashes computed).
     pub fn contains(&self, key: &Hash32) -> bool {
-        if self.root_idx == NONE {
+        let Some(mut cur) = self.root_idx else {
             return false;
-        }
-        let mut cur = self.root_idx;
+        };
         loop {
-            match self.nodes[cur as usize].kind {
+            match self.nodes[to_slot(cur)].kind {
                 NodeKind::Leaf { key: ref k } => return k == key,
                 NodeKind::Branch {
                     bit_idx,
@@ -262,23 +433,28 @@ impl RadixMerkleSet {
         }
     }
 
-    /// Inserts `key` into the set in `O(log N)`, updating internal branch hashes along the path.
-    /// Returns `true` if `key` was newly inserted, or `false` if it was already present.
-    pub fn insert(&mut self, key: Hash32) -> bool {
-        if self.root_idx == NONE {
+    /// Fallible variant of [`Self::insert`] returning [`RadixArenaOverflow`] if the `u64` node
+    /// arena cannot allocate another node.
+    pub fn try_insert(&mut self, key: Hash32) -> Result<bool, RadixArenaOverflow> {
+        let Some(mut cur) = self.root_idx else {
             let leaf_id = self.alloc_node(Node {
                 hash: smt_leaf_hash(&key),
                 kind: NodeKind::Leaf { key },
-            });
-            self.root_idx = leaf_id;
+            })?;
+            self.root_idx = Some(leaf_id);
             self.len = 1;
-            return true;
-        }
+            if self.recording {
+                self.mutation_log.push(key);
+            }
+            if self.undo_recording {
+                self.undo_log.push(RadixUndoOp::Inserted(key));
+            }
+            return Ok(true);
+        };
 
         // Pass 1: Walk down to the representative leaf along `key`'s directional bits.
-        let mut cur = self.root_idx;
         let rep_key = loop {
-            match self.nodes[cur as usize].kind {
+            match self.nodes[to_slot(cur)].kind {
                 NodeKind::Leaf { key: k } => break k,
                 NodeKind::Branch {
                     bit_idx,
@@ -291,17 +467,30 @@ impl RadixMerkleSet {
         };
 
         let Some(crit_bit) = first_diff_bit(&key, &rep_key) else {
-            return false; // Already present
+            return Ok(false); // Already present
         };
 
+        // Ensure both the new leaf and new branch fit before mutating the arena.
+        let free_avail = self.free_list.len() as u64;
+        if free_avail < 2 {
+            let needed_new = 2 - free_avail;
+            let current = u64::try_from(self.nodes.len()).map_err(|_| RadixArenaOverflow)?;
+            if current
+                .checked_add(needed_new)
+                .is_none_or(|total| total == u64::MAX)
+            {
+                return Err(RadixArenaOverflow);
+            }
+        }
+
         // Pass 2: Walk down while branch `bit_idx < crit_bit` to locate the unique insertion point.
-        let mut ancestors: Vec<(u32, bool)> = Vec::with_capacity(32);
-        let mut target = self.root_idx;
+        let mut ancestors: Vec<(NodeIdx, bool)> = Vec::with_capacity(32);
+        let mut target = self.root_idx.expect("checked non-empty");
         while let NodeKind::Branch {
             bit_idx,
             left,
             right,
-        } = self.nodes[target as usize].kind
+        } = self.nodes[to_slot(target)].kind
         {
             if bit_idx > crit_bit {
                 break;
@@ -316,8 +505,8 @@ impl RadixMerkleSet {
         let new_leaf_id = self.alloc_node(Node {
             hash: new_leaf_hash,
             kind: NodeKind::Leaf { key },
-        });
-        let target_hash = self.nodes[target as usize].hash;
+        })?;
+        let target_hash = self.nodes[to_slot(target)].hash;
 
         let (left_id, right_id, b_hash) = if bit_at(&key, crit_bit) {
             (
@@ -340,30 +529,42 @@ impl RadixMerkleSet {
                 left: left_id,
                 right: right_id,
             },
-        });
+        })?;
 
         if let Some(&(parent_id, went_right)) = ancestors.last() {
             self.set_branch_child(parent_id, went_right, new_branch_id);
             self.rehash_ancestors(&ancestors);
         } else {
-            self.root_idx = new_branch_id;
+            self.root_idx = Some(new_branch_id);
         }
 
         self.len += 1;
-        true
+        if self.recording {
+            self.mutation_log.push(key);
+        }
+        if self.undo_recording {
+            self.undo_log.push(RadixUndoOp::Inserted(key));
+        }
+        Ok(true)
+    }
+
+    /// Inserts `key` into the set in `O(log N)`, updating internal branch hashes along the path.
+    /// Returns `true` if `key` was newly inserted, or `false` if it was already present.
+    pub fn insert(&mut self, key: Hash32) -> bool {
+        self.try_insert(key)
+            .expect("RadixMerkleSet node arena overflow")
     }
 
     /// Removes `key` from the set in `O(log N)`, collapsing its parent branch and updating hashes.
     /// Returns `true` if `key` was present and removed, or `false` if absent.
     pub fn remove(&mut self, key: &Hash32) -> bool {
-        if self.root_idx == NONE {
+        let Some(mut cur) = self.root_idx else {
             return false;
-        }
+        };
 
-        let mut ancestors: Vec<(u32, bool)> = Vec::with_capacity(32);
-        let mut cur = self.root_idx;
+        let mut ancestors: Vec<(NodeIdx, bool)> = Vec::with_capacity(32);
         loop {
-            match self.nodes[cur as usize].kind {
+            match self.nodes[to_slot(cur)].kind {
                 NodeKind::Leaf { key: ref k } => {
                     if k != key {
                         return false;
@@ -386,11 +587,17 @@ impl RadixMerkleSet {
         self.len -= 1;
 
         let Some((parent_id, went_right)) = ancestors.pop() else {
-            self.root_idx = NONE;
+            self.root_idx = None;
+            if self.recording {
+                self.mutation_log.push(*key);
+            }
+            if self.undo_recording {
+                self.undo_log.push(RadixUndoOp::Removed(*key));
+            }
             return true;
         };
 
-        let sibling_id = match self.nodes[parent_id as usize].kind {
+        let sibling_id = match self.nodes[to_slot(parent_id)].kind {
             NodeKind::Branch { left, right, .. } => {
                 if went_right {
                     left
@@ -406,9 +613,15 @@ impl RadixMerkleSet {
             self.set_branch_child(grand_id, grand_went_right, sibling_id);
             self.rehash_ancestors(&ancestors);
         } else {
-            self.root_idx = sibling_id;
+            self.root_idx = Some(sibling_id);
         }
 
+        if self.recording {
+            self.mutation_log.push(*key);
+        }
+        if self.undo_recording {
+            self.undo_log.push(RadixUndoOp::Removed(*key));
+        }
         true
     }
 
@@ -431,13 +644,10 @@ impl RadixMerkleSet {
 
     /// Generates a compact `O(log N)` [`RadixInclusionProof`] for `key`, if present.
     pub fn prove(&self, key: &Hash32) -> Option<RadixInclusionProof> {
-        if self.root_idx == NONE {
-            return None;
-        }
+        let mut cur = self.root_idx?;
         let mut steps = Vec::with_capacity(32);
-        let mut cur = self.root_idx;
         loop {
-            match self.nodes[cur as usize].kind {
+            match self.nodes[to_slot(cur)].kind {
                 NodeKind::Leaf { key: ref k } => {
                     if k != key {
                         return None;
@@ -455,7 +665,88 @@ impl RadixMerkleSet {
                     steps.push(RadixProofStep {
                         bit_idx,
                         sibling_is_left: go_right,
-                        sibling_hash: self.nodes[sibling_id as usize].hash,
+                        sibling_hash: self.nodes[to_slot(sibling_id)].hash,
+                    });
+                    cur = if go_right { right } else { left };
+                }
+            }
+        }
+    }
+
+    /// Generates a compact `O(log N)` [`RadixNonMembershipProof`] proving `key` is absent, or
+    /// `None` if `key` is present (`G-03`).
+    pub fn prove_non_membership(&self, key: &Hash32) -> Option<RadixNonMembershipProof> {
+        let Some(mut cur) = self.root_idx else {
+            return Some(RadixNonMembershipProof {
+                witness_key: None,
+                steps: Vec::new(),
+            });
+        };
+        let mut steps = Vec::with_capacity(32);
+        loop {
+            match self.nodes[to_slot(cur)].kind {
+                NodeKind::Leaf { key: k } => {
+                    if &k == key {
+                        return None;
+                    }
+                    steps.reverse();
+                    return Some(RadixNonMembershipProof {
+                        witness_key: Some(k),
+                        steps,
+                    });
+                }
+                NodeKind::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => {
+                    let go_right = bit_at(key, bit_idx);
+                    let sibling_id = if go_right { left } else { right };
+                    steps.push(RadixProofStep {
+                        bit_idx,
+                        sibling_is_left: go_right,
+                        sibling_hash: self.nodes[to_slot(sibling_id)].hash,
+                    });
+                    cur = if go_right { right } else { left };
+                }
+            }
+        }
+    }
+
+    /// Generates a self-describing [`StateProof`] (membership if present, non-membership if
+    /// absent) in a single `O(log N)` traversal (`G-03`).
+    pub fn prove_state(&self, key: &Hash32) -> StateProof {
+        let Some(mut cur) = self.root_idx else {
+            return StateProof::NonMembership(RadixNonMembershipProof {
+                witness_key: None,
+                steps: Vec::new(),
+            });
+        };
+        let mut steps = Vec::with_capacity(32);
+        loop {
+            match self.nodes[to_slot(cur)].kind {
+                NodeKind::Leaf { key: k } => {
+                    steps.reverse();
+                    return if &k == key {
+                        StateProof::Membership(RadixInclusionProof { steps })
+                    } else {
+                        StateProof::NonMembership(RadixNonMembershipProof {
+                            witness_key: Some(k),
+                            steps,
+                        })
+                    };
+                }
+                NodeKind::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => {
+                    let go_right = bit_at(key, bit_idx);
+                    let sibling_id = if go_right { left } else { right };
+                    steps.push(RadixProofStep {
+                        bit_idx,
+                        sibling_is_left: go_right,
+                        sibling_hash: self.nodes[to_slot(sibling_id)].hash,
                     });
                     cur = if go_right { right } else { left };
                 }
@@ -464,26 +755,27 @@ impl RadixMerkleSet {
     }
 
     #[inline]
-    fn alloc_node(&mut self, node: Node) -> u32 {
-        if let Some(idx) = self.free_list.pop() {
-            self.nodes_mut()[idx as usize] = node;
-            idx
-        } else {
-            let nodes = self.nodes_mut();
-            let idx = u32::try_from(nodes.len()).expect("RadixMerkleSet arena overflow");
-            nodes.push(node);
-            idx
+    fn alloc_node(&mut self, node: Node) -> Result<NodeIdx, RadixArenaOverflow> {
+        if !self.free_list.is_empty()
+            && let Some(idx) = Arc::make_mut(&mut self.free_list).pop()
+        {
+            self.nodes_mut()[to_slot(idx)] = node;
+            return Ok(idx);
         }
+        let nodes = self.nodes_mut();
+        let idx = to_node_idx(nodes.len()).ok_or(RadixArenaOverflow)?;
+        nodes.push(node);
+        Ok(idx)
     }
 
     #[inline]
-    fn free_node(&mut self, idx: u32) {
-        self.free_list.push(idx);
+    fn free_node(&mut self, idx: NodeIdx) {
+        Arc::make_mut(&mut self.free_list).push(idx);
     }
 
     #[inline]
-    fn set_branch_child(&mut self, branch_id: u32, right_side: bool, child_id: u32) {
-        if let NodeKind::Branch { left, right, .. } = &mut self.nodes_mut()[branch_id as usize].kind
+    fn set_branch_child(&mut self, branch_id: NodeIdx, right_side: bool, child_id: NodeIdx) {
+        if let NodeKind::Branch { left, right, .. } = &mut self.nodes_mut()[to_slot(branch_id)].kind
         {
             if right_side {
                 *right = child_id;
@@ -493,9 +785,9 @@ impl RadixMerkleSet {
         }
     }
 
-    fn rehash_ancestors(&mut self, ancestors: &[(u32, bool)]) {
+    fn rehash_ancestors(&mut self, ancestors: &[(NodeIdx, bool)]) {
         for &(branch_id, _) in ancestors.iter().rev() {
-            let (bit_idx, left, right) = match self.nodes[branch_id as usize].kind {
+            let (bit_idx, left, right) = match self.nodes[to_slot(branch_id)].kind {
                 NodeKind::Branch {
                     bit_idx,
                     left,
@@ -503,10 +795,539 @@ impl RadixMerkleSet {
                 } => (bit_idx, left, right),
                 NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
             };
-            let lh = self.nodes[left as usize].hash;
-            let rh = self.nodes[right as usize].hash;
-            self.nodes_mut()[branch_id as usize].hash = smt_branch_hash(bit_idx, &lh, &rh);
+            let lh = self.nodes[to_slot(left)].hash;
+            let rh = self.nodes[to_slot(right)].hash;
+            self.nodes_mut()[to_slot(branch_id)].hash = smt_branch_hash(bit_idx, &lh, &rh);
         }
+    }
+}
+
+/// Optional incremental 384-bit (`SHA3-384`) variant of [`RadixMerkleSet`] using `u64` 1-based
+/// arena indices so callers needing native 384-bit Merkle roots never scan all leaves linearly.
+#[derive(Clone, Debug)]
+pub struct RadixMerkleSet384 {
+    nodes: Arc<Vec<Node384>>,
+    free_list: Arc<Vec<NodeIdx>>,
+    root_idx: Option<NodeIdx>,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Node384 {
+    hash: [u8; 48],
+    kind: NodeKind,
+}
+
+#[inline]
+fn smt384_leaf_hash(h: &Hash32) -> [u8; 48] {
+    domain_hash_384("XCR.SMT384.LEAF.V1", &[h.as_bytes()])
+}
+
+#[inline]
+fn smt384_branch_hash(bit_idx: u8, left_hash: &[u8; 48], right_hash: &[u8; 48]) -> [u8; 48] {
+    domain_hash_384("XCR.SMT384.BRANCH.V1", &[&[bit_idx], left_hash, right_hash])
+}
+
+impl Default for RadixMerkleSet384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RadixMerkleSet384 {
+    /// Creates an empty [`RadixMerkleSet384`] with root `[0u8; 48]`.
+    pub fn new() -> Self {
+        Self {
+            nodes: Arc::new(Vec::new()),
+            free_list: Arc::new(Vec::new()),
+            root_idx: None,
+            len: 0,
+        }
+    }
+
+    /// Creates an empty [`RadixMerkleSet384`] pre-sized for `leaf_capacity` leaves (`2 * N - 1` nodes).
+    pub fn with_capacity(leaf_capacity: usize) -> Self {
+        let node_cap = leaf_capacity.saturating_mul(2);
+        Self {
+            nodes: Arc::new(Vec::with_capacity(node_cap)),
+            free_list: Arc::new(Vec::new()),
+            root_idx: None,
+            len: 0,
+        }
+    }
+
+    /// Returns the canonical 384-bit Merkle root in `O(1)`.
+    #[inline]
+    pub fn root(&self) -> [u8; 48] {
+        match self.root_idx {
+            None => [0u8; 48],
+            Some(idx) => self.nodes[to_slot(idx)].hash,
+        }
+    }
+
+    /// Number of stored leaves.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when empty.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Clears the set in `O(1)` without cloning a shared arena.
+    pub fn clear(&mut self) {
+        self.nodes = Arc::new(Vec::new());
+        self.free_list = Arc::new(Vec::new());
+        self.root_idx = None;
+        self.len = 0;
+    }
+
+    /// Inserts `key` in `O(log N)`. Returns `true` if newly inserted.
+    pub fn try_insert(&mut self, key: Hash32) -> Result<bool, RadixArenaOverflow> {
+        let Some(mut cur) = self.root_idx else {
+            let id = self.alloc(Node384 {
+                hash: smt384_leaf_hash(&key),
+                kind: NodeKind::Leaf { key },
+            })?;
+            self.root_idx = Some(id);
+            self.len = 1;
+            return Ok(true);
+        };
+        let rep = loop {
+            match self.nodes[to_slot(cur)].kind {
+                NodeKind::Leaf { key: k } => break k,
+                NodeKind::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => cur = if bit_at(&key, bit_idx) { right } else { left },
+            }
+        };
+        let Some(crit) = first_diff_bit(&key, &rep) else {
+            return Ok(false);
+        };
+        // Ensure both the new leaf and new branch fit before mutating the arena.
+        let free_avail = self.free_list.len() as u64;
+        if free_avail < 2 {
+            let needed_new = 2 - free_avail;
+            let current = u64::try_from(self.nodes.len()).map_err(|_| RadixArenaOverflow)?;
+            if current
+                .checked_add(needed_new)
+                .is_none_or(|total| total == u64::MAX)
+            {
+                return Err(RadixArenaOverflow);
+            }
+        }
+        let mut ancestors = Vec::with_capacity(32);
+        let mut target = self.root_idx.expect("non-empty");
+        while let NodeKind::Branch {
+            bit_idx,
+            left,
+            right,
+        } = self.nodes[to_slot(target)].kind
+        {
+            if bit_idx > crit {
+                break;
+            }
+            let right_dir = bit_at(&key, bit_idx);
+            ancestors.push((target, right_dir));
+            target = if right_dir { right } else { left };
+        }
+        let lh_new = smt384_leaf_hash(&key);
+        let leaf_id = self.alloc(Node384 {
+            hash: lh_new,
+            kind: NodeKind::Leaf { key },
+        })?;
+        let th = self.nodes[to_slot(target)].hash;
+        let (l, r, bh) = if bit_at(&key, crit) {
+            (target, leaf_id, smt384_branch_hash(crit, &th, &lh_new))
+        } else {
+            (leaf_id, target, smt384_branch_hash(crit, &lh_new, &th))
+        };
+        let branch_id = self.alloc(Node384 {
+            hash: bh,
+            kind: NodeKind::Branch {
+                bit_idx: crit,
+                left: l,
+                right: r,
+            },
+        })?;
+        if let Some(&(p, go_r)) = ancestors.last() {
+            self.set_branch_child(p, go_r, branch_id);
+            self.rehash_ancestors(&ancestors);
+        } else {
+            self.root_idx = Some(branch_id);
+        }
+        self.len += 1;
+        Ok(true)
+    }
+
+    /// Inserts `key` in `O(log N)`, returning `true` if newly inserted.
+    pub fn insert(&mut self, key: Hash32) -> bool {
+        self.try_insert(key)
+            .expect("RadixMerkleSet384 node arena overflow")
+    }
+
+    /// Removes `key` from the set in `O(log N)`, collapsing its parent branch and updating hashes.
+    /// Returns `true` if `key` was present and removed, or `false` if absent.
+    pub fn remove(&mut self, key: &Hash32) -> bool {
+        let Some(mut cur) = self.root_idx else {
+            return false;
+        };
+        let mut ancestors: Vec<(NodeIdx, bool)> = Vec::with_capacity(32);
+        loop {
+            match self.nodes[to_slot(cur)].kind {
+                NodeKind::Leaf { key: ref k } => {
+                    if k != key {
+                        return false;
+                    }
+                    break;
+                }
+                NodeKind::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => {
+                    let go_right = bit_at(key, bit_idx);
+                    ancestors.push((cur, go_right));
+                    cur = if go_right { right } else { left };
+                }
+            }
+        }
+        self.free_node(cur);
+        self.len -= 1;
+
+        let Some((parent_id, went_right)) = ancestors.pop() else {
+            self.root_idx = None;
+            return true;
+        };
+        let sibling_id = match self.nodes[to_slot(parent_id)].kind {
+            NodeKind::Branch { left, right, .. } => {
+                if went_right {
+                    left
+                } else {
+                    right
+                }
+            }
+            NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
+        };
+        self.free_node(parent_id);
+
+        if let Some(&(grand_id, grand_went_right)) = ancestors.last() {
+            self.set_branch_child(grand_id, grand_went_right, sibling_id);
+            self.rehash_ancestors(&ancestors);
+        } else {
+            self.root_idx = Some(sibling_id);
+        }
+        true
+    }
+
+    /// Replaces an optional old leaf digest with an optional new leaf digest, short-circuiting in
+    /// `O(1)` (zero hashes) when `old_key == new_key`.
+    #[inline]
+    pub fn replace(&mut self, old_key: Option<&Hash32>, new_key: Option<Hash32>) {
+        match (old_key, new_key) {
+            (Some(old), Some(new)) if *old == new => {}
+            (old, new) => {
+                if let Some(o) = old {
+                    self.remove(o);
+                }
+                if let Some(n) = new {
+                    self.insert(n);
+                }
+            }
+        }
+    }
+
+    fn alloc(&mut self, node: Node384) -> Result<NodeIdx, RadixArenaOverflow> {
+        if !self.free_list.is_empty()
+            && let Some(idx) = Arc::make_mut(&mut self.free_list).pop()
+        {
+            Arc::make_mut(&mut self.nodes)[to_slot(idx)] = node;
+            return Ok(idx);
+        }
+        let nodes = Arc::make_mut(&mut self.nodes);
+        let idx = to_node_idx(nodes.len()).ok_or(RadixArenaOverflow)?;
+        nodes.push(node);
+        Ok(idx)
+    }
+
+    #[inline]
+    fn free_node(&mut self, idx: NodeIdx) {
+        Arc::make_mut(&mut self.free_list).push(idx);
+    }
+
+    #[inline]
+    fn set_branch_child(&mut self, branch_id: NodeIdx, right_side: bool, child_id: NodeIdx) {
+        if let NodeKind::Branch { left, right, .. } =
+            &mut Arc::make_mut(&mut self.nodes)[to_slot(branch_id)].kind
+        {
+            if right_side {
+                *right = child_id;
+            } else {
+                *left = child_id;
+            }
+        }
+    }
+
+    fn rehash_ancestors(&mut self, ancestors: &[(NodeIdx, bool)]) {
+        for &(branch_id, _) in ancestors.iter().rev() {
+            let (bit_idx, left, right) = match self.nodes[to_slot(branch_id)].kind {
+                NodeKind::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => (bit_idx, left, right),
+                NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
+            };
+            let lh = self.nodes[to_slot(left)].hash;
+            let rh = self.nodes[to_slot(right)].hash;
+            Arc::make_mut(&mut self.nodes)[to_slot(branch_id)].hash =
+                smt384_branch_hash(bit_idx, &lh, &rh);
+        }
+    }
+}
+
+/// Internal or root node of a [`NamespacedMerkleTree`] (`S-03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NmtNode {
+    pub min_ns: u32,
+    pub max_ns: u32,
+    pub hash: Hash32,
+}
+
+impl NmtNode {
+    /// Canonical empty-tree root.
+    pub const EMPTY: Self = Self {
+        min_ns: 0,
+        max_ns: 0,
+        hash: Hash32::ZERO,
+    };
+
+    #[inline]
+    fn leaf(namespace_id: u32, digest: &Hash32) -> Self {
+        Self {
+            min_ns: namespace_id,
+            max_ns: namespace_id,
+            hash: domain_hash(
+                "XCR.NMT.LEAF.V1",
+                &[&namespace_id.to_be_bytes(), digest.as_bytes()],
+            ),
+        }
+    }
+
+    #[inline]
+    fn combine(left: Self, right: Self) -> Self {
+        Self {
+            min_ns: left.min_ns.min(right.min_ns),
+            max_ns: left.max_ns.max(right.max_ns),
+            hash: domain_hash(
+                "XCR.NMT.NODE.V1",
+                &[
+                    &left.min_ns.to_be_bytes(),
+                    &left.max_ns.to_be_bytes(),
+                    left.hash.as_bytes(),
+                    &right.min_ns.to_be_bytes(),
+                    &right.max_ns.to_be_bytes(),
+                    right.hash.as_bytes(),
+                ],
+            ),
+        }
+    }
+}
+
+#[inline]
+fn largest_power_of_two_less_than(n: usize) -> usize {
+    debug_assert!(n > 1);
+    1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
+}
+
+/// Inclusion and completeness proof for all leaves of a single namespace inside a
+/// [`NamespacedMerkleTree`] (`S-03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NmtNamespaceProof {
+    /// Inclusive start index of the namespace's contiguous leaf range.
+    pub start: usize,
+    /// Exclusive end index of the namespace's contiguous leaf range.
+    pub end: usize,
+    /// Total number of leaves in the committed tree.
+    pub total_leaves: usize,
+    /// All leaves belonging to the requested namespace in canonical order.
+    pub leaves: Vec<(u32, Hash32)>,
+    /// Pre-order sibling subtree roots covering `[0..start)` and `[end..total_leaves)`.
+    pub siblings: Vec<NmtNode>,
+}
+
+impl NmtNamespaceProof {
+    /// Verifies both **inclusion** (every leaf in `self.leaves` is committed at `[start..end)`
+    /// under `expected_root`) and **completeness** (no other leaf in the tree has `namespace_id`).
+    pub fn verify(&self, namespace_id: u32, expected_root: &NmtNode) -> bool {
+        if self.total_leaves == 0 {
+            return self.start == 0
+                && self.end == 0
+                && self.leaves.is_empty()
+                && self.siblings.is_empty()
+                && *expected_root == NmtNode::EMPTY;
+        }
+        if self.start > self.end || self.end > self.total_leaves {
+            return false;
+        }
+        if self.leaves.len() != self.end - self.start {
+            return false;
+        }
+        if self.leaves.iter().any(|(ns, _)| *ns != namespace_id) {
+            return false;
+        }
+        let mut sib_idx = 0usize;
+        let Some(computed) = self.verify_range(0, self.total_leaves, namespace_id, &mut sib_idx)
+        else {
+            return false;
+        };
+        sib_idx == self.siblings.len() && &computed == expected_root
+    }
+
+    fn verify_range(
+        &self,
+        lo: usize,
+        hi: usize,
+        namespace_id: u32,
+        sib_idx: &mut usize,
+    ) -> Option<NmtNode> {
+        let len = hi - lo;
+        if len == 0 {
+            return None;
+        }
+        // Entire subtree is strictly to the left of the namespace range: max_ns < namespace_id.
+        if hi <= self.start {
+            let sib = *self.siblings.get(*sib_idx)?;
+            *sib_idx += 1;
+            if sib.min_ns > sib.max_ns || sib.max_ns >= namespace_id {
+                return None;
+            }
+            return Some(sib);
+        }
+        // Entire subtree is strictly to the right of the namespace range: min_ns > namespace_id.
+        if lo >= self.end {
+            let sib = *self.siblings.get(*sib_idx)?;
+            *sib_idx += 1;
+            if sib.min_ns > sib.max_ns || sib.min_ns <= namespace_id {
+                return None;
+            }
+            return Some(sib);
+        }
+        if len == 1 {
+            let (ns, digest) = self.leaves.get(lo - self.start)?;
+            return Some(NmtNode::leaf(*ns, digest));
+        }
+        let split = lo + largest_power_of_two_less_than(len);
+        let left = self.verify_range(lo, split, namespace_id, sib_idx)?;
+        let right = self.verify_range(split, hi, namespace_id, sib_idx)?;
+        if left.max_ns > right.min_ns {
+            return None;
+        }
+        Some(NmtNode::combine(left, right))
+    }
+}
+
+/// Namespace-ordered Merkle tree (`S-03`) enabling data-availability light clients to verify both
+/// inclusion and completeness of all leaves for a given `namespace_id: u32`.
+///
+/// Uses standard RFC-6962 / Celestia left-heavy splitting (`k = largest power of 2 < n`) so no
+/// sentinel padding namespaces are required.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamespacedMerkleTree {
+    leaves: Vec<(u32, Hash32)>,
+}
+
+impl NamespacedMerkleTree {
+    /// Builds a [`NamespacedMerkleTree`], stably sorting leaves by `namespace_id`.
+    pub fn build(mut leaves: Vec<(u32, Hash32)>) -> Self {
+        leaves.sort_by_key(|(ns, _)| *ns);
+        Self { leaves }
+    }
+
+    /// Number of leaves in the tree.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// Returns `true` when the tree has no leaves.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
+    /// Returns the namespace-sorted leaves.
+    #[inline]
+    pub fn leaves(&self) -> &[(u32, Hash32)] {
+        &self.leaves
+    }
+
+    /// Computes the committed [`NmtNode`] root.
+    pub fn root(&self) -> NmtNode {
+        if self.leaves.is_empty() {
+            return NmtNode::EMPTY;
+        }
+        self.subtree_root(0, self.leaves.len())
+    }
+
+    fn subtree_root(&self, lo: usize, hi: usize) -> NmtNode {
+        let len = hi - lo;
+        debug_assert!(len > 0);
+        if len == 1 {
+            let (ns, digest) = &self.leaves[lo];
+            return NmtNode::leaf(*ns, digest);
+        }
+        let split = lo + largest_power_of_two_less_than(len);
+        NmtNode::combine(self.subtree_root(lo, split), self.subtree_root(split, hi))
+    }
+
+    /// Produces an [`NmtNamespaceProof`] proving inclusion and completeness of `namespace_id`
+    /// (including absence proofs when `namespace_id` has zero leaves).
+    pub fn prove_namespace_range(&self, namespace_id: u32) -> NmtNamespaceProof {
+        let total = self.leaves.len();
+        let start = self.leaves.partition_point(|(ns, _)| *ns < namespace_id);
+        let end = self.leaves.partition_point(|(ns, _)| *ns <= namespace_id);
+        let leaves = self.leaves[start..end].to_vec();
+        let mut siblings = Vec::new();
+        if total > 0 {
+            self.collect_siblings(0, total, start, end, &mut siblings);
+        }
+        NmtNamespaceProof {
+            start,
+            end,
+            total_leaves: total,
+            leaves,
+            siblings,
+        }
+    }
+
+    fn collect_siblings(
+        &self,
+        lo: usize,
+        hi: usize,
+        start: usize,
+        end: usize,
+        out: &mut Vec<NmtNode>,
+    ) {
+        let len = hi - lo;
+        if len == 0 {
+            return;
+        }
+        if hi <= start || lo >= end {
+            out.push(self.subtree_root(lo, hi));
+            return;
+        }
+        if len == 1 {
+            return;
+        }
+        let split = lo + largest_power_of_two_less_than(len);
+        self.collect_siblings(lo, split, start, end, out);
+        self.collect_siblings(split, hi, start, end, out);
     }
 }
 
@@ -694,5 +1515,102 @@ mod tests {
         assert_ne!(tree.root(), shared.root());
         assert_eq!(shared.len(), 128);
         assert!(!shared.contains(&sample_hash("XCR.SMT.COW", 999)));
+
+        // `clear()` drops the Arc handle without deep-copying into a shared arena.
+        let mut shared2 = shared.clone();
+        assert!(!shared2.arena_is_unique());
+        shared2.clear();
+        assert!(shared2.is_empty());
+        assert!(shared2.arena_is_unique());
+        assert!(shared.arena_is_unique());
+        assert_eq!(shared.len(), 128);
+    }
+
+    #[test]
+    fn non_membership_and_state_proofs_are_sound() {
+        let mut tree = RadixMerkleSet::new();
+        let k0 = sample_hash("XCR.SMT.NM", 0);
+        let empty_nm = tree.prove_non_membership(&k0).unwrap();
+        assert!(empty_nm.verify(&k0, &Hash32::ZERO));
+        assert!(!empty_nm.verify(&k0, &sample_hash("XCR.SMT.NM", 99)));
+
+        let present: Vec<Hash32> = (0..64u64).map(|i| sample_hash("XCR.SMT.NM", i)).collect();
+        for &k in &present {
+            assert!(tree.insert(k));
+        }
+        let root = tree.root();
+        for &k in &present {
+            assert!(tree.prove_non_membership(&k).is_none());
+            assert!(
+                matches!(tree.prove_state(&k), StateProof::Membership(ref p) if p.verify(&k, &root))
+            );
+        }
+        for i in 64..128u64 {
+            let absent = sample_hash("XCR.SMT.NM", i);
+            let nm = tree.prove_non_membership(&absent).expect("absent key");
+            assert!(nm.verify(&absent, &root));
+            assert!(!nm.verify(&present[0], &root));
+            assert!(!nm.verify(&absent, &Hash32::ZERO));
+            assert!(
+                matches!(tree.prove_state(&absent), StateProof::NonMembership(ref p) if p.verify(&absent, &root))
+            );
+        }
+    }
+
+    #[test]
+    fn namespaced_merkle_tree_proves_inclusion_completeness_and_absence() {
+        let empty = NamespacedMerkleTree::build(vec![]);
+        assert_eq!(empty.root(), NmtNode::EMPTY);
+        assert!(empty.prove_namespace_range(5).verify(5, &NmtNode::EMPTY));
+
+        let leaves = vec![
+            (30, sample_hash("NMT", 1)),
+            (10, sample_hash("NMT", 2)),
+            (20, sample_hash("NMT", 3)),
+            (10, sample_hash("NMT", 4)),
+            (50, sample_hash("NMT", 5)),
+            (20, sample_hash("NMT", 6)),
+            (20, sample_hash("NMT", 7)),
+        ];
+        let tree = NamespacedMerkleTree::build(leaves);
+        let root = tree.root();
+        assert_eq!((root.min_ns, root.max_ns), (10, 50));
+
+        for (ns, expected_count) in [
+            (5, 0),
+            (10, 2),
+            (15, 0),
+            (20, 3),
+            (30, 1),
+            (40, 0),
+            (50, 1),
+            (60, 0),
+        ] {
+            let proof = tree.prove_namespace_range(ns);
+            assert_eq!(proof.leaves.len(), expected_count);
+            assert!(proof.verify(ns, &root), "ns {ns} failed");
+        }
+
+        // Omitting one leaf of ns=20 violates completeness:
+        let full = tree.prove_namespace_range(20);
+        let mut incomplete = full.clone();
+        incomplete.end -= 1;
+        incomplete.leaves.pop();
+        assert!(!incomplete.verify(20, &root));
+    }
+
+    #[test]
+    fn radix_merkle_set_384_is_order_independent() {
+        let keys: Vec<Hash32> = (0..16u64).map(|i| sample_hash("SMT384", i)).collect();
+        let mut a = RadixMerkleSet384::new();
+        let mut b = RadixMerkleSet384::new();
+        for &k in &keys {
+            assert!(a.try_insert(k).unwrap());
+        }
+        for &k in keys.iter().rev() {
+            assert!(b.try_insert(k).unwrap());
+        }
+        assert_eq!(a.root(), b.root());
+        assert_ne!(a.root(), [0u8; 48]);
     }
 }

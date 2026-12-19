@@ -1,3 +1,4 @@
+// Frozen. A change here breaks the network.
 // ============================================================================================== //
 //                          ..::-----::..                                                         //
 //                    ..::--=============--::..                     CREDITS (XCR)                 //
@@ -46,10 +47,14 @@
 //! - **WOTS+ (`w = 16`) & height-10 Merkle trees** (`wots`, `wots_merkle`) and **FORS-SHA256-32x8**
 //!   pure-hash escape signatures (`fors`, `key_rotation_cert`)
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod address_text;
 pub mod argon2;
+pub mod backend;
 pub mod blake2b;
 pub mod chacha20poly1305;
 pub mod constant_time;
@@ -58,19 +63,28 @@ pub mod domain_inventory;
 pub mod edwards25519;
 pub mod fors;
 pub mod hash_sig_reserve;
+pub mod hd_derivation;
 pub mod hybrid;
 pub mod hybrid_handshake;
 pub mod keccak;
 pub mod key_rotation_cert;
+pub mod keystore_codec;
 pub mod ml_dsa;
 pub mod ml_kem;
+pub mod multichain_hd;
 pub mod multisig;
+pub mod omr;
+pub mod operator_keys;
 pub mod os_random;
+pub mod p256;
+pub mod prepared_cache;
 pub mod schnorr25519;
 pub mod session_cipher;
 pub mod sha256;
 pub mod signing_keys;
+pub mod slh_dsa;
 pub mod stealth;
+pub mod wallet_derivation;
 pub mod wots;
 pub mod wots_merkle;
 pub mod x25519;
@@ -80,12 +94,13 @@ pub use address_text::{
     WORD_ADDRESS, WORD_NODE, WORD_PRIVATE, WORD_SHIELDED, address_text_checksum,
     format_address_text, format_node_address, format_payable_address, format_private_address,
     format_shielded_address, is_node_address_text, parse_address_text, parse_node_address,
-    parse_payable_address,
+    parse_payable_address, parse_raw_hex_unchecksummed,
 };
 pub use argon2::{
     Argon2Error, Argon2Params, Argon2Variant, MAX_ARGON2_LANES, MAX_ARGON2_MEMORY_KIB,
     MAX_ARGON2_PASSES, argon2, argon2id,
 };
+pub use backend::{CryptoBackend, ScalarBackend};
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
 pub use domain_hash::{
@@ -95,24 +110,59 @@ pub use domain_hash::{
 pub use domain_inventory::{ACTIVE as DOMAIN_INVENTORY_ACTIVE, RESERVED_SUCCESSORS};
 pub use edwards25519::{EdwardsPoint, PrecomputedPointTable, Scalar};
 pub use fors::{
-    FORS_SIGNATURE_BYTES, FORS_TREES, ForsFewTimeKeypair, ForsFewTimePublicKey,
-    ForsFewTimeSignature, MAX_FORS_ESCAPE_SIGNATURES,
+    FORS_SIGNATURE_BYTES, FORS_TREES, ForsError, ForsFewTimeKeypair, ForsFewTimePublicKey,
+    ForsFewTimeSignature, MAX_FORS_ESCAPE_SIGNATURES, MAX_FORS_SAFE_PQ_SIGNATURES,
 };
-pub use hash_sig_reserve::verify_hash_signature;
+pub use hash_sig_reserve::{
+    SLH_DSA_256S_ACCOUNT_CONTEXT, SLH_DSA_256S_SIG_WITH_PK_BYTES, SLH_DSA_ACCOUNT_CONTEXT,
+    verify_hash_signature, verify_hash_signature_256s,
+};
+pub use hd_derivation::{
+    HARDENED_BIT, HD_DERIVE_DOMAIN, HD_MASTER_DOMAIN, HKDF_SHA3_512_MAX_OUTPUT_BYTES,
+    HMAC_SHA3_512_BLOCK_BYTES, HMAC_SHA3_512_OUTPUT_BYTES, HdError, KeyPurpose, MASTER_SEED_BYTES,
+    MasterSeed, derive_master_seed_from_entropy, hkdf_expand_sha3_512, hkdf_extract_sha3_512,
+    hmac_sha3_512, pbkdf2_hmac_sha3_512,
+};
 pub use hybrid::{
     HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_CONTEXT, HYBRID_ML_DSA_SIG_BYTES,
     HYBRID_SIGNATURE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES, HYBRID_SPEND_AUTH_POLICY,
-    HybridKeyBundle, SpendSignatureError, verify_account_spend,
+    HYBRID87_KEY_BUNDLE_BYTES, HYBRID87_ML_DSA_PK_BYTES, HYBRID87_ML_DSA_SIG_BYTES,
+    HYBRID87_SIGNATURE_BYTES, HYBRID87_SIGNATURE_WITH_KEY_BYTES, HybridKeyBundle,
+    HybridKeyBundle87, SpendSignatureError, verify_account_spend, verify_hybrid_with_cache,
 };
 pub use hybrid_handshake::{
-    AuthenticatedPeer, HANDSHAKE_VERSION, HandshakeAuth, HandshakeAuthError, HandshakeInit,
-    HandshakeResp, InitiatorHandshake, PeerIdentity, ResponderHandshake, handshake_network_id,
+    AuthenticatedPeer, DEFAULT_SUPPORTED_SUITES, DEFAULT_TICKET_REPLAY_CACHE_CAPACITY,
+    HANDSHAKE_ML_DSA_CONTEXT, HANDSHAKE_VERSION, HandshakeAuth, HandshakeAuthError, HandshakeInit,
+    HandshakeResp, InitiatorHandshake, PeerIdentity, RESUMPTION_TICKET_BYTES, ResponderHandshake,
+    ResumptionState, ResumptionTicket, SUITE_MASK_768_65, SUITE_MASK_1024_87,
+    SUITE_X25519_MLKEM768_HYBRID65, SUITE_X25519_MLKEM1024_HYBRID87, TicketReplayCache,
+    compute_stateless_cookie, derive_resumption_session, handshake_network_id,
+    verify_stateless_cookie,
 };
 pub use keccak::{
     Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256, ShakeReader, keccak_f1600,
     sha3_224, sha3_256, sha3_384, sha3_512, shake128, shake256,
 };
-pub use key_rotation_cert::{KeyRotationCert, RotationAuth};
+pub use key_rotation_cert::{KeyRotationCert, RotationAuth, StoredKeyBundle};
+pub use keystore_codec::{
+    ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, GUARDIAN_KEY, HARDENED_KDF_HASH_ROUNDS,
+    HARDENED_KDF_MIX_STEPS, HARDENED_KDF_WORDS, HARDENED_WALLET_MAGIC, KEY_FILE_FAMILIES,
+    KEYSTORE_ARGON2ID_AD, KEYSTORE_HEADER_LEN, KEYSTORE_KDF, KEYSTORE_KDF_MAX_KIB,
+    KEYSTORE_KDF_MAX_LANES, KEYSTORE_KDF_MAX_PASSES, KEYSTORE_SLOT_LEN, KeyFileFamily,
+    KeystoreError, LEGACY_PAIRED_WALLET_LEN, LEGACY_SLOT_LEN, NODE_IDENTITY, ONE_SLOT_WALLET_LEN,
+    ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC, PAIRED_HARDENED_WALLET_MAGIC,
+    PAIRED_WALLET_LEN, PAIRED_WALLET_MAGIC, PLAIN_WALLET, PLAIN_WALLET_LEN, PLAIN_WALLET_MAGIC,
+    SEALED_WALLET, SlotRole, WOTS_LEAF_COUNTER, derive_keystore_key, derive_passphrase_kek,
+    derive_passphrase_kek_v3, is_argon2_one_slot_wallet_bytes, is_current_paired_wallet_bytes,
+    is_encrypted_wallet_bytes, is_hardened_wallet_bytes, is_legacy_paired_wallet_bytes,
+    is_one_slot_wallet_bytes, is_paired_wallet_bytes, is_wallet_file_bytes, keystore_header,
+    keystore_needs_upgrade, legacy_slot_range, newer_wallet_format, open_any_wallet,
+    open_keystore_slot, open_legacy_slot, open_legacy_xcrenc01, open_legacy_xcrenc03,
+    open_paired_wallet, open_slot, open_wallet_bytes, parse_keystore_header,
+    seal_keystore_slot_with_salt, seal_legacy_slot_with_entropy, seal_legacy_xcrenc01,
+    seal_legacy_xcrenc03, seal_one_slot_wallet_with_salt, seal_paired_wallet_with_decoy_entropy,
+    seal_paired_wallet_with_entropy, seal_plain_wallet, slot_range, unseal_keystore,
+};
 pub use ml_dsa::{
     ML_DSA_44, ML_DSA_65, ML_DSA_87, MlDsaError, MlDsaParams, MlDsaSecretKey,
     PreparedMlDsaPublicKey,
@@ -123,32 +173,61 @@ pub use ml_kem::{
 };
 pub use multisig::{MAX_MULTISIG_MEMBERS, MAX_MULTISIG_SIGNATURE_BYTES, MultisigPolicy};
 pub use os_random::{OS_RNG_CONTRACT, os_random_16, os_random_32, os_random_fill};
+pub use p256::{
+    P256_COMPRESSED_PK_BYTES, P256_SIGNATURE_BYTES, P256_UNCOMPRESSED_PK_BYTES, P256Point,
+    WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV, WEBAUTHN_MIN_AUTH_DATA_BYTES, der_to_raw_rs,
+    normalize_low_s, p256_public_key_from_secret, validate_public_key as validate_p256_public_key,
+    verify_low_s as verify_p256_low_s, verify_prehash_low_s as verify_p256_prehash_low_s,
+    verify_prehash_raw as verify_p256_prehash_raw, verify_raw as verify_p256_raw,
+    verify_webauthn_digest, verify_webauthn_p256, verify_webauthn_p256_strict,
+};
+pub use prepared_cache::{DEFAULT_PREPARED_KEY_CACHE_CAPACITY, PreparedKeyCache};
 pub use schnorr25519::{schnorr_sign, schnorr_sign_hedged, schnorr_verify};
-pub use session_cipher::SessionCipher;
-pub use sha256::{SHA256_IV, Sha256, sha256, sha256_compress_words};
-pub use signing_keys::{Keypair, PublicKey, Signature, SignatureScheme};
+pub use session_cipher::{MAX_SESSION_PACKET_BYTES, SessionCipher};
+pub use sha256::{
+    SHA256_IV, Sha256, Sha512, hmac_sha512, sha256, sha256_compress_words, sha512, sha512_half,
+};
+pub use signing_keys::{Keypair, PublicKey, SigSuiteId, Signature, SignatureScheme};
+pub use slh_dsa::{
+    SLH_DSA_256S_N, SLH_DSA_256S_PK_BYTES, SLH_DSA_256S_PK_COMMITMENT_DOMAIN,
+    SLH_DSA_256S_SEED_BYTES, SLH_DSA_256S_SK_BYTES, SLH_DSA_MAX_CONTEXT_BYTES, SLH_DSA_N,
+    SLH_DSA_PK_BYTES, SLH_DSA_SEED_BYTES, SLH_DSA_SHAKE_128F, SLH_DSA_SHAKE_128F_SIG_BYTES,
+    SLH_DSA_SHAKE_128S, SLH_DSA_SHAKE_128S_SIG_BYTES, SLH_DSA_SHAKE_256S,
+    SLH_DSA_SHAKE_256S_SIG_BYTES, SLH_DSA_SK_BYTES, SlhDsa256sPublicKey, SlhDsa256sSecretKey,
+    SlhDsaError, SlhDsaParamSet, SlhDsaParams, SlhDsaPublicKey, SlhDsaSecretKey,
+    slh_256s_keygen_internal, slh_256s_sign_internal, slh_256s_verify_internal,
+    slh_keygen_internal, slh_sign_internal, slh_verify_internal, verify as verify_slh_dsa,
+    verify_256s as verify_slh_dsa_256s, verify_any as verify_slh_dsa_any,
+};
 pub use stealth::{
-    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_MEMO_BYTES, STEALTH_KEM_CT_BYTES,
-    STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES, STEALTH_URI_MAX_LEN,
-    STEALTH_VIEW_KEY_BYTES, StealthKeypair, StealthMetaAddress, StealthOutput, StealthViewKey,
-    compute_view_tag, decrypt_stealth_memo, derive_stealth_output,
-    derive_stealth_output_with_memo_key, matches_view_tag, one_time_address_for,
-    open_legacy_stealth_memo_v1, open_stealth_memo, parse_stealth_short_code, seal_stealth_memo,
-    stealth_address_id, verify_stealth_claim,
+    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_MEMO_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES,
+    STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES,
+    STEALTH_OUTPUT_MIN_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, STEALTH_URI_MAX_LEN,
+    STEALTH_VIEW_KEY_BYTES, StealthClaim, StealthClaimMode, StealthKeypair, StealthMetaAddress,
+    StealthOutput, StealthViewKey, compute_view_tag, compute_view_tag_v2, decrypt_stealth_memo,
+    derive_stealth_output, derive_stealth_output_with_memo_key, derive_stealth_output_with_ovk,
+    is_valid_stealth_announcement, matches_view_tag, matches_view_tag_v2, one_time_address_for,
+    open_legacy_stealth_memo_v1, open_outgoing_receipt, open_stealth_memo,
+    parse_stealth_short_code, seal_outgoing_receipt, seal_stealth_memo, stealth_address_id,
+    stealth_v3_one_time_address, verify_stealth_claim,
 };
 pub use wots_merkle::{
-    EphemeralLeafStore, OneTimeLeafStore, OneTimeSignError, WOTS_MAX_SIGNATURES,
+    EphemeralLeafStore, LeafIndexStore, OneTimeLeafStore, OneTimeSignError, WOTS_MAX_SIGNATURES,
     WOTS_MERKLE_HEIGHT, WOTS_SIGNATURE_BYTES,
 };
-pub use x25519::{x25519, x25519_basepoint};
-pub use zeroize::{zeroize_bytes, zeroize_slice, zeroize_vec};
+pub use x25519::{
+    X25519_LOW_ORDER_POINTS, is_canonical_high_order_x25519_point, x25519, x25519_basepoint,
+};
+pub use zeroize::{ZeroizingPassphrase, ZeroizingSeed, zeroize_bytes, zeroize_slice, zeroize_vec};
 
+#[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 
+#[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
 #[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "split into `signing_keys` and `wots_merkle`")]
+#[deprecated(since = "0.5.7", note = "split into `signing_keys` and `wots_merkle`")]
 pub mod account_keys {
     pub use super::signing_keys::*;
     pub use super::wots_merkle::*;
@@ -156,7 +235,7 @@ pub mod account_keys {
 
 #[allow(dead_code, deprecated, unused_imports)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "split into `hybrid_handshake` and `session_cipher`"
 )]
 pub mod aead {
@@ -165,21 +244,21 @@ pub mod aead {
 }
 
 #[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "split into `constant_time` and `zeroize`")]
+#[deprecated(since = "0.5.7", note = "split into `constant_time` and `zeroize`")]
 pub mod ct {
     pub use super::constant_time::*;
     pub use super::zeroize::*;
 }
 
 #[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "split into `edwards25519` and `schnorr25519`")]
+#[deprecated(since = "0.5.7", note = "split into `edwards25519` and `schnorr25519`")]
 pub mod edwards {
     pub use super::edwards25519::*;
     pub use super::schnorr25519::*;
 }
 
 #[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "split into `fors` and `key_rotation_cert`")]
+#[deprecated(since = "0.5.7", note = "split into `fors` and `key_rotation_cert`")]
 pub mod hash_sig {
     pub use super::fors::*;
     pub use super::key_rotation_cert::*;

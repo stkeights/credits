@@ -58,6 +58,9 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::hint::black_box;
 
 use crate::keccak::{Shake128, Shake256};
@@ -117,13 +120,13 @@ const ZETAS: [i32; N] = {
 #[inline(always)]
 const fn add_q(a: i32, b: i32) -> i32 {
     let s = a + b - Q;
-    s + ((s >> 31) & Q)
+    s + (black_box(s >> 31) & Q)
 }
 
 #[inline(always)]
 const fn sub_q(a: i32, b: i32) -> i32 {
     let s = a - b;
-    s + ((s >> 31) & Q)
+    s + (black_box(s >> 31) & Q)
 }
 
 /// `a * b mod q` for `a, b` in `[0, q)`, in constant time on every target.
@@ -154,25 +157,25 @@ const fn reduce_q(x: u64) -> i32 {
         (hi << 13) - hi + (x & LO)
     }
     let r = fold(fold(fold(x))) as i64 - Q as i64; // in [-q, q)
-    (r + ((r >> 63) & Q as i64)) as i32
+    (r + (black_box(r >> 63) & Q as i64)) as i32
 }
 
 /// Canonical `[0, q)` to centered `(-(q-1)/2, (q-1)/2]`, i.e. `r mod± q`.
 #[inline(always)]
 const fn centered(a: i32) -> i32 {
-    a - ((((Q - 1) / 2) - a) >> 31 & Q)
+    a - (black_box(((Q - 1) / 2 - a) >> 31) & Q)
 }
 
 /// Any value in `(-q, q)` to canonical `[0, q)`.
 #[inline(always)]
 const fn canonical(a: i32) -> i32 {
-    a + ((a >> 31) & Q)
+    a + (black_box(a >> 31) & Q)
 }
 
 #[inline(always)]
 const fn abs_centered(a: i32) -> i32 {
     let c = centered(a);
-    let mask = c >> 31;
+    let mask = black_box(c >> 31);
     (c ^ mask) - mask
 }
 
@@ -289,6 +292,22 @@ impl<const L: usize> Drop for SecretBytes<L> {
     }
 }
 
+struct SecretVec(Vec<u8>);
+
+impl Drop for SecretVec {
+    fn drop(&mut self) {
+        crate::zeroize_vec(&mut self.0);
+    }
+}
+
+struct SecretPoly(Poly);
+
+impl Drop for SecretPoly {
+    fn drop(&mut self) {
+        crate::zeroize_slice(&mut self.0);
+    }
+}
+
 /// Encoded ML-DSA secret key, wiped from memory when dropped.
 #[derive(Clone)]
 pub struct MlDsaSecretKey(Vec<u8>);
@@ -391,7 +410,7 @@ impl core::fmt::Display for MlDsaError {
     }
 }
 
-impl std::error::Error for MlDsaError {}
+impl core::error::Error for MlDsaError {}
 
 // ---------------------------------------------------------------------------------------------
 // Parameter sets (FIPS 204 Table 1 and Table 2)
@@ -675,10 +694,10 @@ impl MlDsaParams {
             r1 &= 15;
         } else {
             r1 = (r1 * 11275 + (1 << 23)) >> 24;
-            r1 ^= ((43 - r1) >> 31) & r1;
+            r1 ^= black_box((43 - r1) >> 31) & r1;
         }
         let mut r0 = r - r1 * 2 * self.gamma2;
-        r0 -= (((Q - 1) / 2 - r0) >> 31) & Q;
+        r0 -= black_box(((Q - 1) / 2 - r0) >> 31) & Q;
         (r1, r0)
     }
 
@@ -941,21 +960,23 @@ impl MlDsaParams {
             kappa += self.l;
 
             let mut w = self.mat_mul(&a_hat, &y.ntt());
-            let mut w1 = vec![[0i32; N]; self.k];
+            let mut w1 = PolyVec::zero(self.k);
             for r in 0..self.k {
                 inv_ntt(&mut w[r]);
                 for i in 0..N {
                     w1[r][i] = self.high_bits(w[r][i]);
                 }
             }
-            let mut c_tilde = vec![0u8; self.c_tilde_bytes()];
-            shake256_into(&[mu, &self.w1_encode(&w1)], &mut c_tilde);
-            let mut c_hat = self.sample_in_ball(&c_tilde);
-            ntt(&mut c_hat);
+            let w1_enc = SecretVec(self.w1_encode(&w1));
+            let mut c_tilde = SecretVec(vec![0u8; self.c_tilde_bytes()]);
+            shake256_into(&[mu, &w1_enc.0], &mut c_tilde.0);
+            drop(w1_enc);
+            let mut c_hat = SecretPoly(self.sample_in_ball(&c_tilde.0));
+            ntt(&mut c_hat.0);
 
             let mut z = PolyVec::zero(self.l);
             for s in 0..self.l {
-                let mut cs1 = pointwise(&c_hat, &s1_hat[s]);
+                let mut cs1 = pointwise(&c_hat.0, &s1_hat[s]);
                 inv_ntt(&mut cs1);
                 for i in 0..N {
                     z[s][i] = add_q(y[s][i], cs1[i]);
@@ -971,13 +992,13 @@ impl MlDsaParams {
             let low_limit = gamma2_bound - 1;
             let mut low_bad = 0u8;
             for r in 0..self.k {
-                let mut cs2 = pointwise(&c_hat, &s2_hat[r]);
+                let mut cs2 = pointwise(&c_hat.0, &s2_hat[r]);
                 inv_ntt(&mut cs2);
                 for i in 0..N {
                     let v = sub_q(w[r][i], cs2[i]);
                     r_vec[r][i] = v;
                     let r0 = self.decompose(v).1;
-                    let mask = r0 >> 31;
+                    let mask = black_box(r0 >> 31);
                     let abs_r0 = (r0 ^ mask) - mask;
                     low_bad |= (((low_limit - abs_r0) >> 31) as u8) & 1;
                 }
@@ -989,7 +1010,7 @@ impl MlDsaParams {
 
             let mut ct0 = PolyVec::zero(self.k);
             for r in 0..self.k {
-                ct0[r] = pointwise(&c_hat, &t0_hat[r]);
+                ct0[r] = pointwise(&c_hat.0, &t0_hat[r]);
                 inv_ntt(&mut ct0[r]);
             }
             if exceeds(&ct0, self.gamma2) {
@@ -1009,9 +1030,12 @@ impl MlDsaParams {
                 }
             }
             if ones > self.omega {
+                for row in &mut h {
+                    crate::zeroize_bytes(row);
+                }
                 continue;
             }
-            return Ok(self.sig_encode(&c_tilde, &z, &h));
+            return Ok(self.sig_encode(&c_tilde.0, &z, &h));
         }
     }
 

@@ -51,6 +51,11 @@ pub enum AccountError {
         expected: u64,
         actual: u64,
     },
+    NonceOverflow,
+    FeeExceedsRescueCap {
+        max_fee: Amount,
+        fee: Amount,
+    },
     AmountOverflow,
     WithdrawalNotFound(u64),
     ZeroWithdrawalAmount,
@@ -86,6 +91,13 @@ impl fmt::Display for AccountError {
                     "invalid account nonce: expected {expected}, got {actual}"
                 )
             }
+            Self::NonceOverflow => f.write_str("account nonce overflow"),
+            Self::FeeExceedsRescueCap { max_fee, fee } => {
+                write!(
+                    f,
+                    "rescue fee {fee} exceeds maximum permitted rescue fee {max_fee}"
+                )
+            }
             Self::AmountOverflow => f.write_str("fixed-point XCR amount overflow"),
             Self::WithdrawalNotFound(id) => write!(f, "pending Vault withdrawal #{id} not found"),
             Self::ZeroWithdrawalAmount => {
@@ -101,18 +113,18 @@ impl fmt::Display for AccountError {
     }
 }
 
-impl std::error::Error for AccountError {}
+impl core::error::Error for AccountError {}
 
 /// Maximum fee permitted on `AccountState::rescue_to_own_vault` (`1_000 * MIN_BASE_FEE_BITS =
-/// 10,000 bits = 0.01 XCR`), preventing a compromised hot `Account` key from draining balance
-/// past `daily_limit` to a colluding epoch miner via an inflated rescue fee (`CONS-09`).
-pub const MAX_RESCUE_FEE_BITS: u64 = 1_000 * MIN_BASE_FEE_BITS;
+/// 10,000,000,000 bits = 0.01 XCR`), preventing a compromised hot `Account` key from draining
+/// balance past `daily_limit` to a colluding epoch miner via an inflated rescue fee (`CONS-09`).
+pub const MAX_RESCUE_FEE_BITS: u128 = 1_000 * MIN_BASE_FEE_BITS;
 
 /// The daily limit of an Account the protocol opens while crediting it: a claimed stealth output,
 /// held payment or drop, a cashed cheque, or a miner's reward Account. It is the same for every
 /// such Account, so whoever sends the credit has no say in it. An owner who wants another limit
 /// opens the Account first with a registration signed by its own key (`RegisterAccount`).
-pub const DEFAULT_ACCOUNT_DAILY_LIMIT: Amount = Amount::from_bits(250 * BITS_PER_CREDIT);
+pub const DEFAULT_ACCOUNT_DAILY_LIMIT: Amount = Amount::from_credits(250).unwrap();
 
 /// Instant-tap `Spending Account`, signed with an edwards25519 Schnorr key
 /// (`SignatureScheme::AccountSchnorr25519`) and bounded by a daily limit.
@@ -123,6 +135,9 @@ pub struct AccountState {
     pub daily_spent: Amount,
     pub daily_limit: Amount,
     pub current_day: u64,
+    /// Last epoch in which this account was touched (credit, debit, or state mutation).
+    /// Replaces using `current_day == 0` as a dormancy/archival exemption.
+    pub last_touched_epoch: EpochId,
     /// A spare 32-byte commitment, [`Hash32::ZERO`] while unset. No operation sets it yet. It
     /// is kept for an upgrade that lets an account commit to a second key (a quantum-safe
     /// escape key, or the record of a key rotation) without changing how an Account is stored
@@ -140,7 +155,16 @@ impl AccountState {
             daily_spent: Amount::ZERO,
             daily_limit,
             current_day: 0,
+            last_touched_epoch: EpochId(0),
             aux_commitment: Hash32::ZERO,
+        }
+    }
+
+    /// Advances `last_touched_epoch` monotonically when `epoch` is newer than the recorded epoch.
+    #[inline]
+    pub const fn touch(&mut self, epoch: EpochId) {
+        if epoch.0 > self.last_touched_epoch.0 {
+            self.last_touched_epoch = epoch;
         }
     }
 
@@ -185,7 +209,7 @@ impl AccountState {
         let next_nonce = self
             .nonce
             .checked_add(1)
-            .ok_or(AccountError::AmountOverflow)?;
+            .ok_or(AccountError::NonceOverflow)?;
 
         self.current_day = eff_day;
         self.balance = next_balance;
@@ -263,9 +287,9 @@ impl AccountState {
             return Err(AccountError::ZeroWithdrawalAmount);
         }
         if fee.bits() > MAX_RESCUE_FEE_BITS {
-            return Err(AccountError::DailyAccountLimitExceeded {
-                remaining_today: Amount::from_bits(MAX_RESCUE_FEE_BITS),
-                requested: fee,
+            return Err(AccountError::FeeExceedsRescueCap {
+                max_fee: Amount::from_bits(MAX_RESCUE_FEE_BITS),
+                fee,
             });
         }
         let total_debit = amount
@@ -281,7 +305,7 @@ impl AccountState {
         let next_nonce = self
             .nonce
             .checked_add(1)
-            .ok_or(AccountError::AmountOverflow)?;
+            .ok_or(AccountError::NonceOverflow)?;
         self.balance = next_balance;
         self.nonce = next_nonce;
         Ok(())
@@ -291,13 +315,13 @@ impl AccountState {
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `DEFAULT_ACCOUNT_DAILY_LIMIT` (docs/NAMING_MIGRATION.md)"
 )]
 pub const DEFAULT_POCKET_DAILY_LIMIT: Amount = DEFAULT_ACCOUNT_DAILY_LIMIT;
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `AccountState` (docs/NAMING_MIGRATION.md)"
 )]
 pub type PocketState = AccountState;

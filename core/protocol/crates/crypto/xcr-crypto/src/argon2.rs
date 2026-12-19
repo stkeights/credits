@@ -35,6 +35,10 @@
 //! Argon2 (RFC 9106, version `0x13`), in safe Rust: the memory-hard password hash behind wallet
 //! keystores and cash-link PINs.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Off-chain password KDF for wallet keystores and cash-link PINs
+//!   (no L1 consensus fork), but altering outputs breaks decryption of existing encrypted keystores.
+//!
 //! Argon2id is the variant to use ([`argon2id`]); Argon2d and Argon2i are here only so the
 //! implementation can be checked against all three RFC 9106 §5 test vectors. Lanes are filled one
 //! after another on the calling thread, so `p` changes the result but not the wall-clock time.
@@ -45,6 +49,7 @@
 //! `XCRENC03` mixer) without paying the RFC's proven penalty.
 
 use crate::blake2b::{Blake2b, blake2b_into};
+use alloc::vec::Vec;
 
 /// Argon2 version implemented (RFC 9106 §3.1: `0x13`).
 pub const ARGON2_VERSION: u32 = 0x13;

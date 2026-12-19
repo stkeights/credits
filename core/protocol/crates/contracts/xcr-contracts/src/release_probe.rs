@@ -32,10 +32,10 @@ fn chain() -> ChainDomain {
 }
 
 fn one() -> Amount {
-    Amount::from_bits(1_000_000)
+    Amount::from_bits(xcr_primitives::BITS_PER_CREDIT)
 }
 
-fn bits(n: u64) -> Amount {
+fn bits(n: u128) -> Amount {
     Amount::from_bits(n)
 }
 
@@ -533,12 +533,13 @@ fn group_pledges(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "total_accept",
-        group_pledge_total(&[(w.alice, one()), (w.bob, one())]) == Some(bits(2_000_000)),
+        group_pledge_total(&[(w.alice, one()), (w.bob, one())])
+            == Some(one().saturating_add(one())),
     )?;
     ensure(
         m,
         "total_overflow",
-        group_pledge_total(&[(w.alice, bits(u64::MAX)), (w.bob, bits(1))]).is_none(),
+        group_pledge_total(&[(w.alice, bits(u128::MAX)), (w.bob, bits(1))]).is_none(),
     )?;
     sign_group_pledge_create(
         c,
@@ -912,7 +913,7 @@ fn key_rotation(c: &ChainDomain, w: &Who) -> Result<String, String> {
         .err()
         .ok_or_else(|| format!("contracts.{m} expired"))?;
 
-    let escape = escape_keypair(&[0xE5; 32]);
+    let mut escape = escape_keypair(&[0xE5; 32]);
     let (acct, apk, _tx, esig) =
         sign_escape_root_register(c, &ALICE, &escape.public_key(), bits(1_000), false);
     let record = check_escape_root_registration(
@@ -938,11 +939,11 @@ fn key_rotation(c: &ChainDomain, w: &Who) -> Result<String, String> {
     )
     .err()
     .ok_or_else(|| format!("contracts.{m} escape_empty_sig"))?;
-    sign_key_rotation_with_escape(c, &w.alice, 1, &w.alice_pk, &escape, &ALICE, epoch)
+    sign_key_rotation_with_escape(c, &w.alice, 1, &w.alice_pk, &mut escape, &ALICE, epoch)
         .err()
         .ok_or_else(|| format!("contracts.{m} escape_same_key"))?;
     let escaped =
-        sign_key_rotation_with_escape(c, &w.alice, 1, &w.alice_pk, &escape, &CAROL, epoch)
+        sign_key_rotation_with_escape(c, &w.alice, 1, &w.alice_pk, &mut escape, &CAROL, epoch)
             .map_err(|e| format!("contracts.{m} escape_rotate {e}"))?;
     check_key_rotation(c, &w.alice, Some(&record), &escaped, epoch, &limits)
         .map_err(|e| format!("contracts.{m} escape_check {e:?}"))?;
@@ -1060,7 +1061,7 @@ fn lanes(c: &ChainDomain, w: &Who) -> Result<String, String> {
         amount: one(),
     };
     ensure(m, "bundle_bytes_refuse", decode_bundle_ops(&[]).is_none())?;
-    let packed = encode_bundle_ops(std::slice::from_ref(&op));
+    let packed = encode_bundle_ops(core::slice::from_ref(&op));
     ensure(
         m,
         "bundle_bytes_accept",
@@ -1220,11 +1221,11 @@ fn limited_keys(c: &ChainDomain, w: &Who) -> Result<String, String> {
         LimitedKeyGrant::from_uri(c, &grant.to_uri()).is_some(),
     )?;
     grant
-        .sign_session_spend(c, w.alice, bits(1), SALT)
+        .sign_session_spend(c, w.alice, bits(1), bits(1_000), SALT)
         .err()
         .ok_or_else(|| format!("contracts.{m} wrong_recipient"))?;
     let (spend_id, spend_sig) = grant
-        .sign_session_spend(c, w.bob, bits(1), SALT)
+        .sign_session_spend(c, w.bob, bits(1), bits(1_000), SALT)
         .map_err(|e| format!("contracts.{m} spend {e}"))?;
     ensure(
         m,
@@ -1233,7 +1234,7 @@ fn limited_keys(c: &ChainDomain, w: &Who) -> Result<String, String> {
     )?;
     grant
         .public_grant()
-        .sign_session_spend(c, w.bob, bits(1), SALT)
+        .sign_session_spend(c, w.bob, bits(1), bits(1_000), SALT)
         .err()
         .ok_or_else(|| format!("contracts.{m} no_secret"))?;
     let adj = sign_limited_key_adjust(c, &ALICE, &grant, 1, one(), NOW + 86_400);
@@ -1283,8 +1284,8 @@ fn liquidity(c: &ChainDomain, w: &Who) -> Result<String, String> {
     )?;
     let quote = quote_best_price_swap(
         Some((10_000_000, 1_000)),
-        std::iter::empty(),
-        std::iter::empty(),
+        core::iter::empty(),
+        core::iter::empty(),
         true,
         1_000_000,
         50,
@@ -1296,8 +1297,8 @@ fn liquidity(c: &ChainDomain, w: &Who) -> Result<String, String> {
     )?;
     let none = quote_best_price_swap(
         Some((10_000_000, 1_000)),
-        std::iter::empty(),
-        std::iter::empty(),
+        core::iter::empty(),
+        core::iter::empty(),
         true,
         0,
         50,
@@ -1445,7 +1446,7 @@ fn milestones(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "pledged_overflow",
-        total_pledged(&[(w.alice, bits(u64::MAX)), (w.bob, bits(1))]).is_none(),
+        total_pledged(&[(w.alice, bits(u128::MAX)), (w.bob, bits(1))]).is_none(),
     )?;
     let mut book = Vec::new();
     add_pledge(&mut book, w.alice, Amount::ZERO)
@@ -1466,7 +1467,7 @@ fn milestones(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "refund_sum",
-        refund.iter().map(|(_, a)| a.bits()).sum::<u64>() == 2_000_000,
+        refund.iter().map(|(_, a)| a.bits()).sum::<u128>() == 2_000_000,
     )?;
     let (hi, lo) = if w.alice.as_bytes() > w.bob.as_bytes() {
         (w.alice, w.bob)
@@ -1527,10 +1528,16 @@ fn offline(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "no_conflict",
-        !slices_conflict((1, bits(0), one()), (2, bits(2_000_000), one())),
+        !slices_conflict((1, bits(0), one()), (2, one().saturating_add(one()), one())),
     )?;
-    let (terms, sig) =
-        sign_allowance_open(c, &ALICE, bits(10_000_000), NOW + 86_400, bits(1_000), SALT);
+    let (terms, sig) = sign_allowance_open(
+        c,
+        &ALICE,
+        Amount::from_credits(10).unwrap(),
+        NOW + 86_400,
+        bits(1_000),
+        SALT,
+    );
     ensure(m, "open_verify", verify_allowance_open(c, &terms, &sig))?;
     ensure(
         m,
@@ -1610,12 +1617,12 @@ fn onchain_names(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "fee_short",
-        registration_fee_for_handle("ali") == bits(1_000_000),
+        registration_fee_for_handle("ali") == Amount::from_credits(1).unwrap(),
     )?;
     ensure(
         m,
         "fee_long",
-        registration_fee_for_handle("alice") == bits(100_000),
+        registration_fee_for_handle("alice") == Amount::from_chips(10).unwrap(),
     )?;
     sign_handle_register(c, &ALICE, "ab", "")
         .err()
@@ -1686,7 +1693,7 @@ fn orders(c: &ChainDomain, w: &Who) -> Result<String, String> {
     ensure(
         m,
         "quote_overflow",
-        LimitOrder::checked_quote_bits(u64::MAX, 2).is_none(),
+        LimitOrder::checked_quote_bits(2, u128::MAX).is_none(),
     )?;
     LimitOrder::sign_new(
         c,
@@ -1706,8 +1713,8 @@ fn orders(c: &ChainDomain, w: &Who) -> Result<String, String> {
         &ALICE,
         Hash32([1; 32]),
         true,
-        u64::MAX,
         2,
+        u128::MAX,
         false,
         bits(1_000),
         SALT,
@@ -1994,7 +2001,7 @@ fn prices(c: &ChainDomain, w: &Who) -> Result<String, String> {
         compute_trimmed_median_micros(&[1, 100, 5]) == Some(5),
     )?;
     ensure(m, "fiat_zero", fiat_cents_to_xcr(0, 1).is_none())?;
-    ensure(m, "fiat_overflow", fiat_cents_to_xcr(u64::MAX, 1).is_none())?;
+    ensure(m, "fiat_zero_price", fiat_cents_to_xcr(1_500, 0).is_none())?;
     let xcr =
         fiat_cents_to_xcr(1_500, 2_500_000).ok_or_else(|| format!("contracts.{m} fiat_accept"))?;
     ensure(m, "fiat_positive", !xcr.is_zero())?;
@@ -2106,7 +2113,7 @@ fn restricted(c: &ChainDomain, w: &Who) -> Result<String, String> {
     check_trade_key_order(&band, &Hash32([1; 32]), true, 2, 100)
         .err()
         .ok_or_else(|| format!("contracts.{m} wrong_asset"))?;
-    check_trade_key_order(&band, &band.asset_id, true, u64::MAX, u64::MAX)
+    check_trade_key_order(&band, &band.asset_id, true, u64::MAX, u128::MAX)
         .err()
         .ok_or_else(|| format!("contracts.{m} quote_overflow"))?;
     check_trade_key_order_with_caps(

@@ -49,7 +49,7 @@ const START_UNIX: u64 = 1_900_000_000;
 const PAYER_SEED: [u8; 32] = [0x61; 32];
 const PAYEE_SEED: [u8; 32] = [0x62; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -90,7 +90,7 @@ fn apply_and_verify_conservation(
         let expected_fee: u128 = change
             .fees
             .iter()
-            .map(|fs| (fs.burned.bits() + fs.unburned().bits()) as u128)
+            .map(|fs| fs.burned.bits() + fs.unburned().bits())
             .sum();
         let before_accounted = state.total_live_accounted_bits();
         for rec in &change.records {
@@ -126,7 +126,7 @@ fn accepted(outcome: &Outcome) -> bool {
 fn recurring_mandate_full_lifecycle_pull_duplicate_reject_undo_settle_and_zero_balance_cancel() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let c0 = ctx_at(START_UNIX, 0);
-    let fee = c0.min_fee;
+    let fee = crate::test_fee(&c0);
     let bond = Amount::from_bits(MANDATE_DEPOSIT_BOND_BITS);
     let period_secs = 30 * 86_400;
     let undo_secs = 86_400; // 24h undo window
@@ -168,7 +168,7 @@ fn recurring_mandate_full_lifecycle_pull_duplicate_reject_undo_settle_and_zero_b
         &mut state,
         &c0
     )));
-    assert_eq!(state.locked_contracts_total_bits, bond.bits() as u128);
+    assert_eq!(state.locked_contracts_total_bits, bond.bits());
     assert!(state.recurring_mandates[&mandate_id].leaf_hash().is_some());
 
     // 2. Pull period 0 (10 XCR): held in escrow for 24h.
@@ -187,10 +187,7 @@ fn recurring_mandate_full_lifecycle_pull_duplicate_reject_undo_settle_and_zero_b
     assert!(accepted(&apply_and_verify_conservation(
         &chain, &pull0_req, &mut state, &c0
     )));
-    assert_eq!(
-        state.locked_contracts_total_bits,
-        (bond.bits() + cap.bits()) as u128
-    );
+    assert_eq!(state.locked_contracts_total_bits, bond.bits() + cap.bits());
 
     // 3. Reject duplicate same-period pull (even for 1 bit).
     let (_, _, dup_id, dup_sig) = sign_pull_mandate(
@@ -237,7 +234,7 @@ fn recurring_mandate_full_lifecycle_pull_duplicate_reject_undo_settle_and_zero_b
     assert!(accepted(&apply_and_verify_conservation(
         &chain, &undo_req, &mut state, &c_1h
     )));
-    assert_eq!(state.locked_contracts_total_bits, bond.bits() as u128);
+    assert_eq!(state.locked_contracts_total_bits, bond.bits());
     assert!(
         state.recurring_mandates[&mandate_id]
             .escrowed_pull
@@ -409,7 +406,7 @@ fn recurring_mandate_full_lifecycle_pull_duplicate_reject_undo_settle_and_zero_b
 fn zero_undo_window_mandate_lets_zero_balance_payee_pull_immediately() {
     let chain = NetworkProfile::LocalDevnet.chain_domain();
     let c0 = ctx_at(START_UNIX, 5_000);
-    let fee = c0.min_fee;
+    let fee = crate::test_fee(&c0);
     let payee_addr = account_keypair(&PAYEE_SEED).address();
     let mut state = setup_ledger(xcr(10), Amount::ZERO);
 

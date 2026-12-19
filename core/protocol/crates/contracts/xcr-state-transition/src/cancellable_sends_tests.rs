@@ -51,7 +51,7 @@ const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
 const CAROL: [u8; 32] = [0xC4; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -131,7 +131,7 @@ fn a_copilot_cancel_refunds_the_sender_and_spends_its_id() {
     let alice = account_keypair(&ALICE).address();
     for floor in [0, 5_000] {
         let ctx = ctx(floor, NOW);
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let mut state = with_accounts();
         let reg = sign_copilot_register(
             &chain,
@@ -213,7 +213,7 @@ fn two_sends_due_at_one_seal_credit_the_recipient_twice() {
     for (amount, salt) in [(xcr(3), 1), (xcr(4), 2)] {
         write(
             &chain,
-            &send(&chain, amount, ctx.min_fee, window, salt).1,
+            &send(&chain, amount, crate::test_fee(&ctx), window, salt).1,
             &mut state,
             &ctx,
         );

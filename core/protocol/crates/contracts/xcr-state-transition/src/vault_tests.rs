@@ -57,7 +57,7 @@ const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
 const CAROL: [u8; 32] = [0xC4; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -459,12 +459,12 @@ fn settle_matured_keeps_withdrawal_pending_on_destination_overflow_c5() {
     let mut state = with_accounts(&[ALICE], xcr(10));
     let carol_kp = account_keypair(&CAROL);
     let carol = carol_kp.address();
-    let near_max = Amount::from_bits(u64::MAX - 10);
+    let near_max = Amount::from_bits(u128::MAX - 10);
     state.apply_in_memory(
         WalRecord::UpsertAccount {
             address: carol,
             public_key: carol_kp.public_key(),
-            state: AccountState::new(near_max, Amount::from_bits(u64::MAX)),
+            state: AccountState::new(near_max, Amount::from_bits(u128::MAX)),
         },
         true,
     );

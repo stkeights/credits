@@ -75,12 +75,17 @@ pub fn digest_difficulty_q8(digest: &Hash32) -> u32 {
 
 /// Autonomous `Q8.8` per-epoch Share-DAG admission controller (`docs/LONG_TERM_SUSTAINABILITY.md` §3).
 ///
+/// Uses pure integer `Q8.8` arithmetic with no floating-point operations:
 /// - Smoothly raises `current_q8` (`+1..=+8` Q8 units/epoch) during over-mining floods (`sealed > target`)
 ///   so solo miners are never evicted by the `512`-share seal cap and laptop verification stays `< 50 ms/min`.
 /// - Conservatively lowers `current_q8` (`-1..=-6` Q8 units/epoch) down to `floor_q8` during quiet eras,
 ///   resisting flash-mining oscillation.
 /// - Applies deterministic Dead-Man silence decay (`-256` Q8 = `-1.0 bit` per silent extra interval)
 ///   if global compute collapses so surviving laptops self-recover automatically.
+#[deprecated(
+    since = "0.5.7",
+    note = "superseded by consensus-level Q8.8 difficulty rules in `xcr-consensus`; retained for legacy compatibility"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DynamicDifficultyController {
     current_q8: u32,
@@ -88,6 +93,7 @@ pub struct DynamicDifficultyController {
     target_shares: usize,
 }
 
+#[allow(deprecated)]
 impl DynamicDifficultyController {
     pub const fn new(min_zero_bits: u32, target_shares: usize) -> Self {
         let floor_q8 = min_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT);

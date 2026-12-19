@@ -44,24 +44,28 @@
 //! - `execute_parallel_wave` processes all `S` shards concurrently across OS CPU threads via
 //!   `std::thread::scope` and rolls per-shard roots into a single `global_shard_merkle_root`.
 
-use std::thread;
-
+use alloc::vec;
+use alloc::vec::Vec;
 use xcr_crypto::{Keypair, PublicKey, domain_hash};
 use xcr_primitives::{
-    AccountState, Address, Amount, ChainDomain, EpochId, Hash32, Transaction, TransactionKind,
+    AccountState, Address, Amount, ChainDomain, EpochId, Hash32, ShardId, Transaction,
+    TransactionKind,
 };
 
 use crate::{ConsensusError, FastPathEngine, FinalityCertificate, QuorumCommittee, QuorumMember};
 
-/// Deterministic power-of-two address-prefix sharding layout (`1..=256` shards).
+/// Deterministic power-of-two address-prefix sharding layout (`1..=65_536` shards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardConfig {
     pub prefix_bits: u8,
 }
 
 impl ShardConfig {
+    /// Maximum supported prefix width (`2^16 = 65_536` shards, matching `ShardId = u16`).
+    pub const MAX_PREFIX_BITS: u8 = 16;
+
     pub const fn new(prefix_bits: u8) -> Option<Self> {
-        if prefix_bits <= 8 {
+        if prefix_bits <= Self::MAX_PREFIX_BITS {
             Some(Self { prefix_bits })
         } else {
             None
@@ -75,11 +79,12 @@ impl ShardConfig {
 
     /// Maps any 256-bit `Address` to its owning `shard_id` (`0..shard_count`) in `O(1)`.
     #[inline]
-    pub const fn shard_for_address(&self, addr: &Address) -> u16 {
+    pub const fn shard_for_address(&self, addr: &Address) -> ShardId {
         if self.prefix_bits == 0 {
             0
         } else {
-            (addr.0[0] >> (8 - self.prefix_bits)) as u16
+            let top16 = u16::from_be_bytes([addr.0[0], addr.0[1]]);
+            top16 >> (16 - self.prefix_bits)
         }
     }
 }
@@ -104,16 +109,230 @@ pub struct WaveExecutionSummary {
 /// Minimum validator count per shard required for BFT-safe sub-committee partitioning (`CONS-07`).
 pub const MIN_SAFE_VALIDATORS_PER_SHARD: usize = 64;
 
-/// Shuffles and assigns `epoch` validators into `S` shard sub-committees using per-shard
-/// `domain_hash("XCR.SHARD.ASSIGN.V1", ...)` tickets and per-shard single-entity `< 1/3` weight
-/// capping (`CONS-07`) so shard membership cannot alias cyclically or let one heavy validator
-/// dominate a shard.
+/// Maximum supported address-prefix shard count (`2^16 = 65_536`).
+pub const MAX_SHARD_COUNT: usize = 1usize << ShardConfig::MAX_PREFIX_BITS;
+
+/// Sustained utilization threshold (`7,500 bps` = 75%) above which [`auto_split_shard_count`]
+/// deterministically doubles the shard count (`1 -> 2 -> 4 -> ... -> 65_536`).
+pub const SHARD_AUTO_SPLIT_UTILIZATION_BPS: u16 = 7_500;
+
+/// Default consecutive epochs of sustained `> 75%` load required before autonomously splitting.
+pub const DEFAULT_SHARD_SPLIT_SUSTAINED_EPOCHS: u64 = 10;
+
+/// Returns `true` iff `used / capacity` strictly exceeds [`SHARD_AUTO_SPLIT_UTILIZATION_BPS`]
+/// (75%), using exact integer arithmetic without `u64` overflow.
+#[inline]
+pub const fn utilization_exceeds_split_threshold(used: u64, capacity: u64) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+    (used as u128) * 10_000 > (capacity as u128) * (SHARD_AUTO_SPLIT_UTILIZATION_BPS as u128)
+}
+
+#[inline]
+const fn floor_pow2(n: usize) -> usize {
+    if n <= 1 {
+        1
+    } else {
+        1usize << (usize::BITS - 1 - n.leading_zeros())
+    }
+}
+
+/// Autonomous deterministic shard-splitting rule for 1M–1B node horizontal scaling:
+///
+/// Doubles `current_shards` (`1 -> 2 -> 4 -> ... -> 65_536`) whenever:
+/// 1. `sustained_load_bps > SHARD_AUTO_SPLIT_UTILIZATION_BPS` (`7,500` = 75%),
+/// 2. `sustained_epochs >= required_sustained_epochs.max(1)`, and
+/// 3. `active_validators` is large enough to preserve at least [`MIN_SAFE_VALIDATORS_PER_SHARD`]
+///    (`64`) validators per shard after doubling (`CONS-07`).
+///
+/// Always returns a power-of-two shard count in `1..=MAX_SHARD_COUNT`.
+pub const fn auto_split_shard_count(
+    current_shards: usize,
+    sustained_load_bps: u16,
+    sustained_epochs: u64,
+    required_sustained_epochs: u64,
+    active_validators: usize,
+) -> usize {
+    let normalized = if current_shards <= 1 {
+        1
+    } else if current_shards >= MAX_SHARD_COUNT {
+        MAX_SHARD_COUNT
+    } else {
+        floor_pow2(current_shards)
+    };
+    let req = if required_sustained_epochs == 0 {
+        1
+    } else {
+        required_sustained_epochs
+    };
+    if sustained_load_bps <= SHARD_AUTO_SPLIT_UTILIZATION_BPS
+        || sustained_epochs < req
+        || normalized >= MAX_SHARD_COUNT
+    {
+        return normalized;
+    }
+    let doubled = normalized.saturating_mul(2);
+    let capped = if doubled > MAX_SHARD_COUNT {
+        MAX_SHARD_COUNT
+    } else {
+        doubled
+    };
+    let max_safe_by_validators = floor_pow2(active_validators / MIN_SAFE_VALIDATORS_PER_SHARD);
+    let max_safe = if max_safe_by_validators > MAX_SHARD_COUNT {
+        MAX_SHARD_COUNT
+    } else {
+        max_safe_by_validators
+    };
+    if capped <= max_safe {
+        capped
+    } else {
+        normalized
+    }
+}
+
+/// Deterministic stateful controller tracking consecutive high-load epochs and triggering
+/// [`auto_split_shard_count`] (`1 -> 2 -> 4 -> ... -> 65_536`) once sustained utilization exceeds
+/// 75%.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardSplitController {
+    pub config: ShardConfig,
+    pub high_load_streak: u64,
+    pub required_sustained_epochs: u64,
+}
+
+impl ShardSplitController {
+    pub const fn new(initial_prefix_bits: u8, required_sustained_epochs: u64) -> Self {
+        let bits = if initial_prefix_bits > ShardConfig::MAX_PREFIX_BITS {
+            ShardConfig::MAX_PREFIX_BITS
+        } else {
+            initial_prefix_bits
+        };
+        Self {
+            config: ShardConfig { prefix_bits: bits },
+            high_load_streak: 0,
+            required_sustained_epochs: if required_sustained_epochs == 0 {
+                1
+            } else {
+                required_sustained_epochs
+            },
+        }
+    }
+
+    /// Observes one epoch's `(used_txs, total_capacity_txs, active_validators)` and returns the
+    /// active [`ShardConfig`] for the next epoch.
+    pub fn observe_epoch(
+        &mut self,
+        used_txs: u64,
+        total_capacity_txs: u64,
+        active_validators: usize,
+    ) -> ShardConfig {
+        if utilization_exceeds_split_threshold(used_txs, total_capacity_txs) {
+            self.high_load_streak = self.high_load_streak.saturating_add(1);
+            let load_bps = if total_capacity_txs == 0 {
+                0
+            } else {
+                ((u128::from(used_txs) * 10_000) / u128::from(total_capacity_txs)).min(10_000)
+                    as u16
+            };
+            // Preserve strictly-greater-than-75% signal when `used / cap` is 75.0001% (which floor-divides to 7500 bps).
+            let effective_bps = load_bps.max(SHARD_AUTO_SPLIT_UTILIZATION_BPS + 1);
+            let cur = self.config.shard_count();
+            let next = auto_split_shard_count(
+                cur,
+                effective_bps,
+                self.high_load_streak,
+                self.required_sustained_epochs,
+                active_validators,
+            );
+            if next > cur {
+                self.config = ShardConfig {
+                    prefix_bits: (next.trailing_zeros() as u8).min(ShardConfig::MAX_PREFIX_BITS),
+                };
+                self.high_load_streak = 0;
+            }
+        } else {
+            self.high_load_streak = 0;
+        }
+        self.config
+    }
+}
+
+/// Linearly scaled cluster-wide lane capacities across `shard_count` parallel shards so throughput
+/// scales linearly with shards (`200 TPS * S`, up to `13.1M TPS` at `65_536` shards) instead of
+/// staying capped at 200 TPS globally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledLaneCapacities {
+    pub shard_count: usize,
+    pub per_shard_seal_lane: u32,
+    pub per_shard_shielded_lane: u32,
+    pub per_shard_fast_path_lane: u32,
+    pub total_seal_lane: u64,
+    pub total_shielded_lane: u64,
+    pub total_fast_path_lane: u64,
+}
+
+impl ScaledLaneCapacities {
+    /// Combined transactions per epoch across all three lanes and all active shards.
+    #[inline]
+    pub const fn total_epoch_tx_capacity(&self) -> u64 {
+        self.total_seal_lane
+            .saturating_add(self.total_shielded_lane)
+            .saturating_add(self.total_fast_path_lane)
+    }
+
+    /// Effective cluster-wide transactions per second for `epoch_interval_secs` (e.g. `60` s).
+    #[inline]
+    pub const fn effective_tps(&self, epoch_interval_secs: u64) -> u64 {
+        if epoch_interval_secs == 0 {
+            return 0;
+        }
+        self.total_epoch_tx_capacity() / epoch_interval_secs
+    }
+}
+
+/// Scales per-shard lane capacities linearly across all `cfg.shard_count()` parallel shards.
+pub const fn scaled_lane_capacities(
+    cfg: ShardConfig,
+    seal_lane_capacity: u32,
+    shielded_lane_capacity: u32,
+    fast_path_lane_capacity: u32,
+) -> ScaledLaneCapacities {
+    let shards = cfg.shard_count();
+    let s = shards as u64;
+    ScaledLaneCapacities {
+        shard_count: shards,
+        per_shard_seal_lane: seal_lane_capacity,
+        per_shard_shielded_lane: shielded_lane_capacity,
+        per_shard_fast_path_lane: fast_path_lane_capacity,
+        total_seal_lane: (seal_lane_capacity as u64).saturating_mul(s),
+        total_shielded_lane: (shielded_lane_capacity as u64).saturating_mul(s),
+        total_fast_path_lane: (fast_path_lane_capacity as u64).saturating_mul(s),
+    }
+}
+
+/// Scales the three lane capacities from `rules` linearly across `cfg.shard_count()` shards.
+pub const fn scaled_lane_capacities_for_rules(
+    cfg: ShardConfig,
+    rules: &crate::ProtocolRules,
+) -> ScaledLaneCapacities {
+    scaled_lane_capacities(
+        cfg,
+        rules.seal_lane_capacity,
+        rules.shielded_lane_capacity,
+        rules.fast_path_lane_capacity,
+    )
+}
+
+/// Shuffles and assigns `epoch` validators into `S` **disjoint** (sampled without replacement),
+/// weight-balanced shard sub-committees using deterministic `domain_hash("XCR.SHARD.ASSIGN.V2", ...)`
+/// tickets and per-shard single-entity `< 1/3` weight capping (`CONS-07`).
 pub fn assign_validators_to_shards(
     epoch: EpochId,
     epoch_seed: &Hash32,
     validators: &[QuorumMember],
     cfg: ShardConfig,
-    min_validators_per_shard: usize,
+    _min_validators_per_shard: usize,
 ) -> Vec<QuorumCommittee> {
     let shard_count = cfg.shard_count();
     if validators.is_empty() {
@@ -142,35 +361,55 @@ pub fn assign_validators_to_shards(
             .collect();
     }
 
-    let per_shard = (deduped.len() / shard_count).max(min_validators_per_shard.min(deduped.len()));
     let epoch_le = epoch.0.to_le_bytes();
+    let mut ranked: Vec<(Hash32, QuorumMember)> = deduped
+        .into_iter()
+        .map(|m| {
+            let ticket = domain_hash(
+                "XCR.SHARD.ASSIGN.V2",
+                &[epoch_seed.as_bytes(), &epoch_le, m.address.as_bytes()],
+            );
+            (ticket, m)
+        })
+        .collect();
+    // Sort heaviest-first with deterministic randomized tie-breaking via `ticket` so greedy
+    // least-loaded assignment spreads both total weight and seat counts evenly without replacement.
+    ranked.sort_by(|(ta, ma), (tb, mb)| {
+        mb.weight
+            .cmp(&ma.weight)
+            .then_with(|| ta.cmp(tb))
+            .then_with(|| ma.address.cmp(&mb.address))
+    });
 
-    let mut committees = Vec::with_capacity(shard_count);
-    for shard_idx in 0..shard_count {
-        let shard_le = (shard_idx as u16).to_le_bytes();
-        let mut ranked: Vec<(Hash32, QuorumMember)> = deduped
-            .iter()
-            .cloned()
-            .map(|m| {
-                let ticket = domain_hash(
-                    "XCR.SHARD.ASSIGN.V1",
-                    &[
-                        epoch_seed.as_bytes(),
-                        &epoch_le,
-                        &shard_le,
-                        m.address.as_bytes(),
-                    ],
-                );
-                (ticket, m)
-            })
-            .collect();
-        ranked.sort_by_key(|a| a.0);
-        let mut sub_members: Vec<QuorumMember> =
-            ranked.into_iter().take(per_shard).map(|(_, m)| m).collect();
-        crate::committee::cap_single_entity_weights(&mut sub_members);
-        committees.push(QuorumCommittee::new(epoch, sub_members));
+    let mut buckets: Vec<Vec<QuorumMember>> = vec![Vec::new(); shard_count];
+    let mut heap: alloc::collections::BinaryHeap<(
+        core::cmp::Reverse<usize>,
+        core::cmp::Reverse<u128>,
+        usize,
+    )> = (0..shard_count)
+        .map(|s| (core::cmp::Reverse(0), core::cmp::Reverse(0), s))
+        .collect();
+    for (_ticket, member) in ranked {
+        let Some((core::cmp::Reverse(len), core::cmp::Reverse(weight), best_shard)) = heap.pop()
+        else {
+            break;
+        };
+        let new_weight = weight.saturating_add(u128::from(member.weight));
+        buckets[best_shard].push(member);
+        heap.push((
+            core::cmp::Reverse(len + 1),
+            core::cmp::Reverse(new_weight),
+            best_shard,
+        ));
     }
-    committees
+
+    buckets
+        .into_iter()
+        .map(|mut sub_members| {
+            crate::committee::cap_single_entity_weights(&mut sub_members);
+            QuorumCommittee::new(epoch, sub_members)
+        })
+        .collect()
 }
 
 /// BFT-safe shard partitioner (`CONS-07`): clamps `requested_cfg` downward so every disjoint shard
@@ -186,9 +425,9 @@ pub fn partition_safe(
         .iter()
         .filter(|m| m.weight > 0)
         .map(|m| m.address)
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<alloc::collections::BTreeSet<_>>()
         .len();
-    let mut safe_bits = requested_cfg.prefix_bits.min(8);
+    let mut safe_bits = requested_cfg.prefix_bits.min(ShardConfig::MAX_PREFIX_BITS);
     while safe_bits > 0 && (active_count / (1usize << safe_bits)) < MIN_SAFE_VALIDATORS_PER_SHARD {
         safe_bits -= 1;
     }
@@ -235,7 +474,10 @@ impl ShardedFastPathCluster {
     }
 
     /// Routes an arbitrary batch of single-owner `FastTransfer` transactions to their home shards
-    /// and settles all shards **in parallel across OS threads** without cross-shard locking.
+    /// and settles all shards deterministically without cross-shard locking.
+    ///
+    /// Executes sequentially inside this pure rules crate (no `std::thread::scope`); callers in
+    /// `xcr-core` may parallelize independent shard batches across OS threads.
     pub fn execute_parallel_wave(
         &mut self,
         transactions: &[Transaction],
@@ -299,8 +541,7 @@ impl ShardedFastPathCluster {
             }
         }
 
-        if active_shards.len() == 1 {
-            let (shard_idx, engine, signers, shard_txs) = active_shards.pop().unwrap();
+        for (shard_idx, engine, signers, shard_txs) in active_shards {
             ordered_results[shard_idx] = Some(settle_shard_batch(
                 shard_idx as u16,
                 engine,
@@ -308,41 +549,6 @@ impl ShardedFastPathCluster {
                 shard_txs,
                 day_index,
             ));
-        } else if active_shards.len() > 1 {
-            let spawned_outputs: Vec<(usize, ShardWorkerOutput)> = thread::scope(|s| {
-                let (last_idx, last_engine, last_signers, last_txs) = active_shards.pop().unwrap();
-                let mut handles = Vec::with_capacity(active_shards.len());
-                for (shard_idx, engine, signers, shard_txs) in active_shards {
-                    handles.push(s.spawn(move || {
-                        (
-                            shard_idx,
-                            settle_shard_batch(
-                                shard_idx as u16,
-                                engine,
-                                signers,
-                                shard_txs,
-                                day_index,
-                            ),
-                        )
-                    }));
-                }
-                let local_out = settle_shard_batch(
-                    last_idx as u16,
-                    last_engine,
-                    last_signers,
-                    last_txs,
-                    day_index,
-                );
-                let mut outs = Vec::with_capacity(handles.len() + 1);
-                for h in handles {
-                    outs.push(h.join().expect("shard worker thread succeeded"));
-                }
-                outs.push((last_idx, local_out));
-                outs
-            });
-            for (shard_idx, out) in spawned_outputs {
-                ordered_results[shard_idx] = Some(out);
-            }
         }
 
         let mut certificates = Vec::with_capacity(transactions.len());
@@ -427,15 +633,124 @@ pub fn compute_shard_merkle_root(roots: &[ShardSettlementRoot]) -> Hash32 {
     while layer.len() > 1 {
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
-            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
-            next.push(domain_hash(
-                "XCR.SHARD.NODE.V1",
-                &[pair[0].as_bytes(), right.as_bytes()],
-            ));
+            match pair {
+                [left, right] => next.push(domain_hash(
+                    "XCR.SHARD.NODE.V1",
+                    &[left.as_bytes(), right.as_bytes()],
+                )),
+                // Promote unpaired trailing node instead of duplicating (avoids CVE-2012-2459).
+                [only] => next.push(*only),
+                _ => unreachable!(),
+            }
         }
         layer = next;
     }
     layer[0]
+}
+
+/// Per-shard, per-asset conservation accounting vector (`S-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShardBalanceVector {
+    pub shard_id: ShardId,
+    pub asset_id: Hash32,
+    pub in_total: u128,
+    pub minted_total: u128,
+    pub out_total: u128,
+    pub burned_total: u128,
+}
+
+impl ShardBalanceVector {
+    /// Returns `true` iff `out_total + burned_total <= in_total + minted_total` (exact 129-bit
+    /// comparison without `u128` overflow), preventing any shard from exporting unbacked value.
+    pub const fn is_conserved(&self) -> bool {
+        let (in_sum, in_carry) = self.in_total.overflowing_add(self.minted_total);
+        let (out_sum, out_carry) = self.out_total.overflowing_add(self.burned_total);
+        if out_carry != in_carry {
+            !out_carry
+        } else {
+            out_sum <= in_sum
+        }
+    }
+}
+
+/// Cross-shard transfer/message receipt committed in `source_shard` (`S-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossShardReceipt {
+    pub source_shard: ShardId,
+    pub dest_shard: ShardId,
+    pub epoch: EpochId,
+    pub seq: u64,
+    pub payload_hash: Hash32,
+    pub asset_id: Hash32,
+    pub amount: Amount,
+    pub inclusion_proof: Vec<u8>,
+}
+
+/// Fraud-proof dispute witness hook for invalid cross-shard receipt execution (`S-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisputeFraudWitness {
+    pub receipt: CrossShardReceipt,
+    pub claimed_state_root: Hash32,
+    pub expected_state_root: Hash32,
+    pub witness_bytes: Vec<u8>,
+}
+
+/// Pure-integer deterministic Adaptive Block/Shard Limit Algorithm (`S-04`).
+///
+/// Adjusts `current_limit` toward a 50% utilization target (`current_limit / 2`) within
+/// `[min_weight, max_weight]` by at most `±12.5%` (`1/8`) per epoch using integer arithmetic only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AblaController {
+    pub min_weight: u64,
+    pub max_weight: u64,
+    pub current_limit: u64,
+}
+
+impl AblaController {
+    pub const ELASTICITY_DENOMINATOR: u128 = 8;
+
+    pub const fn new(min_weight: u64, max_weight: u64, initial_limit: u64) -> Self {
+        let hi = if max_weight < min_weight {
+            min_weight
+        } else {
+            max_weight
+        };
+        let cur = if initial_limit < min_weight {
+            min_weight
+        } else if initial_limit > hi {
+            hi
+        } else {
+            initial_limit
+        };
+        Self {
+            min_weight,
+            max_weight: hi,
+            current_limit: cur,
+        }
+    }
+
+    /// Updates `current_limit` given observed `used_weight` and returns the new limit.
+    pub fn step(&mut self, used_weight: u64) -> u64 {
+        let limit = u128::from(self.current_limit);
+        let target = (limit / 2).max(1);
+        let used = u128::from(used_weight);
+        let next = if used > target {
+            let excess = used - target;
+            let delta = (limit * excess) / (target * Self::ELASTICITY_DENOMINATOR);
+            let max_step = (limit / Self::ELASTICITY_DENOMINATOR).max(1);
+            limit.saturating_add(delta.clamp(1, max_step))
+        } else if used < target {
+            let deficit = target - used;
+            let delta = (limit * deficit) / (target * Self::ELASTICITY_DENOMINATOR);
+            let max_step = (limit / Self::ELASTICITY_DENOMINATOR).max(1);
+            limit.saturating_sub(delta.min(max_step))
+        } else {
+            limit
+        };
+        self.current_limit =
+            next.clamp(u128::from(self.min_weight), u128::from(self.max_weight)) as u64;
+        self.current_limit
+    }
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
@@ -473,7 +788,7 @@ mod tests {
         let cfg = ShardConfig::new(2).unwrap(); // 2^2 = 4 parallel address-prefix shards
         assert_eq!(cfg.shard_count(), 4);
 
-        let v_keys: Vec<Keypair> = (1u8..=8)
+        let v_keys: Vec<Keypair> = (1u8..=16)
             .map(|seed| Keypair::from_seed(SignatureScheme::Ed25519, [seed; 32]))
             .collect();
         let members: Vec<QuorumMember> = v_keys
@@ -488,6 +803,16 @@ mod tests {
 
         let epoch_seed = domain_hash("TEST.SHARD.SEED", &[b"epoch-1"]);
         let committees = assign_validators_to_shards(EpochId(1), &epoch_seed, &members, cfg, 4);
+        let mut all_assigned = std::collections::BTreeSet::new();
+        for comm in &committees {
+            assert_eq!(comm.members().len(), 4);
+            for m in comm.members() {
+                assert!(
+                    all_assigned.insert(m.address),
+                    "shards must be pairwise disjoint"
+                );
+            }
+        }
 
         // Build per-shard signer sets matching assigned sub-committees:
         let mut shard_signers: Vec<Vec<(Address, Keypair)>> = committees
@@ -500,7 +825,8 @@ mod tests {
                             .iter()
                             .find(|k| k.address() == m.address)
                             .unwrap()
-                            .clone();
+                            .try_clone()
+                            .expect("Ed25519 keypair clones");
                         (m.address, kp)
                     })
                     .collect()
@@ -526,18 +852,14 @@ mod tests {
                 to_stealth: Address::from_bytes([0x90 + i; 32]),
                 stealth_view_tag: i,
                 amount: Amount::from_credits(3).unwrap(),
-                fee: Amount::from_bits(500),
+                fee: Amount::from_bits(10 * xcr_primitives::MIN_BASE_FEE_BITS),
                 nonce: 0,
                 commitment: Hash32::from_bytes([0xaa; 32]),
                 innocence_nullifier: None,
             };
             let id = tx_signing_digest(&CHAIN, &kind);
             let sig = sender_kp.sign(id.as_bytes()).to_bytes();
-            txs.push(Transaction {
-                id,
-                kind,
-                signature_bytes: sig,
-            });
+            txs.push(Transaction::new(id, kind, sig));
         }
 
         let summary = cluster.execute_parallel_wave(&txs, &mut shard_signers, 1);
@@ -612,5 +934,63 @@ mod tests {
         assert_eq!(dup_cfg.shard_count(), 1);
         assert_eq!(dup_comms.len(), 1);
         assert_eq!(dup_comms[0].members().len(), 10);
+    }
+
+    #[test]
+    fn auto_split_doubles_shards_under_sustained_load_and_scales_lane_tps_linearly() {
+        let huge_validators = MAX_SHARD_COUNT * MIN_SAFE_VALIDATORS_PER_SHARD;
+
+        // Exactly 75% (7_500 bps) does NOT split; strictly > 75% (7_501 bps) splits after required streak.
+        assert_eq!(auto_split_shard_count(1, 7_500, 10, 10, huge_validators), 1);
+        assert_eq!(auto_split_shard_count(1, 7_501, 9, 10, huge_validators), 1);
+        assert_eq!(auto_split_shard_count(1, 7_501, 10, 10, huge_validators), 2);
+
+        // Insufficient validators prevents unsafe splitting below MIN_SAFE_VALIDATORS_PER_SHARD (64).
+        assert_eq!(auto_split_shard_count(1, 9_000, 10, 10, 127), 1);
+        assert_eq!(auto_split_shard_count(1, 9_000, 10, 10, 128), 2);
+        assert_eq!(auto_split_shard_count(2, 9_000, 10, 10, 255), 2);
+        assert_eq!(auto_split_shard_count(2, 9_000, 10, 10, 256), 4);
+
+        // Doubles cleanly all the way from 1 -> 2 -> 4 -> ... -> 65_536 and saturates at MAX_SHARD_COUNT.
+        let mut cur = 1usize;
+        for step in 1..=16u32 {
+            cur = auto_split_shard_count(cur, 8_000, 10, 10, huge_validators);
+            assert_eq!(cur, 1usize << step);
+        }
+        assert_eq!(cur, MAX_SHARD_COUNT);
+        assert_eq!(
+            auto_split_shard_count(cur, 9_999, 100, 10, huge_validators),
+            MAX_SHARD_COUNT
+        );
+
+        // Stateful controller resets streak on dip <= 75%, then doubles after 3 sustained > 75% epochs.
+        let main_rules =
+            *crate::RuleSchedule::for_network(crate::NetworkProfile::Mainnet).rules_at(EpochId(0));
+        let mut ctrl = ShardSplitController::new(0, 3);
+        let cap1 = scaled_lane_capacities_for_rules(ctrl.config, &main_rules);
+        assert_eq!(cap1.total_epoch_tx_capacity(), 12_000);
+        assert_eq!(cap1.effective_tps(60), 200);
+
+        // Two high epochs + one normal epoch resets streak without splitting.
+        ctrl.observe_epoch(9_001, cap1.total_epoch_tx_capacity(), huge_validators);
+        ctrl.observe_epoch(9_001, cap1.total_epoch_tx_capacity(), huge_validators);
+        assert_eq!(ctrl.config.shard_count(), 1);
+        ctrl.observe_epoch(9_000, cap1.total_epoch_tx_capacity(), huge_validators); // exactly 75%
+        assert_eq!(ctrl.high_load_streak, 0);
+        assert_eq!(ctrl.config.shard_count(), 1);
+
+        // Three consecutive > 75% epochs double shard_count 1 -> 2 and double cluster TPS 200 -> 400!
+        for _ in 0..3 {
+            ctrl.observe_epoch(9_001, cap1.total_epoch_tx_capacity(), huge_validators);
+        }
+        assert_eq!(ctrl.config.shard_count(), 2);
+        assert_eq!(ctrl.high_load_streak, 0);
+        let cap2 = scaled_lane_capacities_for_rules(ctrl.config, &main_rules);
+        assert_eq!(cap2.total_epoch_tx_capacity(), 24_000);
+        assert_eq!(cap2.effective_tps(60), 400);
+
+        // At 65_536 shards, linear scaling yields 13,107,200 TPS (200 * 65_536).
+        let cap_max = scaled_lane_capacities_for_rules(ShardConfig::new(16).unwrap(), &main_rules);
+        assert_eq!(cap_max.effective_tps(60), 200 * 65_536);
     }
 }

@@ -131,7 +131,7 @@ fn run(state: &mut LedgerState, req: &NodeRpcRequest, now_unix: u64, epoch: u64)
 /// A ledger with one open HTLC expiring at [`EXPIRY`], and its escrow id.
 fn locked() -> (LedgerState, Hash32) {
     let mut state = funded_state();
-    let fee = ctx_at(LOCKED_AT, 0).min_fee;
+    let fee = Amount::from_bits(ctx_at(LOCKED_AT, 0).min_fee.bits() * 32);
     let req = lock_request(EXPIRY, fee);
     let NodeRpcRequest::LockHtlc { escrow_id, .. } = req else {
         unreachable!()
@@ -193,9 +193,14 @@ fn claim_and_refund_never_overlap_and_never_leave_a_gap() {
 /// or after it, and a refund at expiry can't be followed by a claim at any time.
 #[test]
 fn whichever_runs_first_settles_the_htlc_for_good() {
+    let sender = account_keypair(&SENDER_SEED).address();
+    let recipient = account_keypair(&RECIPIENT_SEED).address();
+
     let (mut state, id) = locked();
     assert!(run(&mut state, &claim(id), EXPIRY - 1, 0));
-    assert_eq!(status(&state, &id), 1);
+    assert!(!state.htlcs.contains_key(&id));
+    let recipient_after_claim = state.accounts[&recipient].state.balance;
+    assert_eq!(recipient_after_claim, Amount::from_credits(55).unwrap());
     for now in [EXPIRY - 1, EXPIRY, EXPIRY + 1, EXPIRY + 86_400] {
         assert!(
             !run(&mut state, &refund(id), now, 0),
@@ -206,11 +211,23 @@ fn whichever_runs_first_settles_the_htlc_for_good() {
             "a second claim writes nothing"
         );
     }
-    assert_eq!(status(&state, &id), 1);
+    assert!(!state.htlcs.contains_key(&id));
+    assert_eq!(
+        state.accounts[&recipient].state.balance,
+        recipient_after_claim
+    );
 
     let (mut state, id) = locked();
+    let sender_before_refund = state.accounts[&sender].state.balance;
     assert!(run(&mut state, &refund(id), EXPIRY, 0));
-    assert_eq!(status(&state, &id), 2);
+    assert!(!state.htlcs.contains_key(&id));
+    let sender_after_refund = state.accounts[&sender].state.balance;
+    assert_eq!(
+        sender_after_refund,
+        sender_before_refund
+            .checked_add(Amount::from_credits(5).unwrap())
+            .unwrap()
+    );
     for now in [EXPIRY - 1, EXPIRY, EXPIRY + 1] {
         assert!(
             !run(&mut state, &claim(id), now, 0),
@@ -221,7 +238,8 @@ fn whichever_runs_first_settles_the_htlc_for_good() {
             "a second refund writes nothing"
         );
     }
-    assert_eq!(status(&state, &id), 2);
+    assert!(!state.htlcs.contains_key(&id));
+    assert_eq!(state.accounts[&sender].state.balance, sender_after_refund);
 }
 
 /// A refund is refused at every time before expiry, however early, and leaves the HTLC open.
@@ -249,7 +267,7 @@ fn a_wrong_preimage_claims_nothing() {
 /// A lock whose expiry is now or past is refused; one second ahead is accepted.
 #[test]
 fn a_lock_must_expire_in_the_future() {
-    let fee = ctx_at(LOCKED_AT, 0).min_fee;
+    let fee = Amount::from_bits(ctx_at(LOCKED_AT, 0).min_fee.bits() * 32);
     for (expiry, ok) in [
         (LOCKED_AT - 1, false),
         (LOCKED_AT, false),

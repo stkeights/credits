@@ -11,6 +11,7 @@ Please report security vulnerabilities **privately** through [GitHub Security Ad
 [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process. In short:
 
 - **Consensus changes start as a proposal.** Every change to `xcr-protocol` that alters what nodes compute, a wire or WAL record format, a cryptographic verifier, or a consensus rule needs an improvement proposal in [docs/proposals/](https://github.com/xcr-org/.github/blob/main/docs/proposals/README.md) and a new `RuleSchedule` entry (never editing past-epoch rules; [UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) §8).
+- **Post-launch change impact tags.** Before editing any file, check its `Post-Launch Change Impact` header (`[CONSENSUS-FROZEN]`, `[P2P-WIRE-FROZEN]`, `[UPGRADE-ABI-FROZEN]`, `[CUSTODY-STORAGE-FROZEN]`, `[INTEROP-FROZEN]`, `[SAFE-LOCAL]`) and follow the cross-repo rules in [docs/POST_LAUNCH_CHANGE_BOUNDARIES.md](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md).
 - **Work in a fork and open a pull request against `main`.** Sign every commit (`git config commit.gpgsign true`). Pull requests are rebased or squashed; there are no merge commits.
 - **Review.** Rules-layer changes require green CI, two maintainer approvals, a consensus reviewer ([.github/CODEOWNERS](.github/CODEOWNERS)), and an outside review before shipping. Pure refactors must leave every pinned test vector file unchanged.
 - **Releases** are tagged `protocol-X.Y.Z` first, then pinned in `xcr-core` (`core-X.Y.Z`) and downstream repositories ([docs/RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md)).
@@ -29,17 +30,18 @@ Every source file starts with the 33-line, 100-column Credits banner carrying `S
 
 ## Before you open a pull request
 
-Run the same checks that CI enforces, with a stable Rust toolchain (1.88 or later; `rust-toolchain.toml` pins `1.100.0`):
+Run the same checks that CI enforces, with the pinned Rust toolchain (`1.100.0` in `rust-toolchain.toml` and `Cargo.toml` `rust-version`):
 
 ```sh
 # 1. Confirm Cargo.lock has zero external crate sources
 ! grep -q '^source =' Cargo.lock
 
-# 2. Check formatting, Clippy, and all tests (including layers.rs and firewall.rs)
+# 2. Check formatting, Clippy (default & all features), and all tests (including layers.rs and firewall.rs)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 ```
 
-- `unsafe_code` is forbidden in **13 of the 14** crates; only `xcr-csprng` may call OS randomness (`BCryptGenRandom` / `/dev/urandom`) and volatile memory zeroization.
+- `unsafe_code` is forbidden in **13 of the 14** crates; only `xcr-csprng` may call OS randomness (`BCryptGenRandom`, `getrandom`, `getentropy`, or cached `/dev/urandom`; `wasm32` returns `CsprngError::UnsupportedTarget`) and volatile memory zeroization.
 - Every crate in `xcr-protocol` must be listed in `crates/contracts/xcr-contracts/tests/layers.rs`, and sealed crates must pass `crates/contracts/xcr-contracts/tests/firewall.rs` (zero sockets, files, clocks, threads, or ambient RNG).

@@ -37,8 +37,12 @@
 //! (`poll-delegate`). A poll records opinion and **changes no rule**: rules change only through
 //! compute-signalled upgrades (`docs/UPGRADES.md`). Polls about the emission schedule, a premine,
 //! or freeze or clawback powers are refused outright, since those can never change.
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
-use xcr_primitives::{Address, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+
+/// Maximum UTF-8 byte length of an advisory poll title.
+pub const MAX_POLL_TITLE_BYTES: usize = 128;
 /// Constitutional parameter check enforcing Credit's forever-immutable monetary & sovereignty rules.
 pub fn check_poll_parameter(param_key: &str, param_value: u64) -> Result<(), &'static str> {
     match param_key {
@@ -90,6 +94,73 @@ pub fn poll_create_digest(
             &param_value.to_le_bytes(),
             &deadline_unix.to_le_bytes(),
             salt,
+        ],
+    )
+}
+
+/// Poll creation digest binding an explicit `max_fee` cap.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_create_digest_with_fee(
+    chain: &ChainDomain,
+    proposer: &Address,
+    title: &str,
+    param_key: &str,
+    param_value: u64,
+    deadline_unix: u64,
+    max_fee: Amount,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.POLL.CREATE.V3",
+        chain,
+        &[
+            proposer.as_bytes(),
+            title.as_bytes(),
+            param_key.as_bytes(),
+            &param_value.to_le_bytes(),
+            &deadline_unix.to_le_bytes(),
+            &max_fee.bits().to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
+/// Poll delegation digest binding an explicit `max_fee` cap.
+pub fn poll_delegate_digest_with_fee(
+    chain: &ChainDomain,
+    delegator: &Address,
+    delegate: &Address,
+    max_fee: Amount,
+    seq_salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.POLL.DELEGATE.V3",
+        chain,
+        &[
+            delegator.as_bytes(),
+            delegate.as_bytes(),
+            &max_fee.bits().to_le_bytes(),
+            seq_salt,
+        ],
+    )
+}
+
+/// Poll vote digest binding an explicit `max_fee` cap.
+pub fn poll_vote_digest_with_fee(
+    chain: &ChainDomain,
+    poll_id: &Hash32,
+    voter: &Address,
+    choice: u8,
+    max_fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.POLL.VOTE.V3",
+        chain,
+        &[
+            poll_id.as_bytes(),
+            voter.as_bytes(),
+            &[choice],
+            &max_fee.bits().to_le_bytes(),
         ],
     )
 }

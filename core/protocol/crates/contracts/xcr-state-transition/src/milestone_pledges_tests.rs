@@ -45,7 +45,7 @@ use xcr_state::{
 
 const NOW: u64 = 1_800_000_000;
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 

@@ -38,7 +38,11 @@
 //! Powers homomorphic Pedersen commitments `C = v*B + r*H`, AOS Borromean 64-bit range proofs,
 //! and Confidential Transaction excess balance signatures in pure safe `#![forbid(unsafe_code)]` Rust.
 
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::ops::{Add, Mul, Neg, Sub};
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 use crate::x25519::{
@@ -77,44 +81,74 @@ struct PositionalNielsTable {
 }
 
 struct CachedGenerators {
+    #[cfg(feature = "std")]
     b: EdwardsPoint,
+    #[cfg(feature = "std")]
     h: EdwardsPoint,
+    #[cfg(feature = "std")]
     b_table: PrecomputedPointTable,
+    #[cfg(feature = "std")]
     h_table: PrecomputedPointTable,
     b_pos: Box<PositionalNielsTable>,
     h_pos: Box<PositionalNielsTable>,
 }
 
+#[cfg(feature = "std")]
 static CURVE_CONSTS: OnceLock<CachedCurveConsts> = OnceLock::new();
+#[cfg(feature = "std")]
 static GENERATORS: OnceLock<CachedGenerators> = OnceLock::new();
 
-#[inline]
-fn curve_consts() -> &'static CachedCurveConsts {
-    CURVE_CONSTS.get_or_init(|| {
-        let (d, d2) = compute_edwards_d_and_2d();
-        let sqrt_m1 = compute_sqrt_m1();
-        CachedCurveConsts { d, d2, sqrt_m1 }
-    })
+fn compute_curve_consts() -> CachedCurveConsts {
+    let (d, d2) = compute_edwards_d_and_2d();
+    let sqrt_m1 = compute_sqrt_m1();
+    CachedCurveConsts { d, d2, sqrt_m1 }
 }
 
+fn compute_generators() -> CachedGenerators {
+    let b = EdwardsPoint::compute_basepoint_b();
+    let h = EdwardsPoint::compute_generator_h();
+    #[cfg(feature = "std")]
+    let b_table = PrecomputedPointTable::new(&b);
+    #[cfg(feature = "std")]
+    let h_table = PrecomputedPointTable::new(&h);
+    let b_pos = PositionalNielsTable::new(&b);
+    let h_pos = PositionalNielsTable::new(&h);
+    CachedGenerators {
+        #[cfg(feature = "std")]
+        b,
+        #[cfg(feature = "std")]
+        h,
+        #[cfg(feature = "std")]
+        b_table,
+        #[cfg(feature = "std")]
+        h_table,
+        b_pos,
+        h_pos,
+    }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn curve_consts() -> &'static CachedCurveConsts {
+    CURVE_CONSTS.get_or_init(compute_curve_consts)
+}
+
+#[cfg(not(feature = "std"))]
+#[inline]
+fn curve_consts() -> CachedCurveConsts {
+    compute_curve_consts()
+}
+
+#[cfg(feature = "std")]
 #[inline]
 fn generators() -> &'static CachedGenerators {
-    GENERATORS.get_or_init(|| {
-        let b = EdwardsPoint::compute_basepoint_b();
-        let h = EdwardsPoint::compute_generator_h();
-        let b_table = PrecomputedPointTable::new(&b);
-        let h_table = PrecomputedPointTable::new(&h);
-        let b_pos = PositionalNielsTable::new(&b);
-        let h_pos = PositionalNielsTable::new(&h);
-        CachedGenerators {
-            b,
-            h,
-            b_table,
-            h_table,
-            b_pos,
-            h_pos,
-        }
-    })
+    GENERATORS.get_or_init(compute_generators)
+}
+
+#[cfg(not(feature = "std"))]
+#[inline]
+fn generators() -> Box<CachedGenerators> {
+    Box::new(compute_generators())
 }
 
 /// Low 128 bits of the RFC 8032 Curve25519 prime subgroup order
@@ -194,8 +228,17 @@ fn pow_2_252_minus_3(z: &Fe25519) -> Fe25519 {
 }
 
 /// Element of the scalar field `Z_l` (`l = 2^252 + 27742317777372353535851937790883648493`).
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// The inner `[u8; 32]` is kept `pub` for sibling proof crates (`xcr-bulletproofs`); external
+/// callers parsing untrusted bytes should use [`Scalar::from_canonical_bytes`] to enforce `< l`.
+#[derive(Clone, Copy, Default)]
 pub struct Scalar(pub [u8; 32]);
+
+impl core::fmt::Debug for Scalar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Scalar([REDACTED])")
+    }
+}
 
 impl PartialEq for Scalar {
     #[inline]
@@ -254,14 +297,18 @@ impl Scalar {
         let mut wide = [0u8; 64];
         wide[..32].copy_from_slice(&h_lo.finalize());
         wide[32..].copy_from_slice(&h_hi.finalize());
-        Self::from_bytes_mod_order_wide(&wide)
+        let out = Self::from_bytes_mod_order_wide(&wide);
+        crate::zeroize_bytes(&mut wide);
+        out
     }
 
-    /// Reduces a canonical 32-byte encoding modulo `l`, returning `None` if `bytes >= l`.
+    /// Parses a canonical 32-byte little-endian encoding modulo `l`, returning `None` if `bytes >= l`.
     #[inline]
     pub fn from_canonical_bytes(bytes: &[u8; 32]) -> Option<Self> {
         let (lo, hi) = bytes32_to_u128_pair(bytes);
-        if (hi, lo) >= (L_HI, L_LO) {
+        let (_, b1) = lo.overflowing_sub(L_LO);
+        let (_, b2) = hi.overflowing_sub(L_HI.wrapping_add(b1 as u128));
+        if !core::hint::black_box(b2) {
             return None;
         }
         Some(Self(*bytes))
@@ -364,6 +411,9 @@ impl Scalar {
                 acc = acc * tbl[nib];
             }
         }
+        for slot in &mut tbl {
+            crate::zeroize_bytes(&mut slot.0);
+        }
         Some(acc)
     }
 
@@ -425,7 +475,7 @@ impl Add for Scalar {
 
         let (sub_lo, b1) = sum_lo.overflowing_sub(L_LO);
         let (sub_hi, b2) = sum_hi.overflowing_sub(L_HI.wrapping_add(b1 as u128));
-        let keep_mask = (b2 as u128).wrapping_neg();
+        let keep_mask = core::hint::black_box((b2 as u128).wrapping_neg());
         let final_lo = (sub_lo & !keep_mask) | (sum_lo & keep_mask);
         let final_hi = (sub_hi & !keep_mask) | (sum_hi & keep_mask);
         Self(u128_pair_to_bytes32(final_lo, final_hi))
@@ -451,7 +501,7 @@ impl Neg for Scalar {
         let sub_hi = L_HI.wrapping_sub(hi).wrapping_sub(borrow as u128);
         let nz = (lo as u64) | ((lo >> 64) as u64) | (hi as u64) | ((hi >> 64) as u64);
         let is_nz = ((nz | nz.wrapping_neg()) >> 63) as u128;
-        let mask = is_nz.wrapping_neg();
+        let mask = core::hint::black_box(is_nz.wrapping_neg());
         Self(u128_pair_to_bytes32(sub_lo & mask, sub_hi & mask))
     }
 }
@@ -586,7 +636,7 @@ fn reduce_512_limbs_mod_l(limbs: [u128; 8]) -> [u8; 32] {
     // Branchless final normalization into `[0, l)`.
     let lo = (s[0] as u128) | ((s[1] as u128) << 64);
     let hi_signed = s[2] + (s[3] << 64);
-    let neg_mask = (hi_signed >> 127) as u128;
+    let neg_mask = core::hint::black_box((hi_signed >> 127) as u128);
     let (lo1, c1) = lo.overflowing_add(L_LO & neg_mask);
     let hi1 = (hi_signed as u128)
         .wrapping_add(L_HI & neg_mask)
@@ -594,7 +644,7 @@ fn reduce_512_limbs_mod_l(limbs: [u128; 8]) -> [u8; 32] {
 
     let (sub_lo, b1) = lo1.overflowing_sub(L_LO);
     let (sub_hi, b2) = hi1.overflowing_sub(L_HI.wrapping_add(b1 as u128));
-    let keep_mask = (b2 as u128).wrapping_neg();
+    let keep_mask = core::hint::black_box((b2 as u128).wrapping_neg());
     let final_lo = (sub_lo & !keep_mask) | (lo1 & keep_mask);
     let final_hi = (sub_hi & !keep_mask) | (hi1 & keep_mask);
 
@@ -634,12 +684,12 @@ fn recode_radix16_signed(bytes: &[u8; 32]) -> ([i8; 64], u64) {
 
 #[inline]
 fn select_niels_ct(row: &[AffineNielsPoint; 8], signed_digit: i8) -> AffineNielsPoint {
-    let sign_mask = (signed_digit >> 7) as u8;
+    let sign_mask = core::hint::black_box((signed_digit >> 7) as u8);
     let abs_d = ((signed_digit as u8) ^ sign_mask).wrapping_sub(sign_mask);
     let mut chosen = AffineNielsPoint::identity();
     for idx in 1u8..=8u8 {
         let diff = (idx ^ abs_d) as u16;
-        let eq_bit = (diff.wrapping_sub(1) >> 15) as u64;
+        let eq_bit = core::hint::black_box((diff.wrapping_sub(1) >> 15) as u64);
         let mut cand = row[(idx - 1) as usize];
         sel25519(&mut chosen.y_plus_x, &mut cand.y_plus_x, eq_bit);
         sel25519(&mut chosen.y_minus_x, &mut cand.y_minus_x, eq_bit);
@@ -779,16 +829,25 @@ impl EdwardsPoint {
     /// RFC 8032 Curve25519 basepoint `B` (`y = 4/5 mod p`, positive even `x`).
     #[inline]
     pub fn basepoint_b() -> Self {
-        generators().b
+        #[cfg(feature = "std")]
+        {
+            generators().b
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self::compute_basepoint_b()
+        }
     }
 
     /// Cached 4-bit lookup table for RFC 8032 basepoint `B`.
+    #[cfg(feature = "std")]
     #[inline]
     pub fn basepoint_table() -> &'static PrecomputedPointTable {
         &generators().b_table
     }
 
     /// Cached 4-bit lookup table for Pedersen generator `H`.
+    #[cfg(feature = "std")]
     #[inline]
     pub fn pedersen_h_table() -> &'static PrecomputedPointTable {
         &generators().h_table
@@ -844,7 +903,14 @@ impl EdwardsPoint {
     /// with unknown discrete logarithm relative to `B`.
     #[inline]
     pub fn pedersen_generator_h() -> Self {
-        generators().h
+        #[cfg(feature = "std")]
+        {
+            generators().h
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self::compute_generator_h()
+        }
     }
 
     fn compute_basepoint_b() -> Self {
@@ -1175,7 +1241,7 @@ fn ct_select_point(table: &[EdwardsPoint; 16], target: u8) -> EdwardsPoint {
     let mut acc = EdwardsPoint::identity();
     for (idx, candidate) in table.iter().enumerate().skip(1) {
         let diff = (idx as u8 ^ target) as u16;
-        let eq_bit = (diff.wrapping_sub(1) >> 15) as u64;
+        let eq_bit = core::hint::black_box((diff.wrapping_sub(1) >> 15) as u64);
         let mut cand = *candidate;
         sel25519(&mut acc.x, &mut cand.x, eq_bit);
         sel25519(&mut acc.y, &mut cand.y, eq_bit);

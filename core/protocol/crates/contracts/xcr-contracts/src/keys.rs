@@ -35,6 +35,7 @@
 //! The account key every contract authorization is signed with: how it derives from a wallet
 //! seed, how it signs, and how anyone checks the signature.
 
+use alloc::vec::Vec;
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash};
 use xcr_primitives::{Address, Hash32};
 
@@ -108,13 +109,13 @@ pub fn verify_address_sig_in(
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `ACCOUNT_KEY_TAG` (docs/NAMING_MIGRATION.md)"
 )]
 pub const POCKET_KEY_TAG: &str = ACCOUNT_KEY_TAG;
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `account_secret` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -123,7 +124,7 @@ pub fn pocket_secret(master_seed: &[u8; 32]) -> [u8; 32] {
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `account_keypair` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -132,7 +133,7 @@ pub fn pocket_keypair(master_seed: &[u8; 32]) -> Keypair {
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `legacy_account_keypair` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -141,7 +142,7 @@ pub fn legacy_pocket_keypair(master_seed: &[u8; 32]) -> Keypair {
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `verify_address_sig` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]
@@ -155,7 +156,7 @@ pub fn verify_pocket_sig(
 }
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(
-    since = "0.5.8",
+    since = "0.5.7",
     note = "renamed to `verify_address_sig_in` (docs/NAMING_MIGRATION.md)"
 )]
 #[inline]

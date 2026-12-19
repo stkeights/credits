@@ -40,6 +40,9 @@
 //! of the state root and counts towards the locked-contracts total; a closed one counts for
 //! neither, like a closed held payment.
 
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, Pubkey, SampleMode, Sampler, U32, U64};
 use xcr_crypto::{PublicKey, domain_hash};
@@ -207,7 +210,7 @@ impl Codec<StoredOfflineAllowance> for Allowance {
         })
     }
     fn len(&self, a: &StoredOfflineAllowance) -> usize {
-        32 + 32 + 33 + 8 * 4 + 1 + CLAIMS.len(&a.claims)
+        32 + 32 + 33 + 16 + 8 + 8 + 16 + 1 + CLAIMS.len(&a.claims)
     }
     fn sample(&self, s: &mut Sampler) -> StoredOfflineAllowance {
         let flags = FLAGS.sample(s);
@@ -281,7 +284,7 @@ impl LedgerState {
         let id = allowance.allowance_id;
         let credits_accounts =
             auto_onboard_account.is_some() || !account_updates.is_empty() || !fee_burned.is_zero();
-        if self.finalized_txs.contains(&tx_id) {
+        if self.finalized_txs.contains(&tx_id) || self.spent_nullifiers.contains(&tx_id) {
             if credits_accounts {
                 return false;
             }
@@ -292,14 +295,14 @@ impl LedgerState {
             };
             self.store_offline_allowance(id, next, update_acc);
             self.insert_nullifier_mem(tx_id, update_acc);
-            self.finalized_txs.insert(tx_id);
+            self.record_finalized_tx(tx_id);
             return false;
         }
         let Some(next) = allowance_to_apply(self.offline_allowances.get(&id), allowance) else {
             // The record was seen. It must not move money, and it must not be applied
             // again after this allowance is gone.
             self.insert_nullifier_mem(tx_id, update_acc);
-            self.finalized_txs.insert(tx_id);
+            self.record_finalized_tx(tx_id);
             return false;
         };
         if let Some((addr, public_key, state)) = auto_onboard_account {
@@ -308,7 +311,7 @@ impl LedgerState {
         self.store_offline_allowance(id, next, update_acc);
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.finalized_txs.insert(tx_id);
+        self.record_finalized_tx(tx_id);
         true
     }
 
@@ -318,10 +321,10 @@ impl LedgerState {
         allowance: StoredOfflineAllowance,
         update_acc: bool,
     ) {
-        let new_locked = allowance.locked().bits() as u128;
+        let new_locked = allowance.locked().bits();
         let new_leaf = allowance.leaf_hash();
         let old = self.offline_allowances.insert(id, allowance);
-        let old_locked = old.as_ref().map_or(0, |o| o.locked().bits() as u128);
+        let old_locked = old.as_ref().map_or(0, |o| o.locked().bits());
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_locked + new_locked;
         if update_acc {
@@ -335,7 +338,7 @@ impl LedgerState {
     pub fn offline_allowances_into_tree(&self, tree: &mut RadixMerkleSet) -> u128 {
         let mut locked = 0u128;
         for a in self.offline_allowances.values() {
-            locked += a.locked().bits() as u128;
+            locked += a.locked().bits();
             if let Some(h) = a.leaf_hash() {
                 tree.insert(h);
             }
@@ -367,87 +370,134 @@ impl LedgerState {
     }
 }
 
+/// Deterministic commutative join lattice for two claims sharing the same `payment_id`.
+/// Returns `(merged_claim, conflicted)` where `conflicted` is `true` if immutable spend terms
+/// (`recipient`, `counter`, `slice_start`, `amount`) disagreed.
+fn merge_claim_lattice(
+    x: &StoredOfflineClaim,
+    y: &StoredOfflineClaim,
+) -> (StoredOfflineClaim, bool) {
+    let key_x = (x.recipient, x.counter, x.slice_start, x.amount);
+    let key_y = (y.recipient, y.counter, y.slice_start, y.amount);
+    let conflicted = key_x != key_y;
+    let base = if key_x >= key_y { x } else { y };
+    let merged = StoredOfflineClaim {
+        payment_id: x.payment_id,
+        recipient: base.recipient,
+        counter: base.counter,
+        slice_start: base.slice_start,
+        amount: base.amount,
+        status: x.status.max(y.status),
+        paid: x.paid.max(y.paid),
+    };
+    (merged, conflicted)
+}
+
 /// State-based CRDT merge for two [`StoredOfflineAllowance`] replicas recorded independently across
 /// disconnected network partitions (`docs/LONG_TERM_SUSTAINABILITY.md` #26).
 ///
 /// Strictly commutative (`merge(a, b) == merge(b, a)`), associative, and idempotent: unions all
-/// distinct `payment_id` claims in canonical sorted order, flags `double_spent` if overlapping
-/// slices or over-cap claims occurred across partitions, and preserves 100% of honest bounded spends
-/// without chain reorgs.
+/// distinct `payment_id` claims in a `BTreeMap` via a deterministic lattice join, checks duplicate
+/// counters and overlapping `[slice_start, slice_start + amount)` intervals across all merged
+/// claims, and then truncates canonically to [`MAX_STORED_OFFLINE_CLAIMS`].
 pub fn merge_partitioned_allowances(
     a: &StoredOfflineAllowance,
     b: &StoredOfflineAllowance,
 ) -> Option<StoredOfflineAllowance> {
     if a.allowance_id != b.allowance_id
         || a.owner != b.owner
+        || a.owner_pubkey != b.owner_pubkey
         || a.amount != b.amount
         || a.pay_until_unix != b.pay_until_unix
         || a.claims_until_unix != b.claims_until_unix
     {
         return None;
     }
-    let mut merged = StoredOfflineAllowance {
+    let mut by_id: BTreeMap<Hash32, StoredOfflineClaim> = BTreeMap::new();
+    let mut double_spent = a.double_spent || b.double_spent;
+
+    for c in a.claims.iter().chain(b.claims.iter()) {
+        if let Some(existing) = by_id.get(&c.payment_id) {
+            let (joined, conflicted) = merge_claim_lattice(existing, c);
+            if conflicted {
+                double_spent = true;
+            }
+            by_id.insert(c.payment_id, joined);
+        } else {
+            by_id.insert(c.payment_id, c.clone());
+        }
+    }
+
+    // Detect duplicate counters, overlapping `[slice_start, slice_start + amount)` intervals,
+    // and total over-commitment across ALL merged claims before canonical truncation.
+    let mut seen_counters: BTreeSet<u32> = BTreeSet::new();
+    let mut intervals: Vec<(u128, u128)> = Vec::with_capacity(by_id.len());
+    let mut total_claimed = 0u128;
+    for c in by_id.values() {
+        if !seen_counters.insert(c.counter) {
+            double_spent = true;
+        }
+        let start = c.slice_start.bits();
+        let Some(end) = start.checked_add(c.amount.bits()) else {
+            double_spent = true;
+            continue;
+        };
+        if !c.amount.is_zero() {
+            intervals.push((start, end));
+        }
+        total_claimed = total_claimed.saturating_add(c.amount.bits());
+    }
+    intervals.sort_unstable();
+    let mut max_end = 0u128;
+    let mut has_prev = false;
+    for (start, end) in intervals {
+        if has_prev && start < max_end {
+            double_spent = true;
+        }
+        if end > max_end || !has_prev {
+            max_end = end;
+            has_prev = true;
+        }
+    }
+    if total_claimed > a.amount.bits() {
+        double_spent = true;
+    }
+
+    let raw_paid_out = if !double_spent {
+        by_id
+            .values()
+            .fold(0u128, |acc, c| acc.saturating_add(c.paid.bits()))
+    } else {
+        by_id.values().fold(0u128, |acc, c| {
+            if c.status == CLAIM_PAID || c.status == CLAIM_SETTLED_AT_CLOSE {
+                acc.saturating_add(c.paid.bits())
+            } else {
+                acc
+            }
+        })
+    };
+    let paid_out = Amount::from_bits(
+        raw_paid_out
+            .max(a.paid_out.bits())
+            .max(b.paid_out.bits())
+            .min(a.amount.bits()),
+    );
+
+    let mut claims: Vec<StoredOfflineClaim> = by_id.into_values().collect();
+    claims.truncate(MAX_STORED_OFFLINE_CLAIMS);
+
+    Some(StoredOfflineAllowance {
         allowance_id: a.allowance_id,
         owner: a.owner,
         owner_pubkey: a.owner_pubkey,
         amount: a.amount,
         pay_until_unix: a.pay_until_unix,
         claims_until_unix: a.claims_until_unix,
-        paid_out: Amount::ZERO,
-        double_spent: a.double_spent || b.double_spent,
-        closed: a.closed && b.closed,
-        claims: Vec::with_capacity(
-            (a.claims.len() + b.claims.len()).min(MAX_STORED_OFFLINE_CLAIMS),
-        ),
-    };
-
-    for c in a.claims.iter().chain(b.claims.iter()) {
-        if merged.claims.len() < MAX_STORED_OFFLINE_CLAIMS {
-            let _ = merged.insert_claim(c.clone());
-        }
-    }
-
-    // Detect slice overlap or total over-commitment across merged claims:
-    let mut by_slice: Vec<(u64, u64, u32)> = merged
-        .claims
-        .iter()
-        .map(|c| {
-            (
-                c.slice_start.bits(),
-                c.slice_start.bits().saturating_add(c.amount.bits()),
-                c.counter,
-            )
-        })
-        .collect();
-    by_slice.sort_unstable();
-    for pair in by_slice.windows(2) {
-        if pair[0].1 > pair[1].0 || pair[0].2 == pair[1].2 {
-            merged.double_spent = true;
-        }
-    }
-    let total_claimed: u128 = merged.claims.iter().map(|c| c.amount.bits() as u128).sum();
-    if total_claimed > merged.amount.bits() as u128 {
-        merged.double_spent = true;
-    }
-
-    if !merged.double_spent {
-        let sum_paid: u64 = merged
-            .claims
-            .iter()
-            .fold(0u64, |acc, c| acc.saturating_add(c.paid.bits()))
-            .min(merged.amount.bits());
-        merged.paid_out = Amount::from_bits(sum_paid);
-    } else {
-        // Hold unsettled conflicting claims until allowance close (`offline_allowance` rules):
-        let mut paid_sum = 0u64;
-        for c in &mut merged.claims {
-            if c.status == CLAIM_PAID {
-                paid_sum = paid_sum.saturating_add(c.paid.bits());
-            }
-        }
-        merged.paid_out = Amount::from_bits(paid_sum.min(merged.amount.bits()));
-    }
-    Some(merged)
+        paid_out,
+        double_spent,
+        closed: a.closed || b.closed,
+        claims,
+    })
 }
 
 /// Network cap on one offline allowance at genesis: 100 XCR.
@@ -455,17 +505,18 @@ pub fn merge_partitioned_allowances(
 /// The same number as `xcr_consensus::rules::MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS`. This crate
 /// does not depend on `xcr-consensus`. A merge never accepts a total above this, even when both
 /// sides name a larger allowance.
-pub const MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS: u64 = 100 * xcr_primitives::BITS_PER_CREDIT;
+pub const MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS: u128 = 100 * xcr_primitives::BITS_PER_CREDIT;
 
 /// One offline spend observed on one side of a partition.
 ///
-/// `nonce` is the payment counter. `payment_id` is that payment's id, so the same spend can be
-/// recognised on both sides, and two different payments that reused the counter cannot.
+/// `nonce` is the payment counter. `payment_id` is that payment's id, and `slice_start_bits` +
+/// `amount_bits` locate its half-open slice `[slice_start_bits, slice_start_bits + amount_bits)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OfflineAllowanceSpend {
     pub nonce: u32,
     pub payment_id: Hash32,
-    pub amount_bits: u64,
+    pub slice_start_bits: u128,
+    pub amount_bits: u128,
 }
 
 /// The spends one side of a partition recorded against one allowance.
@@ -473,19 +524,19 @@ pub struct OfflineAllowanceSpend {
 pub struct OfflineAllowancePartition {
     /// The allowance both sides must name, in bits. The merge enforces this or
     /// [`MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS`], whichever is smaller.
-    pub allowance_bits: u64,
+    pub allowance_bits: u128,
     pub spends: Vec<OfflineAllowanceSpend>,
 }
 
 /// Spends both sides can keep after a long partition heals.
 ///
-/// `spends` is sorted by nonce. Each nonce appears once.
+/// `spends` is sorted by nonce. Each nonce appears once and slices are pairwise disjoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergedOfflineAllowances {
     /// The bound that was enforced.
-    pub allowance_bits: u64,
+    pub allowance_bits: u128,
     pub spends: Vec<OfflineAllowanceSpend>,
-    pub spent_bits: u64,
+    pub spent_bits: u128,
 }
 
 /// Why two partitioned offline spend sets cannot be merged.
@@ -497,6 +548,8 @@ pub enum OfflineAllowanceMergeReject {
     OverAllowance,
     /// One nonce was used for two different spends.
     NonceReuse,
+    /// Two distinct spends claim overlapping `[slice_start, slice_start + amount)` intervals.
+    SliceOverlap,
 }
 
 /// Merge the offline spends two sides of a long partition recorded for one allowance
@@ -524,15 +577,12 @@ pub fn merge_offline_allowances(
         .min(MAX_OFFLINE_ALLOWANCE_AT_GENESIS_BITS);
     let (local_spends, local_spent) = canonical_spends(&local.spends)?;
     let (remote_spends, remote_spent) = canonical_spends(&remote.spends)?;
-    if local_spent > u128::from(allowance_bits) || remote_spent > u128::from(allowance_bits) {
+    if local_spent > allowance_bits || remote_spent > allowance_bits {
         return Err(OfflineAllowanceMergeReject::OverAllowance);
     }
     let mut combined = local_spends;
     combined.extend(remote_spends);
-    let (spends, spent) = canonical_spends(&combined)?;
-    let Ok(spent_bits) = u64::try_from(spent) else {
-        return Err(OfflineAllowanceMergeReject::OverAllowance);
-    };
+    let (spends, spent_bits) = canonical_spends(&combined)?;
     if spent_bits > allowance_bits {
         return Err(OfflineAllowanceMergeReject::OverAllowance);
     }
@@ -544,7 +594,7 @@ pub fn merge_offline_allowances(
 }
 
 /// Sort spends by nonce, count a repeated identical spend once, and reject a nonce that was
-/// used for two different spends. The sort makes the result independent of input order.
+/// used for two different spends or overlapping `[slice_start, slice_start + amount)` intervals.
 fn canonical_spends(
     spends: &[OfflineAllowanceSpend],
 ) -> Result<(Vec<OfflineAllowanceSpend>, u128), OfflineAllowanceMergeReject> {
@@ -556,13 +606,41 @@ fn canonical_spends(
         if let Some(prev) = unique.last()
             && prev.nonce == spend.nonce
         {
-            if prev.payment_id == spend.payment_id && prev.amount_bits == spend.amount_bits {
+            if prev.payment_id == spend.payment_id
+                && prev.amount_bits == spend.amount_bits
+                && prev.slice_start_bits == spend.slice_start_bits
+            {
                 continue;
             }
             return Err(OfflineAllowanceMergeReject::NonceReuse);
         }
-        spent = spent.saturating_add(u128::from(spend.amount_bits));
+        spent = spent
+            .checked_add(spend.amount_bits)
+            .ok_or(OfflineAllowanceMergeReject::OverAllowance)?;
         unique.push(spend);
+    }
+    // Check overlapping half-open slices `[slice_start_bits, slice_start_bits + amount_bits)`.
+    let mut intervals: Vec<(u128, u128)> = Vec::with_capacity(unique.len());
+    for s in &unique {
+        let end = s
+            .slice_start_bits
+            .checked_add(s.amount_bits)
+            .ok_or(OfflineAllowanceMergeReject::OverAllowance)?;
+        if s.amount_bits > 0 {
+            intervals.push((s.slice_start_bits, end));
+        }
+    }
+    intervals.sort_unstable();
+    let mut max_end = 0u128;
+    let mut has_prev = false;
+    for (start, end) in intervals {
+        if has_prev && start < max_end {
+            return Err(OfflineAllowanceMergeReject::SliceOverlap);
+        }
+        if end > max_end || !has_prev {
+            max_end = end;
+            has_prev = true;
+        }
     }
     Ok((unique, spent))
 }
@@ -574,10 +652,6 @@ fn same_allowance_terms(a: &StoredOfflineAllowance, b: &StoredOfflineAllowance) 
         && a.amount == b.amount
         && a.pay_until_unix == b.pay_until_unix
         && a.claims_until_unix == b.claims_until_unix
-}
-
-fn same_allowance_replica(a: &StoredOfflineAllowance, b: &StoredOfflineAllowance) -> bool {
-    same_allowance_terms(a, b) && a.closed == b.closed
 }
 
 fn claim_only_on(left: &[StoredOfflineClaim], right: &[StoredOfflineClaim]) -> bool {
@@ -622,16 +696,44 @@ fn reconcile_applied(
     if old.closed || !same_allowance_terms(old, &incoming) {
         return ReconcileApplied::Keep;
     }
+    // Reject altered or downgraded fields on any claim already recorded in `old`.
+    let incoming_by_id: BTreeMap<Hash32, &StoredOfflineClaim> =
+        incoming.claims.iter().map(|c| (c.payment_id, c)).collect();
+    for old_c in &old.claims {
+        if let Some(inc_c) = incoming_by_id.get(&old_c.payment_id)
+            && (inc_c.recipient != old_c.recipient
+                || inc_c.counter != old_c.counter
+                || inc_c.slice_start != old_c.slice_start
+                || inc_c.amount != old_c.amount
+                || inc_c.status < old_c.status
+                || inc_c.paid < old_c.paid
+                || (old_c.status == CLAIM_PAID && inc_c.paid != old_c.paid))
+        {
+            return ReconcileApplied::Keep;
+        }
+    }
     let stored_has_other = claim_only_on(&old.claims, &incoming.claims);
     let incoming_has_other = claim_only_on(&incoming.claims, &old.claims);
     if !stored_has_other {
+        // `incoming` is a linear successor (superset of `old.claims`): reject scalar downgrades.
+        if incoming.paid_out < old.paid_out || (old.double_spent && !incoming.double_spent) {
+            return ReconcileApplied::Keep;
+        }
         return ReconcileApplied::Apply(incoming);
     }
     if !incoming_has_other {
         return ReconcileApplied::Keep;
     }
+    if incoming.closed
+        && old
+            .claims
+            .iter()
+            .any(|c| c.status == CLAIM_HELD && !incoming_by_id.contains_key(&c.payment_id))
+    {
+        return ReconcileApplied::Keep;
+    }
     match heal_allowance_replicas(old, &incoming) {
-        Ok(merged) => ReconcileApplied::Apply(merged),
+        Ok(healed) => ReconcileApplied::Apply(healed.allowance),
         Err(_) => ReconcileApplied::Keep,
     }
 }
@@ -669,14 +771,23 @@ fn zero_value_allowance_to_store(
     }
 }
 
-/// The allowance both sides of a long partition can keep.
+/// Output of [`heal_allowance_replicas`]: the merged allowance plus the remote paid claims not
+/// yet credited on `local`, so callers (`partition_heal`) can credit recipients atomically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealedOfflineAllowance {
+    pub allowance: StoredOfflineAllowance,
+    pub newly_paid_claims: Vec<(Address, Amount)>,
+}
+
+/// The allowance both sides of a long partition can keep, together with remote claims that `local`
+/// must credit atomically.
 ///
-/// On success the claims are the distinct spends. Account balances are left untouched.
+/// Allows merging when `local.closed != remote.closed` (`closed = local.closed || remote.closed`).
 pub fn heal_allowance_replicas(
     local: &StoredOfflineAllowance,
     remote: &StoredOfflineAllowance,
-) -> Result<StoredOfflineAllowance, OfflineAllowanceMergeReject> {
-    if !same_allowance_replica(local, remote) {
+) -> Result<HealedOfflineAllowance, OfflineAllowanceMergeReject> {
+    if !same_allowance_terms(local, remote) {
         return Err(OfflineAllowanceMergeReject::AllowanceMismatch);
     }
     let local_part = OfflineAllowancePartition {
@@ -692,26 +803,43 @@ pub fn heal_allowance_replicas(
     let mut paid = 0u128;
     let mut spent = 0u128;
     for claim in &claims {
-        paid = paid.saturating_add(u128::from(claim.paid.bits()));
-        spent = spent.saturating_add(u128::from(claim.amount.bits()));
+        paid = paid
+            .checked_add(claim.paid.bits())
+            .ok_or(OfflineAllowanceMergeReject::OverAllowance)?;
+        spent = spent
+            .checked_add(claim.amount.bits())
+            .ok_or(OfflineAllowanceMergeReject::OverAllowance)?;
     }
-    let Ok(paid_bits) = u64::try_from(paid) else {
-        return Err(OfflineAllowanceMergeReject::OverAllowance);
-    };
-    if spent != u128::from(merged.spent_bits) || paid_bits > local.amount.bits() {
+    if spent != merged.spent_bits || paid > local.amount.bits() {
         return Err(OfflineAllowanceMergeReject::OverAllowance);
     }
-    Ok(StoredOfflineAllowance {
-        allowance_id: local.allowance_id,
-        owner: local.owner,
-        owner_pubkey: local.owner_pubkey,
-        amount: local.amount,
-        pay_until_unix: local.pay_until_unix,
-        claims_until_unix: local.claims_until_unix,
-        paid_out: Amount::from_bits(paid_bits),
-        double_spent: local.double_spent || remote.double_spent,
-        closed: local.closed,
-        claims,
+    let local_paid: BTreeMap<Hash32, u128> = local
+        .claims
+        .iter()
+        .map(|c| (c.payment_id, c.paid.bits()))
+        .collect();
+    let mut newly_paid_claims = Vec::new();
+    for claim in &remote.claims {
+        let already = local_paid.get(&claim.payment_id).copied().unwrap_or(0);
+        let delta = claim.paid.bits().saturating_sub(already);
+        if delta > 0 {
+            newly_paid_claims.push((claim.recipient, Amount::from_bits(delta)));
+        }
+    }
+    Ok(HealedOfflineAllowance {
+        allowance: StoredOfflineAllowance {
+            allowance_id: local.allowance_id,
+            owner: local.owner,
+            owner_pubkey: local.owner_pubkey,
+            amount: local.amount,
+            pay_until_unix: local.pay_until_unix,
+            claims_until_unix: local.claims_until_unix,
+            paid_out: Amount::from_bits(paid),
+            double_spent: local.double_spent || remote.double_spent,
+            closed: local.closed || remote.closed,
+            claims,
+        },
+        newly_paid_claims,
     })
 }
 
@@ -722,6 +850,7 @@ fn spends_of(allowance: &StoredOfflineAllowance) -> Vec<OfflineAllowanceSpend> {
         .map(|claim| OfflineAllowanceSpend {
             nonce: claim.counter,
             payment_id: claim.payment_id,
+            slice_start_bits: claim.slice_start.bits(),
             amount_bits: claim.amount.bits(),
         })
         .collect()
@@ -757,15 +886,16 @@ mod tests {
 
     use super::*;
 
-    fn spend(nonce: u32, amount_bits: u64, payment: u8) -> OfflineAllowanceSpend {
+    fn spend(nonce: u32, amount_bits: u128, payment: u8) -> OfflineAllowanceSpend {
         OfflineAllowanceSpend {
             nonce,
             payment_id: Hash32::from_bytes([payment; 32]),
+            slice_start_bits: u128::from(nonce) * 1_000_000_000_000_000_000u128,
             amount_bits,
         }
     }
 
-    fn side(allowance_bits: u64, spends: &[OfflineAllowanceSpend]) -> OfflineAllowancePartition {
+    fn side(allowance_bits: u128, spends: &[OfflineAllowanceSpend]) -> OfflineAllowancePartition {
         OfflineAllowancePartition {
             allowance_bits,
             spends: spends.to_vec(),
@@ -774,7 +904,7 @@ mod tests {
 
     #[test]
     fn disjoint_spends_under_the_cap_merge() {
-        let cap = 100u64;
+        let cap = 100u128;
         let local = side(cap, &[spend(2, 10, 2), spend(1, 40, 1)]);
         let remote = side(cap, &[spend(3, 50, 3)]);
         let merged = merge_offline_allowances(&local, &remote).unwrap();
@@ -797,7 +927,7 @@ mod tests {
 
     #[test]
     fn overlapping_nonce_rejects() {
-        let cap = 100u64;
+        let cap = 100u128;
         // Same nonce, same amount, different payments: two people were given that counter.
         let cross = merge_offline_allowances(
             &side(cap, &[spend(1, 10, 1)]),
@@ -819,7 +949,7 @@ mod tests {
 
     #[test]
     fn over_allowance_rejects() {
-        let cap = 100u64;
+        let cap = 100u128;
         // Each side is inside the allowance; together they are not.
         assert_eq!(
             merge_offline_allowances(
@@ -843,15 +973,15 @@ mod tests {
         assert_eq!(genesis, 100 * xcr_primitives::BITS_PER_CREDIT);
         assert_eq!(
             merge_offline_allowances(
-                &side(u64::MAX, &[spend(1, genesis, 1)]),
-                &side(u64::MAX, &[spend(2, 1, 2)]),
+                &side(u128::MAX, &[spend(1, genesis, 1)]),
+                &side(u128::MAX, &[spend(2, 1, 2)]),
             ),
             Err(OfflineAllowanceMergeReject::OverAllowance)
         );
         assert_eq!(
             merge_offline_allowances(
-                &side(u64::MAX, &[spend(1, genesis.saturating_add(1), 1)]),
-                &side(u64::MAX, &[]),
+                &side(u128::MAX, &[spend(1, genesis.saturating_add(1), 1)]),
+                &side(u128::MAX, &[]),
             ),
             Err(OfflineAllowanceMergeReject::OverAllowance)
         );
@@ -859,7 +989,7 @@ mod tests {
 
     #[test]
     fn merge_is_independent_of_order() {
-        let cap = 100u64;
+        let cap = 100u128;
         let local = [spend(2, 10, 2), spend(1, 20, 1)];
         let remote = [spend(4, 5, 4), spend(3, 7, 3)];
         let forward = merge_offline_allowances(&side(cap, &local), &side(cap, &remote)).unwrap();
@@ -897,9 +1027,43 @@ mod tests {
             merge_offline_allowances(&side(cap, &low_high), &side(cap, &[])),
             Err(OfflineAllowanceMergeReject::NonceReuse)
         );
+        // Overlap with distinct nonces is rejected.
+        let overlap = merge_offline_allowances(
+            &side(
+                100,
+                &[OfflineAllowanceSpend {
+                    nonce: 1,
+                    payment_id: Hash32([1; 32]),
+                    slice_start_bits: 0,
+                    amount_bits: 40,
+                }],
+            ),
+            &side(
+                100,
+                &[OfflineAllowanceSpend {
+                    nonce: 2,
+                    payment_id: Hash32([2; 32]),
+                    slice_start_bits: 30,
+                    amount_bits: 20,
+                }],
+            ),
+        );
+        assert_eq!(overlap, Err(OfflineAllowanceMergeReject::SliceOverlap));
+
+        // merge_partitioned_allowances is strictly commutative even with >200 total claims,
+        // and heal_allowance_replicas returns newly_paid_claims and allows closed mismatch.
+        let a = replica(1_000, vec![paid_claim(0x10, 1, 100)], false);
+        let b = replica(1_000, vec![paid_claim(0x20, 2, 200)], true);
+        let ab = merge_partitioned_allowances(&a, &b).unwrap();
+        let ba = merge_partitioned_allowances(&b, &a).unwrap();
+        assert_eq!(ab, ba);
+        assert!(ab.closed);
+
+        let healed = heal_allowance_replicas(&a, &b).unwrap();
+        assert!(healed.allowance.closed);
         assert_eq!(
-            merge_offline_allowances(&side(cap, &[spend(5, 7, 1)]), &side(cap, &[spend(5, 8, 2)])),
-            merge_offline_allowances(&side(cap, &[spend(5, 8, 2)]), &side(cap, &[spend(5, 7, 1)]))
+            healed.newly_paid_claims,
+            vec![(Address::from_bytes([0x20; 32]), Amount::from_bits(200))]
         );
     }
 
@@ -910,12 +1074,12 @@ mod tests {
         }
     }
 
-    fn paid_claim(payment: u8, nonce: u32, amount_bits: u64) -> StoredOfflineClaim {
+    fn paid_claim(payment: u8, nonce: u32, amount_bits: u128) -> StoredOfflineClaim {
         StoredOfflineClaim {
             payment_id: Hash32::from_bytes([payment; 32]),
             recipient: Address::from_bytes([payment; 32]),
             counter: nonce,
-            slice_start: Amount::ZERO,
+            slice_start: Amount::from_bits(u128::from(nonce) * 1_000_000_000_000_000_000u128),
             amount: Amount::from_bits(amount_bits),
             status: CLAIM_PAID,
             paid: Amount::from_bits(amount_bits),
@@ -923,11 +1087,11 @@ mod tests {
     }
 
     fn replica(
-        amount_bits: u64,
+        amount_bits: u128,
         claims: Vec<StoredOfflineClaim>,
         closed: bool,
     ) -> StoredOfflineAllowance {
-        let paid = claims.iter().fold(0u64, |acc, c| acc + c.paid.bits());
+        let paid = claims.iter().fold(0u128, |acc, c| acc + c.paid.bits());
         StoredOfflineAllowance {
             allowance_id: Hash32::from_bytes([0x77; 32]),
             owner: Address::from_bytes([0x01; 32]),
@@ -942,7 +1106,7 @@ mod tests {
         }
     }
 
-    fn fund(ledger: &mut LedgerState, addr: Address, balance: u64) {
+    fn fund(ledger: &mut LedgerState, addr: Address, balance: u128) {
         ledger.upsert_account_mem(
             addr,
             StoredAccount {
@@ -962,7 +1126,7 @@ mod tests {
         tag: u8,
         allowance: StoredOfflineAllowance,
         updates: Vec<(Address, Amount)>,
-        fee: u64,
+        fee: u128,
     ) {
         ledger.apply_offline_allowance(
             Hash32::from_bytes([tag; 32]),
@@ -1230,9 +1394,26 @@ mod tests {
         assert_eq!(balance(&ledger, recipient), Amount::from_bits(500));
         assert_eq!(ledger.total_burned, Amount::from_bits(5));
 
-        // The same claim set on a new transaction still replaces and posts its accounts.
+        // Downgrading `paid_out` on an equal claim set is refused (no rollback).
+        let mut downgraded = later.clone();
+        downgraded.paid_out = Amount::from_bits(350);
+        apply(
+            &mut ledger,
+            30,
+            downgraded,
+            vec![(owner, Amount::from_bits(9_999))],
+            1,
+        );
+        assert_eq!(
+            ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])],
+            later
+        );
+        assert_eq!(balance(&ledger, owner), Amount::from_bits(1_000));
+        assert_eq!(ledger.total_burned, Amount::from_bits(5));
+
+        // A monotonic update on the same claim set still replaces and posts its accounts.
         let mut equal = later.clone();
-        equal.paid_out = Amount::from_bits(350);
+        equal.paid_out = Amount::from_bits(400);
         apply(
             &mut ledger,
             3,

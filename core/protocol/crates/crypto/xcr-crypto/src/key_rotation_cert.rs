@@ -38,9 +38,25 @@
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
 use crate::fors::{ForsFewTimePublicKey, ForsFewTimeSignature};
-use crate::{PublicKey, Signature, chain_domain_hash, ct_eq_slice};
+use crate::{
+    HybridKeyBundle, HybridKeyBundle87, PublicKey, Signature, chain_domain_hash, ct_eq_slice,
+};
 
 const KEY_ROTATION_DOMAIN: &str = "XCR.ACCOUNT.KEY_ROTATION.V2";
+
+/// Borrowed stored public-key bundle for routine outgoing-key rotation verification.
+///
+/// Accounts whose outgoing spending key is a hybrid ML-DSA-65 or ML-DSA-87 key can supply their
+/// previously published bundle so routine rotation signatures need not re-embed it on the wire.
+/// Pure hash-based keys ([`crate::SignatureScheme::SlhDsa`]) carry their 32-byte public key
+/// directly in [`PublicKey::merkle_root`] and verify with `None`.
+#[derive(Clone, Copy, Debug)]
+pub enum StoredKeyBundle<'a> {
+    /// Stored Schnorr25519 + ML-DSA-65 bundle (`SignatureScheme::HybridSchnorr25519MlDsa65`).
+    Hybrid65(&'a HybridKeyBundle),
+    /// Stored Schnorr25519 + ML-DSA-87 bundle (`SignatureScheme::HybridMlDsa87`).
+    Hybrid87(&'a HybridKeyBundle87),
+}
 
 /// Authorisation mode of a [`KeyRotationCert`]: signed either by the account's outgoing spending
 /// key (routine rotation) or by a pre-committed post-lattice [`ForsFewTimePublicKey`] escape root.
@@ -96,6 +112,8 @@ impl KeyRotationCert {
     /// Verifies monotonic `generation == expected_generation`, `previous_pubkey == current_pubkey`,
     /// distinct post-quantum-safe `new_pubkey`, proof-of-possession by `new_pubkey`, and
     /// authorisation by either `current_pubkey` or `registered_escape_root`.
+    ///
+    /// Delegates to [`Self::verify_with_stored_bundle`] with `stored_bundle = None`.
     pub fn verify(
         &self,
         chain: &ChainDomain,
@@ -103,11 +121,67 @@ impl KeyRotationCert {
         current_pubkey: &PublicKey,
         registered_escape_root: Option<&Hash32>,
     ) -> bool {
+        self.verify_with_stored_bundle(
+            chain,
+            expected_generation,
+            current_pubkey,
+            registered_escape_root,
+            None,
+        )
+    }
+
+    /// Like [`Self::verify`], additionally accepting an optional `stored_bundle` for the outgoing
+    /// ML-DSA-65 hybrid key so routine rotations need not re-embed the 1,984-byte bundle.
+    ///
+    /// For rotations from [`crate::SignatureScheme::HybridMlDsa87`] (using a stored
+    /// [`HybridKeyBundle87`]) or [`crate::SignatureScheme::SlhDsa`], use
+    /// [`Self::verify_with_stored_bundle_any`].
+    pub fn verify_with_stored_bundle(
+        &self,
+        chain: &ChainDomain,
+        expected_generation: u32,
+        current_pubkey: &PublicKey,
+        registered_escape_root: Option<&Hash32>,
+        stored_bundle: Option<&HybridKeyBundle>,
+    ) -> bool {
+        self.verify_with_stored_bundle_any(
+            chain,
+            expected_generation,
+            current_pubkey,
+            registered_escape_root,
+            stored_bundle.map(StoredKeyBundle::Hybrid65),
+        )
+    }
+
+    /// Like [`Self::verify`], additionally accepting any stored outgoing hybrid key bundle
+    /// ([`StoredKeyBundle::Hybrid65`] for `HybridSchnorr25519MlDsa65` or
+    /// [`StoredKeyBundle::Hybrid87`] for `HybridMlDsa87`), while verifying `SlhDsa` and
+    /// bundle-embedded outgoing signatures when `stored_bundle` is `None`.
+    ///
+    /// Accepts any PQ-safe target scheme (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`,
+    /// `HybridMultisig`, `SlhDsa`), and under [`RotationAuth::PostLatticeEscape`] explicitly
+    /// accepts post-lattice hash-based targets ([`crate::SignatureScheme::is_post_lattice_safe`])
+    /// so accounts can rotate off lattices.
+    pub fn verify_with_stored_bundle_any(
+        &self,
+        chain: &ChainDomain,
+        expected_generation: u32,
+        current_pubkey: &PublicKey,
+        registered_escape_root: Option<&Hash32>,
+        stored_bundle: Option<StoredKeyBundle<'_>>,
+    ) -> bool {
+        let target_allowed = match &self.auth {
+            RotationAuth::OutgoingSpendKey(_) => self.new_pubkey.scheme().is_pq_safe(),
+            RotationAuth::PostLatticeEscape { .. } => {
+                self.new_pubkey.scheme().is_pq_safe()
+                    || self.new_pubkey.scheme().is_post_lattice_safe()
+            }
+        };
         if self.generation == 0
             || self.generation != expected_generation
             || &self.previous_pubkey != current_pubkey
             || self.new_pubkey == self.previous_pubkey
-            || !self.new_pubkey.scheme().is_pq_safe()
+            || !target_allowed
         {
             return false;
         }
@@ -126,7 +200,15 @@ impl KeyRotationCert {
             return false;
         }
         match &self.auth {
-            RotationAuth::OutgoingSpendKey(sig) => current_pubkey.verify(digest.as_bytes(), sig),
+            RotationAuth::OutgoingSpendKey(sig) => match stored_bundle {
+                Some(StoredKeyBundle::Hybrid65(bundle)) => {
+                    current_pubkey.verify_with_key_bundle(digest.as_bytes(), sig, bundle)
+                }
+                Some(StoredKeyBundle::Hybrid87(bundle)) => {
+                    current_pubkey.verify_with_key_bundle87(digest.as_bytes(), sig, bundle, None)
+                }
+                None => current_pubkey.verify(digest.as_bytes(), sig),
+            },
             RotationAuth::PostLatticeEscape {
                 escape_pubkey,
                 escape_sig,
@@ -147,9 +229,9 @@ mod tests {
 
     #[test]
     fn fors_pure_hash_stateless_signature_and_post_lattice_key_rotation_verify() {
-        let escape_kp = ForsFewTimeKeypair::from_seed([0x42; 32]);
+        let mut escape_kp = ForsFewTimeKeypair::from_seed([0x42; 32]);
         let pk = escape_kp.public_key();
-        let sig = escape_kp.sign(b"century-escape-payload");
+        let sig = escape_kp.sign(b"century-escape-payload").unwrap();
         let encoded = sig.to_bytes();
         assert_eq!(encoded.len(), FORS_SIGNATURE_BYTES);
         let decoded = ForsFewTimeSignature::from_bytes(&encoded).unwrap();
@@ -205,7 +287,7 @@ mod tests {
             effective_epoch: EpochId(500_000),
             auth: RotationAuth::PostLatticeEscape {
                 escape_pubkey: pk,
-                escape_sig: escape_kp.sign(digest2.as_bytes()),
+                escape_sig: escape_kp.sign(digest2.as_bytes()).unwrap(),
             },
             new_key_pop_sig: third_kp
                 .sign_publishing_key_bundle(digest2.as_bytes())
@@ -219,12 +301,184 @@ mod tests {
             &new_kp.public_key(),
             Some(&Hash32::from_bytes([9; 32]))
         ));
+
+        // Routine rotation using a stored outgoing bundle (no embedded bundle in `OutgoingSpendKey`)
+        // targeting `HybridMlDsa87`:
+        let mut cat5_kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x44; 32]);
+        let digest3 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &permanent_addr,
+            3,
+            &third_kp.public_key(),
+            &cat5_kp.public_key(),
+            EpochId(500_001),
+        );
+        let cert_stored = KeyRotationCert {
+            account: permanent_addr,
+            generation: 3,
+            previous_pubkey: third_kp.public_key(),
+            new_pubkey: cat5_kp.public_key(),
+            effective_epoch: EpochId(500_001),
+            auth: RotationAuth::OutgoingSpendKey(third_kp.sign(digest3.as_bytes())),
+            new_key_pop_sig: cat5_kp
+                .sign_publishing_key_bundle(digest3.as_bytes())
+                .unwrap(),
+        };
+        assert!(!cert_stored.verify(&crate::TEST_CHAIN, 3, &third_kp.public_key(), None));
+        assert!(cert_stored.verify_with_stored_bundle(
+            &crate::TEST_CHAIN,
+            3,
+            &third_kp.public_key(),
+            None,
+            third_kp.hybrid_key_bundle(),
+        ));
+
+        // Real post-lattice escape rotation (`generation = 4`) off lattices to SLH-DSA-SHAKE-128f:
+        let mut slh_kp = Keypair::from_slh_dsa_seed(crate::SlhDsaParams::SHAKE_128F, [0x55; 48]);
+        assert_eq!(slh_kp.public_key().scheme(), SignatureScheme::SlhDsa);
+        let digest4 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &permanent_addr,
+            4,
+            &cat5_kp.public_key(),
+            &slh_kp.public_key(),
+            EpochId(900_000),
+        );
+        let pop4 = slh_kp.sign(digest4.as_bytes());
+        assert_eq!(Signature::from_bytes(&pop4.to_bytes()), Some(pop4.clone()));
+        let cert_slh = KeyRotationCert {
+            account: permanent_addr,
+            generation: 4,
+            previous_pubkey: cat5_kp.public_key(),
+            new_pubkey: slh_kp.public_key(),
+            effective_epoch: EpochId(900_000),
+            auth: RotationAuth::PostLatticeEscape {
+                escape_pubkey: pk,
+                escape_sig: escape_kp.sign(digest4.as_bytes()).unwrap(),
+            },
+            new_key_pop_sig: pop4,
+        };
+        assert!(cert_slh.verify(&crate::TEST_CHAIN, 4, &cat5_kp.public_key(), Some(&pk.root)));
+        assert!(slh_kp.try_clone().is_some());
+    }
+
+    #[test]
+    fn key_rotation_cert_verifies_hybrid87_stored_bundle_and_slh_dsa_outgoing() {
+        let mut cat5_old = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x91; 32]);
+        let mut cat5_new = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x92; 32]);
+        let mut slh_kp = Keypair::from_slh_dsa_seed(crate::SlhDsaParams::SHAKE_128F, [0x93; 48]);
+        let mut slh_next = Keypair::from_slh_dsa_seed(crate::SlhDsaParams::SHAKE_128F, [0x94; 48]);
+        let account = cat5_old.address();
+
+        // 1. Routine rotation FROM HybridMlDsa87 (omitting bundle) TO HybridMlDsa87 using
+        //    StoredKeyBundle::Hybrid87:
+        let digest1 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            1,
+            &cat5_old.public_key(),
+            &cat5_new.public_key(),
+            EpochId(200),
+        );
+        let cert_h87_to_h87 = KeyRotationCert {
+            account,
+            generation: 1,
+            previous_pubkey: cat5_old.public_key(),
+            new_pubkey: cat5_new.public_key(),
+            effective_epoch: EpochId(200),
+            auth: RotationAuth::OutgoingSpendKey(cat5_old.sign(digest1.as_bytes())),
+            new_key_pop_sig: cat5_new
+                .sign_publishing_key_bundle(digest1.as_bytes())
+                .unwrap(),
+        };
+        // Without stored Hybrid87 bundle it must fail:
+        assert!(!cert_h87_to_h87.verify(&crate::TEST_CHAIN, 1, &cat5_old.public_key(), None));
+        // Wrong Hybrid87 bundle must fail:
+        assert!(
+            !cert_h87_to_h87.verify_with_stored_bundle_any(
+                &crate::TEST_CHAIN,
+                1,
+                &cat5_old.public_key(),
+                None,
+                cat5_new
+                    .hybrid_key_bundle87()
+                    .map(StoredKeyBundle::Hybrid87),
+            )
+        );
+        // Matching stored Hybrid87 bundle must verify cleanly:
+        assert!(
+            cert_h87_to_h87.verify_with_stored_bundle_any(
+                &crate::TEST_CHAIN,
+                1,
+                &cat5_old.public_key(),
+                None,
+                cat5_old
+                    .hybrid_key_bundle87()
+                    .map(StoredKeyBundle::Hybrid87),
+            )
+        );
+
+        // 2. Routine rotation FROM HybridMlDsa87 (omitting bundle) TO SlhDsa:
+        let digest2 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            2,
+            &cat5_new.public_key(),
+            &slh_kp.public_key(),
+            EpochId(201),
+        );
+        let cert_h87_to_slh = KeyRotationCert {
+            account,
+            generation: 2,
+            previous_pubkey: cat5_new.public_key(),
+            new_pubkey: slh_kp.public_key(),
+            effective_epoch: EpochId(201),
+            auth: RotationAuth::OutgoingSpendKey(cat5_new.sign(digest2.as_bytes())),
+            new_key_pop_sig: slh_kp.sign(digest2.as_bytes()),
+        };
+        assert!(
+            cert_h87_to_slh.verify_with_stored_bundle_any(
+                &crate::TEST_CHAIN,
+                2,
+                &cat5_new.public_key(),
+                None,
+                cat5_new
+                    .hybrid_key_bundle87()
+                    .map(StoredKeyBundle::Hybrid87),
+            )
+        );
+
+        // 3. Routine rotation FROM SlhDsa TO SlhDsa (no stored bundle needed):
+        let digest3 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            3,
+            &slh_kp.public_key(),
+            &slh_next.public_key(),
+            EpochId(202),
+        );
+        let cert_slh_to_slh = KeyRotationCert {
+            account,
+            generation: 3,
+            previous_pubkey: slh_kp.public_key(),
+            new_pubkey: slh_next.public_key(),
+            effective_epoch: EpochId(202),
+            auth: RotationAuth::OutgoingSpendKey(slh_kp.sign(digest3.as_bytes())),
+            new_key_pop_sig: slh_next.sign(digest3.as_bytes()),
+        };
+        assert!(cert_slh_to_slh.verify_with_stored_bundle_any(
+            &crate::TEST_CHAIN,
+            3,
+            &slh_kp.public_key(),
+            None,
+            None,
+        ));
     }
 
     #[test]
     fn key_rotation_cert_rejects_downgrade_to_classical_schemes() {
         assert_eq!(MAX_FORS_ESCAPE_SIGNATURES, 8);
-        let escape_kp = ForsFewTimeKeypair::from_seed([0x77; 32]);
+        let mut escape_kp = ForsFewTimeKeypair::from_seed([0x77; 32]);
         let escape_pk = escape_kp.public_key();
         let mut old_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x81; 32]);
         let account = old_kp.address();
@@ -263,7 +517,7 @@ mod tests {
             let escape_downgrade = KeyRotationCert {
                 auth: RotationAuth::PostLatticeEscape {
                     escape_pubkey: escape_pk,
-                    escape_sig: escape_kp.sign(digest.as_bytes()),
+                    escape_sig: escape_kp.sign(digest.as_bytes()).unwrap(),
                 },
                 ..routine_downgrade
             };

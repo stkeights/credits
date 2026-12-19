@@ -35,7 +35,8 @@
 //! The rules of an epoch's work: its seed and difficulty, which shares a node takes and where
 //! their rewards may go.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use xcr_consensus::sequential_seed_delay::VdfSeedProof;
 use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
@@ -113,6 +114,40 @@ pub fn derive_epoch_seed_with_delay_proof(
         delay.proof,
     )?;
     let seed = derive_epoch_seed(network, epoch, &committed);
+    let skipped_seal = derive_epoch_seed(network, epoch, prev_state_root);
+    let skipped_preimage = derive_epoch_seed(network, epoch, &delay.proof.pre_delay_seed);
+    if seed == skipped_seal || seed == skipped_preimage {
+        return None;
+    }
+    Some(seed)
+}
+
+/// Like [`derive_epoch_seed_with_delay_proof`], verifying `delay.proof` against an explicit
+/// `expected_iterations` count via
+/// [`xcr_consensus::sequential_seed_delay::verify_ungrindable_epoch_seed_exact`].
+pub fn derive_epoch_seed_with_delay_proof_exact(
+    network: NetworkProfile,
+    epoch: EpochId,
+    prev_state_root: &Hash32,
+    delay: Option<EpochSeedDelay<'_>>,
+    expected_iterations: u32,
+) -> Option<Hash32> {
+    let Some(delay) = delay else {
+        return Some(derive_epoch_seed(network, epoch, prev_state_root));
+    };
+    if epoch == EpochId(0) || delay.proof.epoch != epoch || expected_iterations == 0 {
+        return None;
+    }
+    if !xcr_consensus::sequential_seed_delay::verify_ungrindable_epoch_seed_exact(
+        delay.prev_seed,
+        delay.quorum_cert_digest,
+        delay.sorted_share_root,
+        delay.proof,
+        expected_iterations,
+    ) {
+        return None;
+    }
+    let seed = derive_epoch_seed(network, epoch, &delay.proof.output_seed);
     let skipped_seal = derive_epoch_seed(network, epoch, prev_state_root);
     let skipped_preimage = derive_epoch_seed(network, epoch, &delay.proof.pre_delay_seed);
     if seed == skipped_seal || seed == skipped_preimage {
@@ -242,15 +277,23 @@ pub fn derive_epoch_difficulty_q8(
             .max(EMERGENCY_DIFFICULTY_FLOOR_Q8);
     }
     // CONS-10: Sparse window (`1 <= cpu_q8s.len() < DEFAULT_TARGET_EPOCH_SHARES` with parent
-    // shares above `floor_q8`): step down smoothly by at most `MAX_SPARSE_EPOCH_DROP_Q8` (`1.0` bit)
-    // relative to the parent epoch's observed floor `weakest_sealed` rather than collapsing to genesis.
-    weakest_sealed
-        .saturating_sub(MAX_SPARSE_EPOCH_DROP_Q8)
-        .max(floor_q8)
+    // shares above `floor_q8`): linearly interpolate the downward drop from `-0.25` bits at
+    // `DEFAULT_TARGET_EPOCH_SHARES` down to `-1.00` bit ([`MAX_SPARSE_EPOCH_DROP_Q8`]) at 1 share,
+    // eliminating the 0.75-bit cliff discontinuity between 191 and 192 shares.
+    let target = DEFAULT_TARGET_EPOCH_SHARES as u64;
+    let count = cpu_q8s.len() as u64;
+    let min_drop = u64::from(DIFFICULTY_Q8_ONE_BIT / 4);
+    let max_drop = u64::from(MAX_SPARSE_EPOCH_DROP_Q8);
+    let deficit = target.saturating_sub(count);
+    let span = target.saturating_sub(1).max(1);
+    let drop_q8 = (min_drop + (max_drop.saturating_sub(min_drop) * deficit) / span) as u32;
+    weakest_sealed.saturating_sub(drop_q8).max(floor_q8)
 }
 
 /// Derives the epoch's `Q8.8` PoNC admission difficulty with an upward difficulty step cap
-/// ([`MAX_UPWARD_EPOCH_STEP_Q8`]) relative to `prev_difficulty_q8` (`SR-16`).
+/// ([`MAX_UPWARD_EPOCH_STEP_Q8`]) relative to `prev_difficulty_q8` (`SR-16`), and ensures a
+/// sparse epoch (`< DEFAULT_TARGET_EPOCH_SHARES` CPU shares) can never *raise* difficulty above
+/// `prev_difficulty_q8`.
 pub fn derive_epoch_difficulty_bounded_q8(
     rules: &ProtocolRules,
     prev_difficulty_q8: Option<u32>,
@@ -263,6 +306,14 @@ pub fn derive_epoch_difficulty_bounded_q8(
     let Some(prev_q8) = prev_difficulty_q8 else {
         return raw;
     };
+    let cpu_count = prev_sealed
+        .iter()
+        .filter(|(sh, _, _)| matches!(sh.work, WorkProof::CpuVm { .. }))
+        .count();
+    if cpu_count < DEFAULT_TARGET_EPOCH_SHARES {
+        // A sparse epoch must never raise difficulty above the prior epoch's target.
+        return raw.min(prev_q8);
+    }
     let floor_q8 = rules
         .min_cpu_zero_bits
         .saturating_mul(DIFFICULTY_Q8_ONE_BIT);
@@ -354,21 +405,47 @@ pub const fn prolonged_silence_elapsed_intervals(
     seal_time_unix.saturating_sub(last_seal_time_unix) / interval
 }
 
-/// An empty Share-DAG for `epoch`, checking shares with the PoNC difficulty, work-class cap, and
-/// VM profile in force at that epoch given the prior epoch's `prev_sealed` shares.
+/// An empty Share-DAG for `epoch`, checking shares with the bounded PoNC difficulty, work-class
+/// cap, and VM profile in force at that epoch given the prior epoch's explicit
+/// `prev_difficulty_q8` and `prev_sealed` shares (`SR-16`).
+///
+/// When `prev_difficulty_q8` is `None`, anchors safely to `floor_q8` rather than synthesizing an
+/// unbounded epoch ramp so the `+1 bit/epoch` upward step cap always holds.
+pub fn new_share_dag_with_bounded_history(
+    rules: &RuleSchedule,
+    epoch: EpochId,
+    seed: Hash32,
+    prev_difficulty_q8: Option<u32>,
+    prev_sealed: &[(ComputeShare, PublicKey, PublicKey)],
+) -> EpochShareDag {
+    let r = rules.rules_at(epoch);
+    let floor_q8 = r.min_cpu_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT);
+    let prev_q8 = if r.dynamic_ponc_difficulty {
+        Some(prev_difficulty_q8.unwrap_or(floor_q8))
+    } else {
+        None
+    };
+    let min_q8 = derive_epoch_difficulty_bounded_q8(r, prev_q8, prev_sealed);
+    EpochShareDag::new(epoch, seed, r.min_cpu_zero_bits, r.ponc_vm)
+        .with_recursive_zk(r.recursive_zk_fold_enabled)
+        .with_edge_relay(r.edge_relay_rewards && xcr_ponc::edge_relay_accepted())
+        .with_min_difficulty_q8(min_q8)
+        .with_max_zk_share_bps(r.max_zk_work_share_bps)
+}
+
+/// An empty Share-DAG for `epoch`, checking shares with the bounded PoNC difficulty, work-class
+/// cap, and VM profile in force at that epoch given the prior epoch's `prev_sealed` shares.
+///
+/// Anchors the upward difficulty step cap (`SR-16`) to `floor_q8` when no prior difficulty is
+/// supplied; callers tracking prior epoch difficulty should use
+/// [`new_share_dag_with_bounded_history`].
 pub fn new_share_dag_with_history(
     rules: &RuleSchedule,
     epoch: EpochId,
     seed: Hash32,
     prev_sealed: &[(ComputeShare, PublicKey, PublicKey)],
 ) -> EpochShareDag {
-    let r = rules.rules_at(epoch);
-    let min_q8 = derive_epoch_difficulty_q8(r, prev_sealed);
-    EpochShareDag::new(epoch, seed, r.min_cpu_zero_bits, r.ponc_vm)
-        .with_recursive_zk(r.recursive_zk_fold_enabled)
-        .with_edge_relay(r.edge_relay_rewards)
-        .with_min_difficulty_q8(min_q8)
-        .with_max_zk_share_bps(r.max_zk_work_share_bps)
+    new_share_dag_with_bounded_history(rules, epoch, seed, None, prev_sealed)
 }
 
 /// An empty Share-DAG for `epoch`, checking shares with the base PoNC difficulty and VM profile in
@@ -418,6 +495,8 @@ mod tests {
                     verified_weight: 1 << 9,
                     signal_bits: 0,
                     reward: None,
+                    vrf_anchor: [0u8; 32],
+                    shard_id: 0,
                 };
                 (sh, pk, pk)
             })
@@ -590,7 +669,7 @@ mod tests {
 
         let skipped_steps =
             prove_ungrindable_epoch_seed(&prev_seed, epoch, &certificate, &shares_a, 0);
-        assert!(verify_ungrindable_epoch_seed(
+        assert!(!verify_ungrindable_epoch_seed(
             &prev_seed,
             &certificate,
             &shares_a,
@@ -640,5 +719,104 @@ mod tests {
         )
         .expect("the same proof binds a seed on the practice network");
         assert_ne!(practice, seed_a);
+    }
+
+    #[test]
+    fn sparse_difficulty_transition_has_no_cliff_and_never_raises_above_prev() {
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let rules = *schedule.rules_at(EpochId(0));
+        let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x29; 32]);
+        let pk = kp.public_key();
+        let mut digest = [0xffu8; 32];
+        digest[0] = 0;
+        digest[1] = 0;
+        digest[2] = 0; // 24 leading zero bits
+        let make = |n: usize| -> Vec<(ComputeShare, PublicKey, PublicKey)> {
+            (0..n)
+                .map(|i| {
+                    (
+                        ComputeShare {
+                            id: Hash32([(i & 0xff) as u8; 32]),
+                            epoch: EpochId(0),
+                            author: kp.address(),
+                            parents: vec![],
+                            work: WorkProof::CpuVm {
+                                nonce: i as u64,
+                                digest: Hash32(digest),
+                            },
+                            verified_weight: 1 << 24,
+                            signal_bits: 0,
+                            reward: None,
+                            vrf_anchor: [0u8; 32],
+                            shard_id: 0,
+                        },
+                        pk,
+                        pk,
+                    )
+                })
+                .collect()
+        };
+
+        let at_192 = derive_epoch_difficulty_q8(&rules, &make(DEFAULT_TARGET_EPOCH_SHARES));
+        let at_191 = derive_epoch_difficulty_q8(&rules, &make(DEFAULT_TARGET_EPOCH_SHARES - 1));
+        let at_96 = derive_epoch_difficulty_q8(&rules, &make(96));
+        let at_1 = derive_epoch_difficulty_q8(&rules, &make(1));
+
+        assert!(at_192 >= at_191);
+        assert!(
+            at_192 - at_191 <= DIFFICULTY_Q8_ONE_BIT / 4,
+            "missing 1 share must not drop difficulty by > 0.25 bits: 192={at_192}, 191={at_191}"
+        );
+        assert!(at_191 >= at_96 && at_96 >= at_1);
+
+        // A single high-difficulty share must not raise difficulty above `prev_q8`.
+        let prev_q8 = 16 * DIFFICULTY_Q8_ONE_BIT;
+        let bounded_sparse = derive_epoch_difficulty_bounded_q8(&rules, Some(prev_q8), &make(1));
+        assert!(
+            bounded_sparse <= prev_q8,
+            "sparse epoch must not raise difficulty above prev_q8: got {bounded_sparse} > {prev_q8}"
+        );
+        // SR-16: `new_share_dag_with_history` anchors to `floor_q8` even at late epochs (e.g.
+        // Epoch 20 / 1_000), never synthesizing an unbounded epoch ramp that disables `+1 bit/epoch`!
+        let burst_192 = make(192);
+        for ep in [EpochId(1), EpochId(20), EpochId(1_000)] {
+            let dag = new_share_dag_with_history(&schedule, ep, Hash32([0x01; 32]), &burst_192);
+            assert_eq!(
+                dag.min_difficulty_q8,
+                (rules.min_cpu_zero_bits + 1) * DIFFICULTY_Q8_ONE_BIT,
+                "SR-16 +1 bit/epoch cap must hold at epoch {}",
+                ep.0
+            );
+        }
+        // Explicit prior difficulty steps upward by +1 bit/epoch from `prev_q8`.
+        let dag_explicit = new_share_dag_with_bounded_history(
+            &schedule,
+            EpochId(20),
+            Hash32([0x01; 32]),
+            Some(prev_q8),
+            &burst_192,
+        );
+        assert_eq!(
+            dag_explicit.min_difficulty_q8,
+            prev_q8 + MAX_UPWARD_EPOCH_STEP_Q8
+        );
+
+        // On Mainnet (`edge_relay_rewards: true` + `EDGE_RELAY_ACTIVATED: true`), EdgeRelay shares
+        // are accepted at genesis; on LocalDevnet (`edge_relay_rewards: false`), they are refused.
+        let mut dag_main =
+            new_share_dag_with_history(&schedule, EpochId(1), Hash32([0x01; 32]), &burst_192);
+        let relay_share = ComputeShare::new_edge_relay_share(
+            EpochId(1),
+            kp.address(),
+            vec![],
+            1,
+            Hash32([0xaa; 32]),
+        )
+        .unwrap();
+        assert!(dag_main.submit_share(relay_share.clone()).is_ok());
+
+        let devnet = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let mut dag_dev = new_share_dag_with_history(&devnet, EpochId(1), Hash32([0x01; 32]), &[]);
+        assert!(dag_dev.submit_share(relay_share).is_err());
     }
 }

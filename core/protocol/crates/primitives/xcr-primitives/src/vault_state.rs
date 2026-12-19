@@ -35,6 +35,7 @@
 //! Wrench-attack-resistant Savings Vault timelock queue and guardian state.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// Maximum concurrent unmatured withdrawals queued inside a single `VaultState`.
 pub const MAX_PENDING_VAULT_WITHDRAWALS: usize = 64;
@@ -48,10 +49,14 @@ pub struct PendingWithdrawal {
     pub unlock_at_ms: u64,
 }
 
+/// Current schema version for [`VaultState`].
+pub const VAULT_STATE_VERSION_V1: u8 = 1;
+
 /// Wrench-attack-resistant `Savings Vault` with protocol-enforced cooling window
 /// and hash-based WOTS+ guardian Merkle root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultState {
+    pub version: u8,
     pub balance: Amount,
     pub timelock_ms: u64,
     pub guardian_threshold: u8,
@@ -68,6 +73,7 @@ impl VaultState {
         pq_guardian_root: Hash32,
     ) -> Self {
         Self {
+            version: VAULT_STATE_VERSION_V1,
             balance,
             timelock_ms,
             guardian_threshold,

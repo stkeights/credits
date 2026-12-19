@@ -63,15 +63,22 @@
 //! and the nullifier. Each output is one commitment.
 
 pub(super) use crate::pool::{
-    CM_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NKC_DOMAIN, Note, OWNER_DOMAIN, TREE_DEPTH,
-    VALUE_BITS, digest_bytes, nullifier_in_era, nullifier_key_commitment, owner_of,
+    ASSET_CM_DOMAIN, CM_DOMAIN, DEFAULT_SCRIPT_ROOT, MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID,
+    NKC_DOMAIN, Note, OWNER_DOMAIN, TREE_DEPTH, VALUE_BITS, asset_digest, digest_bytes,
+    nullifier_in_era, nullifier_key_commitment, owner_of,
 };
 use crate::pool::{NF_DOMAIN, global_position, nullifier_domain};
+use alloc::vec;
+use alloc::vec::Vec;
+pub(super) use xcr_primitives::Hash32;
 pub(super) use xcr_stark::air::{Air, BoundaryConstraint};
 pub(super) use xcr_stark::field::{FieldElement, Fp};
 pub(super) use xcr_stark::rpo::{self, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH};
 pub(super) use xcr_stark::rpo_air::{CYCLE, round_constraints, round_periodic_columns};
-pub(super) use xcr_stark::{StarkError, StarkParams, StarkProof, VerifyError};
+pub(super) use xcr_stark::{
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope,
+    StarkError, StarkParams, StarkProof, StarkProof384, VerifyError,
+};
 
 pub(super) const NK: usize = 12;
 pub(super) const CMR: usize = 16;
@@ -94,20 +101,29 @@ pub(super) const K_OUT: usize = 32;
 pub(super) const LOAD_CMR: usize = 33;
 pub(super) const RC_WIN: usize = 34;
 pub(super) const RC_END: usize = 35;
+/// Optional 12th selector column present only when `SpendStatement::asset_id != Hash32::ZERO`
+/// (PQ-MASP multi-asset note commitment binding).
+pub(super) const K_ASSET: usize = 36;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Dummy,
     Out(usize),
+    AssetBindOut(usize),
     Ak(usize),
     Nkc(usize),
     Owner(usize),
     Cm(usize),
+    AssetBindIn(usize),
     Path(usize, usize),
     Nf(usize),
 }
 
 pub(super) fn schedule(inputs: usize, outputs: usize) -> Vec<Kind> {
+    schedule_with_asset(inputs, outputs, false)
+}
+
+pub(super) fn schedule_with_asset(inputs: usize, outputs: usize, has_asset: bool) -> Vec<Kind> {
     let mut s = vec![Kind::Dummy];
     let mut last_out = 0;
     for i in 0..inputs.max(outputs) {
@@ -118,9 +134,15 @@ pub(super) fn schedule(inputs: usize, outputs: usize) -> Vec<Kind> {
             }
             last_out = s.len();
             s.push(Kind::Out(i));
+            if has_asset {
+                s.push(Kind::AssetBindOut(i));
+            }
         }
         if i < inputs {
             s.extend([Kind::Ak(i), Kind::Nkc(i), Kind::Owner(i), Kind::Cm(i)]);
+            if has_asset {
+                s.push(Kind::AssetBindIn(i));
+            }
             s.extend((0..TREE_DEPTH).map(|l| Kind::Path(i, l)));
             s.push(Kind::Nf(i));
         }
@@ -151,16 +173,33 @@ pub(super) fn push_era(v: &mut Vec<u8>, era: u32) {
     }
 }
 
+/// Appends `(era, asset_id)` to a statement's public inputs injectively while preserving
+/// byte-identical native XCR (`asset_id == Hash32::ZERO`) public inputs:
+/// - `asset_id == ZERO && era == 0`: 0 trailing bytes
+/// - `asset_id == ZERO && era != 0`: 4 trailing bytes (`era`)
+/// - `asset_id != ZERO`: 36 trailing bytes (`era || asset_id`)
+pub(super) fn push_era_and_asset(v: &mut Vec<u8>, era: u32, asset_id: &Hash32) {
+    if asset_id.0 == NATIVE_ASSET_ID {
+        push_era(v, era);
+    } else {
+        v.extend_from_slice(&era.to_le_bytes());
+        v.extend_from_slice(asset_id.as_bytes());
+    }
+}
+
 mod legacy_sweep;
 mod spend;
 
 pub use legacy_sweep::{
     LegacySweepAir, LegacySweepInput, LegacySweepStatement, prove_legacy_sweep,
-    prove_legacy_sweep_in_era, verify_legacy_sweep,
+    prove_legacy_sweep_in_era, prove_legacy_sweep_pq128, prove_legacy_sweep_pq128_in_era,
+    verify_legacy_sweep, verify_legacy_sweep_envelope, verify_legacy_sweep_pq128,
 };
 pub use spend::{
-    SpendAir, SpendInput, SpendStatement, prove_spend, prove_spend_in_era, spend_trace,
-    spend_trace_in_era, verify_spend,
+    SpendAir, SpendInput, SpendStatement, prove_spend, prove_spend_asset_in_era,
+    prove_spend_envelope_in_era, prove_spend_in_era, prove_spend_pq128, prove_spend_pq128_asset,
+    prove_spend_pq128_asset_in_era, prove_spend_pq128_in_era, spend_trace, spend_trace_in_era,
+    spend_trace_in_era_for_asset, verify_spend, verify_spend_envelope, verify_spend_pq128,
 };
 
 #[cfg(test)]
@@ -176,6 +215,7 @@ mod tests {
             let air = SpendAir::new(SpendStatement {
                 root: d(1),
                 era: 0,
+                asset_id: Hash32::ZERO,
                 nullifiers: (0..i).map(|k| d(10 + k as u64)).collect(),
                 commitments: (0..o).map(|k| d(20 + k as u64)).collect(),
                 value_balance: 0,
@@ -203,22 +243,78 @@ mod tests {
     }
 
     #[test]
-    fn schedules_leave_room_for_every_range_check() {
-        for (i, o) in [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)] {
-            let s = schedule(i, o);
-            let last_out = s.iter().rposition(|k| matches!(k, Kind::Out(_))).unwrap();
-            assert!(CYCLE * s.len() >= CYCLE * last_out + VALUE_BITS + 2);
-            // Range windows never overlap another output.
-            let outs: Vec<usize> = s
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| matches!(k, Kind::Out(_)))
-                .map(|(c, _)| c)
-                .collect();
+    fn every_pool_statement_shape_under_pq128_sha3_384_breaks_sha256_bht_cap() {
+        let d = |t: u64| [Fp::new(t), Fp::ZERO, Fp::ZERO, Fp::ZERO];
+        for asset_id in [Hash32::ZERO, Hash32([0xA5; 32])] {
+            for (i, o) in [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)] {
+                let air = SpendAir::new(SpendStatement {
+                    root: d(1),
+                    era: 0,
+                    asset_id,
+                    nullifiers: (0..i).map(|k| d(10 + k as u64)).collect(),
+                    commitments: (0..o).map(|k| d(20 + k as u64)).collect(),
+                    value_balance: 0,
+                    binding: [0; 32],
+                })
+                .unwrap();
+                let r = StarkParams::PQ_128
+                    .proven_security_with_mode(&air, xcr_stark::DigestMode::Sha3_384)
+                    .unwrap();
+                assert!(
+                    r.quantum_proven_bits > 100.0,
+                    "spend pq128 {i}x{o} asset={asset_id}: {r:?}"
+                );
+                assert!(
+                    r.proven_bits >= 120.0,
+                    "spend pq128 classical {i}x{o} asset={asset_id}: {r:?}"
+                );
+            }
+        }
+        for i in 1..=2 {
+            let air = LegacySweepAir::new(LegacySweepStatement {
+                root: d(1),
+                era: 0,
+                owner: d(2),
+                lk: d(3),
+                nullifiers: (0..i).map(|k| d(10 + k as u64)).collect(),
+                commitments: vec![d(20)],
+                value_balance: 1,
+                binding: [0; 32],
+            })
+            .unwrap();
+            let r = StarkParams::PQ_128
+                .proven_security_with_mode(&air, xcr_stark::DigestMode::Sha3_384)
+                .unwrap();
             assert!(
-                outs.windows(2)
-                    .all(|w| CYCLE * (w[1] - w[0]) > VALUE_BITS + 1)
+                r.quantum_proven_bits > 100.0,
+                "legacy sweep pq128 {i}: {r:?}"
             );
+            assert!(
+                r.proven_bits >= 120.0,
+                "legacy sweep pq128 classical {i}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schedules_leave_room_for_every_range_check() {
+        for has_asset in [false, true] {
+            for (i, o) in [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)] {
+                let s = schedule_with_asset(i, o, has_asset);
+                let last_out = s.iter().rposition(|k| matches!(k, Kind::Out(_))).unwrap();
+                assert!(CYCLE * s.len() >= CYCLE * last_out + VALUE_BITS + 2);
+                // Range windows never overlap another output.
+                let outs: Vec<usize> = s
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| matches!(k, Kind::Out(_)))
+                    .map(|(c, _)| c)
+                    .collect();
+                assert!(
+                    outs.windows(2)
+                        .all(|w| CYCLE * (w[1] - w[0]) > VALUE_BITS + 1)
+                );
+            }
         }
     }
 }

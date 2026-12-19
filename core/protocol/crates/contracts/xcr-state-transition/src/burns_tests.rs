@@ -47,7 +47,7 @@ use crate::{Ctx, Outcome, charge_split};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -69,7 +69,7 @@ fn a_coin_burn_burns_the_amount_and_the_fees_burned_share_once() {
         },
         true,
     );
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let amount = xcr(2);
     let (burner, burner_pubkey, burn_id, signature_bytes) =
         sign_burn_receipt_with_fee(&chain, &ALICE, None, amount.bits(), "gone", fee, [3; 16])
@@ -146,7 +146,7 @@ fn a_burn_signature_from_another_network_or_over_the_id_alone_is_refused() {
         },
         true,
     );
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let amount = xcr(2);
     let burner = kp.address();
     let burn_id = burn_receipt_digest(&burner, None, amount.bits(), "gone", &[3; 16]);

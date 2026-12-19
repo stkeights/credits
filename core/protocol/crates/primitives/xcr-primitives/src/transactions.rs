@@ -33,8 +33,13 @@
 // ============================================================================================== //
 
 //! Transactions, their kinds, and the monetary phase they run in.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Unilateral edits to transaction kinds, output bounds, expiry limits,
+//!   or monetary-phase rules fork mainnet; changes are safe ONLY via governed upgrade activation.
 
 use super::*;
+use alloc::vec::Vec;
 
 /// The monetary phase. There is one, from epoch 0. Purchasing power is the sealed work rate,
 /// not a basket of prices, and not a loan between people.
@@ -120,15 +125,32 @@ pub enum TransactionKind {
     },
 }
 
+/// Default transaction envelope version (`1`).
+pub const TX_VERSION_V1: u16 = 1;
+
 /// Signed Layer-1 Credits transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
+    pub version: u16,
+    pub shard_id: ShardId,
     pub id: Hash32,
     pub kind: TransactionKind,
     pub signature_bytes: Vec<u8>,
+    pub extensions: Vec<u8>,
 }
 
 impl Transaction {
+    /// Constructs a V1 shard-0 transaction with empty extension bytes.
+    pub const fn new(id: Hash32, kind: TransactionKind, signature_bytes: Vec<u8>) -> Self {
+        Self {
+            version: TX_VERSION_V1,
+            shard_id: 0,
+            id,
+            kind,
+            signature_bytes,
+            extensions: Vec::new(),
+        }
+    }
     /// Returns `true` if this transaction touches only single-owner state and therefore
     /// qualifies for 1-RTT Fast-Path finality (~150-250 ms, zero ordering extraction).
     pub const fn is_single_owner_fast_path(&self) -> bool {
@@ -177,7 +199,13 @@ impl Transaction {
     /// non-fast-transfer Vault variants.
     pub fn checked_output_sum(&self) -> Option<Amount> {
         match &self.kind {
-            TransactionKind::FastTransfer { amount, .. } => Some(*amount),
+            TransactionKind::FastTransfer { amount, .. } => {
+                if amount.is_zero() {
+                    None
+                } else {
+                    Some(*amount)
+                }
+            }
             TransactionKind::BatchFastTransfer { outputs, .. } => {
                 if outputs.is_empty() {
                     return Some(Amount::ZERO);
@@ -214,22 +242,25 @@ impl Transaction {
 
     /// Minimum required fee (in bits) given `min_base_fee_bits`:
     /// - `2x` base fee for `0`-output priority self-cancel (`BatchFastTransfer` with empty outputs);
-    /// - `1x` base fee for the first output plus `0.5x` base fee per extra output leaf on
-    ///   `BatchFastTransfer` (`k >= 1`) and `DirectStealthTransfer` (`k >= 1`);
+    /// - `1x` base fee for the first output plus `⌈0.5x⌉` base fee per extra output leaf on
+    ///   `BatchFastTransfer` (`k >= 1`) and `DirectStealthTransfer` (`k >= 1`) so extra outputs
+    ///   never cost `0` even when `min_base_fee_bits == 1`;
     /// - `1x` base fee otherwise.
-    pub fn required_min_fee_bits(&self, min_base_fee_bits: u64) -> u64 {
+    pub fn required_min_fee_bits(&self, min_base_fee_bits: u128) -> u128 {
         match &self.kind {
             TransactionKind::BatchFastTransfer { outputs, .. } => {
                 if outputs.is_empty() {
                     min_base_fee_bits.saturating_mul(2)
                 } else {
-                    let extra = outputs.len().saturating_sub(1) as u64;
-                    min_base_fee_bits.saturating_add(extra.saturating_mul(min_base_fee_bits / 2))
+                    let extra = outputs.len().saturating_sub(1) as u128;
+                    min_base_fee_bits
+                        .saturating_add(extra.saturating_mul(min_base_fee_bits.div_ceil(2)))
                 }
             }
             TransactionKind::DirectStealthTransfer { outputs, .. } if !outputs.is_empty() => {
-                let extra = outputs.len().saturating_sub(1) as u64;
-                min_base_fee_bits.saturating_add(extra.saturating_mul(min_base_fee_bits / 2))
+                let extra = outputs.len().saturating_sub(1) as u128;
+                min_base_fee_bits
+                    .saturating_add(extra.saturating_mul(min_base_fee_bits.div_ceil(2)))
             }
             _ => min_base_fee_bits,
         }

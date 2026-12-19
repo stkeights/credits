@@ -53,6 +53,7 @@
 //! Everything here is integer arithmetic on the arguments. Time reaches these functions as an
 //! argument; a node passes the time of the seal it is applying.
 
+use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -198,14 +199,17 @@ pub const fn validate_deadline(deadline_unix: u64, now_unix: u64) -> Result<(), 
 /// is a schedule [`validate_schedule`] accepted.
 pub fn tranche_amounts(pot: Amount, tranches: &[Tranche]) -> Vec<Amount> {
     let mut out = Vec::with_capacity(tranches.len());
-    let mut paid = 0u64;
+    let mut paid = 0u128;
     for (index, tranche) in tranches.iter().enumerate() {
         let bits = if index + 1 == tranches.len() {
             pot.bits().saturating_sub(paid)
         } else {
-            // A share is below 10,000, so the result is below the pot and fits a u64.
-            (u128::from(pot.bits()) * u128::from(tranche.share_bps) / u128::from(TOTAL_SHARE_BPS))
-                as u64
+            crate::amm_pools::mul_div_floor_u128(
+                pot.bits(),
+                u128::from(tranche.share_bps),
+                u128::from(TOTAL_SHARE_BPS),
+            )
+            .unwrap_or(0)
         };
         paid = paid.saturating_add(bits);
         out.push(Amount::from_bits(bits));
@@ -235,8 +239,11 @@ pub fn tranches_due(tranches: &[Tranche], now_unix: u64) -> usize {
 
 /// Everything pledged, or `None` if it does not fit an amount.
 pub fn total_pledged(pledges: &[(Address, Amount)]) -> Option<Amount> {
-    let sum: u128 = pledges.iter().map(|(_, a)| u128::from(a.bits())).sum();
-    u64::try_from(sum).ok().map(Amount::from_bits)
+    let mut sum = 0u128;
+    for (_, a) in pledges {
+        sum = sum.checked_add(a.bits())?;
+    }
+    Some(Amount::from_bits(sum))
 }
 
 /// Adds `amount` to what `backer` pledged. The list is kept in strictly increasing address
@@ -284,15 +291,15 @@ pub fn vetoed_weight(pledges: &[(Address, Amount)], vetoes: &[Address]) -> u128 
     vetoes
         .iter()
         .filter_map(|v| pledged_by(pledges, v))
-        .map(|a| u128::from(a.bits()))
+        .map(|a| a.bits())
         .sum()
 }
 
 /// Whether a veto passes: the vetoing backers weigh **strictly more than half** of everything
-/// pledged, that is `2 * vetoed > total`. Exactly half does not pass. Both weights are sums of
-/// 64-bit amounts, so doubling one cannot overflow 128 bits.
+/// pledged, that is `2 * vetoed > total` (equivalently `vetoed > total / 2`, which cannot overflow
+/// `u128`). Exactly half does not pass.
 pub const fn veto_passes(vetoed_weight_bits: u128, total_pledged_bits: u128) -> bool {
-    vetoed_weight_bits.saturating_mul(2) > total_pledged_bits
+    vetoed_weight_bits > total_pledged_bits / 2
 }
 
 /// Splits `unreleased` among the backers in proportion to what each pledged.
@@ -320,12 +327,11 @@ pub fn pro_rata_refund(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(pledges.len());
-    let mut given = 0u64;
+    let mut given = 0u128;
     for (backer, pledged) in pledges {
-        // The quotient is at most `pledged`, so it fits a u64, and the shares sum to at most
-        // `unreleased`.
-        let share = (u128::from(unreleased.bits()) * u128::from(pledged.bits())
-            / u128::from(total.bits())) as u64;
+        let share =
+            crate::amm_pools::mul_div_floor_u128(unreleased.bits(), pledged.bits(), total.bits())
+                .ok_or(MilestoneError::Amount)?;
         given += share;
         out.push((*backer, share));
     }
@@ -520,7 +526,7 @@ mod tests {
     }
 
     fn bits(n: u64) -> Amount {
-        Amount::from_bits(n)
+        Amount::from_bits(u128::from(n))
     }
 
     #[test]
@@ -700,7 +706,7 @@ mod tests {
             ] {
                 let amounts = tranche_amounts(bits(pot), schedule);
                 assert_eq!(amounts.len(), schedule.len());
-                let sum: u128 = amounts.iter().map(|a| u128::from(a.bits())).sum();
+                let sum: u128 = amounts.iter().map(|a| a.bits()).sum();
                 assert_eq!(sum, u128::from(pot), "pot {pot}");
                 assert_eq!(
                     released_amount(bits(pot), schedule, schedule.len()),
@@ -770,7 +776,7 @@ mod tests {
             Err(MilestoneError::Amount)
         );
         assert_eq!(
-            add_pledge(&mut pledges, addr(1), bits(u64::MAX - 22)),
+            add_pledge(&mut pledges, addr(1), Amount::from_bits(u128::MAX - 22)),
             Err(MilestoneError::Amount)
         );
         assert_eq!(pledges.len(), 3);
@@ -817,7 +823,7 @@ mod tests {
                 .collect();
             let refund = pro_rata_refund(bits(*unreleased), &pledges).unwrap();
             assert_eq!(refund.len(), pledges.len());
-            let sum: u128 = refund.iter().map(|(_, a)| u128::from(a.bits())).sum();
+            let sum: u128 = refund.iter().map(|(_, a)| a.bits()).sum();
             assert_eq!(sum, u128::from(*unreleased), "{amounts:?} {unreleased}");
             let total: u128 = amounts.iter().map(|a| u128::from(*a)).sum();
             for ((backer, got), (pledger, pledged)) in refund.iter().zip(&pledges) {
@@ -825,7 +831,7 @@ mod tests {
                 // Nobody gets more than they pledged, and nobody is more than one bit away
                 // from their exact share.
                 assert!(got <= pledged);
-                let floor = (u128::from(*unreleased) * u128::from(pledged.bits()) / total) as u64;
+                let floor = u128::from(*unreleased) * pledged.bits() / total;
                 assert!(got.bits() == floor || got.bits() == floor + 1);
             }
         }

@@ -35,17 +35,33 @@
 //! Payment channels: open, close with the payer's latest voucher (whole-bit or sub-bit), and
 //! reclaim by the payer after the grace period.
 
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::ToString;
+use alloc::vec;
+
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::paychan::{
-    ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, paychan_open_signing_digest,
-    paychan_reclaim_opens_at, verify_paychan_reclaim,
+    ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, is_valid_eltoo_replacement,
+    paychan_open_signing_digest, paychan_reclaim_opens_at, verify_paychan_reclaim,
 };
 use xcr_crypto::Signature;
-use xcr_primitives::{Amount, ChainDomain};
-use xcr_state::{LedgerState, StoredPayChannel, WalRecord};
+use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_state::{ArchivedAccountStub, LedgerState, StoredPayChannel, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, opened_marker, reject, unchanged};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{
+    Change, Ctx, Outcome, charge_split, check_expiry_bounds, debit_balance_checked, opened_marker,
+    reject, require_weight_fee, unchanged,
+};
+
+/// Returns whether an eltoo monotonic channel state replacement (`old_seq -> new_seq`) is valid
+/// (`E-05`).
+#[inline]
+pub const fn validate_eltoo_replacement(old_seq: u64, new_seq: u64) -> bool {
+    is_valid_eltoo_replacement(old_seq, new_seq)
+}
 
 /// `OpenPayChannel`: locks the deposit from the payer's Account in a channel to a registered
 /// payee, then records that the channel was opened.
@@ -80,9 +96,9 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         .is_some_and(|s| payer_pubkey.verify(expected_id.as_bytes(), &s));
     if !may_act(state, payer, payer_pubkey)
         || expected_id != *channel_id
-        || !sig_ok
         || deposit.is_zero()
-        || *fee < ctx.min_fee
+        || require_weight_fee(req, *fee, ctx).is_err()
+        || !sig_ok
     {
         return reject(
             state,
@@ -90,21 +106,18 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             "invalid PayChan open signature or params",
         );
     }
+    if let Err(err) = check_expiry_bounds(*expiry_unix, ctx.now_unix) {
+        return reject(state, *channel_id, err);
+    }
     if !state.accounts.contains_key(payee) {
         return reject(state, *channel_id, "payee Pocket must be registered first");
     }
     let Some(total_debit) = deposit.checked_add(*fee) else {
         return reject(state, *channel_id, "PayChan deposit overflow");
     };
-    let Some(payer_sp) = state.accounts.get(payer) else {
-        return reject(state, *channel_id, "payer Pocket not found");
-    };
-    let Some(new_payer_bal) = payer_sp.state.balance.checked_sub(total_debit) else {
-        return reject(
-            state,
-            *channel_id,
-            "insufficient Pocket balance for PayChan",
-        );
+    let new_payer_bal = match debit_balance_checked(state, payer, total_debit) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *channel_id, err),
     };
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
     let channel = StoredPayChannel {
@@ -136,12 +149,7 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 }
 
 /// `ClosePayChannel`: pays the channel out to the payer's whole-bit voucher.
-pub fn close(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    state: &LedgerState,
-    _ctx: &Ctx,
-) -> Outcome {
+pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::ClosePayChannel {
         channel_id,
         cumulative_amount,
@@ -176,7 +184,7 @@ pub fn close(
         Ok(bits) => bits,
         Err(e) => return reject(state, *channel_id, &e.to_string()),
     };
-    settle_channel(state, ch, target_settled, false, *cumulative_amount)
+    settle_channel(state, ch, target_settled, false, *cumulative_amount, ctx)
 }
 
 /// `ReclaimPayChannel`: the payer takes back what a channel still holds, only with the
@@ -206,7 +214,17 @@ pub fn reclaim(
             "PayChan already closed",
         );
     }
-    if !verify_paychan_reclaim(chain, channel_id, &ch.payer_pubkey, signature_bytes) {
+    // Verify reclaim against the payer's currently active key (not stale `ch.payer_pubkey`) so a
+    // key rotation never locks out a payer from reclaiming their channel.
+    let active_payer_pk = state
+        .key_records
+        .get(&ch.payer)
+        .map(|r| r.active_pubkey)
+        .or_else(|| state.accounts.get(&ch.payer).map(|a| a.public_key))
+        .unwrap_or(ch.payer_pubkey);
+    if !may_act(state, &ch.payer, &active_payer_pk)
+        || !verify_paychan_reclaim(chain, channel_id, &active_payer_pk, signature_bytes)
+    {
         return reject(state, *channel_id, "only the payer can reclaim a PayChan");
     }
     if ctx.now_unix < paychan_reclaim_opens_at(ch.expiry_unix) {
@@ -216,7 +234,7 @@ pub fn reclaim(
             "the payee may still close this PayChan: reclaim opens after the grace period",
         );
     }
-    settle_channel(state, ch, ch.settled_amount, true, Amount::ZERO)
+    settle_channel(state, ch, ch.settled_amount, true, Amount::ZERO, ctx)
 }
 
 /// `ClosePayChannelSubBit`: closes a channel with the payer's latest sub-bit voucher.
@@ -230,7 +248,7 @@ pub fn close_sub_bit(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     state: &LedgerState,
-    _ctx: &Ctx,
+    ctx: &Ctx,
 ) -> Outcome {
     let NodeRpcRequest::ClosePayChannelSubBit {
         channel_id,
@@ -266,7 +284,7 @@ pub fn close_sub_bit(
         Ok(bits) => bits,
         Err(e) => return reject(state, *channel_id, &e.to_string()),
     };
-    settle_channel(state, ch, target_settled, false, target_settled)
+    settle_channel(state, ch, target_settled, false, target_settled, ctx)
 }
 
 /// Pays a channel out up to `target_settled`, the new total the payee has been paid over the
@@ -284,6 +302,7 @@ fn settle_channel(
     target_settled: Amount,
     is_reclaim: bool,
     reported: Amount,
+    ctx: &Ctx,
 ) -> Outcome {
     let channel_id = ch.channel_id;
     let payee_delta = target_settled
@@ -291,48 +310,66 @@ fn settle_channel(
         .unwrap_or(Amount::ZERO);
     let remaining_escrow = ch.deposit.checked_sub(payee_delta).unwrap_or(Amount::ZERO);
     let finalize_close = is_reclaim || remaining_escrow.is_zero() || ch.payer == ch.payee;
+    // Prevent zero-fee 1-bit partial-close DoS: non-final partial claims must move at least
+    // `ctx.min_fee`, deducted from the settled delta.
+    let fee = if !finalize_close {
+        if payee_delta < ctx.min_fee {
+            return reject(
+                state,
+                channel_id,
+                "partial PayChan close delta must be at least min_fee",
+            );
+        }
+        ctx.min_fee
+    } else {
+        Amount::ZERO
+    };
+    let payee_credit = payee_delta.checked_sub(fee).unwrap_or(Amount::ZERO);
     let refund = if finalize_close {
         remaining_escrow
     } else {
         Amount::ZERO
     };
-    // Money leaving the channel must have an Account to land in: a credit to a missing Account
-    // would vanish. The channel stays as it is until both parties have one.
-    if (!payee_delta.is_zero() && !state.accounts.contains_key(&ch.payee))
-        || ((finalize_close || !refund.is_zero()) && !state.accounts.contains_key(&ch.payer))
-    {
-        return reject(
-            state,
-            channel_id,
-            "a party to this channel has no Pocket to be paid into",
-        );
-    }
-    let mut updates = Vec::new();
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut archived_stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
     if ch.payer == ch.payee {
-        if finalize_close && let Some(sp) = state.accounts.get(&ch.payer) {
-            let Some(new_bal) = sp.state.balance.checked_add(ch.deposit) else {
-                return reject(state, channel_id, "PayChan settlement balance overflow");
-            };
-            updates.push((ch.payer, new_bal));
+        if finalize_close
+            && let Err(err) = credit_account_or_archived(
+                state,
+                &mut accounts,
+                &mut archived_stubs,
+                &ch.payer,
+                ch.deposit,
+            )
+        {
+            return reject(state, channel_id, err);
         }
     } else {
-        if !payee_delta.is_zero()
-            && let Some(sp) = state.accounts.get(&ch.payee)
+        if !payee_credit.is_zero()
+            && let Err(err) = credit_account_or_archived(
+                state,
+                &mut accounts,
+                &mut archived_stubs,
+                &ch.payee,
+                payee_credit,
+            )
         {
-            let Some(new_bal) = sp.state.balance.checked_add(payee_delta) else {
-                return reject(state, channel_id, "PayChan payee balance overflow");
-            };
-            updates.push((ch.payee, new_bal));
+            return reject(state, channel_id, err);
         }
         if !refund.is_zero()
-            && let Some(sp) = state.accounts.get(&ch.payer)
+            && let Err(err) = credit_account_or_archived(
+                state,
+                &mut accounts,
+                &mut archived_stubs,
+                &ch.payer,
+                refund,
+            )
         {
-            let Some(new_bal) = sp.state.balance.checked_add(refund) else {
-                return reject(state, channel_id, "PayChan payer refund balance overflow");
-            };
-            updates.push((ch.payer, new_bal));
+            return reject(state, channel_id, err);
         }
     }
+    let fs = (!fee.is_zero()).then(|| charge_split(ctx.legacy_supply_floor_bps, fee));
+    let fee_burned = fs.map_or(Amount::ZERO, |s| s.burned);
     let mut updated_ch = ch.clone();
     updated_ch.settled_amount = target_settled;
     updated_ch.closed = finalize_close;
@@ -341,13 +378,15 @@ fn settle_channel(
     } else {
         remaining_escrow
     };
+    let mut records = vec![WalRecord::UpsertPayChan {
+        channel: updated_ch,
+        account_updates: accounts.into_iter().collect(),
+        fee_burned,
+    }];
+    records.extend(archive_stub_record(archived_stubs));
     Change::receipt(
-        vec![WalRecord::UpsertPayChan {
-            channel: updated_ch,
-            account_updates: updates,
-            fee_burned: Amount::ZERO,
-        }],
-        None,
+        records,
+        fs,
         channel_id,
         reported,
         format!(

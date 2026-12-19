@@ -81,6 +81,8 @@ fn sealed(
         verified_weight: weight,
         signal_bits: bits,
         reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
     };
     let key = PublicKey {
         scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
@@ -127,4 +129,17 @@ fn stale_releases_are_discounted_in_the_signalling_tally_and_recent_ones_are_not
         }
         other => panic!("zeroed version byte bypassed zombie decay: {other:?}"),
     }
+}
+
+#[test]
+fn holder_signal_requires_matching_authoritative_pool_value_and_unique_nullifier() {
+    let mut rules = schedule();
+    let version = rules.entries().last().unwrap().rules.version;
+    let pool_value: u128 = 50_000_000_000_000;
+    let nf = [0x42; 32];
+
+    assert!(!rules.record_holder_signal(version, nf, 1_000, false, 0, 0));
+    assert!(!rules.record_holder_signal(version, nf, 1_000, false, pool_value - 1, pool_value));
+    assert!(rules.record_holder_signal(version, nf, 1_000, false, pool_value, pool_value));
+    assert!(!rules.record_holder_signal(version, nf, 1_000, false, pool_value, pool_value));
 }

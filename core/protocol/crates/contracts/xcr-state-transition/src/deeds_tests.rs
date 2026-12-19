@@ -96,7 +96,7 @@ fn deed_mint_writes_one_record_and_splits_its_fee() {
             "art",
             "first",
             content_hash,
-            ctx.min_fee,
+            crate::test_fee(&ctx),
             [1; 16],
         )
         .unwrap();
@@ -110,12 +110,12 @@ fn deed_mint_writes_one_record_and_splits_its_fee() {
             collection: "art".to_owned(),
             title: "first".to_owned(),
             content_hash,
-            fee: ctx.min_fee,
+            fee: crate::test_fee(&ctx),
             salt: [1; 16],
             signature_bytes,
         };
         let change = write(crate::execute(&chain, &req, &state, &ctx));
-        let split = crate::charge_split(floor, ctx.min_fee);
+        let split = crate::charge_split(floor, crate::test_fee(&ctx));
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::UpsertDeedOrEndorsement {
@@ -136,7 +136,7 @@ fn deed_mint_writes_one_record_and_splits_its_fee() {
                 actor,
                 Amount::from_credits(50)
                     .unwrap()
-                    .checked_sub(ctx.min_fee)
+                    .checked_sub(crate::test_fee(&ctx))
                     .unwrap()
             )
         );

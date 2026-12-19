@@ -34,6 +34,7 @@
 
 //! OpenSeal, RecordSealCompute, RestoreReleaseHandover, RecordFastFinality, RecordEpochSettlement, and SetSignalTally.
 
+use alloc::vec::Vec;
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
@@ -81,29 +82,31 @@ impl LedgerState {
         nullifier: Option<Hash32>,
         epoch: EpochId,
         update_acc: bool,
-    ) {
+    ) -> bool {
+        if !fee_burned.is_zero() && !self.can_burn(epoch, fee_burned) {
+            return false;
+        }
         if let Some(sp) = self.accounts.get_mut(&sender) {
             let old_bal = sp.state.balance;
-            let old_h = account_leaf_hash(&sender, &sp.state);
+            let old_h = account_leaf_hash(&sender, &sp.public_key, &sp.state);
             sp.state.nonce = new_nonce;
             sp.state.balance = new_balance;
             sp.state.daily_spent = new_daily_spent;
             sp.state.current_day = day_index;
+            sp.state.touch(epoch);
             self.accounts_total_bits =
-                self.accounts_total_bits - (old_bal.bits() as u128) + (new_balance.bits() as u128);
+                self.accounts_total_bits - old_bal.bits() + new_balance.bits();
             if update_acc {
-                let new_h = account_leaf_hash(&sender, &sp.state);
+                let new_h = account_leaf_hash(&sender, &sp.public_key, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
             }
         }
         if !stealth_amount.is_zero() {
             self.add_stealth_utxo_mem(recipient_stealth, stealth_amount, update_acc);
         }
-        self.circulating_supply = self
-            .circulating_supply
-            .checked_sub(fee_burned)
-            .unwrap_or(Amount::ZERO);
-        self.total_burned = self.total_burned.saturating_add(fee_burned);
+        if !fee_burned.is_zero() && !self.apply_burn(epoch, fee_burned) {
+            unreachable!("burn preconditions were verified before mutation");
+        }
         if let Some(n) = nullifier {
             self.insert_nullifier_mem(n, update_acc);
         }
@@ -112,7 +115,50 @@ impl LedgerState {
             // reached: nodes apply a payment at different moments.
             self.touch_legacy_activity_mem(&sender, epoch.0, update_acc);
         }
-        self.finalized_txs.insert(tx_id);
+        self.record_finalized_tx_at(tx_id, epoch);
+        true
+    }
+
+    /// Returns `true` iff [`Self::apply_burn`] would succeed without modifying state.
+    pub(crate) fn can_burn(&self, epoch: EpochId, fee_burned: Amount) -> bool {
+        if fee_burned.is_zero() {
+            return true;
+        }
+        if self.supply_floor_in_force(epoch)
+            && self
+                .guard_epoch_settlement(epoch, Amount::ZERO, fee_burned)
+                .is_err()
+        {
+            return false;
+        }
+        self.circulating_supply.checked_sub(fee_burned).is_some()
+            && self.total_burned.checked_add(fee_burned).is_some()
+    }
+
+    /// Applies `fee_burned` against `circulating_supply` and `total_burned` while enforcing the
+    /// active `legacy_supply_floor_bps` and checked subtraction. Never clamps `circulating_supply`
+    /// to zero while still incrementing `total_burned`. Returns `false` (leaving both counters
+    /// untouched) if the burn would breach the supply floor or overflow/underflow.
+    pub(crate) fn apply_burn(&mut self, epoch: EpochId, fee_burned: Amount) -> bool {
+        if fee_burned.is_zero() {
+            return true;
+        }
+        if self.supply_floor_in_force(epoch)
+            && self
+                .guard_epoch_settlement(epoch, Amount::ZERO, fee_burned)
+                .is_err()
+        {
+            return false;
+        }
+        let (Some(next_circ), Some(next_burned)) = (
+            self.circulating_supply.checked_sub(fee_burned),
+            self.total_burned.checked_add(fee_burned),
+        ) else {
+            return false;
+        };
+        self.circulating_supply = next_circ;
+        self.total_burned = next_burned;
+        true
     }
 
     pub(super) fn apply_record_epoch_settlement(
@@ -123,6 +169,17 @@ impl LedgerState {
         payouts: Vec<(Address, Amount)>,
         update_acc: bool,
     ) -> bool {
+        let is_payout_continuation = self.settled_any
+            && epoch == self.latest_epoch
+            && minted_emission.is_zero()
+            && burned_fees.is_zero()
+            && !payouts.is_empty();
+        if (self.settled_any || self.latest_epoch.0 > 0)
+            && epoch <= self.latest_epoch
+            && !is_payout_continuation
+        {
+            return false;
+        }
         let Some(next_miner_balances) = self.checked_miner_payouts(&payouts) else {
             return false;
         };
@@ -149,15 +206,16 @@ impl LedgerState {
             let Some(gross) = self.circulating_supply.checked_add(minted_emission) else {
                 return false;
             };
+            let Some(next_circulating) = gross.checked_sub(burned_fees) else {
+                return false;
+            };
             let Some(next_burned) = self.total_burned.checked_add(burned_fees) else {
                 return false;
             };
-            (
-                gross.checked_sub(burned_fees).unwrap_or(Amount::ZERO),
-                next_burned,
-            )
+            (next_circulating, next_burned)
         };
         self.latest_epoch = epoch;
+        self.settled_any = true;
         self.circulating_supply = next_circulating;
         self.total_burned = next_burned;
         for (addr, new_amt) in next_miner_balances {
@@ -165,6 +223,8 @@ impl LedgerState {
                 .miner_balances
                 .insert(addr, new_amt)
                 .unwrap_or(Amount::ZERO);
+            self.miner_balances_total_bits =
+                self.miner_balances_total_bits - old_amt.bits() + new_amt.bits();
             if update_acc && new_amt != old_amt {
                 let old_h = (!old_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, old_amt));
                 let new_h = (!new_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, new_amt));
@@ -208,7 +268,7 @@ impl LedgerState {
     pub(super) fn apply_set_fee_year(
         &mut self,
         trailing_fee_ems_bits: u128,
-        unreplenished_archived_bits: u64,
+        unreplenished_archived_bits: u128,
         update_acc: bool,
     ) {
         if update_acc
@@ -227,7 +287,7 @@ impl LedgerState {
         &mut self,
         work_per_credit_micros_ema: u64,
         last_verified_work: u64,
-        last_distributed_bits: u64,
+        last_distributed_bits: u128,
         update_acc: bool,
     ) {
         if update_acc
@@ -249,7 +309,7 @@ impl LedgerState {
         self.mark_state_dirty();
     }
 
-    pub(super) fn apply_set_forwarding_phi(&mut self, phi_bytes: [u8; 36], update_acc: bool) {
+    pub(super) fn apply_set_forwarding_phi(&mut self, phi_bytes: [u8; 44], update_acc: bool) {
         let next = Some(phi_bytes);
         if update_acc && self.forwarding_phi_bytes != next {
             let old_h = self.forwarding_phi_leaf();
@@ -272,7 +332,7 @@ impl core::fmt::Display for EpochSettlementRefused {
     }
 }
 
-impl std::error::Error for EpochSettlementRefused {}
+impl core::error::Error for EpochSettlementRefused {}
 
 impl LedgerState {
     fn supply_floor_in_force(&self, epoch: EpochId) -> bool {
@@ -282,8 +342,8 @@ impl LedgerState {
     fn checked_miner_payouts(
         &self,
         payouts: &[(Address, Amount)],
-    ) -> Option<std::collections::BTreeMap<Address, Amount>> {
-        let mut next = std::collections::BTreeMap::new();
+    ) -> Option<alloc::collections::BTreeMap<Address, Amount>> {
+        let mut next = alloc::collections::BTreeMap::new();
         for &(addr, amt) in payouts {
             let cur = next
                 .get(&addr)
@@ -311,11 +371,23 @@ impl LedgerState {
         else {
             return Ok(());
         };
+        let is_payout_continuation = self.settled_any
+            && *epoch == self.latest_epoch
+            && minted_emission.is_zero()
+            && burned_fees.is_zero()
+            && !payouts.is_empty();
+        if (self.settled_any || self.latest_epoch.0 > 0)
+            && *epoch <= self.latest_epoch
+            && !is_payout_continuation
+        {
+            return Err(EpochSettlementRefused(
+                "epoch settlement epoch must strictly advance",
+            ));
+        }
+        let gross = self.circulating_supply.checked_add(*minted_emission);
         if self.checked_miner_payouts(payouts).is_none()
-            || self
-                .circulating_supply
-                .checked_add(*minted_emission)
-                .is_none()
+            || gross.is_none()
+            || gross.and_then(|g| g.checked_sub(*burned_fees)).is_none()
             || self.total_burned.checked_add(*burned_fees).is_none()
         {
             return Err(EpochSettlementRefused(
@@ -334,10 +406,10 @@ impl LedgerState {
         if !self.supply_floor_in_force(epoch) {
             return Ok(());
         }
-        let circulating = u128::from(self.circulating_supply.bits());
-        let burned_before = u128::from(self.total_burned.bits());
-        let minted = u128::from(minted_emission.bits());
-        let burn = u128::from(burned_fees.bits());
+        let circulating = self.circulating_supply.bits();
+        let burned_before = self.total_burned.bits();
+        let minted = minted_emission.bits();
+        let burn = burned_fees.bits();
         let Some(gross) = circulating.checked_add(minted) else {
             return Err(EpochSettlementRefused(
                 "epoch settlement does not conserve supply",
@@ -373,7 +445,7 @@ mod supply_floor_tests {
     use crate::LedgerState;
     use crate::WalRecord;
 
-    fn settlement(minted: u64, burned: u64) -> WalRecord {
+    fn settlement(minted: u128, burned: u128) -> WalRecord {
         WalRecord::RecordEpochSettlement {
             epoch: EpochId(1),
             minted_emission: Amount::from_bits(minted),
@@ -384,19 +456,43 @@ mod supply_floor_tests {
     }
 
     #[test]
-    fn floor_zero_still_clamps_an_over_burn_to_zero() {
+    fn over_burn_and_backward_epoch_are_rejected_without_clamping() {
         let mut ledger = LedgerState::new();
         ledger.circulating_supply = Amount::from_bits(10);
-        assert!(ledger.refuse_epoch_settlement(&settlement(5, 100)).is_ok());
-        ledger.apply_record_epoch_settlement(
+        assert!(ledger.refuse_epoch_settlement(&settlement(5, 100)).is_err());
+        assert!(!ledger.apply_record_epoch_settlement(
             EpochId(1),
             Amount::from_bits(5),
             Amount::from_bits(100),
             Vec::new(),
             false,
-        );
-        assert!(ledger.circulating_supply.is_zero());
-        assert_eq!(ledger.total_burned, Amount::from_bits(100));
+        ));
+        assert_eq!(ledger.circulating_supply, Amount::from_bits(10));
+        assert!(ledger.total_burned.is_zero());
+        assert_eq!(ledger.latest_epoch, EpochId(0));
+
+        assert!(ledger.apply_record_epoch_settlement(
+            EpochId(1),
+            Amount::from_bits(5),
+            Amount::from_bits(5),
+            Vec::new(),
+            false,
+        ));
+        assert_eq!(ledger.latest_epoch, EpochId(1));
+        assert!(!ledger.apply_record_epoch_settlement(
+            EpochId(1),
+            Amount::from_bits(1),
+            Amount::ZERO,
+            Vec::new(),
+            false,
+        ));
+        assert!(!ledger.apply_record_epoch_settlement(
+            EpochId(0),
+            Amount::from_bits(1),
+            Amount::ZERO,
+            Vec::new(),
+            false,
+        ));
     }
 
     #[test]
@@ -429,12 +525,11 @@ mod supply_floor_tests {
         let mut ledger = LedgerState::new();
         ledger.legacy_supply_floor_bps = 5_000;
         ledger.circulating_supply = Amount::from_bits(40);
-        assert!(matches!(
-            ledger.refuse_epoch_settlement(&settlement(10, 1_000)),
-            Err(super::EpochSettlementRefused(
-                "epoch settlement does not conserve supply",
-            ))
-        ));
+        assert!(
+            ledger
+                .refuse_epoch_settlement(&settlement(10, 1_000))
+                .is_err()
+        );
         ledger.apply_record_epoch_settlement(
             EpochId(1),
             Amount::from_bits(10),

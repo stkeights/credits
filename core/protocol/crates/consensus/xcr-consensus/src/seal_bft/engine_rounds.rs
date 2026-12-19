@@ -36,8 +36,17 @@
 //! deciding.
 
 use super::*;
+use alloc::vec::Vec;
 
 impl SealEngine {
+    #[inline]
+    pub(super) fn is_pruned_past_round(&self, round: u32) -> bool {
+        let keep_floor = self.round.saturating_sub(2);
+        round < keep_floor
+            && self.locked.map(|(r, _)| r) != Some(round)
+            && self.valid.map(|(r, _)| r) != Some(round)
+    }
+
     pub(super) fn schedule(&self, round: u32, step: SealStep, actions: &mut Vec<SealAction>) {
         actions.push(SealAction::ScheduleTimeout {
             round,
@@ -52,6 +61,15 @@ impl SealEngine {
         }
         self.round = round;
         self.step = SealStep::Propose;
+        // Prune proposals and votes for rounds strictly below `round - 2`, always retaining the
+        // locked and valid rounds needed for polka verification and gossip catch-up.
+        let keep_round = round.saturating_sub(2);
+        let locked_r = self.locked.map(|(r, _)| r);
+        let valid_r = self.valid.map(|(r, _)| r);
+        self.proposals
+            .retain(|&r, _| r >= keep_round || locked_r == Some(r) || valid_r == Some(r));
+        self.votes
+            .retain(|&(r, _), _| r >= keep_round || locked_r == Some(r) || valid_r == Some(r));
         // H-3: Keep only the highest signed round (<= 2 entries) so `signed` stays bounded while
         // never dropping `resume()` back to round 0 if we restart before signing in `round`.
         if let Some(keep_floor) = self.signed.keys().map(|(r, _)| *r).max() {
@@ -100,6 +118,12 @@ impl SealEngine {
         self.signed.insert(key, seal_id);
         self.signed_metadata
             .retain(|k, _| self.signed.contains_key(k));
+        // Atomically persist V3 vote metadata (`reported_unix`, `wide_state_commitment`) inside
+        // `signed_metadata` BEFORE emitting `SealAction::Vote` so a host crash between signing
+        // and `on_vote` cannot cause self-equivocation on restart.
+        let pending_unix = self.pending_reported_unix;
+        let pending_wide = self.pending_wide_state_commitment;
+        self.record_signed_vote_metadata(cur_round, kind, pending_unix, pending_wide);
         actions.push(SealAction::Vote {
             round: self.round,
             kind,
@@ -212,7 +236,7 @@ impl SealEngine {
                 Some((*round, self.committee.get_member(validator)?.weight))
             })
             .collect();
-        ahead.sort_by_key(|(round, _)| std::cmp::Reverse(*round));
+        ahead.sort_by_key(|(round, _)| core::cmp::Reverse(*round));
         let mut weight = 0u128;
         for (round, w) in ahead {
             weight += u128::from(w);
