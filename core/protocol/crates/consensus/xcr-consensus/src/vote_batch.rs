@@ -66,8 +66,10 @@ const VOTE_TAG: &str = "XCR.CONSENSUS.BATCH_VOTE.V2";
 pub const MAX_VOTE_BATCH: usize = 1_024;
 /// Proof depth for [`MAX_VOTE_BATCH`] leaves (`ceil(log2(1024))`).
 pub const MAX_PROOF_DEPTH: usize = 10;
-/// Longest accepted vote signature (a hybrid validator key with its embedded key bundle).
-pub const MAX_VOTE_SIGNATURE_BYTES: usize = xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+/// Longest accepted batch vote signature (`36,864 B` = `36 KiB`) (`[E-04]`), accommodating
+/// post-lattice `SLH-DSA-256s` (`0x07`, `29,857 B`) alongside `HybridSchnorr25519MlDsa65`,
+/// `HybridMlDsa87`, and `SLH-DSA-128s`.
+pub const MAX_VOTE_SIGNATURE_BYTES: usize = 36_864;
 
 fn leaf(tx_id: &Hash32) -> Hash32 {
     domain_hash(LEAF_TAG, &[tx_id.as_bytes()])
@@ -316,15 +318,30 @@ impl BatchVote {
         }
         let sig = Signature::from_bytes(&self.signature)?;
         let msg = batch_vote_message(chain, committee.epoch, &root);
-        // Hybrid validators' votes carry no key bundle: it comes from the committee's registry.
-        let valid = if member.public_key.scheme == SignatureScheme::HybridSchnorr25519MlDsa65 {
-            committee.key_bundle(&self.validator).is_some_and(|bundle| {
-                member
-                    .public_key
-                    .verify_with_key_bundle(msg.as_bytes(), &sig, bundle)
-            })
-        } else {
-            member.public_key.verify(msg.as_bytes(), &sig)
+        // Hybrid ML-DSA-65 validators' votes carry no key bundle: it comes from the committee's
+        // registry. Hybrid ML-DSA-87 uses `key_bundle87` if attached or embedded key bytes;
+        // post-lattice SLH-DSA-128s/f and SLH-DSA-256s (`0x07`, 29,857 B) verify directly (`[E-04]`).
+        let valid = match member.public_key.scheme {
+            SignatureScheme::HybridSchnorr25519MlDsa65 => {
+                committee.key_bundle(&self.validator).is_some_and(|bundle| {
+                    member
+                        .public_key
+                        .verify_with_key_bundle(msg.as_bytes(), &sig, bundle)
+                })
+            }
+            SignatureScheme::HybridMlDsa87 => {
+                if let Some(bundle87) = committee.key_bundle87(&self.validator) {
+                    member
+                        .public_key
+                        .verify_with_key_bundle87(msg.as_bytes(), &sig, bundle87, None)
+                } else {
+                    member.public_key.verify(msg.as_bytes(), &sig)
+                }
+            }
+            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
+                member.public_key.verify(msg.as_bytes(), &sig)
+            }
+            _ => member.public_key.verify(msg.as_bytes(), &sig),
         };
         if !valid {
             return None;
@@ -773,5 +790,50 @@ mod tests {
             genuine.verify(&other_id, &comm, &txs[0], Some(&mut cache)),
             None
         );
+    }
+
+    #[test]
+    fn e04_slh_dsa_256s_batch_vote_and_quorum_certificate_verify_and_roundtrip() {
+        const { assert!(MAX_VOTE_SIGNATURE_BYTES >= 36_864) };
+        let mut kps: Vec<Keypair> = (0..3u8)
+            .map(|i| Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x50 + i; 32]))
+            .collect();
+        let members: Vec<crate::QuorumMember> = kps
+            .iter()
+            .map(|kp| crate::QuorumMember {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                weight: 100,
+                wan_rtt_ms: 50,
+            })
+            .collect();
+        let comm = QuorumCommittee::new(EpochId(3), members);
+        assert!(QuorumCommittee::is_post_quantum_validator_scheme(
+            SignatureScheme::SlhDsa256s
+        ));
+
+        let txs = ids(4);
+        let batch = VoteBatch::new(txs.clone()).unwrap();
+        let mut votes = Vec::new();
+        for kp in &mut kps {
+            let sig = batch.sign(kp, CHAIN, EpochId(3));
+            assert_eq!(sig.len(), 29_857);
+            assert!(sig.len() <= MAX_VOTE_SIGNATURE_BYTES);
+            let v = batch.vote(1, kp.address(), &sig).unwrap();
+            assert_eq!(v.verify(CHAIN, &comm, &txs[1], None), Some(100));
+            votes.push((v, 100));
+        }
+
+        let qc = QuorumCertificate::minimal(EpochId(3), votes, comm.quorum_threshold());
+        assert!(qc.verify(CHAIN, &comm, &txs[1], None));
+
+        let mut wire = Vec::new();
+        qc.encode_into(&mut wire);
+        let mut pos = 0;
+        let decoded =
+            QuorumCertificate::decode_from(&wire, &mut pos).expect("SLH-DSA-256s QC decodes");
+        assert_eq!(pos, wire.len());
+        assert_eq!(decoded, qc);
+        assert!(decoded.verify(CHAIN, &comm, &txs[1], None));
     }
 }

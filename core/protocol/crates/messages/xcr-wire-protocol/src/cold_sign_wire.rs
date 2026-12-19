@@ -56,10 +56,10 @@ pub use xcr_contracts::multipart_qr::{
     TEXT_PARTS_DOMAIN, parse_part, split_into_parts,
 };
 use xcr_crypto::{
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, MAX_MULTISIG_SIGNATURE_BYTES, MAX_STEALTH_MEMO_BYTES,
-    PublicKey, STEALTH_META_ADDRESS_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, Signature,
-    StealthMetaAddress, StealthViewKey, domain_hash, verify_account_spend, zeroize_bytes,
-    zeroize_slice, zeroize_vec,
+    HYBRID_SIGNATURE_WITH_KEY_BYTES, MAX_STEALTH_MEMO_BYTES, PublicKey,
+    SLH_DSA_256S_WIRE_SIG_BYTES, SLH_DSA_SHAKE_128F_SIG_BYTES, SLH_DSA_SHAKE_128S_SIG_BYTES,
+    STEALTH_META_ADDRESS_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, Signature, StealthMetaAddress,
+    StealthViewKey, domain_hash, verify_account_spend, zeroize_bytes, zeroize_slice, zeroize_vec,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
 
@@ -151,14 +151,20 @@ pub fn require_quantum_safe_account(account_key: &PublicKey) -> Result<(), ColdS
     }
 }
 
-fn is_self_contained_hybrid(signature: &Signature) -> bool {
-    matches!(
-        signature,
-        Signature::Hybrid {
-            key_bundle: Some(_),
-            ..
+fn is_self_contained_agile_pq(signature: &Signature) -> bool {
+    match signature {
+        Signature::Hybrid { key_bundle, .. } => key_bundle.is_some(),
+        Signature::Hybrid87 { key_bundle, .. } => key_bundle.is_some(),
+        Signature::SlhDsa(raw) => {
+            matches!(
+                raw.len(),
+                SLH_DSA_SHAKE_128S_SIG_BYTES | SLH_DSA_SHAKE_128F_SIG_BYTES
+            ) || raw.len() + 1 == SLH_DSA_256S_WIRE_SIG_BYTES
         }
-    )
+        Signature::FastSchnorr { .. } | Signature::PqWots { .. } | Signature::Multisig { .. } => {
+            false
+        }
+    }
 }
 
 /// Normalizes a cold transfer memo to trimmed UTF-8 truncated at a char boundary to
@@ -364,21 +370,22 @@ impl SignedColdTransfer {
     pub const PREFIX: &'static str = "xcrsigned2_";
     pub const RETIRED_PREFIX: &'static str = "xcrsigned1_";
     pub const SINGLE_KEY_RAW_LEN: usize = 32 + HYBRID_SIGNATURE_WITH_KEY_BYTES;
-    pub const MAX_RAW_LEN: usize = 32 + MAX_MULTISIG_SIGNATURE_BYTES;
+    /// Fits single-signer `SLH-DSA-256s` (`29,857 B`), 8-of-8 `HybridMlDsa87`, and up to 4-member
+    /// `SLH-DSA-256s` multisig replies inside [`MAX_PARTS`] (`250`) QR frames (`[E-04]`).
+    pub const MAX_RAW_LEN: usize = 32 + 144 * 1024;
     pub const SINGLE_KEY_QR_PARTS: usize =
         reply_chars(Self::SINGLE_KEY_RAW_LEN).div_ceil(QR_PART_CHARS);
     pub const MAX_QR_PARTS: usize = reply_chars(Self::MAX_RAW_LEN).div_ceil(QR_PART_CHARS);
 
     pub fn new(tx_id: Hash32, signature: Signature) -> Result<Self, ColdSignError> {
         let quantum_safe = match &signature {
-            Signature::Hybrid { .. } => is_self_contained_hybrid(&signature),
+            Signature::Hybrid { .. } | Signature::Hybrid87 { .. } | Signature::SlhDsa(_) => {
+                is_self_contained_agile_pq(&signature)
+            }
             Signature::Multisig { shares, .. } => {
-                !shares.is_empty() && shares.iter().all(|(_, s)| is_self_contained_hybrid(s))
+                !shares.is_empty() && shares.iter().all(|(_, s)| is_self_contained_agile_pq(s))
             }
-            Signature::Hybrid87 { key_bundle, .. } => key_bundle.is_some(),
-            Signature::FastSchnorr { .. } | Signature::PqWots { .. } | Signature::SlhDsa(_) => {
-                false
-            }
+            Signature::FastSchnorr { .. } | Signature::PqWots { .. } => false,
         };
         if quantum_safe {
             Ok(Self { tx_id, signature })
@@ -732,22 +739,27 @@ const _: () = assert!(SignedColdClaims::MAX_QR_PARTS <= MAX_PARTS);
 pub const RESERVES_REPORT_PREFIX: &str = "xcrreserves1_";
 /// Text prefix of one customer's proof-of-reserves Merkle-sum inclusion entry.
 pub const RESERVES_ENTRY_PREFIX: &str = "xcrreserve1_";
-/// Current wire version of [`ReservesEntryWire`] (`2`).
-pub const RESERVES_ENTRY_VERSION: u8 = 2;
-/// Current wire version of [`ReservesReportWire`] (`3`).
-pub const RESERVES_REPORT_VERSION: u8 = 3;
-/// Most customers (leaves) a report may list.
-pub const MAX_RESERVES_LEAVES: usize = 200_000;
+/// Legacy V2 wire version of [`ReservesEntryWire`] (`u32` leaf index).
+pub const RESERVES_ENTRY_VERSION_V2: u8 = 2;
+/// Current wire version of [`ReservesEntryWire`] (`3`: `u64` leaf index, `[H-01]`).
+pub const RESERVES_ENTRY_VERSION: u8 = 3;
+/// Legacy V3 wire version of [`ReservesReportWire`] (`u32` entry count).
+pub const RESERVES_REPORT_VERSION_V3: u8 = 3;
+/// Current wire version of [`ReservesReportWire`] (`4`: `u64` entry count, `[H-01]`).
+pub const RESERVES_REPORT_VERSION: u8 = 4;
+/// Most customers (leaves) a report may list (`1,000,000,000`+ capable `u64` ceiling, `[H-01]`).
+pub const MAX_RESERVES_LEAVES: u64 = 1u64 << 40;
 /// Most accounts a report may count as assets.
 pub const MAX_RESERVES_ADDRESSES: usize = 64;
 /// Longest report label (shop name).
 pub const MAX_RESERVES_LABEL_BYTES: usize = 64;
 /// Longest customer id the shop may use.
 pub const MAX_CUSTOMER_ID_BYTES: usize = 128;
-/// Maximum byte length of an `xcrown1_` ownership proof string in a report.
-pub const MAX_OWNERSHIP_PROOF_CHARS: usize = 32_768;
-/// Maximum customer Merkle-sum tree depth (`32`).
-pub const MAX_RESERVES_TREE_DEPTH: usize = 32;
+/// Maximum byte length of an `xcrown1_` ownership proof string in a report (`128 KiB`, sized for
+/// `SLH-DSA-256s` proofs, `[E-04]`).
+pub const MAX_OWNERSHIP_PROOF_CHARS: usize = 128 * 1024;
+/// Maximum customer Merkle-sum tree depth (`40`: up to `2^40` leaves, `[H-01]`).
+pub const MAX_RESERVES_TREE_DEPTH: usize = 40;
 /// Maximum 60-bit note/liability value (`2^60 - 1`).
 pub const MAX_RESERVES_NOTE_VALUE: u64 = (1u64 << 60) - 1;
 /// Goldilocks prime modulus `P = 2^64 - 2^32 + 1`.
@@ -807,7 +819,7 @@ pub fn reserves_report_challenge(
     label: &str,
     as_of_unix: u64,
     pq_customer_tree_root: &[u8; 32],
-    entry_count: u32,
+    entry_count: u64,
     asset_total: Amount,
 ) -> String {
     format!(
@@ -840,12 +852,12 @@ pub struct AssetClaimWire {
     pub ownership_proof: String,
 }
 
-/// Pure wire representation of a V3 `xcrreserves1_` proof-of-reserves report.
+/// Pure wire representation of a V4 `xcrreserves1_` proof-of-reserves report (`u64` entry count).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReservesReportWire {
     pub label: String,
     pub as_of_unix: u64,
-    pub entry_count: u32,
+    pub entry_count: u64,
     pub assets: Vec<AssetClaimWire>,
     pub surplus_proof: Vec<u8>,
 }
@@ -876,13 +888,18 @@ impl ReservesReportWire {
 
     pub fn from_bytes(raw: &[u8]) -> Result<Self, ReservesWireError> {
         let mut r = ReservesReader::new(raw);
-        if r.u8()? != RESERVES_REPORT_VERSION {
+        let version = r.u8()?;
+        if version != RESERVES_REPORT_VERSION && version != RESERVES_REPORT_VERSION_V3 {
             return Err(ReservesWireError);
         }
         let label = r.str8()?;
         let as_of_unix = r.u64()?;
-        let entry_count = r.u32()?;
-        if entry_count == 0 || (entry_count as usize) > MAX_RESERVES_LEAVES {
+        let entry_count = if version == RESERVES_REPORT_VERSION {
+            r.u64()?
+        } else {
+            u64::from(r.u32()?)
+        };
+        if entry_count == 0 || entry_count > MAX_RESERVES_LEAVES {
             return Err(ReservesWireError);
         }
         let m = r.u8()? as usize;
@@ -939,12 +956,12 @@ pub struct ReservesSiblingWire {
     pub sum_bits: u64,
 }
 
-/// Pure wire representation of a V2 `xcrreserve1_` customer Merkle-sum inclusion entry.
+/// Pure wire representation of a V3 `xcrreserve1_` customer Merkle-sum inclusion entry (`u64` leaf index).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReservesEntryWire {
     pub label: String,
     pub as_of_unix: u64,
-    pub index: u32,
+    pub index: u64,
     pub customer_id: String,
     pub salt: [u8; 16],
     pub balance: Amount,
@@ -1012,12 +1029,17 @@ impl ReservesEntryWire {
             .ok_or(ReservesWireError)?;
         let res = (|| {
             let mut r = ReservesReader::new(&raw);
-            if r.u8()? != RESERVES_ENTRY_VERSION {
+            let version = r.u8()?;
+            if version != RESERVES_ENTRY_VERSION && version != RESERVES_ENTRY_VERSION_V2 {
                 return Err(ReservesWireError);
             }
             let label = r.str8()?;
             let as_of_unix = r.u64()?;
-            let index = r.u32()?;
+            let index = if version == RESERVES_ENTRY_VERSION {
+                r.u64()?
+            } else {
+                u64::from(r.u32()?)
+            };
             let customer_id = r.str8()?;
             let salt = r.array::<16>()?;
             let balance_bits = r.u128()?;

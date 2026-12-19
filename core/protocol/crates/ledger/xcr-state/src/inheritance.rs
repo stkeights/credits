@@ -266,19 +266,35 @@ pub fn legacy_leaf_hash(owner: &Address, state: &StoredLegacyState) -> Hash32 {
     domain_hash("XCR.STATE.LEGACY_SPLIT.V1", &[&encoded])
 }
 
+/// Canonical deterministic identifier for a finalized legacy estate (`[S5-E4]`, `[C-06]`).
+#[inline]
+pub fn finalized_legacy_id(owner: &Address, finalized_epoch: u64) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.FINALIZED_LEGACY_ID.V1",
+        &[owner.as_bytes(), &finalized_epoch.to_le_bytes()],
+    )
+}
+
 impl LedgerState {
-    /// Applies a [`StoredLegacyState`] update in memory, maintaining the finalized index and
-    /// [`RadixMerkleSet`] state commitment.
+    /// Applies a [`StoredLegacyState`] update in memory, maintaining both
+    /// [`Self::finalized_legacy_owners`] and the `O(log N)` [`Self::finalized_legacies_by_owner`]
+    /// secondary index (`[S5-E4]`) alongside the [`RadixMerkleSet`] state commitment.
     pub fn apply_legacy_state_mem(
         &mut self,
         owner: Address,
         state: StoredLegacyState,
         update_tree: bool,
     ) {
-        if state.finalized_epoch.is_some() {
+        if let Some(fin_ep) = state.finalized_epoch {
             self.finalized_legacy_owners.insert(owner);
+            let lid = finalized_legacy_id(&owner, fin_ep);
+            let entry = self.finalized_legacies_by_owner.entry(owner).or_default();
+            if !entry.contains(&lid) {
+                entry.push(lid);
+            }
         } else {
             self.finalized_legacy_owners.remove(&owner);
+            self.finalized_legacies_by_owner.remove(&owner);
         }
         let new_leaf = update_tree.then(|| legacy_leaf_hash(&owner, &state));
         let old = self.legacy_states.insert(owner, state);
@@ -286,6 +302,131 @@ impl LedgerState {
             let old_leaf = old.as_ref().map(|o| legacy_leaf_hash(&owner, o));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
         }
+    }
+
+    /// Rebuilds [`Self::finalized_legacies_by_owner`] from [`Self::finalized_legacy_owners`] and
+    /// [`Self::legacy_states`].
+    pub fn rebuild_finalized_legacies_index(&mut self) {
+        self.finalized_legacies_by_owner.clear();
+        for &owner in &self.finalized_legacy_owners {
+            if let Some(st) = self.legacy_states.get(&owner)
+                && let Some(fin_ep) = st.finalized_epoch
+            {
+                self.finalized_legacies_by_owner
+                    .insert(owner, vec![finalized_legacy_id(&owner, fin_ep)]);
+            }
+        }
+    }
+
+    /// `O(log N)` lookup of a finalized [`StoredLegacyState`] by `owner` (`GetFinalizedLegacyByOwner`,
+    /// eliminating the 4,096-estate scan brick `[S5-E4]`). Returns `None` for living or
+    /// grace-period policies to preserve privacy.
+    #[inline]
+    pub fn finalized_legacy_by_owner(&self, owner: &Address) -> Option<&StoredLegacyState> {
+        if !self.finalized_legacies_by_owner.contains_key(owner)
+            && !self.finalized_legacy_owners.contains(owner)
+        {
+            return None;
+        }
+        self.legacy_states
+            .get(owner)
+            .filter(|s| s.finalized_epoch.is_some())
+    }
+
+    /// Returns the finalized legacy IDs indexed for `owner` in `O(log N)` (`[S5-E4]`).
+    #[inline]
+    pub fn finalized_legacy_ids_by_owner(&self, owner: &Address) -> &[Hash32] {
+        self.finalized_legacies_by_owner
+            .get(owner)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Total number of finalized legacies (live in hot RAM + compacted settled estates) as `u64`
+    /// (`[H-01]`).
+    #[inline]
+    pub fn finalized_legacy_count(&self) -> u64 {
+        (self.finalized_legacy_owners.len() as u64).saturating_add(self.compacted_legacy_count)
+    }
+
+    /// Paginates hot finalized legacies using `u64` offsets (`[H-01]`), returning
+    /// `(page_entries, total_finalized_count_u64)`.
+    pub fn finalized_legacies_page(
+        &self,
+        start_index: u64,
+        limit: usize,
+    ) -> (Vec<(Address, &StoredLegacyState)>, u64) {
+        let total = self.finalized_legacy_count();
+        let Ok(skip) = usize::try_from(start_index) else {
+            return (Vec::new(), total);
+        };
+        if limit == 0 || skip >= self.finalized_legacy_owners.len() {
+            return (Vec::new(), total);
+        }
+        let page = self
+            .finalized_legacy_owners
+            .iter()
+            .skip(skip)
+            .take(limit)
+            .filter_map(|&owner| {
+                self.legacy_states
+                    .get(&owner)
+                    .filter(|s| s.finalized_epoch.is_some())
+                    .map(|s| (owner, s))
+            })
+            .collect();
+        (page, total)
+    }
+
+    /// Compacts a fully settled finalized legacy out of hot RAM (`legacy_states`,
+    /// `finalized_legacy_owners`, `finalized_legacies_by_owner`) into the single `O(1)`
+    /// `(compacted_legacy_root, compacted_legacy_count)` commitment (`[C-06]`).
+    ///
+    /// Refuses to compact while an active (non-cascaded) `CascadingEstateEscrow` still exists for
+    /// `owner` or if the policy is not yet finalized.
+    pub fn compact_settled_finalized_legacy(&mut self, owner: &Address, update_tree: bool) -> bool {
+        if let Some(escrow) = self.estate_escrows.get(owner)
+            && !escrow.cascaded
+        {
+            return false;
+        }
+        let Some(state) = self.legacy_states.get(owner) else {
+            return false;
+        };
+        if state.finalized_epoch.is_none() {
+            return false;
+        }
+        let old_legacy_leaf = legacy_leaf_hash(owner, state);
+        let prev_compacted = (self.compacted_legacy_count > 0).then(|| {
+            crate::state_leaves::compacted_legacy_leaf_hash(
+                &self.compacted_legacy_root,
+                self.compacted_legacy_count,
+            )
+        });
+
+        self.legacy_states.remove(owner);
+        self.finalized_legacy_owners.remove(owner);
+        self.finalized_legacies_by_owner.remove(owner);
+
+        self.compacted_legacy_root = domain_hash(
+            "XCR.STATE.COMPACTED_LEGACY_STEP.V1",
+            &[
+                self.compacted_legacy_root.as_bytes(),
+                owner.as_bytes(),
+                old_legacy_leaf.as_bytes(),
+            ],
+        );
+        self.compacted_legacy_count = self.compacted_legacy_count.saturating_add(1);
+
+        if update_tree {
+            self.state_tree.remove(&old_legacy_leaf);
+            let next_compacted = crate::state_leaves::compacted_legacy_leaf_hash(
+                &self.compacted_legacy_root,
+                self.compacted_legacy_count,
+            );
+            self.state_tree
+                .replace(prev_compacted.as_ref(), Some(next_compacted));
+        }
+        true
     }
 
     /// Refreshes `owner`'s `last_active_epoch` when `owner` spends at `cur_epoch` (a payment's
@@ -381,6 +522,44 @@ impl LedgerState {
             out.push(WalRecord::UpsertLegacyState {
                 owner,
                 state: state.clone(),
+            });
+        }
+    }
+
+    /// Applies [`WalRecord::SetCompactedLegacies`] restoring the compacted settled-legacy rolling
+    /// root and count (`[C-06]`).
+    pub fn apply_set_compacted_legacies_mem(
+        &mut self,
+        compacted_root: Hash32,
+        compacted_count: u64,
+        update_tree: bool,
+    ) {
+        if update_tree
+            && (self.compacted_legacy_root != compacted_root
+                || self.compacted_legacy_count != compacted_count)
+        {
+            let old_h = (self.compacted_legacy_count > 0).then(|| {
+                crate::state_leaves::compacted_legacy_leaf_hash(
+                    &self.compacted_legacy_root,
+                    self.compacted_legacy_count,
+                )
+            });
+            let new_h = (compacted_count > 0).then(|| {
+                crate::state_leaves::compacted_legacy_leaf_hash(&compacted_root, compacted_count)
+            });
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.compacted_legacy_root = compacted_root;
+        self.compacted_legacy_count = compacted_count;
+    }
+
+    /// Emits [`WalRecord::SetCompactedLegacies`] in snapshots when any settled legacies have been
+    /// compacted out of hot RAM (`[C-06]`).
+    pub fn push_compacted_legacies_snapshot(&self, out: &mut Vec<WalRecord>) {
+        if self.compacted_legacy_count > 0 {
+            out.push(WalRecord::SetCompactedLegacies {
+                compacted_root: self.compacted_legacy_root,
+                compacted_count: self.compacted_legacy_count,
             });
         }
     }

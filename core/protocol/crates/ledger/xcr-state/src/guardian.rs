@@ -88,7 +88,7 @@ impl LedgerState {
                         .replace(old_leaf.as_ref(), Some(guardian_leaf_hash(&key)));
                 }
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.finalized_txs.insert(tx_id);
+                self.record_finalized_tx(tx_id);
             }
             _ => unreachable!("not a guardian record"),
         }

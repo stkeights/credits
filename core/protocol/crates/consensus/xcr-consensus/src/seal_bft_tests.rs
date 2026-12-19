@@ -2241,3 +2241,161 @@ fn v3_votes_certificates_safety_state_and_engine_enforce_clock_and_wide_commitme
         Some((None, None))
     );
 }
+
+#[test]
+fn e04_slh_dsa_256s_bft_votes_seals_handover_and_dag_verify_and_roundtrip() {
+    const { assert!(MAX_SEAL_SIGNATURE_BYTES >= 36_864) };
+    let mut keys: Vec<Keypair> = (0..4u8)
+        .map(|i| Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x90 + i; 32]))
+        .collect();
+    let members: Vec<QuorumMember> = keys
+        .iter()
+        .map(|kp| QuorumMember {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            weight: 100,
+            wan_rtt_ms: 40,
+        })
+        .collect();
+    let comm = QuorumCommittee::new(EPOCH, members);
+    let seal_id = seal("slh-dsa-256s-seal");
+    let state_root = seal("slh-dsa-256s-state");
+
+    // 1. SealProposal encode/decode + verify with SLH-DSA-256s (29,857 B).
+    let prop_msg = seal_proposal_message(&CHAIN, EPOCH, 0, None, &seal_id);
+    let prop_sig = keys[0].sign(prop_msg.as_bytes()).to_bytes();
+    assert_eq!(prop_sig.len(), 29_857);
+    let prop = SealProposal {
+        epoch: EPOCH,
+        round: 0,
+        proposer: keys[0].address(),
+        valid_round: None,
+        seal_id,
+        signature: prop_sig,
+    };
+    assert!(prop.verify_signature(&CHAIN, &comm));
+    let mut prop_wire = Vec::new();
+    prop.encode_into(&mut prop_wire);
+    let mut pos = 0;
+    assert_eq!(SealProposal::decode_from(&prop_wire, &mut pos), Some(prop));
+    assert_eq!(pos, prop_wire.len());
+
+    // 2. SealVote & SealCertificate (3-of-4 quorum = 300 >= 267) encode/decode + verify.
+    let mut precommits = Vec::new();
+    for kp in &mut keys[..3] {
+        let vote_msg = seal_vote_signing_bytes(
+            &CHAIN,
+            EPOCH,
+            0,
+            SealVoteKind::Precommit,
+            Some(seal_id),
+            state_root,
+            Some(1_800_000_000),
+            None,
+        );
+        let sig = kp.sign(&vote_msg).to_bytes();
+        assert_eq!(sig.len(), 29_857);
+        let vote = SealVote {
+            epoch: EPOCH,
+            round: 0,
+            kind: SealVoteKind::Precommit,
+            validator: kp.address(),
+            seal_id: Some(seal_id),
+            state_root,
+            signature: sig.clone(),
+            reported_unix: Some(1_800_000_000),
+            wide_state_commitment: None,
+        };
+        assert_eq!(vote.verify(&CHAIN, &comm), Some(100));
+        let mut vote_wire = Vec::new();
+        vote.encode_extended_into(&mut vote_wire);
+        let mut vpos = 0;
+        assert_eq!(
+            SealVote::decode_extended_from(&vote_wire, &mut vpos),
+            Some(vote)
+        );
+        assert_eq!(vpos, vote_wire.len());
+        precommits.push(SealPrecommit {
+            validator: kp.address(),
+            state_root,
+            signature: sig,
+            reported_unix: Some(1_800_000_000),
+            wide_state_commitment: None,
+        });
+    }
+    let cert = SealCertificate {
+        epoch: EPOCH,
+        round: 0,
+        seal_id,
+        precommits,
+    };
+    assert!(cert.verify(&CHAIN, &comm));
+    let mut cert_wire = Vec::new();
+    cert.encode_into(&mut cert_wire);
+    let mut cpos = 0;
+    let decoded_cert =
+        SealCertificate::decode_from(&cert_wire, &mut cpos).expect("SLH-DSA-256s cert decodes");
+    assert_eq!(cpos, cert_wire.len());
+    assert_eq!(decoded_cert, cert);
+    assert!(decoded_cert.verify(&CHAIN, &comm));
+
+    // 3. HandoverCertificate with SLH-DSA-256s signatures encode/decode + verify.
+    let from_epoch = EpochId(EPOCH.0 - 1);
+    let to_epoch = EpochId(from_epoch.0 + 8);
+    let from_seal = seal("from-cp");
+    let to_seal = seal("to-cp");
+    let hmsg = seal_handover_message(&CHAIN, from_epoch, &from_seal, to_epoch, &to_seal);
+    let hvotes: Vec<HandoverVote> = keys[..3]
+        .iter_mut()
+        .map(|kp| HandoverVote {
+            from_epoch,
+            from_seal_id: from_seal,
+            to_epoch,
+            to_seal_id: to_seal,
+            validator: kp.address(),
+            signature: kp.sign(hmsg.as_bytes()).to_bytes(),
+        })
+        .collect();
+    let hcert = HandoverCertificate::from_votes(&CHAIN, &comm, &hvotes)
+        .expect("SLH-DSA-256s handover certificate builds");
+    assert!(hcert.verify_with_interval(&CHAIN, &comm, 8));
+    let mut hwire = Vec::new();
+    hcert.encode_into(&mut hwire);
+    let mut hpos = 0;
+    let decoded_h =
+        HandoverCertificate::decode_from(&hwire, &mut hpos).expect("SLH-DSA-256s handover decodes");
+    assert_eq!(hpos, hwire.len());
+    assert!(decoded_h.verify_with_interval(&CHAIN, &comm, 8));
+
+    // 4. BFT-DAG vertex & DagOrderVote signed by SLH-DSA-256s verify & roundtrip.
+    let vertex = crate::DagVertex::sign(
+        CHAIN,
+        EPOCH,
+        0,
+        &mut keys[0],
+        vec![],
+        vec![seal("dag-tx-1")],
+    )
+    .expect("SLH-DSA-256s DagVertex signs");
+    assert!(vertex.verify(&CHAIN, &comm));
+
+    let batch_digest = seal("dag-batch");
+    let dag_msg = crate::dag_order_vote_message(&CHAIN, EPOCH, 1, vertex.id, batch_digest);
+    let dag_vote = crate::DagOrderVote {
+        epoch: EPOCH,
+        wave: 1,
+        anchor_id: vertex.id,
+        batch_digest,
+        validator: keys[0].address(),
+        signature: keys[0].sign(dag_msg.as_bytes()).to_bytes(),
+    };
+    assert_eq!(dag_vote.signature.len(), 29_857);
+    assert_eq!(dag_vote.verify(&CHAIN, &comm), Some(100));
+    let mut dag_wire = Vec::new();
+    dag_vote.encode_into(&mut dag_wire);
+    let mut dpos = 0;
+    let decoded_dv = crate::DagOrderVote::decode_from(&dag_wire, &mut dpos)
+        .expect("SLH-DSA-256s DagOrderVote decodes");
+    assert_eq!(dpos, dag_wire.len());
+    assert_eq!(decoded_dv.verify(&CHAIN, &comm), Some(100));
+}

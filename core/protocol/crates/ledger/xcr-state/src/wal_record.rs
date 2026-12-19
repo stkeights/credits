@@ -135,6 +135,18 @@ pub const TAG_UPSERT_SWAP_OFFER: u8 = 72;
 pub const TAG_REMOVE_SWAP_OFFER: u8 = 73;
 /// WAL record tag for [`WalRecord::SetExtensionLocked`] (`S-05` turnstile locked asset balance).
 pub const TAG_SET_EXTENSION_LOCKED: u8 = 74;
+/// WAL record tag for [`WalRecord::SetPqPoolMeta`] (`[E-05]` decoupled pool note metadata,
+/// parallel 384-bit backup root, retired era roots, and revival nullifiers).
+pub const TAG_SET_PQ_POOL_META: u8 = 75;
+/// WAL record tag for [`WalRecord::UpsertLiquidityPoolV2`] (`[E-07]` curve-aware AMM pools
+/// supporting `PoolCurve::StableSwap { amp }`).
+pub const TAG_UPSERT_LIQUIDITY_POOL_V2: u8 = 76;
+/// WAL record tag for [`WalRecord::SetStateBondLock`] (`[C-01]` exact locked state-rent bond).
+pub const TAG_SET_STATE_BOND_LOCK: u8 = 77;
+/// WAL record tag for [`WalRecord::SetCompactedLegacies`] (`[C-06]` settled-legacy compaction root).
+pub const TAG_SET_COMPACTED_LEGACIES: u8 = 78;
+/// Maximum items per list in a single [`WalRecord::SetPqPoolMeta`] frame.
+pub const MAX_PQ_POOL_META_ITEMS: usize = 2_048;
 /// Maximum number of active cross-chain atomic swap offers retained in `LedgerState::swap_offers`.
 pub const MAX_SWAP_OFFERS: usize = 4_096;
 /// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry.
@@ -566,6 +578,40 @@ pub enum WalRecord {
         asset_id: Hash32,
         amount: Amount,
     },
+    /// Decoupled shielded-pool consensus metadata & retired-era revival state
+    /// (`TAG_SET_PQ_POOL_META = 75`, `[E-05]`).
+    SetPqPoolMeta {
+        total_notes: u64,
+        active_era: u32,
+        note_acc: Hash32,
+        backup_root_384: [u8; 48],
+        retired_era_note_roots: Vec<(u32, Hash32)>,
+        retired_era_nullifier_roots: Vec<(u32, Hash32)>,
+        revival_nullifiers: Vec<Hash32>,
+    },
+    /// Curve-aware Layer-1 liquidity pool update (`ConstantProduct` or `StableSwap { amp }`,
+    /// `TAG_UPSERT_LIQUIDITY_POOL_V2 = 76`, `[E-07]`).
+    UpsertLiquidityPoolV2 {
+        tx_id: Hash32,
+        pool: Option<StoredLiquidityPool>,
+        lp_updates: Vec<(Address, Hash32, u64)>,
+        order_updates: Vec<StoredOrder>,
+        asset_updates: Vec<(Address, Hash32, u64)>,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+    },
+    /// Records or releases an exact state-rent bond lock for `object_id` (`locked_bond_bits = 0`
+    /// releases, `TAG_SET_STATE_BOND_LOCK = 77`, `[C-01]`).
+    SetStateBondLock {
+        object_id: Hash32,
+        locked_bond_bits: u128,
+    },
+    /// Sets the compact settled-legacy rolling root and count (`TAG_SET_COMPACTED_LEGACIES = 78`,
+    /// `[C-06]`).
+    SetCompactedLegacies {
+        compacted_root: Hash32,
+        compacted_count: u64,
+    },
 }
 
 impl WalRecord {
@@ -657,6 +703,9 @@ impl WalRecord {
                 account_updates, ..
             }
             | Self::UpsertLiquidityPool {
+                account_updates, ..
+            }
+            | Self::UpsertLiquidityPoolV2 {
                 account_updates, ..
             }
             | Self::UpsertPriceOrFreeTransfer {

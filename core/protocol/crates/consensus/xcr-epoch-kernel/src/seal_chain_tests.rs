@@ -1096,9 +1096,10 @@ mod remediation_tests {
         // electing themselves with fabricated weights `u64::MAX / 4` each, and signs Epoch 2!
         let sybil_miners: Vec<Keypair> = [20u8, 21, 22].into_iter().map(keypair).collect();
         let sybil_shares = mine_shares(&rules, &seed, &sybil_miners);
+        let sybil_vm = rules.rules_at(EpochId(0)).ponc_vm;
         let sybil_epoch0_work: u128 = sybil_shares
             .iter()
-            .map(|(sh, _, _)| u128::from(sh.verified_weight))
+            .map(|(sh, _, _)| xcr_ponc::physical_share_work_u128(sh, &sybil_vm))
             .sum();
         let mut sybil_keys: BTreeMap<Address, Keypair> = sybil_miners
             .into_iter()
@@ -1613,5 +1614,310 @@ mod remediation_tests {
             f.chain(&f.genesis(), &bad).unwrap_err(),
             ChainRejected("a seal's cumulative PoNC work decreased")
         );
+    }
+
+    #[test]
+    fn lb2_mainnet_3_sybil_early_epoch0_seal_rejected_and_min_open_window_enforced() {
+        use crate::seal_chain::{
+            check_seal_link_with_genesis_unlock_time, validate_genesis_open_window,
+        };
+        use xcr_consensus::MAINNET_GENESIS_UNIX;
+
+        let btc_6th_conf = MAINNET_GENESIS_UNIX + 3_600;
+        // 3 Sybils sealing Epoch 0 at btc_6th_conf + 1s or +1799s on Mainnet MUST be REJECTED!
+        assert_eq!(
+            validate_genesis_open_window(
+                NetworkProfile::Mainnet,
+                btc_6th_conf + 1,
+                Some(btc_6th_conf)
+            ),
+            Err(ChainRejected(
+                "Epoch 0's seal closed before the minimum genesis open mining window elapsed"
+            ))
+        );
+        assert!(
+            validate_genesis_open_window(
+                NetworkProfile::Mainnet,
+                btc_6th_conf + 1_799,
+                Some(btc_6th_conf)
+            )
+            .is_err()
+        );
+        // At btc_6th_conf + 1_800s (30 minutes elapsed): ACCEPTED!
+        assert_eq!(
+            validate_genesis_open_window(
+                NetworkProfile::Mainnet,
+                btc_6th_conf + 1_800,
+                Some(btc_6th_conf)
+            ),
+            Ok(())
+        );
+        // Even with unlock_unix == None on Mainnet, MAINNET_GENESIS_UNIX + 1_800 is enforced!
+        assert!(
+            validate_genesis_open_window(NetworkProfile::Mainnet, MAINNET_GENESIS_UNIX + 60, None)
+                .is_err()
+        );
+        assert_eq!(
+            validate_genesis_open_window(
+                NetworkProfile::Mainnet,
+                MAINNET_GENESIS_UNIX + 1_800,
+                None
+            ),
+            Ok(())
+        );
+
+        // Full end-to-end SealLink rejection on TestnetBeta (`min_genesis_open_secs = 120`):
+        let tn_rules = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+        let tn_chain = NetworkProfile::TestnetBeta.chain_domain();
+        let seed = hash("lb2-testnet-e0");
+        let sybils: Vec<Keypair> = [30u8, 31, 32].into_iter().map(keypair).collect();
+        let shares = mine_shares(&tn_rules, &seed, &sybils);
+        let verified = verify_seal_shares(&tn_rules, EpochId(0), &seed, &[], &shares).unwrap();
+        let outcome = seal_outcome(
+            &tn_rules,
+            EpochId(0),
+            &seed,
+            Amount::ZERO,
+            crate::seal::SupplyBeforeSeal::default(),
+            &verified,
+            SecurityEndurancePool::new(),
+        );
+        let unlock_t = 1_800_000_000u64;
+        let early_hdr = seal_header(
+            EpochId(0),
+            &seed,
+            &Hash32::ZERO,
+            unlock_t + 1, // 1 second after unlock (< 120s minimum!)
+            &[],
+            &SealReserves::default(),
+            Amount::ZERO,
+            &shares,
+            &outcome,
+        );
+        let early_link = SealLink {
+            header: early_hdr,
+            next_committee: SealLink::seats_of(&outcome.next_committee),
+            proof: SealProof::Genesis(shares.clone()),
+        };
+        let err = check_seal_link_with_genesis_unlock_time(
+            &tn_chain,
+            &tn_rules,
+            3,
+            None,
+            Some(unlock_t),
+            &ChainTip::genesis(seed),
+            &early_link,
+            &BTreeMap::new(),
+        )
+        .expect_err("3 Sybils snap-sealing at T+1s must be rejected");
+        assert_eq!(
+            err,
+            ChainRejected(
+                "Epoch 0's seal closed before the minimum genesis open mining window elapsed"
+            )
+        );
+
+        // Sealing at unlock_t + 120s passes cleanly!
+        let legal_hdr = seal_header(
+            EpochId(0),
+            &seed,
+            &Hash32::ZERO,
+            unlock_t + 120,
+            &[],
+            &SealReserves::default(),
+            Amount::ZERO,
+            &shares,
+            &outcome,
+        );
+        let legal_link = SealLink {
+            header: legal_hdr,
+            next_committee: SealLink::seats_of(&outcome.next_committee),
+            proof: SealProof::Genesis(shares),
+        };
+        check_seal_link_with_genesis_unlock_time(
+            &tn_chain,
+            &tn_rules,
+            3,
+            None,
+            Some(unlock_t),
+            &ChainTip::genesis(seed),
+            &legal_link,
+            &BTreeMap::new(),
+        )
+        .expect("Epoch 0 seal after min_genesis_open_secs must be accepted");
+    }
+
+    #[test]
+    fn lb1_disjoint_zero_seed_islands_converge_by_physical_work_and_lock_post_convergence() {
+        use crate::seal_chain::{
+            GENESIS_CONVERGENCE_EPOCHS, rival_chain_beats_local_in_convergence,
+        };
+
+        assert_eq!(GENESIS_CONVERGENCE_EPOCHS, 60);
+
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let seed = hash("lb1-multi-island");
+
+        // Two completely DISJOINT islands (ZERO committee overlap!):
+        // Island A: miners [0, 1, 2], finalized through Epoch 2.
+        // Island B: miners [10, 11, 12, 13, 14, 15, 16, 17], finalized through Epoch 2 (heavier!).
+        let island_a_links = chain_mined_by(&rules, &seed, &[0, 1, 2], 2);
+        let island_b_links = chain_mined_by(&rules, &seed, &[10, 11, 12, 13, 14, 15, 16, 17], 2);
+
+        let work_a = island_a_links.last().unwrap().header.cumulative_ponc_work;
+        let work_b = island_b_links.last().unwrap().header.cumulative_ponc_work;
+        let (heavy_links, light_links) = if work_b > work_a {
+            (&island_b_links, &island_a_links)
+        } else {
+            (&island_a_links, &island_b_links)
+        };
+        assert!(
+            heavy_links.last().unwrap().header.cumulative_ponc_work
+                > light_links.last().unwrap().header.cumulative_ponc_work
+        );
+
+        // Node 1 starts on the lighter island; Node 2 starts on the heavier island.
+        let mut node_light = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
+            .with_genesis_convergence_epochs(GENESIS_CONVERGENCE_EPOCHS);
+        let mut node_heavy = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
+            .with_genesis_convergence_epochs(GENESIS_CONVERGENCE_EPOCHS);
+
+        assert!(
+            node_light
+                .replace_chain_if_better(light_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        assert!(
+            node_heavy
+                .replace_chain_if_better(heavy_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        assert!(node_light.holds_provisional_genesis());
+        assert!(node_light.is_in_genesis_convergence_window());
+        assert_ne!(node_light.epoch0_seal_id(), node_heavy.epoch0_seal_id());
+
+        // When the two disjoint islands discover each other inside the convergence window:
+        // - Lighter island converges onto heavier island (NO >1/3 overlap required!).
+        // - Heavier island rejects switching to lighter island (`Ok(false)`).
+        // - Both converge to the EXACT same `epoch0_seal_id` and `latest_tip().seal_id`!
+        assert!(
+            node_light
+                .replace_chain_if_better(heavy_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        assert!(
+            !node_heavy
+                .replace_chain_if_better(light_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        assert_eq!(node_light.epoch0_seal_id(), node_heavy.epoch0_seal_id());
+        assert_eq!(
+            node_light.latest_tip().seal_id,
+            node_heavy.latest_tip().seal_id
+        );
+
+        // Exact work tie breaks deterministically and symmetrically on lowest `epoch_0_seal_id`:
+        let low_id = Hash32([0x01; 32]);
+        let high_id = Hash32([0xfe; 32]);
+        assert!(rival_chain_beats_local_in_convergence(
+            10_000, &high_id, 10_000, &low_id
+        ));
+        assert!(!rival_chain_beats_local_in_convergence(
+            10_000, &low_id, 10_000, &high_id
+        ));
+
+        // Post-convergence (`next_epoch > genesis_convergence_epochs`): long-range rival genesis
+        // reorg is strictly REJECTED even if the rival has higher cumulative physical work!
+        let mut post_conv = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
+            .with_genesis_convergence_epochs(2); // tip next_epoch == 3 > 2 -> post-convergence!
+        post_conv
+            .replace_chain_if_better(light_links, &BTreeMap::new(), 0)
+            .unwrap();
+        assert!(!post_conv.is_in_genesis_convergence_window());
+        assert!(
+            post_conv
+                .replace_chain_if_better(heavy_links, &BTreeMap::new(), 0)
+                .is_err(),
+            "post-convergence rival genesis fork must be rejected"
+        );
+
+        // Post-convergence MESS check (`mess_required_work`) scales quadratically with delay!
+        let local_w = post_conv.cumulative_work();
+        assert!(post_conv.post_convergence_fork_meets_mess(local_w, 0));
+        assert!(!post_conv.post_convergence_fork_meets_mess(local_w * 5, 5)); // 5s / 1s -> 26x needed on Devnet
+        assert!(post_conv.post_convergence_fork_meets_mess(local_w * 26, 5));
+    }
+
+    #[test]
+    fn c03_silence_decayed_attacker_fork_with_16384x_less_physical_work_loses_fork_choice() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let seed = hash("c03-silence-fork-attack");
+
+        // Honest chain mines real Epoch 0 and adds Epoch 1 carrying high physical PoNC work
+        // (192 shares at Mainnet z=28 -> 192 * 2^29 = 103,079,215,104 units).
+        let mut honest_links = chain_mined_by(&rules, &seed, &[0, 1, 2, 3], 1);
+        let mut honest_keys: BTreeMap<Address, Keypair> = [0u8, 1, 2, 3]
+            .into_iter()
+            .map(keypair)
+            .map(|kp| (kp.address(), kp))
+            .collect();
+        let honest_signers: Vec<Address> = honest_links[0]
+            .next_committee
+            .iter()
+            .map(|(a, _, _)| *a)
+            .collect();
+        let honest_e1_phys: u128 = 192u128 * (1u128 << 29);
+        honest_links[1].header.cumulative_ponc_work =
+            honest_links[0].header.cumulative_ponc_work + honest_e1_phys;
+        honest_links[1].proof = SealProof::Certified(certify(
+            &mut honest_keys,
+            &honest_signers,
+            &honest_links[1],
+            &[hash("honest-z28-state")],
+        ));
+
+        // Silence-decayed attacker fork mines a disjoint Epoch 0 and 10 decayed epochs at z=14
+        // (16,384x less physical work per share: 10 * 192 * 2^15 = 62,914,560 units << honest!).
+        let mut attacker_links = chain_mined_by(&rules, &seed, &[20, 21, 22], 1);
+        let mut atk_keys: BTreeMap<Address, Keypair> = [20u8, 21, 22]
+            .into_iter()
+            .map(keypair)
+            .map(|kp| (kp.address(), kp))
+            .collect();
+        let atk_signers: Vec<Address> = attacker_links[0]
+            .next_committee
+            .iter()
+            .map(|(a, _, _)| *a)
+            .collect();
+        let decayed_10_epochs_phys: u128 = 10u128 * 192u128 * (1u128 << 15);
+        attacker_links[1].header.cumulative_ponc_work =
+            attacker_links[0].header.cumulative_ponc_work + decayed_10_epochs_phys;
+        attacker_links[1].proof = SealProof::Certified(certify(
+            &mut atk_keys,
+            &atk_signers,
+            &attacker_links[1],
+            &[hash("attacker-z14-state")],
+        ));
+
+        // Attacker fork with 16,384x less physical compute LOSES fork choice to honest Mainnet!
+        let mut node = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
+            .with_genesis_convergence_epochs(60);
+        assert!(
+            node.replace_chain_if_better(&attacker_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        assert!(
+            node.replace_chain_if_better(&honest_links, &BTreeMap::new(), 0)
+                .unwrap(),
+            "honest high-physical-work chain must beat silence-decayed attacker fork"
+        );
+        assert_eq!(node.epoch0_seal_id(), Some(honest_links[0].seal_id(&CHAIN)));
+        // Re-offering the silence-decayed attacker fork MUST NOT dislodge honest Mainnet!
+        assert!(
+            !node
+                .replace_chain_if_better(&attacker_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        assert_eq!(node.epoch0_seal_id(), Some(honest_links[0].seal_id(&CHAIN)));
     }
 }

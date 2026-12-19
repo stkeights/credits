@@ -328,6 +328,10 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ("RemoveSwapOffer", remove_swap_offer, &[]),
     ("SetExtensionLocked", set_extension_locked, &[]),
     ("Archive.StateSnapshot", archive_state_snapshot, &[]),
+    ("SetPqPoolMeta", set_pq_pool_meta, &[]),
+    ("UpsertLiquidityPoolV2", liquidity_pool_v2, &["pool"]),
+    ("SetStateBondLock", set_state_bond_lock, &[]),
+    ("SetCompactedLegacies", set_compacted_legacies, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.

@@ -71,8 +71,8 @@ use crate::wal_fields::{ACCOUNTS, ANY, ASSETS, Blob16, Counted16, Counted32, Man
 use crate::wal_record::*;
 use crate::wal_structs::{
     Account, ArchivedBatchRootCodec, Deed, DepositFilter, DropEntry, Endorsement, ExtensionEntry,
-    Handle, HeldPayment, Htlc, LiquidityPool, ORDERS, PayChan, Pledge, Poll, ScriptVault, Session,
-    SwapOffer, Token, Vault,
+    Handle, HeldPayment, Htlc, LiquidityPool, LiquidityPoolV2, ORDERS, PayChan, Pledge, Poll,
+    ScriptVault, Session, SwapOffer, Token, Vault,
 };
 
 payload_table! {
@@ -252,6 +252,25 @@ payload_table! {
     },
     TAG_SET_EXTENSION_LOCKED => SetExtensionLocked {
         extension_id: Hash, asset_id: Hash, amount: Amt,
+    },
+    TAG_SET_PQ_POOL_META => SetPqPoolMeta {
+        total_notes: U64,
+        active_era: U32,
+        note_acc: Hash,
+        backup_root_384: Raw,
+        retired_era_note_roots: Counted16(MAX_PQ_POOL_META_ITEMS, (U32, Hash)),
+        retired_era_nullifier_roots: Counted16(MAX_PQ_POOL_META_ITEMS, (U32, Hash)),
+        revival_nullifiers: Counted16(MAX_PQ_POOL_META_ITEMS, Hash),
+    },
+    TAG_UPSERT_LIQUIDITY_POOL_V2 => UpsertLiquidityPoolV2 {
+        tx_id: Hash, pool: Opt(LiquidityPoolV2), lp_updates: ASSETS, order_updates: ORDERS,
+        asset_updates: ASSETS, fee_burned: Amt, account_updates: ACCOUNTS,
+    },
+    TAG_SET_STATE_BOND_LOCK => SetStateBondLock {
+        object_id: Hash, locked_bond_bits: U128,
+    },
+    TAG_SET_COMPACTED_LEGACIES => SetCompactedLegacies {
+        compacted_root: Hash, compacted_count: U64,
     },
 }
 

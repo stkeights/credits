@@ -58,6 +58,10 @@
 //!    `(1 - 2 * bit) * x^2`, and final polynomial evaluation against `fri_remainder`.
 
 use crate::air::{Air, BoundaryConstraint};
+use crate::committee_air::{
+    CommitteeQuorumChunkProof, CommitteeQuorumChunkStatement, build_verified_voter_witness,
+    prove_committee_quorum_chunk, verify_committee_quorum_chunk_inner,
+};
 use crate::field::{FieldElement, Fp, Fp3};
 use crate::merkle::{MerkleTree, MerkleTree384};
 use crate::poly;
@@ -3323,8 +3327,10 @@ fn verify_aggregated_inner(
 // 6. EpochCommitteeTransitionProof: bounded-fan-in RpoXmss quorum aggregation (suite 0x04)       //
 // ============================================================================================== //
 
-/// Wire format version for [`EpochCommitteeTransitionProof`].
-pub const EPOCH_COMMITTEE_PROOF_VERSION: u8 = 1;
+/// Wire format version for [`EpochCommitteeTransitionProof`] (v2 enforces real in-circuit
+/// Layer-0 [`crate::committee_air::CommitteeQuorumLayer0Air`] verification, rejecting legacy v1
+/// proofs that lacked Layer-0 committee/signature constraints).
+pub const EPOCH_COMMITTEE_PROOF_VERSION: u8 = 2;
 
 /// Maximum leaf fan-in per tree layer (`<= 64`), bounding per-layer trace height and prover
 /// latency even for 1,024-validator committees.
@@ -3345,14 +3351,15 @@ const EPOCH_COMMITTEE_MAX_LAYERS: usize = 8;
 const EPOCH_COMMITTEE_MAX_TOTAL_AGG_PROOFS: usize = 128;
 
 /// Disjoint RPO-256 domain tags (`0x5960_0000..=0x5998_0000`, all strictly `< 2^32`).
-const DOMAIN_EPOCH_COMMITTEE_MEMBER: u64 = 0x5960_0000;
-const DOMAIN_EPOCH_COMMITTEE_NODE: u64 = 0x5968_0000;
-const DOMAIN_EPOCH_COMMITTEE_VOTE: u64 = 0x5970_0000;
+pub(crate) const DOMAIN_EPOCH_COMMITTEE_MEMBER: u64 = 0x5960_0000;
+pub(crate) const DOMAIN_EPOCH_COMMITTEE_NODE: u64 = 0x5968_0000;
+pub(crate) const DOMAIN_EPOCH_COMMITTEE_VOTE: u64 = 0x5970_0000;
 const DOMAIN_EPOCH_COMMITTEE_STMT: u64 = 0x5978_0000;
 const DOMAIN_EPOCH_COMMITTEE_PAD: u64 = 0x5980_0000;
 const DOMAIN_EPOCH_COMMITTEE_MSG: u64 = 0x5988_0000;
-const DOMAIN_EPOCH_COMMITTEE_ROOT: u64 = 0x5990_0000;
+pub(crate) const DOMAIN_EPOCH_COMMITTEE_ROOT: u64 = 0x5990_0000;
 const DOMAIN_EPOCH_COMMITTEE_SEED: u64 = 0x5998_0000;
+const DOMAIN_EPOCH_CHECKPOINT_BIND: u64 = 0x59A0_0000;
 
 /// Public statement for an epoch committee transition attested by a quorum of ephemeral
 /// [`RpoXmssPublicKey`] committee signatures and recursively aggregated inside a suite `0x04`
@@ -3473,14 +3480,19 @@ pub struct EpochCommitteeLayerShape {
 }
 
 /// Recursive suite-`0x04` Goldilocks STARK proof attesting an [`EpochCommitteeTransitionStatement`]
-/// by folding verified `RpoXmss` committee vote digests through a bounded-fan-in (`<= 64`) tree.
+/// with **real in-circuit Layer-0 committee verification** ([`CommitteeQuorumChunkProof`]:
+/// `RpoXmss` WOTS+ + Merkle signature verification, `committee_root` Merkle inclusion, strictly
+/// ascending `member_index`, and exact `u128` quorum weight accumulation) folded through a
+/// bounded-fan-in (`<= 64`) recursive aggregation tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochCommitteeTransitionProof {
     pub version: u8,
     pub statement: EpochCommitteeTransitionStatement,
+    pub committee_size: u16,
     pub leaf_fan_in: u16,
     pub agg_fan_in: u16,
     pub votes_root: [u8; 32],
+    pub layer0_quorum_proofs: Vec<CommitteeQuorumChunkProof>,
     pub layers: Vec<Vec<AggregatedProof>>,
 }
 
@@ -3504,9 +3516,20 @@ impl EpochCommitteeTransitionProof {
         let mut out = Vec::new();
         out.push(self.version);
         out.extend_from_slice(&self.statement.to_bytes());
+        out.extend_from_slice(&self.committee_size.to_le_bytes());
         out.extend_from_slice(&self.leaf_fan_in.to_le_bytes());
         out.extend_from_slice(&self.agg_fan_in.to_le_bytes());
         out.extend_from_slice(&self.votes_root);
+        let l0_count = u16::try_from(self.layer0_quorum_proofs.len())
+            .expect("layer-0 quorum chunk count fits in u16");
+        out.extend_from_slice(&l0_count.to_le_bytes());
+        for l0 in &self.layer0_quorum_proofs {
+            let encoded = l0.to_bytes();
+            let len =
+                u32::try_from(encoded.len()).expect("layer-0 quorum proof byte length fits in u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&encoded);
+        }
         let num_layers =
             u8::try_from(self.layers.len()).expect("epoch committee layer count fits in u8");
         out.push(num_layers);
@@ -3525,11 +3548,12 @@ impl EpochCommitteeTransitionProof {
         out
     }
 
-    /// Parses a canonical [`EpochCommitteeTransitionProof`], enforcing version, fan-in bounds,
-    /// per-proof [`MAX_PROOF_BYTES`], bounded layer/proof counts, and no trailing bytes.
+    /// Parses a canonical [`EpochCommitteeTransitionProof`], enforcing version `2`, real Layer-0
+    /// quorum chunk proofs, fan-in bounds, per-proof [`MAX_PROOF_BYTES`], bounded layer/proof
+    /// counts, and no trailing bytes.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        const HEADER_LEN: usize = 1 + EPOCH_COMMITTEE_STATEMENT_BYTES + 2 + 2 + 32 + 1;
+        const HEADER_LEN: usize = 1 + EPOCH_COMMITTEE_STATEMENT_BYTES + 2 + 2 + 2 + 32 + 2;
         if bytes.len() < HEADER_LEN {
             return None;
         }
@@ -3543,6 +3567,11 @@ impl EpochCommitteeTransitionProof {
             bytes.get(pos..pos + EPOCH_COMMITTEE_STATEMENT_BYTES)?,
         )?;
         pos += EPOCH_COMMITTEE_STATEMENT_BYTES;
+        let committee_size = u16::from_le_bytes(bytes.get(pos..pos + 2)?.try_into().ok()?);
+        pos += 2;
+        if committee_size == 0 || usize::from(committee_size) > EPOCH_COMMITTEE_MAX_VALIDATORS {
+            return None;
+        }
         let leaf_fan_in = u16::from_le_bytes(bytes.get(pos..pos + 2)?.try_into().ok()?);
         pos += 2;
         let agg_fan_in = u16::from_le_bytes(bytes.get(pos..pos + 2)?.try_into().ok()?);
@@ -3556,6 +3585,25 @@ impl EpochCommitteeTransitionProof {
         }
         let votes_root: [u8; 32] = bytes.get(pos..pos + 32)?.try_into().ok()?;
         pos += 32;
+        let l0_count = usize::from(u16::from_le_bytes(
+            bytes.get(pos..pos + 2)?.try_into().ok()?,
+        ));
+        pos += 2;
+        if l0_count == 0 || l0_count > EPOCH_COMMITTEE_MAX_VALIDATORS {
+            return None;
+        }
+        let mut layer0_quorum_proofs = Vec::with_capacity(l0_count);
+        for _ in 0..l0_count {
+            let len = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            pos += 4;
+            if len > MAX_PROOF_BYTES + 256 {
+                return None;
+            }
+            let end = pos.checked_add(len)?;
+            let l0 = CommitteeQuorumChunkProof::from_bytes(bytes.get(pos..end)?)?;
+            pos = end;
+            layer0_quorum_proofs.push(l0);
+        }
         let num_layers = usize::from(*bytes.get(pos)?);
         pos += 1;
         if num_layers == 0 || num_layers > EPOCH_COMMITTEE_MAX_LAYERS {
@@ -3592,9 +3640,11 @@ impl EpochCommitteeTransitionProof {
         (pos == bytes.len()).then_some(Self {
             version,
             statement,
+            committee_size,
             leaf_fan_in,
             agg_fan_in,
             votes_root,
+            layer0_quorum_proofs,
             layers,
         })
     }
@@ -3820,7 +3870,11 @@ fn epoch_chunk_start_digest(
     rpo::hash_elements_in_domain(&elems, Fp::new(DOMAIN_EPOCH_COMMITTEE_STMT))
 }
 
-fn epoch_pad_digest(statement_digest: &Digest, layer_idx: usize, slot_idx: usize) -> Digest {
+pub(crate) fn epoch_pad_digest(
+    statement_digest: &Digest,
+    layer_idx: usize,
+    slot_idx: usize,
+) -> Digest {
     let mut elems = Vec::with_capacity(6);
     elems.extend_from_slice(statement_digest);
     elems.push(Fp::new(layer_idx as u64));
@@ -3929,10 +3983,12 @@ pub fn prove_epoch_committee_transition_with_options(
     let leaf_fan_in = max_leaf_fan_in as u16;
     let agg_fan_in = max_agg_fan_in as u16;
 
-    // Validate distinct committee membership, canonical RpoXmss signatures, and exact quorum weight.
+    // Validate distinct committee membership, canonical RpoXmss signatures, Merkle inclusion,
+    // and exact quorum weight, constructing real in-circuit Layer-0 witnesses.
     let vote_msg = statement.vote_message();
     let mut seen = BTreeSet::new();
-    let mut verified_votes: Vec<(u16, Digest)> = Vec::with_capacity(votes.len());
+    let mut verified_votes: Vec<(u16, crate::committee_air::CommitteeVoterWitness, Digest)> =
+        Vec::with_capacity(votes.len());
     let mut total_weight = 0u128;
     for vote in votes {
         let idx = usize::from(vote.member_index);
@@ -3946,27 +4002,24 @@ pub fn prove_epoch_committee_transition_with_options(
                 "duplicate member_index in epoch committee votes",
             ));
         }
-        if !member.public_key.verify(&vote_msg, &vote.signature) {
-            return Err(StarkError::ConstraintsNotSatisfied);
-        }
+        let (witness, vote_digest) = build_verified_voter_witness(committee, vote, &vote_msg)?;
         total_weight = total_weight
             .checked_add(member.weight)
             .ok_or(StarkError::InvalidTrace("committee weight overflow"))?;
-        let vote_digest =
-            compute_epoch_vote_digest(vote.member_index, member, &vote.signature, &vote_msg)
-                .ok_or(StarkError::InvalidTrace(
-                    "non-canonical limb in verified RpoXmss vote",
-                ))?;
-        verified_votes.push((vote.member_index, vote_digest));
+        verified_votes.push((vote.member_index, witness, vote_digest));
     }
     if total_weight != statement.signed_weight || total_weight < statement.quorum_threshold {
         return Err(StarkError::ConstraintsNotSatisfied);
     }
     // Canonical order by `member_index` for strict determinism regardless of network arrival order.
-    verified_votes.sort_unstable_by_key(|&(idx, _)| idx);
+    verified_votes.sort_unstable_by_key(|(idx, _, _)| *idx);
 
     let stmt_digest = statement.digest();
-    let mut current_inputs: Vec<Digest> = verified_votes.into_iter().map(|(_, d)| d).collect();
+    let committee_size = committee.len() as u16;
+    let sorted_witnesses: Vec<_> = verified_votes.iter().map(|(_, w, _)| w.clone()).collect();
+    let mut current_inputs: Vec<Digest> = verified_votes.into_iter().map(|(_, _, d)| d).collect();
+    let mut layer0_quorum_proofs: Vec<CommitteeQuorumChunkProof> =
+        Vec::with_capacity(plan[0].chunk_count);
     let mut layers: Vec<Vec<AggregatedProof>> = Vec::with_capacity(plan.len());
 
     for (layer_idx, shape) in plan.iter().enumerate() {
@@ -3992,6 +4045,37 @@ pub fn prove_epoch_committee_transition_with_options(
                 step_inputs.push(epoch_pad_digest(&stmt_digest, layer_idx, global_slot));
             }
             let (trace, rpo_stmt) = rpo_statement_trace(start, &step_inputs);
+            if layer_idx == 0 {
+                // Prove real in-circuit CommitteeQuorumLayer0Air for every Layer-0 chunk!
+                let chunk_witnesses = &sorted_witnesses[slice_start..slice_end];
+                let chunk_weight: u128 = chunk_witnesses
+                    .iter()
+                    .try_fold(0u128, |acc, w| acc.checked_add(w.member.weight))
+                    .ok_or(StarkError::InvalidTrace("chunk weight overflow"))?;
+                let l0_stmt = CommitteeQuorumChunkStatement {
+                    committee_root: statement.committee_root,
+                    committee_size,
+                    vote_msg,
+                    chunk_voter_count: chunk_witnesses.len() as u16,
+                    first_member_index: chunk_witnesses[0].member_index,
+                    last_member_index: chunk_witnesses[chunk_witnesses.len() - 1].member_index,
+                    chunk_weight,
+                    chunk_start_digest: start,
+                    chunk_end_digest: rpo_stmt.end_digest,
+                    chunk_steps: shape.chunk_steps as u16,
+                    chunk_slot_offset: slice_start as u16,
+                    statement_digest: stmt_digest,
+                };
+                let l0_seed = derive_epoch_prover_seed(&seed, 3, 0, chunk_idx);
+                let l0_proof = prove_committee_quorum_chunk(
+                    &l0_stmt,
+                    chunk_witnesses,
+                    outer_params,
+                    outer_suite,
+                    l0_seed,
+                )?;
+                layer0_quorum_proofs.push(l0_proof);
+            }
             let air = RpoStatementAir {
                 statement: rpo_stmt,
             };
@@ -4039,9 +4123,11 @@ pub fn prove_epoch_committee_transition_with_options(
     Ok(EpochCommitteeTransitionProof {
         version: EPOCH_COMMITTEE_PROOF_VERSION,
         statement: *statement,
+        committee_size,
         leaf_fan_in,
         agg_fan_in,
         votes_root,
+        layer0_quorum_proofs,
         layers,
     })
 }
@@ -4102,6 +4188,12 @@ fn verify_epoch_committee_transition_inner(
     if proof.statement != *statement {
         return Err(VerifyError::BadStatement);
     }
+    if proof.committee_size == 0
+        || usize::from(proof.committee_size) > EPOCH_COMMITTEE_MAX_VALIDATORS
+        || statement.voter_count > proof.committee_size
+    {
+        return Err(VerifyError::BadStatement);
+    }
     let max_leaf_fan_in = usize::from(proof.leaf_fan_in);
     let max_agg_fan_in = usize::from(proof.agg_fan_in);
     let plan = plan_epoch_committee_tree(
@@ -4114,7 +4206,73 @@ fn verify_epoch_committee_transition_inner(
         return Err(VerifyError::Malformed);
     }
 
+    // 1. Verify EVERY Layer-0 in-circuit `CommitteeQuorumLayer0Air` STARK proof!
+    //    This cryptographically binds `committee_root`, `vote_msg`, `RpoXmss` signatures,
+    //    strictly ascending `member_index` (no duplicates), exact `signed_weight >= quorum_threshold`,
+    //    and every Layer-0 chunk's `end_digest` — eliminating `[E-02]` zero-key forgery permanently.
+    let l0_shape = plan[0];
+    if proof.layer0_quorum_proofs.len() != l0_shape.chunk_count {
+        return Err(VerifyError::Malformed);
+    }
     let stmt_digest = statement.digest();
+    let expected_vote_msg = statement.vote_message();
+    let mut expected_layer0_ends = Vec::with_capacity(l0_shape.chunk_count);
+    let mut prev_last_member_index: Option<u16> = None;
+    let mut verified_voter_count: usize = 0;
+    let mut verified_weight: u128 = 0;
+
+    for (chunk_idx, l0_proof) in proof.layer0_quorum_proofs.iter().enumerate() {
+        let qs = &l0_proof.statement;
+        let expected_slot_offset = chunk_idx * max_leaf_fan_in;
+        let expected_chunk_voters = usize::from(statement.voter_count)
+            .saturating_sub(expected_slot_offset)
+            .min(l0_shape.chunk_steps);
+        let expected_start = epoch_chunk_start_digest(
+            &stmt_digest,
+            0,
+            chunk_idx,
+            l0_shape.chunk_count,
+            proof.leaf_fan_in,
+            proof.agg_fan_in,
+        );
+        if qs.committee_root != statement.committee_root
+            || qs.committee_size != proof.committee_size
+            || qs.vote_msg != expected_vote_msg
+            || usize::from(qs.chunk_voter_count) != expected_chunk_voters
+            || usize::from(qs.chunk_steps) != l0_shape.chunk_steps
+            || usize::from(qs.chunk_slot_offset) != expected_slot_offset
+            || qs.statement_digest != stmt_digest
+            || qs.chunk_start_digest != expected_start
+        {
+            return Err(VerifyError::BadStatement);
+        }
+        if let Some(prev_last) = prev_last_member_index
+            && qs.first_member_index <= prev_last
+        {
+            // Strictly ascending across chunk boundaries prevents cross-chunk voter replay!
+            return Err(VerifyError::BadStatement);
+        }
+        prev_last_member_index = Some(qs.last_member_index);
+        verified_voter_count = verified_voter_count
+            .checked_add(usize::from(qs.chunk_voter_count))
+            .ok_or(VerifyError::BadStatement)?;
+        verified_weight = verified_weight
+            .checked_add(qs.chunk_weight)
+            .ok_or(VerifyError::BadStatement)?;
+
+        verify_committee_quorum_chunk_inner(l0_proof, outer_params)?;
+        expected_layer0_ends.push(qs.chunk_end_digest);
+    }
+
+    if verified_voter_count != usize::from(statement.voter_count)
+        || verified_weight != statement.signed_weight
+        || verified_weight < statement.quorum_threshold
+    {
+        return Err(VerifyError::BadStatement);
+    }
+
+    // 2. Verify recursive aggregation tree layers, binding Layer 0 strictly to the
+    //    in-circuit-verified `expected_layer0_ends` (NEVER unconstrained!).
     let mut prev_layer_digests: Option<Vec<Digest>> = None;
 
     for (layer_idx, (shape, layer_aggs)) in plan.iter().zip(&proof.layers).enumerate() {
@@ -4161,6 +4319,9 @@ fn verify_epoch_committee_transition_inner(
                     if stmt.end_digest != acc {
                         return Err(VerifyError::BadStatement);
                     }
+                } else if stmt.end_digest != expected_layer0_ends[chunk_idx] {
+                    // Layer 0 MUST match the verified `CommitteeQuorumLayer0Air` chunk end digest!
+                    return Err(VerifyError::BadStatement);
                 }
                 chunk_idx += 1;
             }
@@ -4183,6 +4344,305 @@ fn verify_epoch_committee_transition_inner(
         return Err(VerifyError::BadStatement);
     }
     Ok(())
+}
+
+// ============================================================================================== //
+// 7. VerifiedEpochCheckpoint: hardened light-client checkpoint binding committee handoff & seal  //
+// ============================================================================================== //
+
+/// Canonical byte length of [`VerifiedEpochCheckpointStatement`]:
+/// `8 + 8 + 32 + 32 + 32 + 32 + 32 + 16 + 16 + 2 = 210` bytes.
+pub const VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES: usize = 210;
+
+/// Full light-client epoch checkpoint statement binding `(prev_epoch, next_epoch,
+/// prev_state_root, next_state_root, prev_committee_root, next_committee_root, seal_id,
+/// signed_weight, quorum_threshold, voter_count)` directly into an in-circuit Layer-0 verified
+/// [`EpochCommitteeTransitionProof`].
+///
+/// Unlike raw [`RpoStatementAir`] chains, a [`VerifiedEpochCheckpoint`] **cannot** be forged
+/// without `>= quorum_threshold` private `RpoXmss` keys committed in `prev_committee_root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedEpochCheckpointStatement {
+    pub prev_epoch: u64,
+    pub next_epoch: u64,
+    pub prev_state_root: [u8; 32],
+    pub next_state_root: [u8; 32],
+    pub prev_committee_root: [u8; 32],
+    pub next_committee_root: [u8; 32],
+    pub seal_id: [u8; 32],
+    pub signed_weight: u128,
+    pub quorum_threshold: u128,
+    pub voter_count: u16,
+}
+
+impl VerifiedEpochCheckpointStatement {
+    /// Derives the injective 32-byte commitment folding `(next_state_root, next_committee_root,
+    /// seal_id)` into the [`EpochCommitteeTransitionStatement::next_state_root`] slot so every
+    /// committee validator's in-circuit `RpoXmss` signature binds the entire handoff & seal.
+    #[must_use]
+    pub fn bound_transition_root(&self) -> [u8; 32] {
+        let mut elems = Vec::with_capacity(24);
+        push_bytes32_limbs(&mut elems, &self.next_state_root);
+        push_bytes32_limbs(&mut elems, &self.next_committee_root);
+        push_bytes32_limbs(&mut elems, &self.seal_id);
+        digest_to_bytes(&rpo::hash_elements_in_domain(
+            &elems,
+            Fp::new(DOMAIN_EPOCH_CHECKPOINT_BIND),
+        ))
+    }
+
+    /// Projects this full checkpoint statement to its bound [`EpochCommitteeTransitionStatement`].
+    #[must_use]
+    pub fn to_transition_statement(&self) -> EpochCommitteeTransitionStatement {
+        EpochCommitteeTransitionStatement {
+            prev_epoch: self.prev_epoch,
+            next_epoch: self.next_epoch,
+            prev_state_root: self.prev_state_root,
+            next_state_root: self.bound_transition_root(),
+            committee_root: self.prev_committee_root,
+            signed_weight: self.signed_weight,
+            quorum_threshold: self.quorum_threshold,
+            voter_count: self.voter_count,
+        }
+    }
+
+    /// Canonical 32-byte vote message signed by validators in `prev_committee_root`.
+    #[must_use]
+    pub fn vote_message(&self) -> [u8; 32] {
+        self.to_transition_statement().vote_message()
+    }
+
+    /// Serializes canonically into [`VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES`] (`210`) bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES] {
+        let mut out = [0u8; VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES];
+        out[0..8].copy_from_slice(&self.prev_epoch.to_le_bytes());
+        out[8..16].copy_from_slice(&self.next_epoch.to_le_bytes());
+        out[16..48].copy_from_slice(&self.prev_state_root);
+        out[48..80].copy_from_slice(&self.next_state_root);
+        out[80..112].copy_from_slice(&self.prev_committee_root);
+        out[112..144].copy_from_slice(&self.next_committee_root);
+        out[144..176].copy_from_slice(&self.seal_id);
+        out[176..192].copy_from_slice(&self.signed_weight.to_le_bytes());
+        out[192..208].copy_from_slice(&self.quorum_threshold.to_le_bytes());
+        out[208..210].copy_from_slice(&self.voter_count.to_le_bytes());
+        out
+    }
+
+    /// Parses a canonical 210-byte [`VerifiedEpochCheckpointStatement`].
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES {
+            return None;
+        }
+        Some(Self {
+            prev_epoch: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            next_epoch: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            prev_state_root: bytes[16..48].try_into().ok()?,
+            next_state_root: bytes[48..80].try_into().ok()?,
+            prev_committee_root: bytes[80..112].try_into().ok()?,
+            next_committee_root: bytes[112..144].try_into().ok()?,
+            seal_id: bytes[144..176].try_into().ok()?,
+            signed_weight: u128::from_le_bytes(bytes[176..192].try_into().ok()?),
+            quorum_threshold: u128::from_le_bytes(bytes[192..208].try_into().ok()?),
+            voter_count: u16::from_le_bytes(bytes[208..210].try_into().ok()?),
+        })
+    }
+}
+
+/// Hardened suite-`0x04` light-client checkpoint backed by a Layer-0-verified
+/// [`EpochCommitteeTransitionProof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedEpochCheckpoint {
+    pub statement: VerifiedEpochCheckpointStatement,
+    pub transition_proof: EpochCommitteeTransitionProof,
+}
+
+impl VerifiedEpochCheckpoint {
+    /// Serializes canonically into bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let proof_bytes = self.transition_proof.to_bytes();
+        let len = u32::try_from(proof_bytes.len()).expect("checkpoint proof fits in u32");
+        let mut out =
+            Vec::with_capacity(VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES + 4 + proof_bytes.len());
+        out.extend_from_slice(&self.statement.to_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&proof_bytes);
+        out
+    }
+
+    /// Decodes a canonical [`VerifiedEpochCheckpoint`].
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        const HDR: usize = VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES + 4;
+        if bytes.len() < HDR {
+            return None;
+        }
+        let statement = VerifiedEpochCheckpointStatement::from_bytes(
+            &bytes[..VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES],
+        )?;
+        let len = u32::from_le_bytes(
+            bytes[VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES..HDR]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        if bytes.len() != HDR.checked_add(len)? {
+            return None;
+        }
+        let transition_proof = EpochCommitteeTransitionProof::from_bytes(&bytes[HDR..])?;
+        Some(Self {
+            statement,
+            transition_proof,
+        })
+    }
+}
+
+/// Proves a hardened [`VerifiedEpochCheckpoint`] attested by a real `>= quorum_threshold` subset
+/// of `prev_committee`.
+pub fn prove_verified_epoch_checkpoint(
+    statement: &VerifiedEpochCheckpointStatement,
+    prev_committee: &[CommitteeMember],
+    votes: &[EpochCommitteeVote],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    seed: [u8; 32],
+) -> Result<VerifiedEpochCheckpoint, StarkError> {
+    if statement.next_state_root == [0u8; 32]
+        || statement.prev_committee_root == [0u8; 32]
+        || statement.next_committee_root == [0u8; 32]
+        || statement.seal_id == [0u8; 32]
+    {
+        return Err(StarkError::InvalidParams(
+            "checkpoint roots and seal_id must be non-zero",
+        ));
+    }
+    let trans_stmt = statement.to_transition_statement();
+    let transition_proof = prove_epoch_committee_transition(
+        &trans_stmt,
+        prev_committee,
+        votes,
+        inner_params,
+        outer_params,
+        seed,
+    )?;
+    Ok(VerifiedEpochCheckpoint {
+        statement: *statement,
+        transition_proof,
+    })
+}
+
+/// Verifies a single [`VerifiedEpochCheckpoint`] with full security floors enforced.
+pub fn verify_verified_epoch_checkpoint(
+    checkpoint: &VerifiedEpochCheckpoint,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+) -> Result<(), VerifyError> {
+    check_security_floor(inner_params)?;
+    check_security_floor(outer_params)?;
+    verify_verified_epoch_checkpoint_inner(checkpoint, inner_params, outer_params)
+}
+
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_verified_epoch_checkpoint_unchecked_params(
+    checkpoint: &VerifiedEpochCheckpoint,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+) -> Result<(), VerifyError> {
+    verify_verified_epoch_checkpoint_inner(checkpoint, inner_params, outer_params)
+}
+
+fn verify_verified_epoch_checkpoint_inner(
+    checkpoint: &VerifiedEpochCheckpoint,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+) -> Result<(), VerifyError> {
+    let s = &checkpoint.statement;
+    if s.next_state_root == [0u8; 32]
+        || s.prev_committee_root == [0u8; 32]
+        || s.next_committee_root == [0u8; 32]
+        || s.seal_id == [0u8; 32]
+    {
+        return Err(VerifyError::BadStatement);
+    }
+    let expected_trans = s.to_transition_statement();
+    verify_epoch_committee_transition_inner(
+        &expected_trans,
+        &checkpoint.transition_proof,
+        inner_params,
+        outer_params,
+    )
+}
+
+/// Verifies a contiguous chain of [`VerifiedEpochCheckpoint`]s anchored at a trusted
+/// `(trusted_epoch, trusted_state_root, trusted_committee_root)`, returning the verified tip
+/// `(epoch, state_root, committee_root)`.
+pub fn verify_epoch_checkpoint_chain(
+    trusted_epoch: u64,
+    trusted_state_root: [u8; 32],
+    trusted_committee_root: [u8; 32],
+    checkpoints: &[VerifiedEpochCheckpoint],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+) -> Result<(u64, [u8; 32], [u8; 32]), VerifyError> {
+    check_security_floor(inner_params)?;
+    check_security_floor(outer_params)?;
+    verify_epoch_checkpoint_chain_inner(
+        trusted_epoch,
+        trusted_state_root,
+        trusted_committee_root,
+        checkpoints,
+        inner_params,
+        outer_params,
+    )
+}
+
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_epoch_checkpoint_chain_unchecked_params(
+    trusted_epoch: u64,
+    trusted_state_root: [u8; 32],
+    trusted_committee_root: [u8; 32],
+    checkpoints: &[VerifiedEpochCheckpoint],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+) -> Result<(u64, [u8; 32], [u8; 32]), VerifyError> {
+    verify_epoch_checkpoint_chain_inner(
+        trusted_epoch,
+        trusted_state_root,
+        trusted_committee_root,
+        checkpoints,
+        inner_params,
+        outer_params,
+    )
+}
+
+fn verify_epoch_checkpoint_chain_inner(
+    trusted_epoch: u64,
+    trusted_state_root: [u8; 32],
+    trusted_committee_root: [u8; 32],
+    checkpoints: &[VerifiedEpochCheckpoint],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+) -> Result<(u64, [u8; 32], [u8; 32]), VerifyError> {
+    if checkpoints.is_empty() {
+        return Err(VerifyError::BadStatement);
+    }
+    let mut cur_epoch = trusted_epoch;
+    let mut cur_state = trusted_state_root;
+    let mut cur_comm = trusted_committee_root;
+    for ckpt in checkpoints {
+        if ckpt.statement.prev_epoch != cur_epoch
+            || ckpt.statement.prev_state_root != cur_state
+            || ckpt.statement.prev_committee_root != cur_comm
+        {
+            return Err(VerifyError::BadStatement);
+        }
+        verify_verified_epoch_checkpoint_inner(ckpt, inner_params, outer_params)?;
+        cur_epoch = ckpt.statement.next_epoch;
+        cur_state = ckpt.statement.next_state_root;
+        cur_comm = ckpt.statement.next_committee_root;
+    }
+    Ok((cur_epoch, cur_state, cur_comm))
 }
 
 #[cfg(test)]
@@ -4610,7 +5070,8 @@ mod epoch_committee_tests {
             ))
         );
 
-        // 6. Wire codec rejects truncation, trailing bytes, bad version, and fan-in > 64.
+        // 6. Wire codec rejects truncation, trailing bytes, bad version (including legacy v1),
+        //    and fan-in > 64.
         assert!(EpochCommitteeTransitionProof::from_bytes(&wire[..wire.len() - 1]).is_none());
         let mut trailing = wire.clone();
         trailing.push(0);
@@ -4618,9 +5079,380 @@ mod epoch_committee_tests {
         let mut bad_ver = wire.clone();
         bad_ver[0] = 99;
         assert!(EpochCommitteeTransitionProof::from_bytes(&bad_ver).is_none());
+        let mut legacy_v1 = wire.clone();
+        legacy_v1[0] = 1;
+        assert!(EpochCommitteeTransitionProof::from_bytes(&legacy_v1).is_none());
         let mut bad_fan = wire;
-        bad_fan[1 + EPOCH_COMMITTEE_STATEMENT_BYTES..1 + EPOCH_COMMITTEE_STATEMENT_BYTES + 2]
-            .copy_from_slice(&65u16.to_le_bytes());
+        // Layout: version(1) || statement(146) || committee_size(2) || leaf_fan_in(2)
+        let fan_off = 1 + EPOCH_COMMITTEE_STATEMENT_BYTES + 2;
+        bad_fan[fan_off..fan_off + 2].copy_from_slice(&65u16.to_le_bytes());
         assert!(EpochCommitteeTransitionProof::from_bytes(&bad_fan).is_none());
+    }
+
+    #[test]
+    fn e02_adversarial_zero_key_dummy_digest_forgery_is_strictly_rejected() {
+        let (inner_params, outer_params) = test_params();
+
+        // Honest committee whose private keys the attacker does NOT possess.
+        let mut honest_kps: Vec<RpoXmssKeypair> = (0..4u8)
+            .map(|i| RpoXmssKeypair::from_seed([0x90 + i; 32]))
+            .collect();
+        let committee: Vec<CommitteeMember> = honest_kps
+            .iter()
+            .map(|kp| CommitteeMember {
+                public_key: kp.public_key(),
+                weight: 250,
+            })
+            .collect();
+        let real_committee_root = compute_committee_root(&committee);
+
+        // Attacker chooses an arbitrary forged `next_state_root` with ZERO validator keys!
+        let forged_stmt = EpochCommitteeTransitionStatement {
+            prev_epoch: 500,
+            next_epoch: 501,
+            prev_state_root: [0x11; 32],
+            next_state_root: [0xde; 32],
+            committee_root: real_committee_root,
+            signed_weight: 750,
+            quorum_threshold: 667,
+            voter_count: 3,
+        };
+        let stmt_digest = forged_stmt.digest();
+        let start = epoch_chunk_start_digest(
+            &stmt_digest,
+            0,
+            0,
+            1,
+            EPOCH_COMMITTEE_MAX_FAN_IN as u16,
+            EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN as u16,
+        );
+        // Exact `[E-02]` zero-key exploit: feed dummy `[Fp::ZERO; 4]` digests into `RpoStatementAir`!
+        let dummy_digests = vec![[Fp::ZERO; 4]; 3];
+        let (trace, rpo_stmt) = rpo_statement_trace(start, &dummy_digests);
+        let inner_proof = prove_rpo(
+            &RpoStatementAir {
+                statement: rpo_stmt,
+            },
+            &trace,
+            &inner_params,
+            [0x1a; 32],
+        )
+        .unwrap();
+        let root_agg = aggregate_rpo_proofs_with_suite(
+            &[rpo_stmt],
+            &[inner_proof],
+            &inner_params,
+            &outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            [0x1b; 32],
+        )
+        .unwrap();
+        let forged_votes_root = compute_epoch_votes_root(&root_agg, &stmt_digest).unwrap();
+
+        // Attempt A: Empty `layer0_quorum_proofs` (old v1 zero-key forgery).
+        let forged_empty_l0 = EpochCommitteeTransitionProof {
+            version: EPOCH_COMMITTEE_PROOF_VERSION,
+            statement: forged_stmt,
+            committee_size: 4,
+            leaf_fan_in: EPOCH_COMMITTEE_MAX_FAN_IN as u16,
+            agg_fan_in: EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN as u16,
+            votes_root: forged_votes_root,
+            layer0_quorum_proofs: Vec::new(),
+            layers: vec![vec![root_agg.clone()]],
+        };
+        assert!(
+            verify_epoch_committee_transition_unchecked_params(
+                &forged_stmt,
+                &forged_empty_l0,
+                &inner_params,
+                &outer_params
+            )
+            .is_err()
+        );
+
+        // Attempt B: Attacker fabricates a fake `CommitteeQuorumChunkProof` with attacker-owned
+        // keys (different committee) and patches its statement to `real_committee_root`!
+        let mut fake_kps: Vec<RpoXmssKeypair> = (0..4u8)
+            .map(|i| RpoXmssKeypair::from_seed([0xc0 + i; 32]))
+            .collect();
+        let fake_committee: Vec<CommitteeMember> = fake_kps
+            .iter()
+            .map(|kp| CommitteeMember {
+                public_key: kp.public_key(),
+                weight: 250,
+            })
+            .collect();
+        let fake_comm_root = compute_committee_root(&fake_committee);
+        let fake_stmt = EpochCommitteeTransitionStatement {
+            committee_root: fake_comm_root,
+            ..forged_stmt
+        };
+        let fake_msg = fake_stmt.vote_message();
+        let fake_votes: Vec<EpochCommitteeVote> = (0..3)
+            .map(|i| EpochCommitteeVote {
+                member_index: i as u16,
+                signature: fake_kps[i].sign_for_slot(0, 0, &fake_msg).unwrap(),
+            })
+            .collect();
+        let attacker_proof = prove_epoch_committee_transition(
+            &fake_stmt,
+            &fake_committee,
+            &fake_votes,
+            &inner_params,
+            &outer_params,
+            [0x1c; 32],
+        )
+        .unwrap();
+        // Substituting real_committee_root MUST fail!
+        let mut patched = attacker_proof.clone();
+        patched.statement = forged_stmt;
+        patched.layer0_quorum_proofs[0].statement.committee_root = real_committee_root;
+        patched.layer0_quorum_proofs[0].statement.vote_msg = forged_stmt.vote_message();
+        patched.layer0_quorum_proofs[0].statement.statement_digest = stmt_digest;
+        assert!(
+            verify_epoch_committee_transition_unchecked_params(
+                &forged_stmt,
+                &patched,
+                &inner_params,
+                &outer_params
+            )
+            .is_err()
+        );
+
+        // Attempt C: Stealing a legitimate proof for a DIFFERENT `next_state_root` and swapping
+        // `next_state_root` MUST fail!
+        let honest_stmt = EpochCommitteeTransitionStatement {
+            next_state_root: [0x22; 32],
+            ..forged_stmt
+        };
+        let honest_msg = honest_stmt.vote_message();
+        let honest_votes: Vec<EpochCommitteeVote> = (0..3)
+            .map(|i| EpochCommitteeVote {
+                member_index: i as u16,
+                signature: honest_kps[i].sign_for_slot(0, 0, &honest_msg).unwrap(),
+            })
+            .collect();
+        let honest_proof = prove_epoch_committee_transition(
+            &honest_stmt,
+            &committee,
+            &honest_votes,
+            &inner_params,
+            &outer_params,
+            [0x1d; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            verify_epoch_committee_transition_unchecked_params(
+                &honest_stmt,
+                &honest_proof,
+                &inner_params,
+                &outer_params
+            ),
+            Ok(())
+        );
+        let mut replayed = honest_proof.clone();
+        replayed.statement = forged_stmt;
+        replayed.layer0_quorum_proofs[0].statement.vote_msg = forged_stmt.vote_message();
+        assert!(
+            verify_epoch_committee_transition_unchecked_params(
+                &forged_stmt,
+                &replayed,
+                &inner_params,
+                &outer_params
+            )
+            .is_err()
+        );
+
+        // Attempt D: Duplicate voter across Layer-0 chunks (cross-chunk replay) MUST fail!
+        let single_voter_stmt = EpochCommitteeTransitionStatement {
+            signed_weight: 250,
+            quorum_threshold: 250,
+            voter_count: 1,
+            ..honest_stmt
+        };
+        let one_vote_proof = prove_epoch_committee_transition_with_options(
+            &single_voter_stmt,
+            &committee,
+            &honest_votes[..1],
+            &inner_params,
+            &outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            1,
+            2,
+            [0x1e; 32],
+        )
+        .unwrap();
+        // Try duplicating voter 0's Layer-0 chunk to reach weight 500 across 2 chunks!
+        let dup_stmt = EpochCommitteeTransitionStatement {
+            signed_weight: 500,
+            quorum_threshold: 400,
+            voter_count: 2,
+            ..honest_stmt
+        };
+        let mut dup_proof = one_vote_proof.clone();
+        dup_proof.statement = dup_stmt;
+        let l0_clone = dup_proof.layer0_quorum_proofs[0].clone();
+        dup_proof.layer0_quorum_proofs.push(l0_clone);
+        assert!(
+            verify_epoch_committee_transition_unchecked_params(
+                &dup_stmt,
+                &dup_proof,
+                &inner_params,
+                &outer_params
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verified_epoch_checkpoint_chain_proves_verifies_and_rejects_tamper() {
+        let (inner_params, outer_params) = test_params();
+
+        let mut kp0 = [
+            RpoXmssKeypair::from_seed([0x31; 32]),
+            RpoXmssKeypair::from_seed([0x32; 32]),
+        ];
+        let comm0: Vec<CommitteeMember> = kp0
+            .iter()
+            .map(|k| CommitteeMember {
+                public_key: k.public_key(),
+                weight: 500,
+            })
+            .collect();
+        let root0 = compute_committee_root(&comm0);
+
+        let mut kp1 = [
+            RpoXmssKeypair::from_seed([0x41; 32]),
+            RpoXmssKeypair::from_seed([0x42; 32]),
+        ];
+        let comm1: Vec<CommitteeMember> = kp1
+            .iter()
+            .map(|k| CommitteeMember {
+                public_key: k.public_key(),
+                weight: 600,
+            })
+            .collect();
+        let root1 = compute_committee_root(&comm1);
+        let root2 = [0x99; 32];
+
+        let s1 = VerifiedEpochCheckpointStatement {
+            prev_epoch: 10,
+            next_epoch: 11,
+            prev_state_root: [0x10; 32],
+            next_state_root: [0x11; 32],
+            prev_committee_root: root0,
+            next_committee_root: root1,
+            seal_id: [0xa1; 32],
+            signed_weight: 1_000,
+            quorum_threshold: 667,
+            voter_count: 2,
+        };
+        let msg1 = s1.vote_message();
+        let v1 = vec![
+            EpochCommitteeVote {
+                member_index: 0,
+                signature: kp0[0].sign_for_slot(0, 0, &msg1).unwrap(),
+            },
+            EpochCommitteeVote {
+                member_index: 1,
+                signature: kp0[1].sign_for_slot(0, 0, &msg1).unwrap(),
+            },
+        ];
+        let ckpt1 = prove_verified_epoch_checkpoint(
+            &s1,
+            &comm0,
+            &v1,
+            &inner_params,
+            &outer_params,
+            [0x61; 32],
+        )
+        .unwrap();
+
+        let s2 = VerifiedEpochCheckpointStatement {
+            prev_epoch: 11,
+            next_epoch: 12,
+            prev_state_root: [0x11; 32],
+            next_state_root: [0x12; 32],
+            prev_committee_root: root1,
+            next_committee_root: root2,
+            seal_id: [0xa2; 32],
+            signed_weight: 1_200,
+            quorum_threshold: 801,
+            voter_count: 2,
+        };
+        let msg2 = s2.vote_message();
+        let v2 = vec![
+            EpochCommitteeVote {
+                member_index: 0,
+                signature: kp1[0].sign_for_slot(0, 0, &msg2).unwrap(),
+            },
+            EpochCommitteeVote {
+                member_index: 1,
+                signature: kp1[1].sign_for_slot(0, 0, &msg2).unwrap(),
+            },
+        ];
+        let ckpt2 = prove_verified_epoch_checkpoint(
+            &s2,
+            &comm1,
+            &v2,
+            &inner_params,
+            &outer_params,
+            [0x62; 32],
+        )
+        .unwrap();
+
+        // Canonical wire round-trip:
+        let bytes1 = ckpt1.to_bytes();
+        assert_eq!(
+            VerifiedEpochCheckpoint::from_bytes(&bytes1),
+            Some(ckpt1.clone())
+        );
+
+        // Valid chain advances from epoch 10 -> 12:
+        let tip = verify_epoch_checkpoint_chain_unchecked_params(
+            10,
+            [0x10; 32],
+            root0,
+            &[ckpt1.clone(), ckpt2.clone()],
+            &inner_params,
+            &outer_params,
+        )
+        .unwrap();
+        assert_eq!(tip, (12, [0x12; 32], root2));
+
+        // Tampering seal_id or next_committee_root or breaking linkage MUST fail!
+        let mut bad_seal = ckpt1.clone();
+        bad_seal.statement.seal_id[0] ^= 1;
+        assert!(
+            verify_verified_epoch_checkpoint_unchecked_params(
+                &bad_seal,
+                &inner_params,
+                &outer_params
+            )
+            .is_err()
+        );
+
+        let mut bad_next_comm = ckpt1.clone();
+        bad_next_comm.statement.next_committee_root[0] ^= 1;
+        assert!(
+            verify_verified_epoch_checkpoint_unchecked_params(
+                &bad_next_comm,
+                &inner_params,
+                &outer_params
+            )
+            .is_err()
+        );
+
+        assert!(
+            verify_epoch_checkpoint_chain_unchecked_params(
+                10,
+                [0x10; 32],
+                root0,
+                &[ckpt2], // skipped epoch 10 -> 11!
+                &inner_params,
+                &outer_params,
+            )
+            .is_err()
+        );
     }
 }

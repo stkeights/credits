@@ -334,6 +334,12 @@ impl NoteFrontier {
         Some(pos)
     }
 
+    /// Appends a leaf and returns its in-era position as `u64`, or `None` when the era tree is full.
+    #[inline]
+    pub fn append_u64(&mut self, leaf: Digest) -> Option<u64> {
+        self.append(leaf).map(u64::from)
+    }
+
     /// `len (8) ‖ 32 x 32-byte filled nodes` (when `len == 1 << TREE_DEPTH`, `filled[0]` holds
     /// the full-tree root and `filled[1..]` are zero).
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -520,6 +526,26 @@ impl MultiEraNoteForest {
         self.active_frontier = NoteFrontier::default();
         let pos = self.active_frontier.append(leaf)?;
         Some((self.active_era, pos))
+    }
+
+    /// Appends `leaf` and returns its 64-bit [`super::notes::global_position`], rolling into
+    /// `active_era + 1` transparently once an era fills (`> u32::MAX` notes supported natively).
+    pub fn append_global(&mut self, leaf: Digest) -> Option<u64> {
+        let (era, local_pos) = self.append(leaf)?;
+        Some(super::notes::global_position(era, local_pos))
+    }
+
+    /// Appends `leaf` at `epoch` and returns its 64-bit global position, recording the closing
+    /// epoch in [`Self::frozen_era_closed_epochs`] if an era rollover occurs.
+    pub fn append_global_at_epoch(&mut self, leaf: Digest, epoch: u64) -> Option<u64> {
+        let (era, local_pos) = self.append_at_epoch(leaf, epoch)?;
+        Some(super::notes::global_position(era, local_pos))
+    }
+
+    /// Total note count across all full historical eras and the active era (`u64`, no `u32` cap).
+    #[inline]
+    pub fn total_notes(&self) -> u64 {
+        (u64::from(self.active_era) << TREE_DEPTH).saturating_add(self.active_frontier.len())
     }
 
     /// Force-rolls the current era into `frozen_era_roots` (for epoch-scheduled era transitions).

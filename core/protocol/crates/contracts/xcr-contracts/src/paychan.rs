@@ -128,8 +128,9 @@ impl PayChanVoucher {
     pub const PREFIX: &'static str = "xcrchan1_";
     /// Length of the body before the payer signature (`channel_id` 32B + `cumulative_amount` 16B).
     pub const BODY_LEN: usize = 32 + 16;
-    /// Largest encoded voucher (hybrid signature with embedded key bundle).
-    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// Largest encoded voucher (suite-agile PQ signature up to `MAX_ACCOUNT_SIG_BYTES`,
+    /// including `SLH-DSA-256s` `0x07`).
+    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
     /// Signs a new cumulative off-chain tick voucher in `~35 µs` with zero network I/O.
     pub fn sign_tick(
@@ -235,7 +236,9 @@ pub struct SubBitPayChanVoucher {
 impl SubBitPayChanVoucher {
     pub const PREFIX: &'static str = "xcrchanp1_";
     pub const BODY_LEN: usize = 32 + 16;
-    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// Largest encoded sub-bit voucher (suite-agile PQ signature up to `MAX_ACCOUNT_SIG_BYTES`,
+    /// including `SLH-DSA-256s` `0x07`).
+    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
     pub fn sign_subbit_tick(
         chain: &ChainDomain,

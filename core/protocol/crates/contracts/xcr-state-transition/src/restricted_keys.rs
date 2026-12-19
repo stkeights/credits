@@ -40,22 +40,28 @@
 //! everything an order takes and later pays stays in the owner's Account.
 //! [`NodeRpcRequest::GetRestrictedKey`] answers with the key in force ([`key_info`]).
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::restricted_keys::{
-    KEY_ROLE_POLL_ONLY, KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage,
+    AgentQuotaPolicy, KEY_ROLE_POLL_ONLY, KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage,
     check_trade_key_order_with_caps, restricted_key_bind_digest, restricted_key_use_digest,
     verify_restricted_key_sig, verify_trade_key_bind_in,
 };
+use xcr_crypto::{chain_domain_hash, verify_agile_signature_bytes};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
-use xcr_state::{LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRecord};
+use xcr_state::{
+    ArchivedAccountStub, LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRecord,
+};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 use crate::polls::POLLS_NOT_ON_THIS_NETWORK;
-use crate::staged_ledger::{StagedLedger, checked_quote_bits_u128};
+use crate::staged_ledger::{
+    StagedLedger, archive_stub_record, checked_quote_bits_u128, credit_account_or_archived,
+};
 use crate::{
     Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
     unchanged,
@@ -593,6 +599,175 @@ pub fn key_info(
         units_today,
         fee_bits_today,
     }
+}
+
+/// Canonical chain-domain-separated digest signed by [`AgentQuotaPolicy::agent_key`] to authorize
+/// a bounded autonomous-agent payment (`[E-07]`).
+#[allow(clippy::too_many_arguments)]
+pub fn agent_quota_spend_digest(
+    chain: &ChainDomain,
+    owner: &Address,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+    epoch: u64,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.AGENT_QUOTA.SPEND.V1",
+        chain,
+        &[
+            owner.as_bytes(),
+            recipient.as_bytes(),
+            &amount.bits().to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+            &epoch.to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
+/// Executes an autonomous AI-agent spend guarded by [`AgentQuotaPolicy`] (`[E-07]`), returning
+/// `(Outcome, Some(updated_epoch_spent_bits))` on acceptance or `(Outcome, None)` on rejection.
+///
+/// Enforces:
+/// 1. Replay nullifier check (`tx_id` not in `state.spent_nullifiers`).
+/// 2. [`AgentQuotaPolicy::check_spend`] (owner kill-switch, recipient allowlist, per-tx cap,
+///    and checked cumulative per-epoch cap).
+/// 3. Suite-agile PQ signature verification by `policy.agent_key` (`SLH-DSA-256s` `0x07`,
+///    `SLH-DSA-128s/f`, `HybridMlDsa87`, `HybridSchnorr25519MlDsa65`).
+/// 4. Minimum execution fee, deposit filter, owner balance + daily limit, and exact conservation.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_agent_quota_spend_tracked(
+    chain: &ChainDomain,
+    owner: &Address,
+    policy: &AgentQuotaPolicy,
+    epoch_spent_bits: u128,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+    epoch: u64,
+    salt: &[u8; 16],
+    agent_signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> (Outcome, Option<u128>) {
+    let tx_id = agent_quota_spend_digest(chain, owner, recipient, amount, fee, epoch, salt);
+    if state.spent_nullifiers.contains(&tx_id) {
+        return (
+            unchanged(state, tx_id, Amount::ZERO, "agent quota spend recorded"),
+            None,
+        );
+    }
+    if fee < ctx.min_fee {
+        return (reject(state, tx_id, "fee below minimum"), None);
+    }
+    let next_epoch_spent = match policy.check_spend(amount.bits(), epoch_spent_bits, recipient) {
+        Ok(next) => next,
+        Err(err) => return (reject(state, tx_id, err), None),
+    };
+    if verify_agile_signature_bytes(
+        &policy.agent_key,
+        tx_id.as_bytes(),
+        agent_signature_bytes,
+        None,
+        None,
+    )
+    .is_err()
+    {
+        return (
+            reject(state, tx_id, "invalid AgentQuotaPolicy agent signature"),
+            None,
+        );
+    }
+    if owner != recipient
+        && let Err(err) = state.check_deposit_filter_allowed(owner, recipient, amount)
+    {
+        return (reject(state, tx_id, err), None);
+    }
+    let net_debit = if owner == recipient {
+        fee
+    } else {
+        match amount.checked_add(fee) {
+            Some(tot) => tot,
+            None => {
+                return (
+                    reject(state, tx_id, "agent spend amount + fee overflow"),
+                    None,
+                );
+            }
+        }
+    };
+    let new_owner_bal = match debit_balance_checked(state, owner, net_debit) {
+        Ok(b) => b,
+        Err(err) => return (reject(state, tx_id, err), None),
+    };
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    accounts.insert(*owner, new_owner_bal);
+    if owner != recipient
+        && let Err(err) =
+            credit_account_or_archived(state, &mut accounts, &mut stubs, recipient, amount)
+    {
+        return (reject(state, tx_id, err), None);
+    }
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let mut records = vec![WalRecord::UpsertLaneOrBundle {
+        tx_id,
+        lane_update: None,
+        order_updates: Vec::new(),
+        asset_updates: Vec::new(),
+        account_updates: accounts.into_iter().collect(),
+        fee_burned: fs.burned,
+    }];
+    records.extend(archive_stub_record(stubs));
+    let outcome = Change::receipt(
+        records,
+        Some(fs),
+        tx_id,
+        amount,
+        format!(
+            "AgentQuotaPolicy settled {} to {} (epoch spent: {} / {} bits)",
+            amount.format_symbolic(),
+            recipient.short_hex(),
+            next_epoch_spent,
+            policy.max_bits_per_epoch
+        ),
+    );
+    (outcome, Some(next_epoch_spent))
+}
+
+/// Convenience wrapper over [`execute_agent_quota_spend_tracked`] returning only the [`Outcome`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_agent_quota_spend(
+    chain: &ChainDomain,
+    owner: &Address,
+    policy: &AgentQuotaPolicy,
+    epoch_spent_bits: u128,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+    epoch: u64,
+    salt: &[u8; 16],
+    agent_signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    execute_agent_quota_spend_tracked(
+        chain,
+        owner,
+        policy,
+        epoch_spent_bits,
+        recipient,
+        amount,
+        fee,
+        epoch,
+        salt,
+        agent_signature_bytes,
+        state,
+        ctx,
+    )
+    .0
 }
 
 #[cfg(test)]

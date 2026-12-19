@@ -37,22 +37,24 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use xcr_crypto::{domain_hash, domain_hash_384, domain_hash_512};
+use xcr_crypto::{domain_hash, domain_hash_384, domain_hash_512, domain_hash_shake256_384};
 use xcr_primitives::{DigestWidth, Hash32, StateCommitment};
 
 use crate::cancellable_sends;
 use crate::ledger_state::LedgerState;
 use crate::radix_merkle::{RadixMerkleSet, RadixMerkleSet384};
 use crate::state_leaves::{
-    account_leaf_hash, amm_lp_leaf_hash, amm_pool_leaf_hash, asset_bal_leaf_hash, deed_leaf_hash,
-    delegate_leaf_hash, drop_leaf_hash, endorsement_leaf_hash, extension_leaf_hash,
-    extension_locked_leaf_hash, free_transfer_slot_leaf_hash, group_pledge_leaf_hash,
-    handle_leaf_hash, held_payment_leaf_hash, htlc_leaf_hash, key_record_leaf_hash, lane_leaf_hash,
-    max_order_seq_leaf_hash, miner_balance_leaf_hash, null_leaf_hash, order_leaf_hash,
-    paychan_leaf_hash, poll_leaf_hash, pq_bal_leaf_hash, pq_frontier_leaf_hash, pq_note_leaf_hash,
-    pq_root_leaf_hash, price_feed_leaf_hash, restricted_key_leaf_hash, script_vault_leaf_hash,
-    session_state_leaf_hash, shield_leaf_hash, swap_offer_leaf_hash, token_leaf_hash,
-    utxo_leaf_hash, vault_leaf_hash, vault_locked_bits,
+    account_leaf_hash, account_leaf_hash_384, amm_lp_leaf_hash, amm_pool_leaf_hash,
+    asset_bal_leaf_hash, compacted_legacy_leaf_hash, deed_leaf_hash, delegate_leaf_hash,
+    drop_leaf_hash, endorsement_leaf_hash, extension_leaf_hash, extension_locked_leaf_hash,
+    free_transfer_slot_leaf_hash, group_pledge_leaf_hash, handle_leaf_hash, held_payment_leaf_hash,
+    htlc_leaf_hash, key_record_leaf_hash, lane_leaf_hash, max_order_seq_leaf_hash,
+    miner_balance_leaf_hash, null_leaf_hash, order_leaf_hash, paychan_leaf_hash, poll_leaf_hash,
+    pq_bal_leaf_hash, pq_frontier_leaf_hash, pq_pool_meta_leaf_hash, pq_root_leaf_hash,
+    price_feed_leaf_hash, restricted_key_leaf_hash, retired_era_note_root_leaf_hash,
+    retired_era_nullifier_root_leaf_hash, revival_nullifier_leaf_hash, script_vault_leaf_hash,
+    session_state_leaf_hash, shield_leaf_hash, state_bond_lock_leaf_hash, swap_offer_leaf_hash,
+    token_leaf_hash, utxo_leaf_hash, vault_leaf_hash, vault_locked_bits,
 };
 
 /// Inputs that uniquely determine the `O(1)` incremental state root and wide commitments.
@@ -73,8 +75,9 @@ pub struct StateRootCacheKey {
 /// [`RadixMerkleSet384`] and call [`compute_true_wide_state_commitment_384`].
 const WIDE_STATE_ROOT_DOMAIN: &str = "XCR.STORAGE.STATE_ROOT.V5";
 
-/// Domain string for genuine 384-bit state commitments backed by a native [`RadixMerkleSet384`].
-const TRUE_WIDE_STATE_ROOT_384_DOMAIN: &str = "XCR.STORAGE.STATE_ROOT_384.V1";
+/// Domain string for genuine 384-bit state commitments backed by a native 48-byte-keyed
+/// [`RadixMerkleSet384`] (`[E-06]`, zero 256-bit SHA-256 bottleneck).
+const TRUE_WIDE_STATE_ROOT_384_DOMAIN: &str = "XCR.STORAGE.STATE_ROOT_384.V2";
 
 /// Maximum Merkle proof depth accepted by [`verify_state_diff_inclusion`].
 pub const MAX_STATE_DIFF_PROOF_DEPTH: usize = 60;
@@ -139,8 +142,8 @@ pub fn verify_state_diff_inclusion(root: &Hash32, key: &Hash32, proof: &[(Hash32
     &cur == root
 }
 
-/// Computes a genuine 384-bit (`SHA3-384`) state commitment over a native [`RadixMerkleSet384`]
-/// root, eliminating the 256-bit inner-tree bottleneck of [`WIDE_STATE_ROOT_DOMAIN`] (`V5`).
+/// Computes a genuine 384-bit (`SHAKE256-384`) state commitment over a native 48-byte-keyed
+/// [`RadixMerkleSet384`] root, eliminating the 256-bit SHA-256 inner-tree bottleneck (`[E-06]`).
 #[inline]
 pub fn compute_true_wide_state_commitment_384(
     state_tree_384: &RadixMerkleSet384,
@@ -149,7 +152,7 @@ pub fn compute_true_wide_state_commitment_384(
     total_burned_bits: u128,
 ) -> [u8; 48] {
     let root_384 = state_tree_384.root();
-    domain_hash_384(
+    domain_hash_shake256_384(
         TRUE_WIDE_STATE_ROOT_384_DOMAIN,
         &[
             &latest_epoch.to_le_bytes(),
@@ -210,14 +213,722 @@ impl LedgerState {
         )
     }
 
-    /// Materializes a native 384-bit [`RadixMerkleSet384`] over every live leaf currently
-    /// committed in [`Self::state_tree`] (`Upgrade #14b`).
+    /// Materializes a native 384-bit (`SHAKE256-384`) [`RadixMerkleSet384`] directly from raw
+    /// ledger records (`[E-06]`): every 48-byte leaf key is derived via `domain_hash_shake256_384`
+    /// directly over canonical raw record fields with ZERO 256-bit SHA-256 leaf hashing.
     pub fn build_state_tree_384(&self) -> RadixMerkleSet384 {
-        let mut tree_384 = RadixMerkleSet384::with_capacity(self.state_tree.len());
-        self.state_tree.for_each_leaf(|leaf| {
-            tree_384.insert(leaf);
-        });
-        tree_384
+        let mut tree = RadixMerkleSet384::with_capacity(self.state_tree.len().max(16));
+        let mut wal_buf = Vec::new();
+        let mut insert_record_384 =
+            |tree: &mut RadixMerkleSet384, domain: &str, rec: crate::WalRecord| {
+                wal_buf.clear();
+                let tag = rec.encode_payload_into(&mut wal_buf);
+                tree.insert(domain_hash_shake256_384(domain, &[&[tag], &wal_buf]));
+            };
+
+        for (addr, sp) in &self.accounts {
+            tree.insert(account_leaf_hash_384(addr, &sp.public_key, &sp.state));
+        }
+        for (addr, rec) in &self.key_records {
+            let (has_escape, escape) = match rec.escape_root {
+                Some(r) => (1u8, r),
+                None => (0u8, Hash32::ZERO),
+            };
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.KEY_RECORD.V1",
+                &[
+                    addr.as_bytes(),
+                    &rec.generation.to_le_bytes(),
+                    &[rec.active_pubkey.scheme as u8],
+                    rec.active_pubkey.merkle_root.as_bytes(),
+                    &[has_escape],
+                    escape.as_bytes(),
+                    &[u8::from(rec.escape_signed_only)],
+                ],
+            ));
+        }
+        for (addr, &amt) in &self.miner_balances {
+            if !amt.is_zero() {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.MINER_BAL.V1",
+                    &[addr.as_bytes(), &amt.bits().to_le_bytes()],
+                ));
+            }
+        }
+        for (&(snd, day), &used) in &self.free_transfers_used_today {
+            if used > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.FREE_SLOT.V1",
+                    &[snd.as_bytes(), &day.to_le_bytes(), &[used]],
+                ));
+            }
+        }
+        for (addr, &amt) in &self.stealth_utxos {
+            if !amt.is_zero() {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.UTXO.V1",
+                    &[addr.as_bytes(), &amt.bits().to_le_bytes()],
+                ));
+            }
+        }
+        for nf in &self.spent_nullifiers {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.NULLIFIER.V1",
+                &[nf.as_bytes()],
+            ));
+        }
+        for (&owner, vault) in &self.vaults {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.VAULT.V1",
+                crate::WalRecord::UpsertVaultState {
+                    tx_id: None,
+                    owner,
+                    vault: vault.clone(),
+                    account_updates: Vec::new(),
+                    fee_burned: xcr_primitives::Amount::ZERO,
+                },
+            );
+        }
+        for htlc in self.htlcs.values() {
+            if htlc.status == 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.HTLC.V1",
+                    &[
+                        htlc.escrow_id.as_bytes(),
+                        htlc.sender.as_bytes(),
+                        htlc.recipient.as_bytes(),
+                        &htlc.amount.bits().to_le_bytes(),
+                        htlc.hashlock.as_bytes(),
+                        &htlc.expiry_unix.to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        for ch in self.pay_channels.values() {
+            if !ch.closed {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.PAYCHAN.V1",
+                    &[
+                        ch.channel_id.as_bytes(),
+                        ch.payer.as_bytes(),
+                        &[ch.payer_pubkey.scheme as u8],
+                        ch.payer_pubkey.merkle_root.as_bytes(),
+                        ch.payee.as_bytes(),
+                        &ch.deposit.bits().to_le_bytes(),
+                        &ch.expiry_unix.to_le_bytes(),
+                        &ch.settled_amount.bits().to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        for sv in self.script_vaults.values() {
+            if !sv.spent {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.SCRIPT_VAULT.V1",
+                    &[
+                        sv.vault_id.as_bytes(),
+                        sv.depositor.as_bytes(),
+                        &sv.amount.bits().to_le_bytes(),
+                        sv.script_hash.as_bytes(),
+                    ],
+                ));
+            }
+        }
+        for st in self.session_states.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.SESSION.V1",
+                &[
+                    st.session_id.as_bytes(),
+                    &st.cumulative_spent.bits().to_le_bytes(),
+                    &[u8::from(st.revoked)],
+                ],
+            ));
+        }
+        for tok in self.tokens.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.TOKEN_DEF.V1",
+                &[
+                    tok.asset_id.as_bytes(),
+                    tok.issuer.as_bytes(),
+                    tok.ticker.as_bytes(),
+                    &tok.total_supply.to_le_bytes(),
+                    &[tok.decimals],
+                ],
+            ));
+        }
+        for (&(owner, aid), &units) in &self.asset_balances {
+            if units > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.TOKEN_BAL.V1",
+                    &[owner.as_bytes(), aid.as_bytes(), &units.to_le_bytes()],
+                ));
+            }
+        }
+        for gp in self.group_pledges.values() {
+            if gp.status == 0 {
+                insert_record_384(
+                    &mut tree,
+                    "XCR.STATE384.GROUP_PLEDGE.V1",
+                    crate::WalRecord::UpsertGroupPledge {
+                        tx_id: gp.group_pledge_id,
+                        group_pledge: gp.clone(),
+                        account_updates: Vec::new(),
+                        fee_burned: xcr_primitives::Amount::ZERO,
+                    },
+                );
+            }
+        }
+        for o in self.book_orders.values() {
+            if !o.closed && o.remaining_units > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.ORDER.V1",
+                    &[
+                        o.order_id.as_bytes(),
+                        &o.seq_priority.to_le_bytes(),
+                        o.maker.as_bytes(),
+                        o.asset_id.as_bytes(),
+                        &[u8::from(o.is_sell_asset)],
+                        &o.remaining_units.to_le_bytes(),
+                        &o.price_bits_per_unit.to_le_bytes(),
+                        &o.escrowed_xcr.bits().to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        if self.max_order_seq > 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.MAX_ORDER_SEQ.V1",
+                &[&self.max_order_seq.to_le_bytes()],
+            ));
+        }
+        for h in self.handles.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.HANDLE.V1",
+                &[
+                    h.name.as_bytes(),
+                    h.owner.as_bytes(),
+                    &[h.owner_pubkey.scheme as u8],
+                    h.owner_pubkey.merkle_root.as_bytes(),
+                    h.stealth_uri.as_bytes(),
+                    &h.owner_since_epoch.to_le_bytes(),
+                ],
+            ));
+        }
+        for (&(owner, lane), &seq) in &self.lane_nonces {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.LANE.V1",
+                &[owner.as_bytes(), &lane.to_le_bytes(), &seq.to_le_bytes()],
+            ));
+        }
+        for d in self.deeds.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.DEED.V1",
+                &[
+                    d.deed_id.as_bytes(),
+                    d.issuer.as_bytes(),
+                    d.owner.as_bytes(),
+                    d.collection.as_bytes(),
+                    d.title.as_bytes(),
+                    d.content_hash.as_bytes(),
+                ],
+            ));
+        }
+        for e in self.endorsements.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.ENDORSEMENT.V1",
+                &[
+                    e.endorsement_id.as_bytes(),
+                    e.endorser.as_bytes(),
+                    e.subject.as_bytes(),
+                    e.schema.as_bytes(),
+                    e.claim_commitment.as_bytes(),
+                    &e.expiry_unix.to_le_bytes(),
+                    &[u8::from(e.revoked)],
+                ],
+            ));
+        }
+        for p in self.polls.values() {
+            let mut votes_buf = Vec::with_capacity(p.votes.len() * 33);
+            for (v, c) in &p.votes {
+                votes_buf.extend_from_slice(v.as_bytes());
+                votes_buf.push(*c);
+            }
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.POLL.V1",
+                &[
+                    p.poll_id.as_bytes(),
+                    p.proposer.as_bytes(),
+                    p.title.as_bytes(),
+                    p.param_key.as_bytes(),
+                    &p.param_value.to_le_bytes(),
+                    &p.deadline_unix.to_le_bytes(),
+                    &votes_buf,
+                ],
+            ));
+        }
+        for (del, delegate) in &self.poll_delegations {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.POLL_DELEGATE.V1",
+                &[del.as_bytes(), delegate.as_bytes()],
+            ));
+        }
+        for sh in self.deposit_filters.values() {
+            let mut allow_buf = Vec::with_capacity(sh.allowlist.len() * 32);
+            for a in &sh.allowlist {
+                allow_buf.extend_from_slice(a.as_bytes());
+            }
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.SHIELD.V1",
+                &[
+                    sh.owner.as_bytes(),
+                    &sh.min_deposit.bits().to_le_bytes(),
+                    &[u8::from(sh.strict_allowlist_only)],
+                    &allow_buf,
+                ],
+            ));
+        }
+        if self.has_pq_pool_meta() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_POOL_META.V1",
+                &[
+                    &self.pq_pool_total_notes.to_le_bytes(),
+                    &self.pq_pool_active_era.to_le_bytes(),
+                    self.pq_pool_note_acc.as_bytes(),
+                    &self.pq_pool_backup_root_384,
+                ],
+            ));
+        }
+        for root in &self.pq_pool_roots {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_ROOT.V1",
+                &[root.as_bytes()],
+            ));
+        }
+        if !self.pq_pool_frontier.is_empty() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_FRONTIER.V1",
+                &[&self.pq_pool_frontier],
+            ));
+        }
+        if !self.pq_pool_fast.is_empty() {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.PQ_FAST.V1",
+                self.pq_pool_fast.to_record(),
+            );
+        }
+        if !self.pq_pool_balance.is_zero() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_BAL.V1",
+                &[&self.pq_pool_balance.bits().to_le_bytes()],
+            ));
+        }
+        for (&era, note_root) in &self.retired_era_note_roots {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.RETIRED_ERA_NOTE_ROOT.V1",
+                &[&era.to_le_bytes(), note_root],
+            ));
+        }
+        for (&era, nf_root) in &self.retired_era_nullifier_roots {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.RETIRED_ERA_NF_ROOT.V1",
+                &[&era.to_le_bytes(), nf_root],
+            ));
+        }
+        for nf in &self.revival_nullifiers {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.REVIVAL_NF.V1",
+                &[nf],
+            ));
+        }
+        if !self.signal_tally.is_empty() {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.SIGNAL_TALLY.V1",
+                self.signal_tally.to_record(),
+            );
+        }
+        if !self.holder_tally.is_empty() {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.HOLDER_TALLY.V1",
+                self.holder_tally.to_record(),
+            );
+        }
+        if self.trailing_fee_ems_bits != 0 || self.unreplenished_archived_bits != 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.FEE_YEAR.V1",
+                &[
+                    &self.trailing_fee_ems_bits.to_le_bytes(),
+                    &self.unreplenished_archived_bits.to_le_bytes(),
+                ],
+            ));
+        }
+        if self.work_per_credit_micros_ema != 0
+            || self.last_epoch_verified_work != 0
+            || self.last_epoch_distributed_bits != 0
+        {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.WORK_RATE.V1",
+                &[
+                    &self.work_per_credit_micros_ema.to_le_bytes(),
+                    &self.last_epoch_verified_work.to_le_bytes(),
+                    &self.last_epoch_distributed_bits.to_le_bytes(),
+                ],
+            ));
+        }
+        if let Some(phi) = &self.forwarding_phi_bytes {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.FORWARDING_PHI.V1",
+                &[phi],
+            ));
+        }
+        for pool in self.liquidity_pools.values() {
+            if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0 {
+                let (ctag, camp) = match pool.curve {
+                    xcr_contracts::amm_pools::PoolCurve::ConstantProduct => (0u8, 0u64),
+                    xcr_contracts::amm_pools::PoolCurve::StableSwap { amp } => (1u8, amp),
+                };
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.LIQUIDITY_POOL.V1",
+                    &[
+                        pool.asset_id.as_bytes(),
+                        &pool.reserve_xcr.bits().to_le_bytes(),
+                        &pool.reserve_asset.to_le_bytes(),
+                        &pool.total_lp_shares.to_le_bytes(),
+                        &[ctag],
+                        &camp.to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        for (&(owner, aid), &shares) in &self.amm_lp_shares {
+            if shares > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.POOL_LP.V1",
+                    &[owner.as_bytes(), aid.as_bytes(), &shares.to_le_bytes()],
+                ));
+            }
+        }
+        for (feed, reps) in &self.price_feeds {
+            for (&rep, &(price, ts)) in reps {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.PRICE_FEED.V1",
+                    &[
+                        feed.as_bytes(),
+                        rep.as_bytes(),
+                        &price.to_le_bytes(),
+                        &ts.to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        for cl in self.held_payments.values() {
+            if !cl.closed {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.HELD_PAYMENT.V1",
+                    &[
+                        cl.claim_id.as_bytes(),
+                        cl.sender.as_bytes(),
+                        cl.recipient.as_bytes(),
+                        &cl.amount.bits().to_le_bytes(),
+                        &cl.expiry_unix.to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        for rp in self.drops.values() {
+            if rp.remaining_claims > 0 {
+                let mut claimants = Vec::with_capacity(rp.claimants.len() * 32);
+                for a in &rp.claimants {
+                    claimants.extend_from_slice(a.as_bytes());
+                }
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.DROP.V1",
+                    &[
+                        rp.drop_id.as_bytes(),
+                        rp.creator.as_bytes(),
+                        &rp.each_amount.bits().to_le_bytes(),
+                        &rp.remaining_claims.to_le_bytes(),
+                        rp.claim_key_root.as_bytes(),
+                        &rp.expiry_unix.to_le_bytes(),
+                        &claimants,
+                    ],
+                ));
+            }
+        }
+        for (&(owner, del), &(pk, role, bind_id)) in &self.role_proxies {
+            if role > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.RESTRICTED_KEY.V1",
+                    &[
+                        owner.as_bytes(),
+                        del.as_bytes(),
+                        &[pk.scheme as u8],
+                        pk.merkle_root.as_bytes(),
+                        &[role],
+                        bind_id.as_bytes(),
+                    ],
+                ));
+            }
+        }
+        for tk in self.trade_keys.values() {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.TRADE_KEY.V1",
+                crate::WalRecord::UpsertTradeKey {
+                    tx_id: Hash32::ZERO,
+                    key: tk.clone(),
+                    order_updates: Vec::new(),
+                    asset_updates: Vec::new(),
+                    account_updates: Vec::new(),
+                    fee_burned: xcr_primitives::Amount::ZERO,
+                },
+            );
+        }
+        for oa in self.offline_allowances.values() {
+            if !oa.closed {
+                insert_record_384(
+                    &mut tree,
+                    "XCR.STATE384.OFFLINE_ALLOWANCE.V1",
+                    crate::WalRecord::UpsertOfflineAllowance {
+                        tx_id: Hash32::ZERO,
+                        allowance: oa.clone(),
+                        auto_onboard_account: None,
+                        account_updates: Vec::new(),
+                        fee_burned: xcr_primitives::Amount::ZERO,
+                    },
+                );
+            }
+        }
+        for gk in self.guardian_keys.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.GUARDIAN.V1",
+                &[
+                    gk.owner.as_bytes(),
+                    &gk.generation.to_le_bytes(),
+                    gk.root.as_bytes(),
+                    &gk.active_from_unix.to_le_bytes(),
+                    gk.previous_root.as_bytes(),
+                ],
+            ));
+        }
+        for lim in self.limited_key_limits.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.LIMITED_KEY.V1",
+                &[
+                    lim.session_id.as_bytes(),
+                    &lim.max_spend.bits().to_le_bytes(),
+                    &lim.expiry_unix.to_le_bytes(),
+                    &lim.version.to_le_bytes(),
+                ],
+            ));
+        }
+        for (&owner, state) in &self.legacy_states {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.LEGACY.V1",
+                crate::WalRecord::UpsertLegacyState {
+                    owner,
+                    state: state.clone(),
+                },
+            );
+        }
+        if self.compacted_legacy_count > 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.COMPACTED_LEGACY.V1",
+                &[
+                    self.compacted_legacy_root.as_bytes(),
+                    &self.compacted_legacy_count.to_le_bytes(),
+                ],
+            ));
+        }
+        for (&owner, escrow) in &self.estate_escrows {
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.ESTATE_ESCROW.V1",
+                crate::WalRecord::UpsertEstateEscrow {
+                    owner,
+                    escrow: escrow.clone(),
+                },
+            );
+        }
+        for cs in self.cancellable_sends.values() {
+            if cs.is_pending() {
+                insert_record_384(
+                    &mut tree,
+                    "XCR.STATE384.CANCELLABLE_SEND.V1",
+                    crate::WalRecord::UpsertCancellableSend {
+                        tx_id: cs.send_id,
+                        send: cs.clone(),
+                        account_updates: Vec::new(),
+                        fee_burned: xcr_primitives::Amount::ZERO,
+                    },
+                );
+            }
+        }
+        for cop in self.cancel_copilots.values() {
+            if !cop.is_empty() {
+                insert_record_384(
+                    &mut tree,
+                    "XCR.STATE384.COPILOT.V1",
+                    crate::WalRecord::UpsertCopilot {
+                        tx_id: Hash32::ZERO,
+                        copilot: *cop,
+                        account_updates: Vec::new(),
+                        fee_burned: xcr_primitives::Amount::ZERO,
+                    },
+                );
+            }
+        }
+        for mp in self.milestone_pledges.values() {
+            if mp.held_bits() > 0 || mp.status == 0 {
+                insert_record_384(
+                    &mut tree,
+                    "XCR.STATE384.MILESTONE_PLEDGE.V1",
+                    crate::WalRecord::UpsertMilestonePledge {
+                        tx_id: mp.group_pledge_id,
+                        pledge: mp.clone(),
+                        account_updates: Vec::new(),
+                        fee_burned: xcr_primitives::Amount::ZERO,
+                    },
+                );
+            }
+        }
+        for rm in self.recurring_mandates.values() {
+            if !rm.closed {
+                insert_record_384(
+                    &mut tree,
+                    "XCR.STATE384.RECURRING_MANDATE.V1",
+                    crate::WalRecord::UpsertRecurringMandate {
+                        tx_id: rm.mandate_id,
+                        mandate: rm.clone(),
+                        account_updates: Vec::new(),
+                        fee_burned: xcr_primitives::Amount::ZERO,
+                    },
+                );
+            }
+        }
+        for entry in self.extensions.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.EXTENSION.V1",
+                &[
+                    entry.extension_id.as_bytes(),
+                    &[entry.verifier_suite_id],
+                    entry.state_root.as_bytes(),
+                    &entry.batch_nonce.to_le_bytes(),
+                    entry.owner.as_bytes(),
+                    &entry.bond.bits().to_le_bytes(),
+                    &[u8::from(entry.paused)],
+                ],
+            ));
+        }
+        for offer in self.swap_offers.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.SWAP_OFFER.V1",
+                &[
+                    offer.offer_id.as_bytes(),
+                    offer.maker_address.as_bytes(),
+                    &[offer.maker_pubkey.scheme as u8],
+                    offer.maker_pubkey.merkle_root.as_bytes(),
+                    &offer.xcr_amount.bits().to_le_bytes(),
+                    offer.counter_asset.as_bytes(),
+                    offer.counter_amount.as_bytes(),
+                    offer.hashlock.as_bytes(),
+                    &offer.timelock_secs.to_le_bytes(),
+                    &offer.expiry_unix.to_le_bytes(),
+                    &offer.signature_bytes,
+                ],
+            ));
+        }
+        for (&(ext_id, asset_id), &amt) in &self.extension_locked {
+            if !amt.is_zero() {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.EXTENSION_LOCKED.V1",
+                    &[
+                        ext_id.as_bytes(),
+                        asset_id.as_bytes(),
+                        &amt.bits().to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        for (&obj_id, &locked_bits) in &self.state_bond_locks {
+            if locked_bits > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.BOND_LOCK.V1",
+                    &[obj_id.as_bytes(), &locked_bits.to_le_bytes()],
+                ));
+            }
+        }
+        for (root, &outstanding) in &self.archive_roots {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.ARCHIVE_ROOT.V1",
+                &[root.as_bytes(), &outstanding.to_le_bytes()],
+            ));
+        }
+        for (addr, stub) in &self.archived_stubs {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.ARCHIVE_STUB.V1",
+                &[
+                    addr.as_bytes(),
+                    &stub.nonce_floor.to_le_bytes(),
+                    &stub.outstanding.to_le_bytes(),
+                    &stub.archived_bits.to_le_bytes(),
+                ],
+            ));
+        }
+        for batch in self.archived_batch_roots.values() {
+            if batch.leaf_count > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.ARCHIVE_BATCH.V1",
+                    &[
+                        &batch.epoch.0.to_le_bytes(),
+                        batch.root.as_bytes(),
+                        &batch.leaf_count.to_le_bytes(),
+                        &batch.total_archived_bits.to_le_bytes(),
+                    ],
+                ));
+            }
+        }
+        if self.dust_swept_bits > 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.DUST_SWEPT.V1",
+                &[&self.dust_swept_bits.to_le_bytes()],
+            ));
+        }
+        for rec in self.retired_era_archives.values() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.RETIRED_ERA.V1",
+                &[
+                    &rec.era.to_le_bytes(),
+                    rec.frozen_note_root.as_bytes(),
+                    &rec.retired_at_epoch.to_le_bytes(),
+                    rec.unspent_archive_root.as_bytes(),
+                    &rec.evicted_nullifier_count.to_le_bytes(),
+                ],
+            ));
+        }
+        if self.release_handover.summary != crate::release_handover::HandoverSummary::default()
+            || !self.release_handover.day_compute.is_empty()
+        {
+            let day_compute: Vec<(xcr_primitives::Address, u64)> = self
+                .release_handover
+                .day_compute
+                .iter()
+                .map(|(&a, &c)| (a, c))
+                .collect();
+            insert_record_384(
+                &mut tree,
+                "XCR.STATE384.RELEASE_HANDOVER.V1",
+                crate::WalRecord::RestoreReleaseHandover {
+                    summary: self.release_handover.summary.clone(),
+                    day_compute,
+                },
+            );
+        }
+        tree
     }
 
     /// Computes the genuine 384-bit (`SHA3-384`) Merkle state commitment over all live state
@@ -250,10 +961,12 @@ impl LedgerState {
         levels.last().unwrap()[0]
     }
 
-    /// Computes the deterministic sorted Merkle root over [`Self::epoch_mutated_keys`] and clears
-    /// the set for the next epoch (`Upgrade #13b`).
+    /// Computes the deterministic sorted Merkle root over [`Self::epoch_mutated_keys`], stores it
+    /// in [`Self::last_epoch_state_diff_root`], and clears the set for the next epoch
+    /// (`Upgrade #13b`, `[C-06]`).
     pub fn take_epoch_state_diff_root(&mut self) -> Hash32 {
         let root = self.compute_epoch_state_diff_root();
+        self.last_epoch_state_diff_root = root;
         self.epoch_mutated_keys.clear();
         root
     }
@@ -375,8 +1088,11 @@ impl LedgerState {
             + self.polls.len()
             + self.poll_delegations.len()
             + self.deposit_filters.len()
-            + self.pq_pool_notes.len()
             + self.pq_pool_roots.len()
+            + self.retired_era_note_roots.len()
+            + self.retired_era_nullifier_roots.len()
+            + self.revival_nullifiers.len()
+            + self.state_bond_locks.len()
             + self.liquidity_pools.len()
             + self.amm_lp_shares.len()
             + price_report_count
@@ -407,7 +1123,8 @@ impl LedgerState {
         let mut stealth_bits = 0u128;
         let mut miner_bits = 0u128;
         let mut locked_bits = self.pq_pool_balance.bits();
-        let mut open_sv_count = 0u32;
+        let mut state_bonds_bits = 0u128;
+        let mut open_sv_count = 0u64;
         let mut max_order_seq = self.max_order_seq;
 
         for (addr, sp) in &self.accounts {
@@ -516,8 +1233,22 @@ impl LedgerState {
         for sh in self.deposit_filters.values() {
             tree.insert(shield_leaf_hash(sh));
         }
-        for (idx, n) in self.pq_pool_notes.iter().enumerate() {
-            tree.insert(pq_note_leaf_hash(idx as u64, n));
+        if self.has_pq_pool_meta() {
+            tree.insert(pq_pool_meta_leaf_hash(
+                self.pq_pool_total_notes,
+                self.pq_pool_active_era,
+                &self.pq_pool_note_acc,
+                &self.pq_pool_backup_root_384,
+            ));
+        }
+        for (&era, note_root) in &self.retired_era_note_roots {
+            tree.insert(retired_era_note_root_leaf_hash(era, note_root));
+        }
+        for (&era, nf_root) in &self.retired_era_nullifier_roots {
+            tree.insert(retired_era_nullifier_root_leaf_hash(era, nf_root));
+        }
+        for nf in &self.revival_nullifiers {
+            tree.insert(revival_nullifier_leaf_hash(nf));
         }
         for root in &self.pq_pool_roots {
             tree.insert(pq_root_leaf_hash(root));
@@ -584,6 +1315,12 @@ impl LedgerState {
         self.add_guardian_leaves(&mut tree);
         self.add_family_leaves(&mut tree);
         self.add_legacy_leaves(&mut tree);
+        if self.compacted_legacy_count > 0 {
+            tree.insert(compacted_legacy_leaf_hash(
+                &self.compacted_legacy_root,
+                self.compacted_legacy_count,
+            ));
+        }
         self.add_estate_escrow_leaves(&mut tree);
         locked_bits += cancellable_sends::accumulate(&self.cancellable_sends, &mut tree);
         self.add_copilot_leaves(&mut tree);
@@ -604,16 +1341,26 @@ impl LedgerState {
                 tree.insert(extension_locked_leaf_hash(&ext_id, &asset_id, amt));
             }
         }
+        for (&obj_id, &bond_bits) in &self.state_bond_locks {
+            if bond_bits > 0 {
+                state_bonds_bits = state_bonds_bits.saturating_add(bond_bits);
+                locked_bits = locked_bits.saturating_add(bond_bits);
+                tree.insert(state_bond_lock_leaf_hash(&obj_id, bond_bits));
+            }
+        }
         self.archived_total_bits = self.add_archive_leaves(&mut tree);
         self.release_handover.add_leaves(&mut tree);
         self.state_tree = tree;
         self.accounts_total_bits = accounts_bits;
         self.stealth_utxos_total_bits = stealth_bits;
         self.miner_balances_total_bits = miner_bits;
+        self.state_bonds_total_bits = state_bonds_bits;
         self.locked_contracts_total_bits = locked_bits;
         self.open_script_vaults_count = open_sv_count;
         self.max_order_seq = max_order_seq;
         self.rebuild_open_order_index();
+        self.rebuild_dormancy_index();
+        self.rebuild_finalized_legacies_index();
     }
 }
 

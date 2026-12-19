@@ -35,7 +35,7 @@
 //! Canonical leaf hashes of the state tree. Every node must compute these identically.
 
 use alloc::vec::Vec;
-use xcr_crypto::{PublicKey, domain_hash};
+use xcr_crypto::{PublicKey, domain_hash, domain_hash_shake256_384};
 use xcr_primitives::{Address, Amount, Hash32, VaultState};
 
 use crate::records::{
@@ -274,17 +274,126 @@ pub fn pq_bal_leaf_hash(bal: Amount) -> Hash32 {
     domain_hash("XCR.STATE.PQ_BAL.V1", &[&bal.bits().to_le_bytes()])
 }
 
+/// Single `O(1)` consensus state-tree leaf committing shielded-pool note count, active era,
+/// rolling note-ciphertext digest accumulator, and parallel Year-200 `SHAKE256-384` backup note
+/// tree root (`[E-05]`). Replaces per-note `1.75 KB` ciphertext leaves in `state_tree`.
 #[inline]
-pub fn amm_pool_leaf_hash(p: &StoredLiquidityPool) -> Hash32 {
+pub fn pq_pool_meta_leaf_hash(
+    total_notes: u64,
+    active_era: u32,
+    note_acc: &Hash32,
+    backup_root_384: &[u8; 48],
+) -> Hash32 {
     domain_hash(
-        "XCR.STATE.LIQUIDITY_POOL.V1",
+        "XCR.STATE.PQ_POOL_META.V1",
         &[
-            p.asset_id.as_bytes(),
-            &p.reserve_xcr.bits().to_le_bytes(),
-            &p.reserve_asset.to_le_bytes(),
-            &p.total_lp_shares.to_le_bytes(),
+            &total_notes.to_le_bytes(),
+            &active_era.to_le_bytes(),
+            note_acc.as_bytes(),
+            backup_root_384,
         ],
     )
+}
+
+/// Rolling accumulator step folding one appended encrypted pool note into `pq_pool_note_acc`.
+#[inline]
+pub fn pq_pool_note_acc_step(prev_acc: &Hash32, global_note_idx: u64, note: &[u8]) -> Hash32 {
+    let item_digest = domain_hash("XCR.STATE.PQ_NOTE_ITEM.V1", &[note]);
+    domain_hash(
+        "XCR.STATE.PQ_NOTE_ACC.V1",
+        &[
+            prev_acc.as_bytes(),
+            &global_note_idx.to_le_bytes(),
+            item_digest.as_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf committing a retired shielded-pool era's frozen note-tree root (`[E-05]`).
+#[inline]
+pub fn retired_era_note_root_leaf_hash(era: u32, note_root: &[u8; 32]) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.RETIRED_ERA_NOTE_ROOT.V1",
+        &[&era.to_le_bytes(), note_root],
+    )
+}
+
+/// State-root leaf committing a retired shielded-pool era's compacted sorted nullifier gap root
+/// (`[E-05]`).
+#[inline]
+pub fn retired_era_nullifier_root_leaf_hash(era: u32, nullifier_root: &[u8; 32]) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.RETIRED_ERA_NF_ROOT.V1",
+        &[&era.to_le_bytes(), nullifier_root],
+    )
+}
+
+/// State-root leaf committing a one-time era-migration revival or emergency-exit nullifier
+/// (`[E-05]`).
+#[inline]
+pub fn revival_nullifier_leaf_hash(revival_nf: &[u8; 32]) -> Hash32 {
+    domain_hash("XCR.STATE.REVIVAL_NF.V1", &[revival_nf])
+}
+
+/// State-root leaf committing the compact rolling digest & count of settled finalized legacies
+/// evicted from hot RAM (`[C-06]`).
+#[inline]
+pub fn compacted_legacy_leaf_hash(root: &Hash32, count: u64) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.COMPACTED_LEGACY.V1",
+        &[root.as_bytes(), &count.to_le_bytes()],
+    )
+}
+
+/// Native 384-bit (`SHAKE256-384`) Account leaf hash directly from raw account fields, with zero
+/// 256-bit SHA-256 intermediate bottleneck (`[E-06]`).
+#[inline]
+pub fn account_leaf_hash_384(
+    addr: &Address,
+    public_key: &PublicKey,
+    state: &xcr_primitives::AccountState,
+) -> [u8; 48] {
+    domain_hash_shake256_384(
+        "XCR.STATE384.ACCOUNT_LEAF.V1",
+        &[
+            addr.as_bytes(),
+            &[public_key.scheme as u8],
+            public_key.merkle_root.as_bytes(),
+            &state.balance.bits().to_le_bytes(),
+            &state.nonce.to_le_bytes(),
+            &state.daily_limit.bits().to_le_bytes(),
+            &state.daily_spent.bits().to_le_bytes(),
+            &state.current_day.to_le_bytes(),
+            &state.last_touched_epoch.0.to_le_bytes(),
+            state.aux_commitment.as_bytes(),
+        ],
+    )
+}
+
+#[inline]
+pub fn amm_pool_leaf_hash(p: &StoredLiquidityPool) -> Hash32 {
+    match p.curve {
+        xcr_contracts::amm_pools::PoolCurve::ConstantProduct => domain_hash(
+            "XCR.STATE.LIQUIDITY_POOL.V1",
+            &[
+                p.asset_id.as_bytes(),
+                &p.reserve_xcr.bits().to_le_bytes(),
+                &p.reserve_asset.to_le_bytes(),
+                &p.total_lp_shares.to_le_bytes(),
+            ],
+        ),
+        xcr_contracts::amm_pools::PoolCurve::StableSwap { amp } => domain_hash(
+            "XCR.STATE.LIQUIDITY_POOL.V2",
+            &[
+                p.asset_id.as_bytes(),
+                &p.reserve_xcr.bits().to_le_bytes(),
+                &p.reserve_asset.to_le_bytes(),
+                &p.total_lp_shares.to_le_bytes(),
+                &[1u8],
+                &amp.to_le_bytes(),
+            ],
+        ),
+    }
 }
 
 #[inline]
@@ -570,6 +679,24 @@ pub fn swap_offer_leaf_hash(offer: &xcr_contracts::atomic_swap_offers::AtomicSwa
             &(offer.signature_bytes.len() as u16).to_le_bytes(),
             &offer.signature_bytes,
         ],
+    )
+}
+
+/// Canonical object identifier for a state-rent bond lock (`[C-01]`).
+#[inline]
+pub fn state_bond_object_key(kind_tag: &str, object_bytes: &[u8]) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.BOND_KEY.V1",
+        &[kind_tag.as_bytes(), object_bytes],
+    )
+}
+
+/// State-root leaf committing the exact originally locked state-rent bond for `object_id` (`[C-01]`).
+#[inline]
+pub fn state_bond_lock_leaf_hash(object_id: &Hash32, locked_bond_bits: u128) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.BOND_LOCK.V1",
+        &[object_id.as_bytes(), &locked_bond_bits.to_le_bytes()],
     )
 }
 

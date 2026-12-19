@@ -1791,12 +1791,39 @@ fn zk_state_requires_real_verifier_and_pousw_hook_defaults_disabled() {
         Hash32([0xde; 32]),
     );
 
-    // Default DAG installs CanonicalZkFoldVerifier so `with_recursive_zk(true)` works at genesis,
-    // while still rejecting zero state roots and oversized tx counts.
+    // [E-01] Default CanonicalZkFoldVerifier fails closed until explicitly bound to a real
+    // cryptographic STARK state-transition proof commitment + expected_state_root.
     let mut default_zk = EpochShareDag::new(EpochId(0), seed, 1, cfg).with_recursive_zk(true);
     assert!(default_zk.has_zk_verifier());
     assert_eq!(default_zk.precheck_share_header(&zk), Ok(()));
-    assert_eq!(default_zk.submit_share(zk.clone()), Ok(()));
+    assert_eq!(
+        default_zk.submit_share(zk.clone()),
+        Err(ShareError::InvalidZkProof)
+    );
+
+    // Binding only expected_state_root without a real proof commitment STILL fails closed:
+    let mut root_only_zk = EpochShareDag::new(EpochId(0), seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::new(CanonicalZkFoldVerifier::with_expected_state_root(
+            Hash32([0xde; 32]),
+        )));
+    assert_eq!(
+        root_only_zk.submit_share(zk.clone()),
+        Err(ShareError::InvalidZkProof)
+    );
+
+    // Binding a real verified state-transition proof commitment accepts ONLY the exact transition:
+    let mut bound_zk = EpochShareDag::new(EpochId(0), seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::new(CanonicalZkFoldVerifier::with_verified_transition(
+            EpochId(0),
+            Hash32([0x11; 32]),
+            Hash32([0xde; 32]),
+            9_999,
+            seed,
+            Hash32([0xaa; 32]),
+        )));
+    assert_eq!(bound_zk.submit_share(zk.clone()), Ok(()));
 
     let zero_root_zk = ComputeShare::new_zk_prover_share(
         EpochId(0),
@@ -1808,7 +1835,7 @@ fn zk_state_requires_real_verifier_and_pousw_hook_defaults_disabled() {
         Hash32::ZERO,
     );
     assert_eq!(
-        default_zk.submit_share(zero_root_zk),
+        bound_zk.submit_share(zero_root_zk),
         Err(ShareError::InvalidZkProof)
     );
 
@@ -2059,7 +2086,8 @@ fn zk_min_difficulty_scales_with_epoch_difficulty_and_rejects_fixed_6bit_spam() 
         })
     ));
 
-    // A share mined at the scaled 9-bit difficulty verifies and enters with the default verifier!
+    // A share mined at the scaled 9-bit difficulty is rejected by the unbound fail-closed
+    // default verifier ([E-01]), and accepted once bound to a verified proof commitment.
     let valid_9bit = ComputeShare::new_zk_prover_share_with_difficulty(
         EpochId(1),
         &seed,
@@ -2070,5 +2098,198 @@ fn zk_min_difficulty_scales_with_epoch_difficulty_and_rejects_fixed_6bit_spam() 
         root,
         dag.effective_zk_min_zero_bits(),
     );
+    assert_eq!(
+        dag.submit_share(valid_9bit.clone()),
+        Err(ShareError::InvalidZkProof)
+    );
+    dag.set_zk_verifier(Some(Arc::new(
+        CanonicalZkFoldVerifier::with_verified_transition(
+            EpochId(1),
+            Hash32([0x01; 32]),
+            root,
+            100,
+            seed,
+            Hash32([0x99; 32]),
+        ),
+    )));
     assert_eq!(dag.submit_share(valid_9bit), Ok(()));
+}
+
+#[test]
+fn e01_zk_shares_cannot_evict_honest_cpu_shares_and_zero_cpu_grants_zero_zk_credit() {
+    let seed = domain_hash("TEST.E01.PARTITION", &[b"ep0"]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    // 1. Pre-flooding a max_shares=10 DAG with 12 massive-weight ZK shares admits strictly <= 3
+    //    (<= 30%) ZK shares and preserves >= 7 (>= 70%) slots for honest low-weight CPU miners!
+    let mut dag = EpochShareDag::new(EpochId(0), seed, 1, cfg)
+        .with_max_shares(10)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk())
+        .with_max_zk_share_bps(3_000);
+    assert_eq!(dag.reserved_cpu_dag_slots(), 7);
+    assert_eq!(dag.max_zk_dag_slots(), 3);
+
+    for i in 0..12u8 {
+        let zk = ComputeShare::new_zk_prover_share(
+            EpochId(0),
+            &seed,
+            Address::from_bytes([0xa0 + i; 32]),
+            None,
+            vec![],
+            10_000, // maximum ZK weight
+            Hash32([0x55; 32]),
+        );
+        let _ = dag.submit_share(zk);
+    }
+    assert_eq!(dag.zk_share_count(), 3);
+    assert_eq!(dag.cpu_share_count(), 0);
+
+    // Zero CPU shares -> ZK credit MUST be strictly 0 (NO uncapped ZK takeover!).
+    let zero_cpu_settlement = dag.settle_epoch(Amount::from_bits(1_000_000));
+    assert!(
+        zero_cpu_settlement.payouts.is_empty(),
+        "ZK-only epoch with raw_cpu_total == 0 must receive zero payouts"
+    );
+    assert_eq!(zero_cpu_settlement.minted_emission, Amount::ZERO);
+
+    // Even if max_zk_share_bps == 10_000, raw_cpu_total == 0 STILL caps ZK credit strictly to 0!
+    let uncapped_cfg_dag = dag.clone().with_max_zk_share_bps(10_000);
+    let zero_cpu_even_at_10k = uncapped_cfg_dag.settle_epoch(Amount::from_bits(1_000_000));
+    assert!(zero_cpu_even_at_10k.payouts.is_empty());
+    assert_eq!(zero_cpu_even_at_10k.minted_emission, Amount::ZERO);
+
+    // All 7 honest low-weight CPU miners enter cleanly into their reserved 70% slots!
+    let mut honest_cpu_ids = Vec::new();
+    for i in 0..7u8 {
+        let cpu = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            Address::from_bytes([0x10 + i; 32]),
+            None,
+            vec![],
+            0,
+            1,
+            &cfg,
+        );
+        honest_cpu_ids.push(cpu.id);
+        dag.submit_share(cpu)
+            .expect("honest CPU miner must enter reserved >= 70% DAG slot");
+    }
+    assert_eq!(dag.cpu_share_count(), 7);
+    assert_eq!(dag.zk_share_count(), 3);
+
+    // Additional ultra-heavy ZK flood CANNOT evict a single honest CPU share!
+    for i in 20..35u8 {
+        let zk = ComputeShare::new_zk_prover_share(
+            EpochId(0),
+            &seed,
+            Address::from_bytes([0xa0 + i; 32]),
+            None,
+            vec![],
+            10_000,
+            Hash32([0x66; 32]),
+        );
+        let _ = dag.submit_share(zk);
+    }
+    assert_eq!(dag.cpu_share_count(), 7);
+    assert_eq!(dag.zk_share_count(), 3);
+    for id in &honest_cpu_ids {
+        assert!(
+            dag.shares().iter().any(|s| &s.id == id),
+            "ZK flood must NEVER evict an honest CpuVm share"
+        );
+    }
+
+    // 2. When 10 honest CPU shares fill 100% of max_shares=10, incoming ZK shares are rejected
+    //    and evict ZERO honest CPU shares.
+    let mut full_cpu_dag = EpochShareDag::new(EpochId(0), seed, 1, cfg)
+        .with_max_shares(10)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk())
+        .with_max_zk_share_bps(3_000);
+    for i in 0..10u8 {
+        let cpu = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            Address::from_bytes([0x30 + i; 32]),
+            None,
+            vec![],
+            0,
+            1,
+            &cfg,
+        );
+        full_cpu_dag.submit_share(cpu).unwrap();
+    }
+    let attacker_zk = ComputeShare::new_zk_prover_share(
+        EpochId(0),
+        &seed,
+        Address::from_bytes([0xee; 32]),
+        None,
+        vec![],
+        10_000,
+        Hash32([0x77; 32]),
+    );
+    assert!(matches!(
+        full_cpu_dag.submit_share(attacker_zk),
+        Err(ShareError::DagFull { .. })
+    ));
+    assert_eq!(full_cpu_dag.cpu_share_count(), 10);
+    assert_eq!(full_cpu_dag.zk_share_count(), 0);
+}
+
+#[test]
+fn c03_physical_share_work_scales_exponentially_without_base_z_renormalization() {
+    let mainnet_vm = PoncVmConfig::laptop_l3_profile(); // 2 MiB scratchpad
+    // Construct two exact digests with identical mantissa (`1.0`):
+    // z = 28 leading zeros (honest Mainnet) vs z = 14 (decayed fork).
+    let mut honest_bytes = [0x00u8; 32];
+    honest_bytes[3] = 0x08; // 28 leading zero bits, trailing bits 0 -> exact mantissa 1.0
+    let honest_digest = Hash32(honest_bytes);
+    assert_eq!(honest_digest.leading_zeros(), 28);
+
+    let mut decayed_bytes = [0x00u8; 32];
+    decayed_bytes[1] = 0x02; // 14 leading zero bits, trailing bits 0 -> exact mantissa 1.0
+    let decayed_digest = Hash32(decayed_bytes);
+    assert_eq!(decayed_digest.leading_zeros(), 14);
+
+    let honest_phys = physical_cpu_digest_work_u128(&honest_digest, &mainnet_vm);
+    let decayed_phys = physical_cpu_digest_work_u128(&decayed_digest, &mainnet_vm);
+    assert!(honest_phys > 0 && decayed_phys > 0);
+    // Exact 2^(28-14) = 16,384x physical compute ratio!
+    assert_eq!(honest_phys / decayed_phys, 16_384);
+
+    // Non-CPU work proofs contribute strictly 0 physical PoNC fork-choice work.
+    let seed = domain_hash("TEST.C03.PHYS", &[b"ep0"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let zk = ComputeShare::new_zk_prover_share(
+        EpochId(0),
+        &seed,
+        Address::from_bytes([0x41; 32]),
+        None,
+        vec![],
+        500,
+        Hash32([0x99; 32]),
+    );
+    assert_eq!(physical_share_work_u128(&zk, &cfg), 0);
+
+    let cpu = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        Address::from_bytes([0x42; 32]),
+        None,
+        vec![],
+        0,
+        3,
+        &cfg,
+    );
+    let cpu_phys = physical_share_work_u128(&cpu, &cfg);
+    assert!(cpu_phys >= (1u128 << 3));
+
+    let mut dag = EpochShareDag::new(EpochId(0), seed, 3, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk());
+    dag.submit_share(cpu).unwrap();
+    dag.submit_share(zk).unwrap();
+    assert_eq!(dag.cumulative_physical_work_u128(), cpu_phys);
 }

@@ -40,8 +40,8 @@
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Codec, Epoch, Flag01, Hash, List8, NonEmptyBytes, Opt, Pubkey, Raw,
-    SampleMode, Sampler, Sig, U8, U16, U64,
+    Addr, Amt, Bytes, Codec, Epoch, Flag01, Hash, List8, MultisigSig, NonEmptyBytes, Opt, Pubkey,
+    Raw, SampleMode, Sampler, U8, U16, U64,
 };
 use xcr_crypto::PublicKey;
 use xcr_primitives::{
@@ -337,19 +337,19 @@ fn clears_or_sets(request: &LegacySetPolicyWire) -> bool {
 struct_codec! {
     pub(crate) SetPolicy for LegacySetPolicyWire {
         tx_id: Hash, owner: Addr, owner_pubkey: Pubkey, clear: Flag01, policy: Opt(Policy),
-        fee: Amt, salt: Raw, sig: Sig,
+        fee: Amt, salt: Raw, sig: MultisigSig,
     } accept clears_or_sets
 }
 
 struct_codec! {
     pub(crate) Heartbeat for ProofOfLifeWire {
-        tx_id: Hash, owner: Addr, owner_pubkey: Pubkey, epoch: Epoch, salt: Raw, sig: Sig,
+        tx_id: Hash, owner: Addr, owner_pubkey: Pubkey, epoch: Epoch, salt: Raw, sig: MultisigSig,
     }
 }
 
 struct_codec! {
     pub(crate) StatusQuery for LegacyStatusQueryWire {
-        owner: Addr, owner_pubkey: Pubkey, epoch: Epoch, sig: Sig,
+        owner: Addr, owner_pubkey: Pubkey, epoch: Epoch, sig: MultisigSig,
     }
 }
 

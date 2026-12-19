@@ -307,6 +307,44 @@ macro_rules! shake_xof {
 shake_xof!(Shake128, shake128, 168, "SHAKE128");
 shake_xof!(Shake256, shake256, 136, "SHAKE256");
 
+/// Output byte length of `SHA3-384` (`48` bytes = `384` bits).
+pub const SHA3_384_BYTES: usize = Sha3_384::OUTPUT_BYTES;
+
+/// Fixed 256-bit (`32`-byte) output length for [`shake256_256`].
+pub const SHAKE256_256_BYTES: usize = 32;
+
+/// Fixed 384-bit (`48`-byte) output length for [`shake256_384`] (192-bit quantum collision margin).
+pub const SHAKE256_384_BYTES: usize = 48;
+
+/// One-shot 256-bit (`32`-byte) `SHAKE256` digest of `data` (`no_std`, zero allocations).
+#[inline]
+#[must_use]
+pub fn shake256_256(data: &[u8]) -> [u8; SHAKE256_256_BYTES] {
+    let mut out = [0u8; SHAKE256_256_BYTES];
+    shake256(data, &mut out);
+    out
+}
+
+/// One-shot 384-bit (`48`-byte) `SHAKE256` digest of `data` (`no_std`, zero allocations).
+///
+/// Provides `192`-bit collision security against a Year-150 SHA-256 break (`[E-06]`).
+#[inline]
+#[must_use]
+pub fn shake256_384(data: &[u8]) -> [u8; SHAKE256_384_BYTES] {
+    let mut out = [0u8; SHAKE256_384_BYTES];
+    shake256(data, &mut out);
+    out
+}
+
+/// One-shot `SHAKE256` extendable-output reader initialized from `data`.
+#[inline]
+#[must_use]
+pub fn shake256_xof(data: &[u8]) -> ShakeReader {
+    let mut x = Shake256::new();
+    x.update(data);
+    x.finalize_xof()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +418,41 @@ mod tests {
             reader.squeeze(b);
             assert_eq!(out, xof_whole, "split {split}");
         }
+    }
+
+    #[test]
+    fn shake256_fixed_and_xof_and_sha3_384_helpers_match_fips202_vectors() {
+        assert_eq!(SHA3_384_BYTES, 48);
+        assert_eq!(SHAKE256_256_BYTES, 32);
+        assert_eq!(SHAKE256_384_BYTES, 48);
+
+        // NIST FIPS 202 empty-string SHA3-384 and SHAKE256 prefixes:
+        let empty_sha3_384 = sha3_384(b"");
+        assert_eq!(
+            &empty_sha3_384[..8],
+            &[0x0c, 0x63, 0xa7, 0x5b, 0x84, 0x5e, 0x4f, 0x7d]
+        );
+        let empty_s256 = shake256_256(b"");
+        let empty_s384 = shake256_384(b"");
+        assert_eq!(
+            &empty_s256[..8],
+            &[0x46, 0xb9, 0xdd, 0x2b, 0x0b, 0xa8, 0x8d, 0x13]
+        );
+        assert_eq!(&empty_s384[..32], &empty_s256);
+
+        // Streaming XOF reader produces identical prefix and continues seamlessly beyond 48 bytes.
+        let mut reader = shake256_xof(b"year-150-migration");
+        let mut first_48 = [0u8; 48];
+        let mut next_16 = [0u8; 16];
+        reader.squeeze(&mut first_48);
+        reader.squeeze(&mut next_16);
+        assert_eq!(first_48, shake256_384(b"year-150-migration"));
+        assert_eq!(&first_48[..32], &shake256_256(b"year-150-migration"));
+
+        let mut full_64 = [0u8; 64];
+        shake256(b"year-150-migration", &mut full_64);
+        assert_eq!(&full_64[..48], &first_48);
+        assert_eq!(&full_64[48..], &next_16);
+        assert_ne!(sha3_384(b"year-150-migration"), first_48);
     }
 }

@@ -46,9 +46,9 @@ use crate::ledger_state::LedgerState;
 use crate::records::SupplyCheckReport;
 
 impl LedgerState {
-    /// Returns the live count of unspent `CredScript` smart vaults in `O(1)`.
+    /// Returns the live count of unspent `CredScript` smart vaults in `O(1)` (`u64`, `[H-01]`).
     #[inline]
-    pub const fn open_script_vaults_count(&self) -> u32 {
+    pub const fn open_script_vaults_count(&self) -> u64 {
         self.open_script_vaults_count
     }
 

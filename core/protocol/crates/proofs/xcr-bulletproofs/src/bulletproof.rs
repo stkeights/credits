@@ -609,6 +609,12 @@ fn prove_ipa_deferred(
 }
 
 /// Logarithmic **Bulletproofs Range Proof** (`672 bytes` for `bit_width = 64`).
+///
+/// # Quantum-Inflation L1 Prohibition (`[M-04]`)
+///
+/// Computationally binding ONLY under classical Curve25519 ECDLP. **FORBIDDEN** on post-quantum
+/// Layer-1 Mainnet consensus. Use [`Self::verify_in_domain`], [`Self::verify_for_chain`], or
+/// [`Self::verify_rejects_pq_l1_domain`] to enforce the runtime L1 domain fence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulletproofRange64 {
     pub a_commit: [u8; 32],
@@ -622,6 +628,10 @@ pub struct BulletproofRange64 {
 }
 
 impl BulletproofRange64 {
+    /// Explicit marker that Curve25519 Bulletproof range proofs are classical-only and prohibited
+    /// on post-quantum L1 consensus (`[M-04]`).
+    pub const DEPRECATED_CLASSICAL_ONLY: bool = crate::DEPRECATED_CLASSICAL_ONLY;
+
     /// Exact serialized byte length for a 64-bit Bulletproof (`672 bytes`).
     pub const SERIALIZED_SIZE_64BIT: usize = 672;
 
@@ -1406,6 +1416,54 @@ impl BulletproofRange64 {
             ipa: InnerProductProof { l_vec, r_vec, a, b },
         })
     }
+
+    /// Domain-fenced verification (`[M-04]`): rejects any Mainnet / PQ-L1 / consensus domain with
+    /// `Err(PedersenDomainError::ProhibitedPqL1Domain)` before verifying the Bulletproof.
+    pub fn verify_in_domain(
+        &self,
+        v_commit: &PedersenCommitment,
+        bit_width: usize,
+        domain: &str,
+    ) -> Result<bool, crate::PedersenDomainError> {
+        crate::verify_rejects_pq_l1_domain(domain)?;
+        Ok(self.verify(v_commit, bit_width))
+    }
+
+    /// Chain-fenced verification (`[M-04]`): rejects Mainnet / PQ-L1 [`xcr_primitives::ChainDomain`]s
+    /// with `Err(PedersenDomainError::ProhibitedPqL1Domain)`.
+    pub fn verify_for_chain(
+        &self,
+        v_commit: &PedersenCommitment,
+        bit_width: usize,
+        chain: &xcr_primitives::ChainDomain,
+    ) -> Result<bool, crate::PedersenDomainError> {
+        crate::assert_not_mainnet_l1(chain)?;
+        Ok(self.verify(v_commit, bit_width))
+    }
+
+    /// Fail-closed boolean verification under a caller-supplied domain string (`[M-04]`):
+    /// always returns `false` on any Mainnet / PQ-L1 / consensus domain.
+    pub fn verify_rejects_pq_l1_domain(
+        &self,
+        v_commit: &PedersenCommitment,
+        bit_width: usize,
+        domain: &str,
+    ) -> bool {
+        self.verify_in_domain(v_commit, bit_width, domain)
+            .unwrap_or(false)
+    }
+
+    /// Domain-fenced batch verification (`[M-04]`): rejects any Mainnet / PQ-L1 / consensus domain
+    /// with `Err(PedersenDomainError::ProhibitedPqL1Domain)`.
+    pub fn verify_batch_in_domain(
+        items: &[(&PedersenCommitment, &Self)],
+        bit_width: usize,
+        batch_entropy: &[u8; 32],
+        domain: &str,
+    ) -> Result<bool, crate::PedersenDomainError> {
+        crate::verify_rejects_pq_l1_domain(domain)?;
+        Ok(Self::verify_batch(items, bit_width, batch_entropy))
+    }
 }
 
 #[inline]
@@ -2136,5 +2194,59 @@ mod tests {
             BulletproofRange64::prove(Amount::from_bits(42), gamma, 64, &[0x61; 32]).unwrap();
         assert_ne!(p8.a_commit, p64.a_commit);
         assert_ne!(p8.s_commit, p64.s_commit);
+    }
+
+    #[test]
+    fn bulletproof_rejects_pq_l1_and_mainnet_domains() {
+        let gamma = Scalar::hash_from_parts("TEST.BP.L1GUARD", &[b"gamma"]);
+        let (commit, proof) =
+            BulletproofRange64::prove(Amount::from_bits(42), gamma, 8, &[0x71; 32]).unwrap();
+        const { assert!(BulletproofRange64::DEPRECATED_CLASSICAL_ONLY) };
+        assert!(proof.verify(&commit, 8));
+
+        let mainnet = xcr_primitives::ChainDomain::new(
+            "xcr-mainnet-2027",
+            xcr_primitives::Hash32([0x11; 32]),
+        );
+        assert_eq!(
+            proof.verify_for_chain(&commit, 8, &mainnet),
+            Err(crate::PedersenDomainError::ProhibitedPqL1Domain)
+        );
+        assert_eq!(
+            proof.verify_in_domain(&commit, 8, "xcr.pq.l1.shielded"),
+            Err(crate::PedersenDomainError::ProhibitedPqL1Domain)
+        );
+        assert_eq!(
+            BulletproofRange64::verify_batch_in_domain(
+                &[(&commit, &proof)],
+                8,
+                &[0x13; 32],
+                "XCR.MAINNET.L1",
+            ),
+            Err(crate::PedersenDomainError::ProhibitedPqL1Domain)
+        );
+        assert!(!proof.verify_rejects_pq_l1_domain(&commit, 8, "xcr-mainnet-2027"));
+        assert!(!proof.verify_rejects_pq_l1_domain(&commit, 8, "xcr.consensus.tx"));
+        assert!(!proof.verify_rejects_pq_l1_domain(&commit, 8, "L1"));
+
+        let offchain = xcr_primitives::ChainDomain::new(
+            "xcr-classical-ui-blinding",
+            xcr_primitives::Hash32([0x22; 32]),
+        );
+        assert_eq!(proof.verify_for_chain(&commit, 8, &offchain), Ok(true));
+        assert_eq!(
+            proof.verify_in_domain(&commit, 8, "xcr.classical.ui.preview"),
+            Ok(true)
+        );
+        assert_eq!(
+            BulletproofRange64::verify_batch_in_domain(
+                &[(&commit, &proof)],
+                8,
+                &[0x13; 32],
+                "xcr.classical.ui.preview",
+            ),
+            Ok(true)
+        );
+        assert!(proof.verify_rejects_pq_l1_domain(&commit, 8, "xcr.classical.ui.preview"));
     }
 }

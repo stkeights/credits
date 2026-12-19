@@ -308,14 +308,15 @@ pub fn verify_guardian_registration_sig_in(
     tx_id: &Hash32,
     sig: &[u8],
 ) -> bool {
-    owner_pubkey.scheme == crate::keys::ACCOUNT_SCHEME
+    owner_pubkey.scheme.is_quantum_safe_account()
         && crate::key_rotation::may_act(keys, owner, owner_pubkey)
         && Signature::from_bytes(sig).is_some_and(|s| owner_pubkey.verify(tx_id.as_bytes(), &s))
 }
 
 /// Checks a guardian authorization against the network's record at `now_unix`: it must verify
-/// under the guardian key in force then (accepting either stateful `WotsPlusMerkle` or stateless
-/// post-quantum `HybridSchnorr25519MlDsa65`, `docs/LONG_TERM_SUSTAINABILITY.md` #20).
+/// under the guardian key in force then (accepting stateful `WotsPlusMerkle` or any stateless
+/// post-quantum single-signer suite: `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`,
+/// or `SlhDsa256s` `0x07`, `docs/LONG_TERM_SUSTAINABILITY.md` #20).
 pub fn verify_guardian_authorization(
     record: &GuardianRecord,
     now_unix: u64,
@@ -328,6 +329,14 @@ pub fn verify_guardian_authorization(
     let scheme = match sig {
         Signature::PqWots { .. } => SignatureScheme::WotsPlusMerkle,
         Signature::Hybrid { .. } => SignatureScheme::HybridSchnorr25519MlDsa65,
+        Signature::Hybrid87 { .. } => SignatureScheme::HybridMlDsa87,
+        Signature::SlhDsa(body) => {
+            if body.len() == xcr_crypto::SLH_DSA_256S_SIG_WITH_PK_BYTES {
+                SignatureScheme::SlhDsa256s
+            } else {
+                SignatureScheme::SlhDsa
+            }
+        }
         _ => return false,
     };
     PublicKey {

@@ -1826,30 +1826,38 @@ pub fn decode_seal_snapshot_envelope(bytes: &[u8]) -> Option<SealSnapshotEnvelop
 }
 
 // ---------------------------------------------------------------------------------------------- //
-// 4.3 `epoch_state.bin` (`XCREPST1`)
+// 4.3 `epoch_state.bin` (`XCREPST2` — widened `i128` unsettled fees; legacy `XCREPST1` readable)
 // ---------------------------------------------------------------------------------------------- //
 
 /// Filename holding the persisted active-epoch snapshot.
 pub const EPOCH_STATE_FILE: &str = "epoch_state.bin";
-/// 8-byte header magic of `epoch_state.bin`.
-pub const EPOCH_STATE_MAGIC: [u8; 8] = *b"XCREPST1";
+/// Legacy v1 8-byte header magic of `epoch_state.bin` (`i64` unsettled_fee_bits, `72B`).
+pub const EPOCH_STATE_MAGIC_V1: [u8; 8] = *b"XCREPST1";
+/// Current v2 8-byte header magic of `epoch_state.bin` (`i128` unsettled_fee_bits, `80B`, `[C-04]`).
+pub const EPOCH_STATE_MAGIC_V2: [u8; 8] = *b"XCREPST2";
+/// Active 8-byte header magic written by [`encode_epoch_state_header_into`].
+pub const EPOCH_STATE_MAGIC: [u8; 8] = EPOCH_STATE_MAGIC_V2;
 /// Domain-separation tag authenticating `epoch_state.bin`.
 pub const EPOCH_STATE_DOMAIN: &str = "XCR.NODE.EPOCH_STATE.V1";
-/// Fixed byte length of the `XCREPST1` header prefix before member/bundle payloads (`72B`).
-pub const EPOCH_STATE_HEADER_LEN: usize = 8 + 8 + 32 + 16 + 8;
+/// Fixed byte length of the legacy `XCREPST1` header prefix (`72B`).
+pub const EPOCH_STATE_HEADER_LEN_V1: usize = 8 + 8 + 32 + 16 + 8;
+/// Fixed byte length of the `XCREPST2` header prefix before member/bundle payloads (`80B`).
+pub const EPOCH_STATE_HEADER_LEN: usize = 8 + 8 + 32 + 16 + 16;
 
-/// Fixed scalar header fields of `epoch_state.bin` (`XCREPST1`).
+/// Fixed scalar header fields of `epoch_state.bin` (`XCREPST2`, `[C-04]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochStateHeader {
     pub active_epoch: EpochId,
     pub active_epoch_seed: Hash32,
     pub endurance_balance: Amount,
-    pub unsettled_fee_bits: i64,
+    /// Signed unsettled fee balance in 12-decimal bits (`i128`, eliminating the 9.22M XCR `i64`
+    /// truncation cliff `[C-04]`).
+    pub unsettled_fee_bits: i128,
 }
 
-/// Appends the `XCREPST1` magic and fixed scalar header fields into `out`.
+/// Appends the `XCREPST2` magic and fixed scalar header fields into `out`.
 pub fn encode_epoch_state_header_into(header: &EpochStateHeader, out: &mut Vec<u8>) {
-    out.extend_from_slice(&EPOCH_STATE_MAGIC);
+    out.extend_from_slice(&EPOCH_STATE_MAGIC_V2);
     out.extend_from_slice(&header.active_epoch.0.to_le_bytes());
     out.extend_from_slice(header.active_epoch_seed.as_bytes());
     out.extend_from_slice(&header.endurance_balance.bits().to_le_bytes());
@@ -1862,7 +1870,7 @@ pub fn finalize_epoch_state_envelope(out: &mut Vec<u8>) {
     out.extend_from_slice(check.as_bytes());
 }
 
-/// Encodes a complete authenticated `XCREPST1` envelope with `tail_payload` (encoded committee
+/// Encodes a complete authenticated `XCREPST2` envelope with `tail_payload` (encoded committee
 /// members and validator key bundles).
 pub fn encode_epoch_state_envelope(header: &EpochStateHeader, tail_payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(EPOCH_STATE_HEADER_LEN + tail_payload.len() + 32);
@@ -1872,28 +1880,53 @@ pub fn encode_epoch_state_envelope(header: &EpochStateHeader, tail_payload: &[u8
     out
 }
 
-/// Verifies the trailing MAC and decodes the `XCREPST1` header plus borrowed tail payload.
+/// Verifies the trailing MAC and decodes either a current `XCREPST2` (`i128`, `80B`) or legacy
+/// `XCREPST1` (`i64` widened to `i128`, `72B`) header plus borrowed tail payload (`[C-04]`).
 pub fn decode_epoch_state_envelope(bytes: &[u8]) -> Option<(EpochStateHeader, &[u8])> {
     let (body, check) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-    if domain_hash(EPOCH_STATE_DOMAIN, &[body]).as_bytes() != check
-        || body.get(..8)? != EPOCH_STATE_MAGIC
-        || body.len() < EPOCH_STATE_HEADER_LEN
-    {
+    if domain_hash(EPOCH_STATE_DOMAIN, &[body]).as_bytes() != check {
         return None;
     }
-    let active_epoch = EpochId(u64::from_le_bytes(body[8..16].try_into().ok()?));
-    let active_epoch_seed = Hash32::from_bytes(body[16..48].try_into().ok()?);
-    let endurance_balance = Amount::from_bits(u128::from_le_bytes(body[48..64].try_into().ok()?));
-    let unsettled_fee_bits = i64::from_le_bytes(body[64..72].try_into().ok()?);
-    Some((
-        EpochStateHeader {
-            active_epoch,
-            active_epoch_seed,
-            endurance_balance,
-            unsettled_fee_bits,
-        },
-        &body[EPOCH_STATE_HEADER_LEN..],
-    ))
+    let magic = body.get(..8)?;
+    if magic == EPOCH_STATE_MAGIC_V2 {
+        if body.len() < EPOCH_STATE_HEADER_LEN {
+            return None;
+        }
+        let active_epoch = EpochId(u64::from_le_bytes(body[8..16].try_into().ok()?));
+        let active_epoch_seed = Hash32::from_bytes(body[16..48].try_into().ok()?);
+        let endurance_balance =
+            Amount::from_bits(u128::from_le_bytes(body[48..64].try_into().ok()?));
+        let unsettled_fee_bits = i128::from_le_bytes(body[64..80].try_into().ok()?);
+        return Some((
+            EpochStateHeader {
+                active_epoch,
+                active_epoch_seed,
+                endurance_balance,
+                unsettled_fee_bits,
+            },
+            &body[EPOCH_STATE_HEADER_LEN..],
+        ));
+    }
+    if magic == EPOCH_STATE_MAGIC_V1 {
+        if body.len() < EPOCH_STATE_HEADER_LEN_V1 {
+            return None;
+        }
+        let active_epoch = EpochId(u64::from_le_bytes(body[8..16].try_into().ok()?));
+        let active_epoch_seed = Hash32::from_bytes(body[16..48].try_into().ok()?);
+        let endurance_balance =
+            Amount::from_bits(u128::from_le_bytes(body[48..64].try_into().ok()?));
+        let unsettled_fee_bits = i128::from(i64::from_le_bytes(body[64..72].try_into().ok()?));
+        return Some((
+            EpochStateHeader {
+                active_epoch,
+                active_epoch_seed,
+                endurance_balance,
+                unsettled_fee_bits,
+            },
+            &body[EPOCH_STATE_HEADER_LEN_V1..],
+        ));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------- //
@@ -3306,19 +3339,38 @@ mod tests {
             assert_eq!(d3.framed_items, b"v3-payload");
         }
 
-        // 4.3 epoch_state.bin (XCREPST1)
-        let ep_hdr = EpochStateHeader {
-            active_epoch: EpochId(99),
-            active_epoch_seed: Hash32([0xAB; 32]),
-            endurance_balance: Amount::from_bits(123_456),
-            unsettled_fee_bits: -42,
-        };
-        let mut ep_bytes = encode_epoch_state_envelope(&ep_hdr, b"members-and-bundles");
-        let (dec_hdr, dec_tail) = decode_epoch_state_envelope(&ep_bytes).unwrap();
-        assert_eq!(dec_hdr, ep_hdr);
-        assert_eq!(dec_tail, b"members-and-bundles");
-        ep_bytes[16] ^= 0x01;
-        assert!(decode_epoch_state_envelope(&ep_bytes).is_none());
+        // 4.3 epoch_state.bin (XCREPST2 `i128` > i64::MAX + legacy XCREPST1 backward read)
+        for fee in [
+            -42i128,
+            i128::from(i64::MAX) + 500_000_000_000_000i128,
+            i128::from(i64::MIN) - 999_999_999_999i128,
+        ] {
+            let ep_hdr = EpochStateHeader {
+                active_epoch: EpochId(99),
+                active_epoch_seed: Hash32([0xAB; 32]),
+                endurance_balance: Amount::from_bits(123_456),
+                unsettled_fee_bits: fee,
+            };
+            let mut ep_bytes = encode_epoch_state_envelope(&ep_hdr, b"members-and-bundles");
+            assert_eq!(&ep_bytes[..8], &EPOCH_STATE_MAGIC_V2);
+            let (dec_hdr, dec_tail) = decode_epoch_state_envelope(&ep_bytes).unwrap();
+            assert_eq!(dec_hdr, ep_hdr);
+            assert_eq!(dec_tail, b"members-and-bundles");
+            ep_bytes[16] ^= 0x01;
+            assert!(decode_epoch_state_envelope(&ep_bytes).is_none());
+        }
+        // Legacy XCREPST1 (`i64`) still decodes cleanly into `i128`:
+        let mut legacy_v1 = Vec::new();
+        legacy_v1.extend_from_slice(&EPOCH_STATE_MAGIC_V1);
+        legacy_v1.extend_from_slice(&99u64.to_le_bytes());
+        legacy_v1.extend_from_slice(&[0xAB; 32]);
+        legacy_v1.extend_from_slice(&123_456u128.to_le_bytes());
+        legacy_v1.extend_from_slice(&(-42i64).to_le_bytes());
+        legacy_v1.extend_from_slice(b"legacy-tail");
+        finalize_epoch_state_envelope(&mut legacy_v1);
+        let (v1_hdr, v1_tail) = decode_epoch_state_envelope(&legacy_v1).unwrap();
+        assert_eq!(v1_hdr.unsettled_fee_bits, -42i128);
+        assert_eq!(v1_tail, b"legacy-tail");
 
         // 4.4 last_seal_shares.bin (XCRLSS02)
         let lss = encode_last_seal_shares_envelope(EpochId(44), b"genesis-wire");

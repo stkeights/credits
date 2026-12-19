@@ -127,6 +127,12 @@ enum UndoOp {
     LimitedKeySpends(Hash32, Option<VecDeque<StoredLimitedKeySpend>>),
     RetiredEraArchive(u32, Option<RetiredEraRecord>),
     PqPoolEraRetiredAt(u32, Option<u64>),
+    PqPoolEraNullifier(u32, Hash32),
+    RetiredEraNoteRoot(u32, Option<[u8; 32]>),
+    RetiredEraNullifierRoot(u32, Option<[u8; 32]>),
+    RemoveRevivalNullifier([u8; 32]),
+    StateBondLock(Hash32, Option<u128>),
+    RevivedAccountNonce(Address, Option<(EpochId, u64)>),
     RemoveNullifier(Hash32),
     RemoveFinalizedTx(Hash32),
     RemoveFinalizedTxOrder(EpochId, Hash32),
@@ -141,13 +147,19 @@ pub struct LedgerUndoLog {
     stealth_utxos_total_bits: u128,
     miner_balances_total_bits: u128,
     locked_contracts_total_bits: u128,
-    open_script_vaults_count: u32,
+    state_bonds_total_bits: u128,
+    open_script_vaults_count: u64,
     max_order_seq: u64,
     latest_epoch: EpochId,
     settled_any: bool,
     circulating_supply: Amount,
     total_burned: Amount,
     pq_pool_balance: Amount,
+    pq_pool_total_notes: u64,
+    pq_pool_active_era: u32,
+    pq_pool_note_acc: Hash32,
+    pq_pool_backup_root_384: [u8; 48],
+    pq_pool_notes_window_start: u64,
     trailing_fee_ems_bits: u128,
     unreplenished_archived_bits: u128,
     work_per_credit_micros_ema: u64,
@@ -159,6 +171,9 @@ pub struct LedgerUndoLog {
     dust_swept_bits: u128,
     next_archive_seq: u64,
     archived_total_bits: u128,
+    compacted_legacy_root: Hash32,
+    compacted_legacy_count: u64,
+    last_epoch_state_diff_root: Hash32,
     account_index_next: u64,
     pq_pool_notes_len: usize,
     key_bundle_lru_tick: u64,
@@ -169,6 +184,8 @@ pub struct LedgerUndoLog {
     added_epoch_mutated_keys: Vec<Hash32>,
 
     // Lazy bulk snapshots (allocated ONLY if a record actually mutates the corresponding field).
+    epoch_mutated_keys_backup: Option<BTreeSet<Hash32>>,
+    pq_pool_notes_backup: Option<Vec<Vec<u8>>>,
     pq_pool_frontier: Option<Vec<u8>>,
     pq_pool_roots_backup: Option<PqPoolRootsBackup>,
     pq_pool_fast: Option<PqPoolFastState>,
@@ -186,6 +203,7 @@ impl LedgerUndoLog {
             stealth_utxos_total_bits: state.stealth_utxos_total_bits,
             miner_balances_total_bits: state.miner_balances_total_bits,
             locked_contracts_total_bits: state.locked_contracts_total_bits,
+            state_bonds_total_bits: state.state_bonds_total_bits,
             open_script_vaults_count: state.open_script_vaults_count,
             max_order_seq: state.max_order_seq,
             latest_epoch: state.latest_epoch,
@@ -193,6 +211,11 @@ impl LedgerUndoLog {
             circulating_supply: state.circulating_supply,
             total_burned: state.total_burned,
             pq_pool_balance: state.pq_pool_balance,
+            pq_pool_total_notes: state.pq_pool_total_notes,
+            pq_pool_active_era: state.pq_pool_active_era,
+            pq_pool_note_acc: state.pq_pool_note_acc,
+            pq_pool_backup_root_384: state.pq_pool_backup_root_384,
+            pq_pool_notes_window_start: state.pq_pool_notes_window_start,
             trailing_fee_ems_bits: state.trailing_fee_ems_bits,
             unreplenished_archived_bits: state.unreplenished_archived_bits,
             work_per_credit_micros_ema: state.work_per_credit_micros_ema,
@@ -204,12 +227,17 @@ impl LedgerUndoLog {
             dust_swept_bits: state.dust_swept_bits,
             next_archive_seq: state.next_archive_seq,
             archived_total_bits: state.archived_total_bits,
+            compacted_legacy_root: state.compacted_legacy_root,
+            compacted_legacy_count: state.compacted_legacy_count,
+            last_epoch_state_diff_root: state.last_epoch_state_diff_root,
             account_index_next: state.account_index.next_index,
             pq_pool_notes_len: state.pq_pool_notes.len(),
             key_bundle_lru_tick: state.key_bundle_lru.current_tick(),
             ops: Vec::new(),
             tree_ops: Vec::new(),
             added_epoch_mutated_keys: Vec::new(),
+            epoch_mutated_keys_backup: None,
+            pq_pool_notes_backup: None,
             pq_pool_frontier: None,
             pq_pool_roots_backup: None,
             pq_pool_fast: None,
@@ -226,6 +254,8 @@ impl LedgerUndoLog {
         self.ops.len()
             + self.tree_ops.len()
             + self.added_epoch_mutated_keys.len()
+            + usize::from(self.epoch_mutated_keys_backup.is_some())
+            + usize::from(self.pq_pool_notes_backup.is_some())
             + usize::from(self.pq_pool_frontier.is_some())
             + usize::from(self.pq_pool_roots_backup.is_some())
             + usize::from(self.pq_pool_fast.is_some())
@@ -303,22 +333,36 @@ impl LedgerUndoLog {
         state.state_tree.set_undo_recording(prev_undo);
         state.state_tree.set_mutation_recording(prev_rec);
 
-        // 2. Revert newly inserted `epoch_mutated_keys`.
-        for key in self.added_epoch_mutated_keys {
-            state.epoch_mutated_keys.remove(&key);
+        // 2. Revert `epoch_mutated_keys`.
+        if let Some(backup) = self.epoch_mutated_keys_backup {
+            state.epoch_mutated_keys = backup;
+        } else {
+            for key in self.added_epoch_mutated_keys {
+                state.epoch_mutated_keys.remove(&key);
+            }
         }
 
         // 3. Revert all touched collection entries in reverse chronological order.
         for op in self.ops.into_iter().rev() {
             match op {
-                UndoOp::Account(addr, prev) => match prev {
-                    Some(v) => {
-                        state.accounts.insert(addr, v);
+                UndoOp::Account(addr, prev) => {
+                    let cur_info = state
+                        .accounts
+                        .get(&addr)
+                        .map(|sp| (sp.state.balance, sp.state.last_touched_epoch));
+                    let prev_info = prev
+                        .as_ref()
+                        .map(|sp| (sp.state.balance, sp.state.last_touched_epoch));
+                    match prev {
+                        Some(v) => {
+                            state.accounts.insert(addr, v);
+                        }
+                        None => {
+                            state.accounts.remove(&addr);
+                        }
                     }
-                    None => {
-                        state.accounts.remove(&addr);
-                    }
-                },
+                    state.update_dormancy_index(addr, cur_info, prev_info);
+                }
                 UndoOp::KeyBundle(addr, prev_bundle, prev_tick) => {
                     match prev_bundle {
                         Some(b) => {
@@ -591,6 +635,7 @@ impl LedgerUndoLog {
                     }
                 },
                 UndoOp::LegacyState(owner, prev, was_finalized) => {
+                    let prev_fin_ep = prev.as_ref().and_then(|v| v.finalized_epoch);
                     match prev {
                         Some(v) => {
                             state.legacy_states.insert(owner, v);
@@ -601,8 +646,15 @@ impl LedgerUndoLog {
                     }
                     if was_finalized {
                         state.finalized_legacy_owners.insert(owner);
+                        if let Some(ep) = prev_fin_ep {
+                            state.finalized_legacies_by_owner.insert(
+                                owner,
+                                alloc::vec![crate::inheritance::finalized_legacy_id(&owner, ep)],
+                            );
+                        }
                     } else {
                         state.finalized_legacy_owners.remove(&owner);
+                        state.finalized_legacies_by_owner.remove(&owner);
                     }
                 }
                 UndoOp::KeyRecord(addr, prev) => match prev {
@@ -717,6 +769,49 @@ impl LedgerUndoLog {
                         state.pq_pool_era_retired_at.remove(&era);
                     }
                 },
+                UndoOp::PqPoolEraNullifier(era, nf) => {
+                    if let Some(set) = state.pq_pool_era_nullifiers.get_mut(&era) {
+                        set.remove(&nf);
+                        if set.is_empty() {
+                            state.pq_pool_era_nullifiers.remove(&era);
+                        }
+                    }
+                }
+                UndoOp::RetiredEraNoteRoot(era, prev) => match prev {
+                    Some(v) => {
+                        state.retired_era_note_roots.insert(era, v);
+                    }
+                    None => {
+                        state.retired_era_note_roots.remove(&era);
+                    }
+                },
+                UndoOp::RetiredEraNullifierRoot(era, prev) => match prev {
+                    Some(v) => {
+                        state.retired_era_nullifier_roots.insert(era, v);
+                    }
+                    None => {
+                        state.retired_era_nullifier_roots.remove(&era);
+                    }
+                },
+                UndoOp::RemoveRevivalNullifier(nf) => {
+                    state.revival_nullifiers.remove(&nf);
+                }
+                UndoOp::StateBondLock(obj_id, prev) => match prev {
+                    Some(v) => {
+                        state.state_bond_locks.insert(obj_id, v);
+                    }
+                    None => {
+                        state.state_bond_locks.remove(&obj_id);
+                    }
+                },
+                UndoOp::RevivedAccountNonce(addr, prev) => match prev {
+                    Some(v) => {
+                        state.revived_account_nonces.insert(addr, v);
+                    }
+                    None => {
+                        state.revived_account_nonces.remove(&addr);
+                    }
+                },
                 UndoOp::RemoveNullifier(nf) => {
                     state.spent_nullifiers.remove(&nf);
                 }
@@ -737,7 +832,11 @@ impl LedgerUndoLog {
                 state.account_index.addr_to_index.remove(&addr);
             }
         }
-        state.pq_pool_notes.truncate(self.pq_pool_notes_len);
+        if let Some(notes_backup) = self.pq_pool_notes_backup {
+            state.pq_pool_notes = notes_backup;
+        } else {
+            state.pq_pool_notes.truncate(self.pq_pool_notes_len);
+        }
         state.key_bundle_lru.set_tick(self.key_bundle_lru_tick);
 
         // 5. Restore any lazily captured bulk structures.
@@ -768,6 +867,7 @@ impl LedgerUndoLog {
         state.stealth_utxos_total_bits = self.stealth_utxos_total_bits;
         state.miner_balances_total_bits = self.miner_balances_total_bits;
         state.locked_contracts_total_bits = self.locked_contracts_total_bits;
+        state.state_bonds_total_bits = self.state_bonds_total_bits;
         state.open_script_vaults_count = self.open_script_vaults_count;
         state.max_order_seq = self.max_order_seq;
         state.latest_epoch = self.latest_epoch;
@@ -775,6 +875,11 @@ impl LedgerUndoLog {
         state.circulating_supply = self.circulating_supply;
         state.total_burned = self.total_burned;
         state.pq_pool_balance = self.pq_pool_balance;
+        state.pq_pool_total_notes = self.pq_pool_total_notes;
+        state.pq_pool_active_era = self.pq_pool_active_era;
+        state.pq_pool_note_acc = self.pq_pool_note_acc;
+        state.pq_pool_backup_root_384 = self.pq_pool_backup_root_384;
+        state.pq_pool_notes_window_start = self.pq_pool_notes_window_start;
         state.trailing_fee_ems_bits = self.trailing_fee_ems_bits;
         state.unreplenished_archived_bits = self.unreplenished_archived_bits;
         state.work_per_credit_micros_ema = self.work_per_credit_micros_ema;
@@ -786,6 +891,9 @@ impl LedgerUndoLog {
         state.dust_swept_bits = self.dust_swept_bits;
         state.next_archive_seq = self.next_archive_seq;
         state.archived_total_bits = self.archived_total_bits;
+        state.compacted_legacy_root = self.compacted_legacy_root;
+        state.compacted_legacy_count = self.compacted_legacy_count;
+        state.last_epoch_state_diff_root = self.last_epoch_state_diff_root;
     }
 
     #[inline]
@@ -830,9 +938,8 @@ impl LedgerUndoLog {
 
     #[inline]
     fn save_finalized_tx(&mut self, state: &LedgerState, tx_id: Hash32) {
-        if !state.finalized_txs.contains(&tx_id) {
-            self.ops.push(UndoOp::RemoveFinalizedTx(tx_id));
-        }
+        let epoch = state.seal_clock.map_or(state.latest_epoch, |c| c.epoch);
+        self.save_recorded_finalized_tx(state, tx_id, epoch);
     }
 
     #[inline]
@@ -888,12 +995,21 @@ impl LedgerUndoLog {
         // Exhaustive match over EVERY `WalRecord` variant (no `_ => {}` wildcard) so future WAL
         // additions cannot silently bypass undo capture.
         match record {
-            WalRecord::OpenSeal { .. }
-            | WalRecord::SetTrailingFeeEms { .. }
+            WalRecord::OpenSeal { epoch, .. } => {
+                if let Some(prev) = state.seal_clock
+                    && *epoch > prev.epoch
+                    && !state.epoch_mutated_keys.is_empty()
+                    && self.epoch_mutated_keys_backup.is_none()
+                {
+                    self.epoch_mutated_keys_backup = Some(state.epoch_mutated_keys.clone());
+                }
+            }
+            WalRecord::SetTrailingFeeEms { .. }
             | WalRecord::SetWorkRate { .. }
             | WalRecord::SetForwardingPhi { .. }
             | WalRecord::RecordPayoutRoot { .. }
-            | WalRecord::RecordHolderTallyRoot { .. } => {
+            | WalRecord::RecordHolderTallyRoot { .. }
+            | WalRecord::SetCompactedLegacies { .. } => {
                 // Pure scalar or commitment-only records (scalars are already captured in `begin`).
             }
             WalRecord::RecordSealCompute { .. } | WalRecord::RestoreReleaseHandover { .. } => {
@@ -1246,6 +1362,15 @@ impl LedgerUndoLog {
                 asset_updates,
                 account_updates,
                 ..
+            }
+            | WalRecord::UpsertLiquidityPoolV2 {
+                tx_id,
+                pool,
+                lp_updates,
+                order_updates,
+                asset_updates,
+                account_updates,
+                ..
             } => {
                 if let Some(p) = pool {
                     self.ops.push(UndoOp::LiquidityPool(
@@ -1400,18 +1525,44 @@ impl LedgerUndoLog {
             WalRecord::UpsertPqPool {
                 tx_id,
                 nullifiers,
+                notes,
                 roots,
                 frontier,
                 account_updates,
                 ..
             } => {
+                if !notes.is_empty()
+                    && state.pq_pool_notes.len().saturating_add(notes.len())
+                        > crate::MAX_HOT_POOL_NOTE_CIPHERTEXTS
+                    && self.pq_pool_notes_backup.is_none()
+                {
+                    self.pq_pool_notes_backup = Some(state.pq_pool_notes.clone());
+                }
                 if !frontier.is_empty() && self.pq_pool_frontier.is_none() {
                     self.pq_pool_frontier = Some(state.pq_pool_frontier.clone());
                 }
                 if !roots.is_empty() {
                     self.save_pq_pool_roots_if_needed(state);
+                    if roots.len() > 1 {
+                        let base_era = state.pq_pool_active_era;
+                        for offset in 0..(roots.len() - 1) {
+                            let era = base_era.saturating_add(offset as u32);
+                            self.ops.push(UndoOp::PqPoolEraRetiredAt(
+                                era,
+                                state.pq_pool_era_retired_at.get(&era).copied(),
+                            ));
+                        }
+                    }
                 }
+                let active_era = state.pq_pool_active_era;
                 for &nf in nullifiers {
+                    if !state
+                        .pq_pool_era_nullifiers
+                        .get(&active_era)
+                        .is_some_and(|s| s.contains(&nf))
+                    {
+                        self.ops.push(UndoOp::PqPoolEraNullifier(active_era, nf));
+                    }
                     self.save_nullifier(state, nf);
                 }
                 self.save_account_updates(state, account_updates);
@@ -1420,18 +1571,34 @@ impl LedgerUndoLog {
             }
             WalRecord::SnapshotPqPool {
                 nullifiers,
+                notes,
                 roots,
                 frontier,
                 ..
             } => {
                 if allow_snapshot {
+                    if !notes.is_empty()
+                        && state.pq_pool_notes.len().saturating_add(notes.len())
+                            > crate::MAX_HOT_POOL_NOTE_CIPHERTEXTS
+                        && self.pq_pool_notes_backup.is_none()
+                    {
+                        self.pq_pool_notes_backup = Some(state.pq_pool_notes.clone());
+                    }
                     if !frontier.is_empty() && self.pq_pool_frontier.is_none() {
                         self.pq_pool_frontier = Some(state.pq_pool_frontier.clone());
                     }
                     if !roots.is_empty() {
                         self.save_pq_pool_roots_if_needed(state);
                     }
+                    let active_era = state.pq_pool_active_era;
                     for &nf in nullifiers {
+                        if !state
+                            .pq_pool_era_nullifiers
+                            .get(&active_era)
+                            .is_some_and(|s| s.contains(&nf))
+                        {
+                            self.ops.push(UndoOp::PqPoolEraNullifier(active_era, nf));
+                        }
                         self.save_nullifier(state, nf);
                     }
                 }
@@ -1585,6 +1752,15 @@ impl LedgerUndoLog {
                 } => {
                     for &addr in addresses {
                         self.save_account(state, addr);
+                        self.ops.push(UndoOp::RevivedAccountNonce(
+                            addr,
+                            state.revived_account_nonces.get(&addr).copied(),
+                        ));
+                        for (&(_, lane), &seq) in
+                            state.lane_nonces.range((addr, 0u32)..=(addr, u32::MAX))
+                        {
+                            self.ops.push(UndoOp::LaneNonce((addr, lane), Some(seq)));
+                        }
                         if *evict_key_bundles {
                             self.save_key_bundle(state, addr);
                         }
@@ -1634,6 +1810,14 @@ impl LedgerUndoLog {
                         self.ops.push(UndoOp::RetiredEraArchive(
                             rec.era,
                             state.retired_era_archives.get(&rec.era).copied(),
+                        ));
+                        self.ops.push(UndoOp::RetiredEraNoteRoot(
+                            rec.era,
+                            state.retired_era_note_roots.get(&rec.era).copied(),
+                        ));
+                        self.ops.push(UndoOp::RetiredEraNullifierRoot(
+                            rec.era,
+                            state.retired_era_nullifier_roots.get(&rec.era).copied(),
                         ));
                         self.ops.push(UndoOp::PqPoolEraRetiredAt(
                             rec.era,
@@ -1686,6 +1870,36 @@ impl LedgerUndoLog {
                         .extension_locked
                         .get(&(*extension_id, *asset_id))
                         .copied(),
+                ));
+            }
+            WalRecord::SetPqPoolMeta {
+                retired_era_note_roots,
+                retired_era_nullifier_roots,
+                revival_nullifiers,
+                ..
+            } => {
+                for &(era, _) in retired_era_note_roots {
+                    self.ops.push(UndoOp::RetiredEraNoteRoot(
+                        era,
+                        state.retired_era_note_roots.get(&era).copied(),
+                    ));
+                }
+                for &(era, _) in retired_era_nullifier_roots {
+                    self.ops.push(UndoOp::RetiredEraNullifierRoot(
+                        era,
+                        state.retired_era_nullifier_roots.get(&era).copied(),
+                    ));
+                }
+                for nf in revival_nullifiers {
+                    if !state.revival_nullifiers.contains(&nf.0) {
+                        self.ops.push(UndoOp::RemoveRevivalNullifier(nf.0));
+                    }
+                }
+            }
+            WalRecord::SetStateBondLock { object_id, .. } => {
+                self.ops.push(UndoOp::StateBondLock(
+                    *object_id,
+                    state.state_bond_locks.get(object_id).copied(),
                 ));
             }
         }
@@ -1881,6 +2095,12 @@ mod tests {
         assert_eq!(actual.circulating_supply, expected.circulating_supply);
         assert_eq!(actual.total_burned, expected.total_burned);
         assert_eq!(actual.accounts, expected.accounts);
+        assert_eq!(actual.dormancy_index, expected.dormancy_index);
+        assert_eq!(actual.state_bond_locks, expected.state_bond_locks);
+        assert_eq!(
+            actual.state_bonds_total_bits,
+            expected.state_bonds_total_bits
+        );
         assert_eq!(actual.key_bundles, expected.key_bundles);
         assert_eq!(actual.key_bundle_lru, expected.key_bundle_lru);
         assert_eq!(actual.account_index, expected.account_index);
@@ -1906,6 +2126,19 @@ mod tests {
             actual.finalized_legacy_owners,
             expected.finalized_legacy_owners
         );
+        assert_eq!(
+            actual.finalized_legacies_by_owner,
+            expected.finalized_legacies_by_owner
+        );
+        assert_eq!(actual.compacted_legacy_root, expected.compacted_legacy_root);
+        assert_eq!(
+            actual.compacted_legacy_count,
+            expected.compacted_legacy_count
+        );
+        assert_eq!(
+            actual.revived_account_nonces,
+            expected.revived_account_nonces
+        );
         assert_eq!(actual.key_records, expected.key_records);
         assert_eq!(actual.archived_stubs, expected.archived_stubs);
         assert_eq!(actual.archive_roots, expected.archive_roots);
@@ -1924,6 +2157,30 @@ mod tests {
         assert_eq!(actual.extensions, expected.extensions);
         assert_eq!(actual.extension_locked, expected.extension_locked);
         assert_eq!(actual.pq_pool_notes, expected.pq_pool_notes);
+        assert_eq!(actual.pq_pool_total_notes, expected.pq_pool_total_notes);
+        assert_eq!(actual.pq_pool_active_era, expected.pq_pool_active_era);
+        assert_eq!(actual.pq_pool_note_acc, expected.pq_pool_note_acc);
+        assert_eq!(
+            actual.pq_pool_backup_root_384,
+            expected.pq_pool_backup_root_384
+        );
+        assert_eq!(
+            actual.retired_era_note_roots,
+            expected.retired_era_note_roots
+        );
+        assert_eq!(
+            actual.retired_era_nullifier_roots,
+            expected.retired_era_nullifier_roots
+        );
+        assert_eq!(actual.revival_nullifiers, expected.revival_nullifiers);
+        assert_eq!(
+            actual.pq_pool_era_nullifiers,
+            expected.pq_pool_era_nullifiers
+        );
+        assert_eq!(
+            actual.last_epoch_state_diff_root,
+            expected.last_epoch_state_diff_root
+        );
         assert_eq!(actual.pq_pool_roots, expected.pq_pool_roots);
         assert_eq!(actual.pq_pool_recent_roots, expected.pq_pool_recent_roots);
         assert_eq!(

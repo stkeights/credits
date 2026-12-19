@@ -55,6 +55,6 @@ impl LedgerState {
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(check_id, update_acc);
-        self.finalized_txs.insert(check_id);
+        self.record_finalized_tx(check_id);
     }
 }

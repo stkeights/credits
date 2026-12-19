@@ -42,8 +42,9 @@ use xcr_primitives::{Address, Hash32};
 /// Current [`PeerDescriptor`] protocol version (`2`).
 pub const PEER_DESCRIPTOR_VERSION_V2: u16 = 2;
 
-/// Maximum signature length attached to a [`PeerDescriptor`].
-pub const MAX_PEER_DESCRIPTOR_SIG_BYTES: usize = xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+/// Maximum signature length attached to a [`PeerDescriptor`] (`36,864` bytes, accommodating
+/// `SLH-DSA-SHAKE-256s` `29,857 B` alongside hybrid signatures, `[E-04]`).
+pub const MAX_PEER_DESCRIPTOR_SIG_BYTES: usize = xcr_crypto::MAX_AGILE_SIG_BYTES;
 
 /// Public routing descriptor exchanged during Kademlia DHT discovery and hole-punching.
 #[derive(Clone, Debug, PartialEq, Eq)]

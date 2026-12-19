@@ -46,9 +46,9 @@ use alloc::vec::Vec;
 pub const MAX_SYNC_PAGE_BYTES: usize = 48 * 1024;
 /// Most items in one page. The smallest item is 33 bytes, so a full page holds about 1,500.
 pub const MAX_SYNC_PAGE_ITEMS: usize = 2_048;
-/// Bytes a `SyncChunkResponse` adds around its items: tag, snapshot id, page, page count and
-/// item count.
-pub(super) const SYNC_PAGE_HEADER_BYTES: usize = 1 + 8 + 4 + 4 + 4;
+/// Bytes a `SyncChunkResponse` adds around its items: tag (1), snapshot id (8), page (8),
+/// page count (8) and item count (4) (`[H-01]`).
+pub(super) const SYNC_PAGE_HEADER_BYTES: usize = 1 + 8 + 8 + 8 + 4;
 
 /// Individual bounded state item streamed across paginated catch-up sync pages.
 #[derive(Clone, Debug, PartialEq, Eq)]

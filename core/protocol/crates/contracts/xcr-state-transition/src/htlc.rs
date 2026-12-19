@@ -37,7 +37,10 @@
 use alloc::collections::BTreeMap;
 use alloc::vec;
 
-use xcr_contracts::htlc::{htlc_lock_signing_digest, verify_htlc_preimage};
+use xcr_contracts::htlc::{
+    BTC_FORBIDDEN_AMBIGUOUS_TX_BYTES, BTC_MIN_TX_BYTES, BtcSpvClaimWitness,
+    htlc_lock_signing_digest, verify_htlc_preimage,
+};
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
 use xcr_primitives::{Address, Amount, ChainDomain};
@@ -204,6 +207,181 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         *escrow_id,
         existing.amount,
         "HTLC claimed via SHA-256 preimage (atomic swap preimage revealed)",
+    )
+}
+
+/// Claims an open HTLC using both its SHA-256 `preimage` AND a trustless Bitcoin Mainnet SPV
+/// header-chain proof ([`BtcSpvClaimWitness::verify_mainnet`]) enforcing real PoW (`>= 68`
+/// leading zero bits, valid `nBits`, unbroken confirmation headers, Year-2106-safe `u64` block
+/// timestamp `<= existing.expiry_unix`, and optional 64-byte raw-tx Merkle ambiguity rejection)
+/// (`[H-05]`).
+#[allow(clippy::too_many_arguments)]
+pub fn claim_with_btc_spv_mainnet(
+    escrow_id: &xcr_primitives::Hash32,
+    preimage: &[u8; 32],
+    witness: &BtcSpvClaimWitness,
+    expected_prev_block_hash_le: Option<&[u8; 32]>,
+    raw_btc_tx: Option<&[u8]>,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let Some(existing) = state.htlcs.get(escrow_id) else {
+        return reject(state, *escrow_id, "HTLC escrow_id not found");
+    };
+    if existing.status == 1 {
+        return unchanged(state, *escrow_id, existing.amount, "HTLC already claimed");
+    }
+    if ctx.now_unix >= existing.expiry_unix {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC timelock has expired; only refund is allowed",
+        );
+    }
+    if existing.status != 0 || !verify_htlc_preimage(preimage, &existing.hashlock) {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC not open or SHA-256 preimage mismatch",
+        );
+    }
+    if let Some(raw_tx) = raw_btc_tx {
+        if raw_tx.len() < BTC_MIN_TX_BYTES || raw_tx.len() == BTC_FORBIDDEN_AMBIGUOUS_TX_BYTES {
+            return reject(state, *escrow_id, "invalid or ambiguous 64-byte raw BTC tx");
+        }
+        let txid = xcr_crypto::sha256(&xcr_crypto::sha256(raw_tx));
+        if txid != witness.expected_btc_txid_le {
+            return reject(
+                state,
+                *escrow_id,
+                "raw BTC txid mismatch against SPV witness",
+            );
+        }
+    }
+    let verified = match witness.verify_mainnet(expected_prev_block_hash_le, ctx.now_unix) {
+        Ok(v) => v,
+        Err(_) => {
+            return reject(
+                state,
+                *escrow_id,
+                "Bitcoin Mainnet SPV PoW header-chain or Merkle inclusion verification failed",
+            );
+        }
+    };
+    if verified.tx_block_time_unix > existing.expiry_unix {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV inclusion block timestamp exceeds HTLC expiry",
+        );
+    }
+    settle_verified_htlc_claim(escrow_id, existing, preimage, state)
+}
+
+/// Claims an open HTLC using explicit Bitcoin SPV PoW rules via
+/// [`BtcSpvClaimWitness::verify_before_expiry`] (and optional [`BtcSpvClaimWitness::verify_with_raw_tx`]
+/// 64-byte ambiguity guard), enforcing real PoW header chains and Year-2106-safe `u64` timestamps
+/// (`[H-05]`).
+#[allow(clippy::too_many_arguments)]
+pub fn claim_with_btc_spv_rules(
+    escrow_id: &xcr_primitives::Hash32,
+    preimage: &[u8; 32],
+    witness: &BtcSpvClaimWitness,
+    min_pow_zero_bits: u32,
+    max_target_be: Option<&[u8; 32]>,
+    expected_prev_block_hash_le: Option<&[u8; 32]>,
+    raw_btc_tx: Option<&[u8]>,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let Some(existing) = state.htlcs.get(escrow_id) else {
+        return reject(state, *escrow_id, "HTLC escrow_id not found");
+    };
+    if existing.status == 1 {
+        return unchanged(state, *escrow_id, existing.amount, "HTLC already claimed");
+    }
+    if ctx.now_unix >= existing.expiry_unix {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC timelock has expired; only refund is allowed",
+        );
+    }
+    if existing.status != 0 || !verify_htlc_preimage(preimage, &existing.hashlock) {
+        return reject(
+            state,
+            *escrow_id,
+            "HTLC not open or SHA-256 preimage mismatch",
+        );
+    }
+    if let Some(raw_tx) = raw_btc_tx
+        && witness
+            .verify_with_raw_tx(
+                raw_tx,
+                min_pow_zero_bits,
+                max_target_be,
+                expected_prev_block_hash_le,
+                ctx.now_unix,
+            )
+            .is_err()
+    {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV raw-tx or PoW verification failed",
+        );
+    }
+    if witness
+        .verify_before_expiry(
+            min_pow_zero_bits,
+            max_target_be,
+            expected_prev_block_hash_le,
+            ctx.now_unix,
+            existing.expiry_unix,
+        )
+        .is_err()
+    {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV PoW header-chain verification failed or block exceeded HTLC expiry",
+        );
+    }
+    settle_verified_htlc_claim(escrow_id, existing, preimage, state)
+}
+
+fn settle_verified_htlc_claim(
+    escrow_id: &xcr_primitives::Hash32,
+    existing: &StoredHtlc,
+    preimage: &[u8; 32],
+    state: &LedgerState,
+) -> Outcome {
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    if let Err(err) = credit_account_or_archived(
+        state,
+        &mut accounts,
+        &mut stubs,
+        &existing.recipient,
+        existing.amount,
+    ) {
+        return reject(state, *escrow_id, err);
+    }
+    let mut updated = existing.clone();
+    updated.status = 1;
+    updated.revealed_preimage = Some(*preimage);
+    let mut records = vec![WalRecord::UpsertHtlc {
+        htlc: updated,
+        account_updates: accounts.into_iter().collect(),
+        fee_burned: Amount::ZERO,
+    }];
+    records.extend(archive_stub_record(stubs));
+    Change::receipt(
+        records,
+        None,
+        *escrow_id,
+        existing.amount,
+        "HTLC claimed via verified Bitcoin SPV PoW header chain + SHA-256 preimage",
     )
 }
 

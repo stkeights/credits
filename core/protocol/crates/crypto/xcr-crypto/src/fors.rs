@@ -40,7 +40,33 @@
 use alloc::vec::Vec;
 use xcr_primitives::Hash32;
 
-use crate::{Shake256, ct_eq_slice, domain_hash, zeroize_bytes};
+use crate::{Shake256, ct_eq_slice, domain_hash, domain_hash_shake256_256, zeroize_bytes};
+
+/// Hash suite selecting legacy SHA-256 (`V1`) vs century-hardened SHAKE256 (`V2`, `[E-06]`) for
+/// [`ForsFewTimeKeypair`] / [`ForsFewTimePublicKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ForsHashSuite {
+    /// Legacy V1 `FORS-SHA256-32x8` (SHA-256 leaves/nodes/root, SHAKE256 message indices).
+    Sha256V1 = 1,
+    /// Post-SHA-256 V2 `FORS-SHAKE256-32x8` (100% SHAKE256 throughout; immune to a Year-150
+    /// SHA-256 collision break).
+    Shake256V2 = 2,
+}
+
+impl ForsHashSuite {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Sha256V1),
+            2 => Some(Self::Shake256V2),
+            _ => None,
+        }
+    }
+}
+
+/// Encoded byte length of a version-tagged [`ForsFewTimeSignature`]: `suite (1) || sig (9,248)`.
+pub const FORS_VERSIONED_SIGNATURE_BYTES: usize = 1 + FORS_SIGNATURE_BYTES;
 
 /// Number of independent binary preimage trees in `ForsFewTime` (`32`).
 pub const FORS_TREES: usize = 32;
@@ -88,37 +114,111 @@ const FORS_NODE_HASH_DOMAIN: &str = "XCR.FORS.NODE.V1";
 const FORS_ROOT_HASH_DOMAIN: &str = "XCR.FORS.ROOT.V1";
 const FORS_MSG_INDEX_DOMAIN: &[u8] = b"XCR.FORS.MSG_INDEX.V1";
 
+const FORS_SHAKE256_PUB_SEED_DOMAIN: &str = "XCR.FORS.SHAKE256.PUB_SEED.V1";
+const FORS_SHAKE256_SK_LEAF_DOMAIN: &str = "XCR.FORS.SHAKE256.SK_LEAF.V1";
+const FORS_SHAKE256_LEAF_HASH_DOMAIN: &str = "XCR.FORS.SHAKE256.LEAF.V1";
+const FORS_SHAKE256_NODE_HASH_DOMAIN: &str = "XCR.FORS.SHAKE256.NODE.V1";
+const FORS_SHAKE256_ROOT_HASH_DOMAIN: &str = "XCR.FORS.SHAKE256.ROOT.V1";
+const FORS_SHAKE256_MSG_INDEX_DOMAIN: &[u8] = b"XCR.FORS.SHAKE256.MSG_INDEX.V1";
+const FORS_LEAF_NULLIFIER_DOMAIN: &str = "XCR.FORS.LEAF_NULLIFIER.V1";
+const FORS_ESCAPE_USE_NULLIFIER_DOMAIN: &str = "XCR.FORS.ESCAPE_USE_NULLIFIER.V1";
+
 #[inline]
-fn fors_secret_leaf(sk_seed: &[u8; 32], pub_seed: &[u8; 32], tree: u8, leaf_idx: u8) -> [u8; 32] {
-    domain_hash(FORS_SK_LEAF_DOMAIN, &[sk_seed, pub_seed, &[tree, leaf_idx]]).0
+fn fors_pub_seed(suite: ForsHashSuite, master_seed: &[u8; 32]) -> [u8; 32] {
+    match suite {
+        ForsHashSuite::Sha256V1 => domain_hash(FORS_PUB_SEED_DOMAIN, &[master_seed]).0,
+        ForsHashSuite::Shake256V2 => {
+            domain_hash_shake256_256(FORS_SHAKE256_PUB_SEED_DOMAIN, &[master_seed]).0
+        }
+    }
 }
 
 #[inline]
-fn fors_leaf_node(pub_seed: &[u8; 32], tree: u8, leaf_idx: u8, secret_leaf: &[u8; 32]) -> Hash32 {
-    domain_hash(
-        FORS_LEAF_HASH_DOMAIN,
-        &[pub_seed, &[tree, leaf_idx], secret_leaf],
-    )
+fn fors_secret_leaf(
+    suite: ForsHashSuite,
+    sk_seed: &[u8; 32],
+    pub_seed: &[u8; 32],
+    tree: u8,
+    leaf_idx: u8,
+) -> [u8; 32] {
+    match suite {
+        ForsHashSuite::Sha256V1 => {
+            domain_hash(FORS_SK_LEAF_DOMAIN, &[sk_seed, pub_seed, &[tree, leaf_idx]]).0
+        }
+        ForsHashSuite::Shake256V2 => {
+            domain_hash_shake256_256(
+                FORS_SHAKE256_SK_LEAF_DOMAIN,
+                &[sk_seed, pub_seed, &[tree, leaf_idx]],
+            )
+            .0
+        }
+    }
+}
+
+#[inline]
+fn fors_leaf_node(
+    suite: ForsHashSuite,
+    pub_seed: &[u8; 32],
+    tree: u8,
+    leaf_idx: u8,
+    secret_leaf: &[u8; 32],
+) -> Hash32 {
+    match suite {
+        ForsHashSuite::Sha256V1 => domain_hash(
+            FORS_LEAF_HASH_DOMAIN,
+            &[pub_seed, &[tree, leaf_idx], secret_leaf],
+        ),
+        ForsHashSuite::Shake256V2 => domain_hash_shake256_256(
+            FORS_SHAKE256_LEAF_HASH_DOMAIN,
+            &[pub_seed, &[tree, leaf_idx], secret_leaf],
+        ),
+    }
 }
 
 #[inline]
 fn fors_branch_node(
+    suite: ForsHashSuite,
     pub_seed: &[u8; 32],
     tree: u8,
     level: u8,
     left: &Hash32,
     right: &Hash32,
 ) -> Hash32 {
-    domain_hash(
-        FORS_NODE_HASH_DOMAIN,
-        &[pub_seed, &[tree, level], left.as_bytes(), right.as_bytes()],
-    )
+    match suite {
+        ForsHashSuite::Sha256V1 => domain_hash(
+            FORS_NODE_HASH_DOMAIN,
+            &[pub_seed, &[tree, level], left.as_bytes(), right.as_bytes()],
+        ),
+        ForsHashSuite::Shake256V2 => domain_hash_shake256_256(
+            FORS_SHAKE256_NODE_HASH_DOMAIN,
+            &[pub_seed, &[tree, level], left.as_bytes(), right.as_bytes()],
+        ),
+    }
 }
 
-fn fors_message_indices(pk_root: &Hash32, pub_seed: &[u8; 32], message: &[u8]) -> [u8; FORS_TREES] {
+#[inline]
+fn fors_root_hash(suite: ForsHashSuite, root_bytes: &[u8]) -> Hash32 {
+    match suite {
+        ForsHashSuite::Sha256V1 => domain_hash(FORS_ROOT_HASH_DOMAIN, &[root_bytes]),
+        ForsHashSuite::Shake256V2 => {
+            domain_hash_shake256_256(FORS_SHAKE256_ROOT_HASH_DOMAIN, &[root_bytes])
+        }
+    }
+}
+
+fn fors_message_indices(
+    suite: ForsHashSuite,
+    pk_root: &Hash32,
+    pub_seed: &[u8; 32],
+    message: &[u8],
+) -> [u8; FORS_TREES] {
+    let domain = match suite {
+        ForsHashSuite::Sha256V1 => FORS_MSG_INDEX_DOMAIN,
+        ForsHashSuite::Shake256V2 => FORS_SHAKE256_MSG_INDEX_DOMAIN,
+    };
     let mut xof = Shake256::new();
-    xof.update(&(FORS_MSG_INDEX_DOMAIN.len() as u32).to_le_bytes());
-    xof.update(FORS_MSG_INDEX_DOMAIN);
+    xof.update(&(domain.len() as u32).to_le_bytes());
+    xof.update(domain);
     xof.update(pk_root.as_bytes());
     xof.update(pub_seed);
     xof.update(&(message.len() as u64).to_le_bytes());
@@ -127,6 +227,78 @@ fn fors_message_indices(pk_root: &Hash32, pub_seed: &[u8; 32], message: &[u8]) -
     let mut indices = [0u8; FORS_TREES];
     reader.squeeze(&mut indices);
     indices
+}
+
+/// Computes a deterministic SHAKE256 one-time leaf nullifier for `(pubkey_or_root, leaf_index,
+/// tree_id)` (`[C-05]`).
+///
+/// Used by `MultisigEscapePolicy` and on-chain escape verifiers to strictly track and block FORS
+/// leaf/key reuse across escape attempts, surviving even a Year-150 SHA-256 break.
+#[inline]
+#[must_use]
+pub fn fors_signature_nullifier(pubkey_or_root: &Hash32, leaf_index: u32, tree_id: u16) -> Hash32 {
+    domain_hash_shake256_256(
+        FORS_LEAF_NULLIFIER_DOMAIN,
+        &[
+            pubkey_or_root.as_bytes(),
+            &leaf_index.to_le_bytes(),
+            &tree_id.to_le_bytes(),
+        ],
+    )
+}
+
+/// Returns the `FORS_TREES` (`32`) leaf indices revealed when `pk_root` signs `message` under
+/// `suite` with `pub_seed`.
+#[inline]
+#[must_use]
+pub fn fors_revealed_leaf_indices(
+    pk_root: &Hash32,
+    pub_seed: &[u8; 32],
+    message: &[u8],
+    suite: ForsHashSuite,
+) -> [u8; FORS_TREES] {
+    fors_message_indices(suite, pk_root, pub_seed, message)
+}
+
+/// Computes all `FORS_TREES` (`32`) per-tree leaf nullifiers via [`fors_signature_nullifier`] for
+/// a FORS signature over `message`.
+#[must_use]
+pub fn fors_signature_leaf_nullifiers(
+    pk_root: &Hash32,
+    pub_seed: &[u8; 32],
+    message: &[u8],
+    suite: ForsHashSuite,
+) -> [Hash32; FORS_TREES] {
+    let indices = fors_revealed_leaf_indices(pk_root, pub_seed, message, suite);
+    let mut out = [Hash32::ZERO; FORS_TREES];
+    for (tree_id, (&leaf_idx, slot)) in indices.iter().zip(out.iter_mut()).enumerate() {
+        *slot = fors_signature_nullifier(pk_root, u32::from(leaf_idx), tree_id as u16);
+    }
+    out
+}
+
+/// Computes the single deterministic SHAKE256 escape-use nullifier binding a FORS escape
+/// signature `(pk_root, pub_seed, message, suite)` to prevent replayed or duplicate escape uses
+/// (`[C-05]`).
+#[inline]
+#[must_use]
+pub fn fors_escape_use_nullifier(
+    pk_root: &Hash32,
+    pub_seed: &[u8; 32],
+    message: &[u8],
+    suite: ForsHashSuite,
+) -> Hash32 {
+    let indices = fors_revealed_leaf_indices(pk_root, pub_seed, message, suite);
+    domain_hash_shake256_256(
+        FORS_ESCAPE_USE_NULLIFIER_DOMAIN,
+        &[
+            &[suite as u8],
+            pk_root.as_bytes(),
+            pub_seed,
+            &indices,
+            message,
+        ],
+    )
 }
 
 /// Compact 32-byte commitment to a pure-hash `ForsFewTime` public key (`pk_root`).
@@ -176,14 +348,34 @@ impl ForsFewTimeSignature {
         }
         Some(Self { pub_seed, trees })
     }
+
+    /// Encodes `suite (1) || signature (9,248)` (`9,249` bytes) for suite-agile escape paths.
+    pub fn to_versioned_bytes(&self, suite: ForsHashSuite) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FORS_VERSIONED_SIGNATURE_BYTES);
+        out.push(suite as u8);
+        out.extend_from_slice(&self.to_bytes());
+        out
+    }
+
+    /// Parses a suite-tagged encoding produced by [`Self::to_versioned_bytes`].
+    pub fn from_versioned_bytes(bytes: &[u8]) -> Option<(ForsHashSuite, Self)> {
+        if bytes.len() != FORS_VERSIONED_SIGNATURE_BYTES {
+            return None;
+        }
+        let suite = ForsHashSuite::from_u8(bytes[0])?;
+        let sig = Self::from_bytes(&bytes[1..])?;
+        Some((suite, sig))
+    }
 }
 
-/// Pure-hash post-lattice few-time emergency escape-hatch keypair (`FORS-SHA256-32x8`).
+/// Pure-hash post-lattice few-time emergency escape-hatch keypair (`FORS-SHA256-32x8` V1 or
+/// `FORS-SHAKE256-32x8` V2).
 ///
 /// Intentionally does **not** implement `Clone` so callers cannot duplicate its signature counter.
 /// Enforces at most [`MAX_FORS_ESCAPE_SIGNATURES`] signatures per instance; prefer strictly
 /// [`MAX_FORS_SAFE_PQ_SIGNATURES`] (`1`) per registered escape root for 128-bit PQ security.
 pub struct ForsFewTimeKeypair {
+    suite: ForsHashSuite,
     sk_seed: [u8; 32],
     pub_seed: [u8; 32],
     /// Cached 9 levels (`256 -> 128 -> ... -> 1`) for each of the 32 trees so signing is `< 50 µs`.
@@ -199,8 +391,20 @@ impl Drop for ForsFewTimeKeypair {
 }
 
 impl ForsFewTimeKeypair {
+    /// Builds a legacy V1 (`ForsHashSuite::Sha256V1`) FORS keypair (preserves existing vectors).
     pub fn from_seed(master_seed: [u8; 32]) -> Self {
-        let pub_seed = domain_hash(FORS_PUB_SEED_DOMAIN, &[&master_seed]).0;
+        Self::from_seed_with_suite(master_seed, ForsHashSuite::Sha256V1)
+    }
+
+    /// Builds a century-hardened V2 (`ForsHashSuite::Shake256V2`) FORS keypair resilient against
+    /// a Year-150 SHA-256 collision break (`[E-06]`).
+    pub fn from_seed_shake256(master_seed: [u8; 32]) -> Self {
+        Self::from_seed_with_suite(master_seed, ForsHashSuite::Shake256V2)
+    }
+
+    /// Builds a FORS keypair under an explicit [`ForsHashSuite`].
+    pub fn from_seed_with_suite(master_seed: [u8; 32], suite: ForsHashSuite) -> Self {
+        let pub_seed = fors_pub_seed(suite, &master_seed);
         let mut tree_levels = Vec::with_capacity(FORS_TREES);
         let mut root_bytes = Vec::with_capacity(32 + FORS_TREES * 32);
         root_bytes.extend_from_slice(&pub_seed);
@@ -208,8 +412,9 @@ impl ForsFewTimeKeypair {
         for t in 0..FORS_TREES {
             let mut lvl0 = Vec::with_capacity(FORS_LEAVES_PER_TREE);
             for idx in 0..FORS_LEAVES_PER_TREE {
-                let mut sk_leaf = fors_secret_leaf(&master_seed, &pub_seed, t as u8, idx as u8);
-                let leaf_h = fors_leaf_node(&pub_seed, t as u8, idx as u8, &sk_leaf);
+                let mut sk_leaf =
+                    fors_secret_leaf(suite, &master_seed, &pub_seed, t as u8, idx as u8);
+                let leaf_h = fors_leaf_node(suite, &pub_seed, t as u8, idx as u8, &sk_leaf);
                 zeroize_bytes(&mut sk_leaf);
                 lvl0.push(leaf_h);
             }
@@ -220,7 +425,7 @@ impl ForsFewTimeKeypair {
                 let mut next = Vec::with_capacity(prev.len() / 2);
                 for pair in prev.as_chunks::<2>().0 {
                     next.push(fors_branch_node(
-                        &pub_seed, t as u8, h as u8, &pair[0], &pair[1],
+                        suite, &pub_seed, t as u8, h as u8, &pair[0], &pair[1],
                     ));
                 }
                 levels.push(next);
@@ -229,8 +434,9 @@ impl ForsFewTimeKeypair {
             tree_levels.push(levels);
         }
 
-        let root = domain_hash(FORS_ROOT_HASH_DOMAIN, &[&root_bytes]);
+        let root = fors_root_hash(suite, &root_bytes);
         Self {
+            suite,
             sk_seed: master_seed,
             pub_seed,
             tree_levels,
@@ -239,11 +445,26 @@ impl ForsFewTimeKeypair {
         }
     }
 
-    /// Restores a keypair with a previously persisted `used_signatures` count.
+    /// Restores a V1 keypair with a previously persisted `used_signatures` count.
     pub fn from_seed_with_used(master_seed: [u8; 32], used_signatures: u32) -> Self {
-        let mut kp = Self::from_seed(master_seed);
+        Self::from_seed_with_used_and_suite(master_seed, used_signatures, ForsHashSuite::Sha256V1)
+    }
+
+    /// Restores a keypair under `suite` with a previously persisted `used_signatures` count.
+    pub fn from_seed_with_used_and_suite(
+        master_seed: [u8; 32],
+        used_signatures: u32,
+        suite: ForsHashSuite,
+    ) -> Self {
+        let mut kp = Self::from_seed_with_suite(master_seed, suite);
         kp.used_signatures = used_signatures;
         kp
+    }
+
+    /// Returns the hash suite backing this keypair.
+    #[inline]
+    pub const fn hash_suite(&self) -> ForsHashSuite {
+        self.suite
     }
 
     #[inline]
@@ -265,10 +486,11 @@ impl ForsFewTimeKeypair {
             });
         }
         self.used_signatures += 1;
-        let indices = fors_message_indices(&self.public.root, &self.pub_seed, message);
+        let indices = fors_message_indices(self.suite, &self.public.root, &self.pub_seed, message);
         let mut trees = Vec::with_capacity(FORS_TREES);
         for (t, &leaf_idx) in indices.iter().enumerate() {
-            let sk_leaf = fors_secret_leaf(&self.sk_seed, &self.pub_seed, t as u8, leaf_idx);
+            let sk_leaf =
+                fors_secret_leaf(self.suite, &self.sk_seed, &self.pub_seed, t as u8, leaf_idx);
             let mut path = [Hash32::ZERO; FORS_TREE_HEIGHT];
             let mut idx = leaf_idx as usize;
             for (h, sib_slot) in path.iter_mut().enumerate() {
@@ -285,28 +507,44 @@ impl ForsFewTimeKeypair {
 }
 
 impl ForsFewTimePublicKey {
+    /// Verifies a V1 (`ForsHashSuite::Sha256V1`) FORS signature.
     pub fn verify(&self, message: &[u8], sig: &ForsFewTimeSignature) -> bool {
+        self.verify_with_suite(ForsHashSuite::Sha256V1, message, sig)
+    }
+
+    /// Verifies a century-hardened V2 (`ForsHashSuite::Shake256V2`) FORS signature (`[E-06]`).
+    pub fn verify_shake256(&self, message: &[u8], sig: &ForsFewTimeSignature) -> bool {
+        self.verify_with_suite(ForsHashSuite::Shake256V2, message, sig)
+    }
+
+    /// Verifies `sig` over `message` under the explicit `suite`.
+    pub fn verify_with_suite(
+        &self,
+        suite: ForsHashSuite,
+        message: &[u8],
+        sig: &ForsFewTimeSignature,
+    ) -> bool {
         if sig.trees.len() != FORS_TREES {
             return false;
         }
-        let indices = fors_message_indices(&self.root, &sig.pub_seed, message);
+        let indices = fors_message_indices(suite, &self.root, &sig.pub_seed, message);
         let mut root_bytes = Vec::with_capacity(32 + FORS_TREES * 32);
         root_bytes.extend_from_slice(&sig.pub_seed);
 
         for (t, ((sk_leaf, path), &leaf_idx)) in sig.trees.iter().zip(indices.iter()).enumerate() {
-            let mut cur = fors_leaf_node(&sig.pub_seed, t as u8, leaf_idx, sk_leaf);
+            let mut cur = fors_leaf_node(suite, &sig.pub_seed, t as u8, leaf_idx, sk_leaf);
             let mut idx = leaf_idx as usize;
             for (h, sib) in path.iter().enumerate() {
                 cur = if (idx & 1) == 0 {
-                    fors_branch_node(&sig.pub_seed, t as u8, h as u8, &cur, sib)
+                    fors_branch_node(suite, &sig.pub_seed, t as u8, h as u8, &cur, sib)
                 } else {
-                    fors_branch_node(&sig.pub_seed, t as u8, h as u8, sib, &cur)
+                    fors_branch_node(suite, &sig.pub_seed, t as u8, h as u8, sib, &cur)
                 };
                 idx >>= 1;
             }
             root_bytes.extend_from_slice(cur.as_bytes());
         }
-        let expected = domain_hash(FORS_ROOT_HASH_DOMAIN, &[&root_bytes]);
+        let expected = fors_root_hash(suite, &root_bytes);
         ct_eq_slice(expected.as_bytes(), self.root.as_bytes())
     }
 }
@@ -362,5 +600,81 @@ mod tests {
                 max: MAX_FORS_ESCAPE_SIGNATURES
             })
         );
+    }
+
+    #[test]
+    fn fors_shake256_v2_round_trips_separates_from_v1_and_derives_deterministic_nullifiers() {
+        let mut kp_v1 = ForsFewTimeKeypair::from_seed([0x42; 32]);
+        let mut kp_v2 = ForsFewTimeKeypair::from_seed_shake256([0x42; 32]);
+        assert_eq!(kp_v1.hash_suite(), ForsHashSuite::Sha256V1);
+        assert_eq!(kp_v2.hash_suite(), ForsHashSuite::Shake256V2);
+        assert_ne!(kp_v1.public_key().root, kp_v2.public_key().root);
+
+        let sig_v1 = kp_v1.sign(b"escape-v2-check").unwrap();
+        let sig_v2 = kp_v2.sign(b"escape-v2-check").unwrap();
+        assert!(
+            kp_v2
+                .public_key()
+                .verify_shake256(b"escape-v2-check", &sig_v2)
+        );
+        assert!(!kp_v2.public_key().verify(b"escape-v2-check", &sig_v2));
+        assert!(
+            !kp_v1
+                .public_key()
+                .verify_shake256(b"escape-v2-check", &sig_v1)
+        );
+        assert!(!kp_v2.public_key().verify_shake256(b"tampered", &sig_v2));
+
+        let enc = sig_v2.to_versioned_bytes(ForsHashSuite::Shake256V2);
+        assert_eq!(enc.len(), FORS_VERSIONED_SIGNATURE_BYTES);
+        assert_eq!(
+            ForsFewTimeSignature::from_versioned_bytes(&enc),
+            Some((ForsHashSuite::Shake256V2, sig_v2.clone()))
+        );
+
+        // [C-05] Deterministic one-time leaf nullifier & escape-use nullifier:
+        let root = kp_v2.public_key().root;
+        let nf_a = fors_signature_nullifier(&root, 7, 3);
+        let nf_b = fors_signature_nullifier(&root, 7, 3);
+        assert_eq!(nf_a, nf_b);
+        assert_ne!(nf_a, fors_signature_nullifier(&root, 8, 3));
+        assert_ne!(nf_a, fors_signature_nullifier(&root, 7, 4));
+        assert_ne!(
+            nf_a,
+            fors_signature_nullifier(&kp_v1.public_key().root, 7, 3)
+        );
+
+        let leaf_nfs = fors_signature_leaf_nullifiers(
+            &root,
+            &sig_v2.pub_seed,
+            b"escape-v2-check",
+            ForsHashSuite::Shake256V2,
+        );
+        let indices = fors_revealed_leaf_indices(
+            &root,
+            &sig_v2.pub_seed,
+            b"escape-v2-check",
+            ForsHashSuite::Shake256V2,
+        );
+        for (t, (&idx, &nf)) in indices.iter().zip(leaf_nfs.iter()).enumerate() {
+            assert_eq!(
+                nf,
+                fors_signature_nullifier(&root, u32::from(idx), t as u16)
+            );
+        }
+
+        let use_nf_1 = fors_escape_use_nullifier(
+            &root,
+            &sig_v2.pub_seed,
+            b"escape-v2-check",
+            ForsHashSuite::Shake256V2,
+        );
+        let use_nf_2 = fors_escape_use_nullifier(
+            &root,
+            &sig_v2.pub_seed,
+            b"escape-v2-check-2",
+            ForsHashSuite::Shake256V2,
+        );
+        assert_ne!(use_nf_1, use_nf_2);
     }
 }

@@ -98,21 +98,11 @@ pub struct AtomicSwapOffer {
 
 impl AtomicSwapOffer {
     pub const PREFIX: &'static str = "xcroffer1_";
-    /// Largest canonical wire encoding of a signed [`AtomicSwapOffer`], including a 5,359-byte
-    /// hybrid Schnorr + ML-DSA-65 signature with embedded key bundle (`HYBRID_SIGNATURE_WITH_KEY_BYTES`).
-    pub const MAX_RAW_LEN: usize = 32
-        + 32
-        + 1
-        + 32
-        + 16
-        + 1
-        + 24
-        + 1
-        + 32
-        + 32
-        + 8
-        + 8
-        + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// Largest canonical wire encoding of a signed [`AtomicSwapOffer`], accommodating all
+    /// suite-agile post-quantum signatures up to [`crate::wire::MAX_ACCOUNT_SIG_BYTES`]
+    /// (`36,864` bytes, including `SLH-DSA-256s` `0x07`).
+    pub const MAX_RAW_LEN: usize =
+        32 + 32 + 1 + 32 + 16 + 1 + 24 + 1 + 32 + 32 + 8 + 8 + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
     /// Creates and signs a new P2P Atomic Swap intent using `master_seed`.
     #[allow(clippy::too_many_arguments)]
@@ -290,7 +280,7 @@ impl AtomicSwapOffer {
         if amt_len == 0
             || amt_len > 32
             || pos + amt_len + 32 + 16 + 65 > raw.len()
-            || raw.len() > pos + amt_len + 32 + 16 + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES
+            || raw.len() > pos + amt_len + 32 + 16 + crate::wire::MAX_ACCOUNT_SIG_BYTES
         {
             return None;
         }

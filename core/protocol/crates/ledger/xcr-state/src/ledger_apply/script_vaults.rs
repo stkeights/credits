@@ -63,9 +63,9 @@ impl LedgerState {
         self.locked_contracts_total_bits =
             self.locked_contracts_total_bits - old_locked + new_locked;
         if was_unspent && !now_unspent {
-            self.open_script_vaults_count -= 1;
+            self.open_script_vaults_count = self.open_script_vaults_count.saturating_sub(1);
         } else if !was_unspent && now_unspent {
-            self.open_script_vaults_count += 1;
+            self.open_script_vaults_count = self.open_script_vaults_count.saturating_add(1);
         }
         if update_acc {
             let old_h = old
@@ -75,6 +75,6 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
-        self.finalized_txs.insert(vid);
+        self.record_finalized_tx(vid);
     }
 }

@@ -52,6 +52,6 @@ impl LedgerState {
         self.apply_milestone_pledge_mem(pledge, update_acc);
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.finalized_txs.insert(tx_id);
+        self.record_finalized_tx(tx_id);
     }
 }

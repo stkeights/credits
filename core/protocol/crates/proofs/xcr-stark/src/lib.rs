@@ -78,8 +78,10 @@
 extern crate alloc;
 
 pub mod air;
+pub mod committee_air;
 pub mod field;
 pub mod fri;
+pub mod m31_suite;
 pub mod merkle;
 pub mod par;
 pub mod poly;
@@ -108,7 +110,21 @@ pub use release_probe::release_probe;
 pub use air::{Air, BoundaryConstraint};
 use alloc::vec;
 use alloc::vec::Vec;
+pub use committee_air::{
+    COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES, CommitteeQuorumChunkProof,
+    CommitteeQuorumChunkStatement, CommitteeQuorumLayer0Air, CommitteeVoterWitness,
+    compute_committee_member_leaf, compute_layer0_vote_attestation_digest,
+    prove_committee_quorum_chunk, verify_committee_quorum_chunk,
+};
 pub use field::{FieldElement, Fp, Fp3};
+#[cfg(any(test, feature = "release-suite"))]
+pub use m31_suite::verify_m31_unchecked_params;
+pub use m31_suite::{
+    CM31, CM31_TWO_ADICITY, DigestShake384, M31, M31_BACKUP_PARAMS, M31Air, M31BoundaryConstraint,
+    M31FieldElement, OpeningM31, P_M31, QM31, Shake256MerkleTree, Shake256Transcript,
+    StarkProofM31, cm31_domain_root, prove_m31, prove_m31_envelope, shake256_384, verify_m31,
+    verify_m31_envelope,
+};
 pub use merkle::Digest384;
 pub use proof::{Opening384, OpeningRpo, StarkProof, StarkProof384, StarkProofRpo};
 pub use prover::{prove, prove_384, prove_envelope, prove_rpo};
@@ -117,24 +133,30 @@ pub use recursive::{
     EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN, EPOCH_COMMITTEE_MAX_FAN_IN, EPOCH_COMMITTEE_MAX_VALIDATORS,
     EPOCH_COMMITTEE_PROOF_VERSION, EPOCH_COMMITTEE_STATEMENT_BYTES, EpochCommitteeLayerShape,
     EpochCommitteeTransitionProof, EpochCommitteeTransitionStatement, EpochCommitteeVote,
-    RecursiveVerifierAir, RpoStatement, RpoStatementAir, aggregate_rpo_proofs,
+    RecursiveVerifierAir, RpoStatement, RpoStatementAir, VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES,
+    VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement, aggregate_rpo_proofs,
     aggregate_rpo_proofs_with_suite, compute_committee_root, compute_epoch_vote_digest,
     epoch_transition_vote_message, plan_epoch_committee_tree, prove_epoch_committee_transition,
-    prove_epoch_committee_transition_with_options, rpo_statement_trace, verify_aggregated_envelope,
-    verify_aggregated_proof, verify_epoch_committee_transition,
-    verify_epoch_committee_transition_envelope,
+    prove_epoch_committee_transition_with_options, prove_verified_epoch_checkpoint,
+    rpo_statement_trace, verify_aggregated_envelope, verify_aggregated_proof,
+    verify_epoch_checkpoint_chain, verify_epoch_committee_transition,
+    verify_epoch_committee_transition_envelope, verify_verified_epoch_checkpoint,
 };
 #[cfg(any(test, feature = "release-suite"))]
 pub use recursive::{
-    verify_aggregated_proof_unchecked_params, verify_epoch_committee_transition_unchecked_params,
+    verify_aggregated_proof_unchecked_params, verify_epoch_checkpoint_chain_unchecked_params,
+    verify_epoch_committee_transition_unchecked_params,
+    verify_verified_epoch_checkpoint_unchecked_params,
 };
 pub use rpo_merkle::{DOMAIN_RPO_STARK_LEAF, DOMAIN_RPO_STARK_NODE, DigestRpo, RpoMerkleTree};
 pub use rpo_transcript::{DOMAIN_RPO_STARK_POW, DOMAIN_RPO_STARK_TRANSCRIPT, RpoTranscript};
 pub use rpo_xmss::{
     RPO_WOTS_CHAINS, RPO_WOTS_LEN1, RPO_WOTS_LEN2, RPO_WOTS_W, RPO_XMSS_HEIGHT,
+    RPO_XMSS_HYPERTREE_HEIGHT, RPO_XMSS_HYPERTREE_MAX_LEAVES, RPO_XMSS_HYPERTREE_SIGNATURE_BYTES,
     RPO_XMSS_MAX_LEAVES, RPO_XMSS_PUBLIC_KEY_BYTES, RPO_XMSS_SIGNATURE_BYTES,
-    RPO_XMSS_STEPS_PER_ROUND, RpoXmssError, RpoXmssKeypair, RpoXmssPublicKey, RpoXmssSignature,
-    leaf_index as rpo_xmss_leaf_index,
+    RPO_XMSS_STEPS_PER_ROUND, RpoXmssError, RpoXmssHypertreeKeypair, RpoXmssHypertreePublicKey,
+    RpoXmssHypertreeSignature, RpoXmssKeypair, RpoXmssPublicKey, RpoXmssSignature,
+    hypertree_leaf_index as rpo_xmss_hypertree_leaf_index, leaf_index as rpo_xmss_leaf_index,
 };
 pub use verifier::{
     MIN_VERIFIER_BLOWUP, MIN_VERIFIER_QUERIES, VerifyError, verify, verify_384, verify_envelope,
@@ -158,8 +180,13 @@ pub const PROOF_SUITE_GOLDILOCKS_SHA256_V1: u8 = 0x01;
 /// [`verify_envelope`]) using [`merkle::MerkleTree384`] and [`transcript::Transcript384`].
 pub const PROOF_SUITE_GOLDILOCKS_SHA3_384_V1: u8 = 0x02;
 
-/// Reserved Phase-2 suite hook: 31-bit field (Mersenne-31) + LogUp + WHIR / DEEP-FRI.
-pub const PROOF_SUITE_RESERVED_M31_WHIR_V2: u8 = 0x03;
+/// Active backup proof suite (`[E-06]`): Mersenne-31 (`M31` / `CM31` / `QM31`, >124-bit field)
+/// plus `SHAKE256-384` (128-bit quantum BHT collision resistance) DEEP-ALI / FRI STARK — 100%
+/// algebraically and cryptographically independent of Goldilocks, RPO-256, and SHA-256.
+pub const PROOF_SUITE_BACKUP_M31_SHAKE256_V1: u8 = 0x03;
+
+/// Backwards-compatible alias for [`PROOF_SUITE_BACKUP_M31_SHAKE256_V1`].
+pub const PROOF_SUITE_RESERVED_M31_WHIR_V2: u8 = PROOF_SUITE_BACKUP_M31_SHAKE256_V1;
 
 /// Active proof suite: recursive STARK batch proof aggregation (verifies multiple suite-`0x05`
 /// RPO-256 inner proofs inside an outer suite-`0x01` or suite-`0x02` STARK).
@@ -262,6 +289,11 @@ impl ProofEnvelope {
     /// Wraps a suite `0x05` ([`StarkProofRpo`]) in a versioned envelope.
     pub fn from_stark_proof_rpo(proof: &StarkProofRpo) -> Self {
         Self::new(PROOF_SUITE_GOLDILOCKS_RPO256_V1, proof.to_bytes())
+    }
+
+    /// Wraps a suite `0x03` ([`StarkProofM31`]) backup proof in a versioned envelope.
+    pub fn from_stark_proof_m31(proof: &StarkProofM31) -> Self {
+        Self::new(PROOF_SUITE_BACKUP_M31_SHAKE256_V1, proof.to_bytes())
     }
 
     /// Encodes the envelope as `[suite_id][payload_len_u32_le][payload]`.

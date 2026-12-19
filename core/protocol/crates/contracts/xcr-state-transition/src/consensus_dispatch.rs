@@ -36,8 +36,9 @@
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: `NodeRpcRequest` payload decoding, `weight_min_fee()`, and
-//!   `AccountIndexRegistry` resolution for `BuilderTip::recipient` are consensus-critical;
-//!   any unilateral edit forks mainnet.
+//!   `LedgerState::resolve_account_ref` resolution for `BuilderTip::recipient` (`[E-03]`:
+//!   canonical 32-byte addresses only; `AccountRef::Index` retired in consensus) are
+//!   consensus-critical; any unilateral edit forks mainnet.
 //!
 //! Enforces envelope version, `chain_id_hash`, `shard_id`, `expiry_epoch`, `fee_cap`, `E-01`
 //! [`AccessList`] validation with the `15%` compute-fee discount, `G-02` [`BuilderTip`] resolution
@@ -49,9 +50,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_consensus::NetworkProfile;
+use xcr_contracts::bundles::OP_ATOMIC_BUNDLE;
 use xcr_contracts::consensus_tx::{
     BuilderTip, CONSENSUS_TX_VERSION_V1, ConsensusTx, MAX_CONSENSUS_EXTENSIONS_BYTES,
     MAX_CONSENSUS_PAYLOAD_BYTES, consensus_chain_id_hash, opcodes,
+};
+use xcr_contracts::cross_shard::{
+    CrossShardReceipt, CrossShardReceiptProof, verify_cross_shard_receipt_proof,
 };
 use xcr_contracts::fee_sponsorship::paymaster_voucher_digest;
 use xcr_crypto::chain_domain_hash;
@@ -59,43 +64,18 @@ use xcr_primitives::{Address, Amount, ChainDomain, Hash32, ShardId};
 use xcr_state::{ArchiveRecord, ArchivedAccountStub, LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
-use crate::staged_ledger::archive_stub_record;
-use crate::{Ctx, Outcome, charge_split, debit_balance_checked, execute, reject};
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, execute, reject};
 
 /// Compute-fee discount granted when a valid `E-01` `AccessList` is supplied (`15%` = `1_500` bps).
 pub const ACCESS_LIST_DISCOUNT_BPS: u128 = 1_500;
 
-/// Resolves a [`BuilderTip`]'s `AccountRef` recipient via `state.account_index` without depending
-/// directly on `xcr-codec`.
+/// Resolves a [`BuilderTip`]'s `AccountRef` recipient strictly via
+/// [`LedgerState::resolve_account_ref`] (`[E-03]`: rejects retired `AccountRef::Index` refs in
+/// consensus so genesis and snapshot-synced nodes can never diverge).
+#[inline]
 fn resolve_builder_tip_recipient(tip: &BuilderTip, state: &LedgerState) -> Option<Address> {
-    let mut buf = Vec::with_capacity(48);
-    tip.encode_into(&mut buf).ok()?;
-    match *buf.first()? {
-        0x00 => {
-            // Canonical unsigned LEB128 varint index.
-            let mut idx = 0u64;
-            let mut shift = 0u32;
-            for &b in &buf[1..] {
-                idx |= u64::from(b & 0x7F).checked_shl(shift)?;
-                if b & 0x80 == 0 {
-                    break;
-                }
-                shift += 7;
-                if shift >= 64 {
-                    return None;
-                }
-            }
-            state.account_index.index_to_addr.get(&idx).copied()
-        }
-        0x01 => {
-            if buf.len() < 33 {
-                return None;
-            }
-            let raw: [u8; 32] = buf[1..33].try_into().ok()?;
-            Some(Address::from_bytes(raw))
-        }
-        _ => None,
-    }
+    state.resolve_account_ref(tip.recipient)
 }
 
 /// Computes the minimum required fee for `tx`, applying the `15%` `E-01` discount when a valid
@@ -419,14 +399,39 @@ pub fn execute_consensus_tx_on_shard(
         None
     };
 
+    enum DecodedConsensusPayload {
+        Rpc(NodeRpcRequest),
+        AtomicBundle(
+            xcr_contracts::bundles::AtomicOpBundle,
+            xcr_crypto::PublicKey,
+            Vec<u8>,
+        ),
+        ExtensionBatch(
+            xcr_contracts::extension_rollup::ExtensionBatchSubmission,
+            Option<xcr_contracts::extension_rollup::ExtensionDaCommitment>,
+        ),
+    }
+
     // Decode inner payload before voucher validation so `voucher.payer` is bound to `inner_payer`.
-    let decoded_req = match tx.opcode {
+    let decoded_payload = match tx.opcode {
         opcodes::OP_VERIFY_EXTENSION_BATCH => {
-            return reject(
-                state,
-                tx_id,
-                "extension batch opcode must be dispatched through extension_rollup",
-            );
+            let Some((submission, da)) =
+                crate::extension_rollup::decode_extension_batch_payload(&tx.payload)
+            else {
+                return reject(
+                    state,
+                    tx_id,
+                    "invalid OP_VERIFY_EXTENSION_BATCH ConsensusTx payload",
+                );
+            };
+            DecodedConsensusPayload::ExtensionBatch(submission, da)
+        }
+        OP_ATOMIC_BUNDLE => {
+            let Some((bundle, pk, sig)) = crate::bundles::decode_atomic_bundle_payload(&tx.payload)
+            else {
+                return reject(state, tx_id, "invalid OP_ATOMIC_BUNDLE ConsensusTx payload");
+            };
+            DecodedConsensusPayload::AtomicBundle(bundle, pk, sig)
         }
         opcodes::OP_ORACLE_CURSE => {
             return reject(state, tx_id, "oracle curse opcode not enabled at genesis");
@@ -445,12 +450,18 @@ pub fn execute_consensus_tx_on_shard(
             if !opcode_matches_request(opcode, &req) {
                 return reject(state, tx_id, "ConsensusTx opcode does not match payload");
             }
-            req
+            DecodedConsensusPayload::Rpc(req)
         }
         _ => return reject(state, tx_id, "unknown ConsensusTx opcode"),
     };
 
-    let inner_payer = inner_request_payer(chain, &decoded_req, state);
+    let inner_payer = match &decoded_payload {
+        DecodedConsensusPayload::Rpc(req) => inner_request_payer(chain, req, state),
+        DecodedConsensusPayload::AtomicBundle(bundle, _, _) => Some(bundle.sender),
+        DecodedConsensusPayload::ExtensionBatch(sub, _) => {
+            state.extensions.get(&sub.extension_id).map(|e| e.owner)
+        }
+    };
     let tip_amt = tip_recipient.map_or(Amount::ZERO, |(_, amt)| amt);
 
     // Validate optional F-03 paymaster voucher WITHOUT cloning `LedgerState`.
@@ -513,34 +524,61 @@ pub fn execute_consensus_tx_on_shard(
         ..*ctx
     };
 
-    let mut outcome = match &decoded_req {
-        NodeRpcRequest::RegisterAccount { .. } => crate::account_ops::register(
-            chain,
-            &decoded_req,
-            state,
-            &effective_ctx,
-            network_profile_for_chain(chain),
-        ),
-        _ => execute(chain, &decoded_req, state, &effective_ctx)
-            .or_else(|| {
-                crate::inheritance::execute_at_epoch(
-                    chain,
-                    &decoded_req,
-                    state,
-                    &effective_ctx,
-                    current_epoch,
-                )
-            })
-            .or_else(|| {
-                crate::key_rotation::execute_at_epoch(
-                    chain,
-                    &decoded_req,
-                    state,
-                    &effective_ctx,
-                    current_epoch,
-                )
-            })
-            .unwrap_or_else(|| reject(state, tx_id, "unhandled ConsensusTx payload")),
+    let mut outcome = match &decoded_payload {
+        DecodedConsensusPayload::Rpc(decoded_req) => match decoded_req {
+            NodeRpcRequest::RegisterAccount { .. } => crate::account_ops::register(
+                chain,
+                decoded_req,
+                state,
+                &effective_ctx,
+                network_profile_for_chain(chain),
+            ),
+            _ => execute(chain, decoded_req, state, &effective_ctx)
+                .or_else(|| {
+                    crate::inheritance::execute_at_epoch(
+                        chain,
+                        decoded_req,
+                        state,
+                        &effective_ctx,
+                        current_epoch,
+                    )
+                })
+                .or_else(|| {
+                    crate::key_rotation::execute_at_epoch(
+                        chain,
+                        decoded_req,
+                        state,
+                        &effective_ctx,
+                        current_epoch,
+                    )
+                })
+                .unwrap_or_else(|| reject(state, tx_id, "unhandled ConsensusTx payload")),
+        },
+        DecodedConsensusPayload::AtomicBundle(bundle, pk, sig) => {
+            crate::bundles::execute_atomic_op_bundle(chain, bundle, pk, sig, state, &effective_ctx)
+        }
+        DecodedConsensusPayload::ExtensionBatch(submission, da_opt) => match da_opt {
+            Some(da) if !da.is_empty() => reject(
+                state,
+                tx_id,
+                "non-empty ExtensionDaCommitment requires 2D DA cell samples via submit_extension_batch_with_da",
+            ),
+            Some(empty_da) => crate::extension_rollup::submit_extension_batch_with_da(
+                chain,
+                submission,
+                empty_da,
+                None,
+                &[],
+                state,
+                &effective_ctx,
+            ),
+            None => crate::extension_rollup::submit_extension_batch(
+                chain,
+                submission,
+                state,
+                &effective_ctx,
+            ),
+        },
     };
 
     // Settle F-03 paymaster sponsorship, fee shortfall (if any), and G-02 builder tip cleanly
@@ -724,11 +762,123 @@ pub fn execute_consensus_tx_on_shard(
     outcome
 }
 
-const fn is_contract_opcode(opcode: u16) -> bool {
+/// Verifies and settles an inbound [`CrossShardReceipt`] on `expected_dest_shard` against the
+/// source shard's finalized outbound receipt Merkle root (`[E-07]`).
+///
+/// Enforces:
+/// 1. `receipt.dest_shard == expected_dest_shard` and `receipt.source_shard != receipt.dest_shard`.
+/// 2. Positive `receipt.amount`.
+/// 3. Replay protection via [`CrossShardReceipt::receipt_nullifier`] in `state.spent_nullifiers`.
+/// 4. Merkle inclusion proof via [`verify_cross_shard_receipt_proof`].
+pub fn execute_cross_shard_receipt_claim(
+    expected_dest_shard: ShardId,
+    receipt: &CrossShardReceipt,
+    proof: &CrossShardReceiptProof,
+    expected_source_outbound_root: &Hash32,
+    state: &LedgerState,
+) -> Outcome {
+    let nullifier = receipt.receipt_nullifier();
+    if state.spent_nullifiers.contains(&nullifier) {
+        return crate::already_done(
+            state,
+            nullifier,
+            Amount::ZERO,
+            "cross-shard receipt already claimed",
+        );
+    }
+    if receipt.dest_shard != expected_dest_shard {
+        return reject(
+            state,
+            nullifier,
+            "cross-shard receipt dest_shard does not match this shard",
+        );
+    }
+    if receipt.source_shard == receipt.dest_shard {
+        return reject(
+            state,
+            nullifier,
+            "cross-shard receipt source_shard and dest_shard must differ",
+        );
+    }
+    if receipt.amount.is_zero() {
+        return reject(state, nullifier, "cross-shard receipt amount must be > 0");
+    }
+    if !verify_cross_shard_receipt_proof(receipt, proof, expected_source_outbound_root) {
+        return reject(
+            state,
+            nullifier,
+            "invalid CrossShardReceipt Merkle inclusion proof",
+        );
+    }
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    let mut asset_updates: Vec<(Address, Hash32, u64)> = Vec::new();
+    if receipt.asset_id == Hash32::ZERO {
+        if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut stubs,
+            &receipt.recipient,
+            receipt.amount,
+        ) {
+            return reject(state, nullifier, err);
+        }
+    } else {
+        if !state.tokens.contains_key(&receipt.asset_id) {
+            return reject(
+                state,
+                nullifier,
+                "unknown token asset in cross-shard receipt",
+            );
+        }
+        if !state.accounts.contains_key(&receipt.recipient) {
+            return reject(state, nullifier, "recipient Pocket not found");
+        }
+        let Ok(units) = u64::try_from(receipt.amount.bits()) else {
+            return reject(
+                state,
+                nullifier,
+                "cross-shard token receipt exceeds u64 units",
+            );
+        };
+        let cur = state
+            .asset_balances
+            .get(&(receipt.recipient, receipt.asset_id))
+            .copied()
+            .unwrap_or(0);
+        let Some(next) = cur.checked_add(units) else {
+            return reject(state, nullifier, "recipient token balance overflow");
+        };
+        asset_updates.push((receipt.recipient, receipt.asset_id, next));
+    }
+    let mut records = vec![WalRecord::UpsertLaneOrBundle {
+        tx_id: nullifier,
+        lane_update: None,
+        order_updates: Vec::new(),
+        asset_updates,
+        account_updates: accounts.into_iter().collect(),
+        fee_burned: Amount::ZERO,
+    }];
+    records.extend(archive_stub_record(stubs));
+    Change::receipt(
+        records,
+        None,
+        nullifier,
+        receipt.amount,
+        alloc::format!(
+            "cross-shard receipt settled from shard {} -> shard {} (seq {})",
+            receipt.source_shard,
+            receipt.dest_shard,
+            receipt.sequence
+        ),
+    )
+}
+
+pub(crate) const fn is_contract_opcode(opcode: u16) -> bool {
     opcode >= opcodes::OP_ACCOUNT_REGISTRATION && opcode <= opcodes::OP_VAULT
 }
 
-fn opcode_matches_request(opcode: u16, req: &NodeRpcRequest) -> bool {
+pub(crate) fn opcode_matches_request(opcode: u16, req: &NodeRpcRequest) -> bool {
     matches!(
         (opcode, req),
         (

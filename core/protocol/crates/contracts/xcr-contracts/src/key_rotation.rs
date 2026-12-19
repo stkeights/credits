@@ -56,8 +56,10 @@
 
 use alloc::vec::Vec;
 use xcr_crypto::{
-    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, Keypair,
-    MAX_MULTISIG_MEMBERS, PublicKey, RotationAuth, Signature, SignatureScheme, domain_hash,
+    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, ForsHashSuite, KeyRotationCert,
+    Keypair, MAX_MULTISIG_MEMBERS, PublicKey, RotationAuth, Signature, SignatureScheme,
+    domain_hash, domain_hash_shake256_256, fors_escape_use_nullifier,
+    fors_signature_leaf_nullifiers, verify_agile_account_signature_bytes,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
@@ -189,6 +191,37 @@ pub fn verify_account_sig(
         && Signature::from_bytes(sig).is_some_and(|s| pubkey.verify(digest.as_bytes(), &s))
 }
 
+/// Suite-agile post-quantum account signature check accepting all stateless PQ schemes
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s` `0x07`, and
+/// `HybridMultisig` with agile members) through [`authorised_spend_key`] (`[E-04]`).
+pub fn verify_agile_account_sig(
+    account: &Address,
+    key_record: Option<&KeyRecord>,
+    pubkey: &PublicKey,
+    digest: &Hash32,
+    sig: &[u8],
+) -> bool {
+    authorised_spend_key(account, key_record, pubkey)
+        && verify_agile_account_signature_bytes(pubkey, digest.as_bytes(), sig, None, None).is_ok()
+}
+
+/// [`verify_agile_account_sig`] against the ledger `keys`.
+pub fn verify_agile_account_sig_in(
+    keys: &dyn AccountKeys,
+    account: &Address,
+    pubkey: &PublicKey,
+    digest: &Hash32,
+    sig: &[u8],
+) -> bool {
+    verify_agile_account_sig(
+        account,
+        keys.key_record(account).as_ref(),
+        pubkey,
+        digest,
+        sig,
+    )
+}
+
 /// The limits a network puts on rotations. The handler takes them from its rule table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RotationLimits<'a> {
@@ -246,6 +279,8 @@ pub enum KeyRotationError {
     OutgoingKeyNotAccepted,
     /// The FORS escape key has reached its maximum safe signature budget (`MAX_ESCAPE_SIGNATURES`).
     EscapeSignaturesExhausted,
+    /// A FORS escape-use or revealed-leaf nullifier was already spent in an earlier escape (`[C-05]`).
+    ForsEscapeNullifierReused,
 }
 
 impl core::fmt::Display for KeyRotationError {
@@ -294,6 +329,9 @@ impl core::fmt::Display for KeyRotationError {
             ),
             Self::EscapeSignaturesExhausted => f.write_str(
                 "escape key signature budget exhausted: at most 8 escape-signed key changes are allowed",
+            ),
+            Self::ForsEscapeNullifierReused => f.write_str(
+                "FORS escape signature or revealed leaf nullifier has already been spent",
             ),
         }
     }
@@ -402,7 +440,9 @@ pub fn check_key_rotation(
             if escape_pubkey.root != root {
                 return Err(KeyRotationError::WrongEscapeKey);
             }
-            if !escape_pubkey.verify(digest.as_bytes(), escape_sig) {
+            if !escape_pubkey.verify(digest.as_bytes(), escape_sig)
+                && !escape_pubkey.verify_shake256(digest.as_bytes(), escape_sig)
+            {
                 return Err(KeyRotationError::BadEscapeSignature);
             }
         }
@@ -534,9 +574,94 @@ pub fn sign_key_rotation_with_escape(
     })
 }
 
+/// Signs a routine rotation of `account` using explicit stateless post-quantum keypairs
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s` `0x07`, `[E-04]`).
+pub fn sign_key_rotation_with_keypairs(
+    chain: &ChainDomain,
+    account: &Address,
+    generation: u32,
+    outgoing: &mut Keypair,
+    incoming: &mut Keypair,
+    effective_epoch: EpochId,
+) -> Result<KeyRotationCert, &'static str> {
+    let previous_pubkey = outgoing.public_key();
+    let new_pubkey = incoming.public_key();
+    if previous_pubkey == new_pubkey {
+        return Err("the new key is the same as the current key");
+    }
+    let digest = KeyRotationCert::signing_digest(
+        chain,
+        account,
+        generation,
+        &previous_pubkey,
+        &new_pubkey,
+        effective_epoch,
+    );
+    Ok(KeyRotationCert {
+        account: *account,
+        generation,
+        previous_pubkey,
+        new_pubkey,
+        effective_epoch,
+        auth: RotationAuth::OutgoingSpendKey(sign_cert(outgoing, &digest)?),
+        new_key_pop_sig: sign_cert(incoming, &digest)?,
+    })
+}
+
+/// Signs an escape rotation of `account` away from `previous_pubkey` to an explicit stateless
+/// post-quantum target keypair `incoming` (e.g., `SLH-DSA-256s` `0x07` post-lattice fallback).
+pub fn sign_key_rotation_with_escape_to_keypair(
+    chain: &ChainDomain,
+    account: &Address,
+    generation: u32,
+    previous_pubkey: &PublicKey,
+    escape: &mut ForsFewTimeKeypair,
+    incoming: &mut Keypair,
+    effective_epoch: EpochId,
+) -> Result<KeyRotationCert, &'static str> {
+    let new_pubkey = incoming.public_key();
+    if *previous_pubkey == new_pubkey {
+        return Err("the new key is the same as the current key");
+    }
+    let digest = KeyRotationCert::signing_digest(
+        chain,
+        account,
+        generation,
+        previous_pubkey,
+        &new_pubkey,
+        effective_epoch,
+    );
+    Ok(KeyRotationCert {
+        account: *account,
+        generation,
+        previous_pubkey: *previous_pubkey,
+        new_pubkey,
+        effective_epoch,
+        auth: RotationAuth::PostLatticeEscape {
+            escape_pubkey: escape.public_key(),
+            escape_sig: escape
+                .sign(digest.as_bytes())
+                .map_err(|_| "FORS escape signature budget exhausted")?,
+        },
+        new_key_pop_sig: sign_cert(incoming, &digest)?,
+    })
+}
+
 fn sign_cert(kp: &mut Keypair, digest: &Hash32) -> Result<Signature, &'static str> {
-    kp.sign_publishing_key_bundle(digest.as_bytes())
-        .ok_or("only hybrid account keys can sign a key change")
+    kp.sign_self_contained(digest.as_bytes())
+        .ok_or("only stateless post-quantum account keys can sign a key change")
+}
+
+/// Maximum per-member FORS escape uses permitted under a [`MultisigEscapePolicy`] (`[C-05]`).
+pub const MAX_MULTISIG_FORS_ESCAPE_USES: u8 = 4;
+
+/// Deterministic SHAKE256 nullifier slot recording one FORS escape use for a member root
+/// inside a [`MultisigEscapePolicy`] (`[C-05]`).
+pub fn multisig_fors_use_nullifier(fors_root: &Hash32, slot: u8) -> Hash32 {
+    domain_hash_shake256_256(
+        "XCR.NULLIFIER.MULTISIG_FORS_USE.V1",
+        &[fors_root.as_bytes(), &[slot]],
+    )
 }
 
 /// Domain tag for [`MultisigEscapePolicy::commitment`].
@@ -545,10 +670,16 @@ pub const MULTISIG_ESCAPE_POLICY_TAG: &str = "XCR.MULTISIG.ESCAPE_POLICY.V1";
 /// Pure hash-based post-lattice escape key bound inside a [`MultisigEscapePolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeKeyKind {
-    /// FORS-SHA256-32x8 few-time hash-based escape root (`MAX_ESCAPE_SIGNATURES = 8`).
+    /// FORS-SHA256-32x8 (V1) few-time hash-based escape root.
     ForsRoot(Hash32),
     /// Stateless FIPS 205 SLH-DSA-SHAKE-128s/f 32-byte public key.
     SlhDsaKey(Hash32),
+    /// Century-hardened FORS-SHAKE256-32x8 (`ForsHashSuite::Shake256V2`) few-time escape root
+    /// immune to a Year-150 SHA-256 collision break (`[C-05]`, `[E-06]`).
+    ForsShake256Root(Hash32),
+    /// Stateless FIPS 205 NIST Level-5 `SLH-DSA-SHAKE-256s` (`0x07`) 32-byte key commitment
+    /// (`[C-05]`, `[E-04]`).
+    SlhDsa256sKey(Hash32),
 }
 
 impl EscapeKeyKind {
@@ -557,13 +688,29 @@ impl EscapeKeyKind {
         match self {
             Self::ForsRoot(_) => 1,
             Self::SlhDsaKey(_) => 2,
+            Self::ForsShake256Root(_) => 3,
+            Self::SlhDsa256sKey(_) => 4,
         }
     }
 
     #[inline]
     pub const fn root(self) -> Hash32 {
         match self {
-            Self::ForsRoot(h) | Self::SlhDsaKey(h) => h,
+            Self::ForsRoot(h)
+            | Self::SlhDsaKey(h)
+            | Self::ForsShake256Root(h)
+            | Self::SlhDsa256sKey(h) => h,
+        }
+    }
+
+    /// Returns the [`ForsHashSuite`] if this escape key is a FORS few-time root (`None` for
+    /// stateless SLH-DSA keys).
+    #[inline]
+    pub const fn fors_suite(self) -> Option<ForsHashSuite> {
+        match self {
+            Self::ForsRoot(_) => Some(ForsHashSuite::Sha256V1),
+            Self::ForsShake256Root(_) => Some(ForsHashSuite::Shake256V2),
+            Self::SlhDsaKey(_) | Self::SlhDsa256sKey(_) => None,
         }
     }
 }
@@ -667,6 +814,36 @@ impl MultisigEscapePolicy {
         )
     }
 
+    /// Convenience constructor for a 1-of-1 SHAKE256 FORS (`ForsHashSuite::Shake256V2`) escape
+    /// policy on a multisig account (`[C-05]`).
+    pub fn single_fors_shake256(
+        account: Address,
+        fors_root: Hash32,
+        escape_signed_only: bool,
+    ) -> Option<Self> {
+        Self::new(
+            account,
+            1,
+            alloc::vec![EscapeKeyKind::ForsShake256Root(fors_root)],
+            escape_signed_only,
+        )
+    }
+
+    /// Convenience constructor for a 1-of-1 NIST Level-5 `SLH-DSA-SHAKE-256s` (`0x07`) escape
+    /// policy on a multisig account (`[C-05]`).
+    pub fn single_slh_dsa_256s(
+        account: Address,
+        slh_dsa_256s_commitment: Hash32,
+        escape_signed_only: bool,
+    ) -> Option<Self> {
+        Self::new(
+            account,
+            1,
+            alloc::vec![EscapeKeyKind::SlhDsa256sKey(slh_dsa_256s_commitment)],
+            escape_signed_only,
+        )
+    }
+
     /// Canonical encoding: `account (32) || threshold (1) || escape_signed_only (1) || n (1) || n * (tag (1) || root (32))`.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(35 + self.escape_keys.len() * 33);
@@ -706,6 +883,8 @@ impl MultisigEscapePolicy {
             let kind = match tag {
                 1 => EscapeKeyKind::ForsRoot(root),
                 2 => EscapeKeyKind::SlhDsaKey(root),
+                3 => EscapeKeyKind::ForsShake256Root(root),
+                4 => EscapeKeyKind::SlhDsa256sKey(root),
                 _ => return None,
             };
             keys.push(kind);
@@ -720,7 +899,8 @@ impl MultisigEscapePolicy {
     }
 
     /// Verifies exactly `escape_threshold` strictly ascending distinct hash-based escape shares
-    /// over `digest`.
+    /// over `digest` (supporting FORS V1 SHA-256, FORS V2 SHAKE256, SLH-DSA-128s/f, and NIST
+    /// Level-5 `SLH-DSA-256s` `0x07`).
     pub fn verify_escape_shares(&self, digest: &Hash32, shares: &[MultisigEscapeShare]) -> bool {
         if shares.len() != usize::from(self.escape_threshold) {
             return false;
@@ -745,12 +925,33 @@ impl MultisigEscapePolicy {
                         && escape_pubkey.verify(digest.as_bytes(), escape_sig)
                 }
                 (
+                    EscapeKeyKind::ForsShake256Root(expected_root),
+                    MultisigEscapeShare::Fors {
+                        escape_pubkey,
+                        escape_sig,
+                        ..
+                    },
+                ) => {
+                    escape_pubkey.root == expected_root
+                        && escape_pubkey.verify_shake256(digest.as_bytes(), escape_sig)
+                }
+                (
                     EscapeKeyKind::SlhDsaKey(pk_root),
                     MultisigEscapeShare::SlhDsa { signature, .. },
                 ) => {
                     let pk = PublicKey {
                         scheme: SignatureScheme::SlhDsa,
                         merkle_root: pk_root,
+                    };
+                    pk.verify(digest.as_bytes(), signature)
+                }
+                (
+                    EscapeKeyKind::SlhDsa256sKey(pk_commitment),
+                    MultisigEscapeShare::SlhDsa { signature, .. },
+                ) => {
+                    let pk = PublicKey {
+                        scheme: SignatureScheme::SlhDsa256s,
+                        merkle_root: pk_commitment,
                     };
                     pk.verify(digest.as_bytes(), signature)
                 }
@@ -761,6 +962,115 @@ impl MultisigEscapePolicy {
             }
         }
         true
+    }
+
+    /// Extracts all deterministic FORS escape-use and revealed-leaf nullifiers for `shares`
+    /// over `digest` (`[C-05]`).
+    ///
+    /// For every FORS share (`ForsRoot` or `ForsShake256Root`), emits:
+    /// 1. The single escape-use nullifier ([`fors_escape_use_nullifier`]).
+    /// 2. All `32` per-tree revealed leaf nullifiers ([`fors_signature_leaf_nullifiers`]).
+    ///
+    /// Stateless `SLH-DSA` (`128s`/`128f`/`256s`) shares emit no FORS nullifiers. Returns `None`
+    /// if `shares` violates threshold/ordering or any share does not match its policy key.
+    pub fn escape_nullifiers(
+        &self,
+        digest: &Hash32,
+        shares: &[MultisigEscapeShare],
+    ) -> Option<Vec<Hash32>> {
+        if shares.len() != usize::from(self.escape_threshold) {
+            return None;
+        }
+        if !shares.windows(2).all(|w| w[0].index() < w[1].index()) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for share in shares {
+            let &kind = self.escape_keys.get(usize::from(share.index()))?;
+            match (kind, share) {
+                (
+                    EscapeKeyKind::ForsRoot(expected_root)
+                    | EscapeKeyKind::ForsShake256Root(expected_root),
+                    MultisigEscapeShare::Fors {
+                        escape_pubkey,
+                        escape_sig,
+                        ..
+                    },
+                ) => {
+                    if escape_pubkey.root != expected_root {
+                        return None;
+                    }
+                    let suite = kind.fors_suite()?;
+                    out.push(fors_escape_use_nullifier(
+                        &expected_root,
+                        &escape_sig.pub_seed,
+                        digest.as_bytes(),
+                        suite,
+                    ));
+                    out.extend_from_slice(&fors_signature_leaf_nullifiers(
+                        &expected_root,
+                        &escape_sig.pub_seed,
+                        digest.as_bytes(),
+                        suite,
+                    ));
+                }
+                (
+                    EscapeKeyKind::SlhDsaKey(_) | EscapeKeyKind::SlhDsa256sKey(_),
+                    MultisigEscapeShare::SlhDsa { .. },
+                ) => {}
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Verifies `shares` over `digest` AND enforces FORS reuse protection against `is_spent`
+    /// (`[C-05]`).
+    ///
+    /// Rejects with [`KeyRotationError::ForsEscapeNullifierReused`] if any FORS escape-use or
+    /// revealed-leaf nullifier is already spent, and rejects with
+    /// [`KeyRotationError::EscapeSignaturesExhausted`] if any participating FORS member has
+    /// exhausted its [`MAX_MULTISIG_FORS_ESCAPE_USES`] (`4`) budget slots.
+    ///
+    /// Returns the complete deterministic list of nullifiers (FORS escape-use, revealed leaves,
+    /// and per-member budget slot nullifiers) that the caller MUST record in `spent_nullifiers`
+    /// atomically upon committing the rotation.
+    pub fn verify_escape_shares_with_nullifiers(
+        &self,
+        digest: &Hash32,
+        shares: &[MultisigEscapeShare],
+        mut is_spent: impl FnMut(&Hash32) -> bool,
+    ) -> Result<Vec<Hash32>, KeyRotationError> {
+        if !self.verify_escape_shares(digest, shares) {
+            return Err(KeyRotationError::BadEscapeSignature);
+        }
+        let mut nullifiers = self
+            .escape_nullifiers(digest, shares)
+            .ok_or(KeyRotationError::BadEscapeSignature)?;
+        for nf in &nullifiers {
+            if is_spent(nf) {
+                return Err(KeyRotationError::ForsEscapeNullifierReused);
+            }
+        }
+        for share in shares {
+            let Some(&kind) = self.escape_keys.get(usize::from(share.index())) else {
+                return Err(KeyRotationError::BadEscapeSignature);
+            };
+            if kind.fors_suite().is_some() {
+                let root = kind.root();
+                let mut allocated = None;
+                for slot in 0..MAX_MULTISIG_FORS_ESCAPE_USES {
+                    let slot_nf = multisig_fors_use_nullifier(&root, slot);
+                    if !is_spent(&slot_nf) {
+                        allocated = Some(slot_nf);
+                        break;
+                    }
+                }
+                let slot_nf = allocated.ok_or(KeyRotationError::EscapeSignaturesExhausted)?;
+                nullifiers.push(slot_nf);
+            }
+        }
+        Ok(nullifiers)
     }
 }
 
@@ -799,11 +1109,15 @@ pub fn check_multisig_escape_registration(
 }
 
 /// Verifies an emergency post-lattice escape rotation of a `HybridMultisig` account authorized by
-/// its registered [`MultisigEscapePolicy`] (`FORS` and/or `SLH-DSA` threshold shares) plus
-/// proof-of-possession from `new_pubkey` (e.g. `SlhDsa`, `HybridMlDsa87`, or a new
-/// `HybridMultisig`).
+/// its registered [`MultisigEscapePolicy`] (`FORS` V1/V2 and/or `SLH-DSA` 128s/f/256s threshold
+/// shares), enforcing FORS one-time leaf/escape-use nullifiers and per-member use limits against
+/// `is_spent` (`[C-05]`).
+///
+/// Returns `(new_key_record, nullifiers_to_record)`. Production state-transition callers MUST use
+/// this function (and record every returned nullifier in `spent_nullifiers`) rather than the
+/// stateless [`check_multisig_escape_rotation`] helper.
 #[allow(clippy::too_many_arguments)]
-pub fn check_multisig_escape_rotation(
+pub fn check_multisig_escape_rotation_with_nullifiers(
     chain: &ChainDomain,
     account: &Address,
     current_key_record: Option<&KeyRecord>,
@@ -816,7 +1130,8 @@ pub fn check_multisig_escape_rotation(
     policy: &MultisigEscapePolicy,
     escape_shares: &[MultisigEscapeShare],
     new_key_pop_sig: &Signature,
-) -> Result<KeyRecord, KeyRotationError> {
+    is_spent: impl FnMut(&Hash32) -> bool,
+) -> Result<(KeyRecord, Vec<Hash32>), KeyRotationError> {
     if policy.account != *account {
         return Err(KeyRotationError::WrongAccount);
     }
@@ -872,24 +1187,64 @@ pub fn check_multisig_escape_rotation(
     if validated.commitment() != stored_root {
         return Err(KeyRotationError::WrongEscapeKey);
     }
-    if !validated.verify_escape_shares(&digest, escape_shares) {
-        return Err(KeyRotationError::BadEscapeSignature);
-    }
-    Ok(KeyRecord {
-        generation: expected,
-        active_pubkey: *new_pubkey,
-        escape_root: Some(stored_root),
-        escape_signed_only: current_key_record.is_some_and(|r| r.escape_signed_only),
-    })
+    let nullifiers =
+        validated.verify_escape_shares_with_nullifiers(&digest, escape_shares, is_spent)?;
+    Ok((
+        KeyRecord {
+            generation: expected,
+            active_pubkey: *new_pubkey,
+            escape_root: Some(stored_root),
+            escape_signed_only: current_key_record.is_some_and(|r| r.escape_signed_only),
+        },
+        nullifiers,
+    ))
+}
+
+/// Stateless verification helper for an emergency post-lattice escape rotation of a
+/// `HybridMultisig` account authorized by its registered [`MultisigEscapePolicy`].
+///
+/// Consensus callers MUST prefer [`check_multisig_escape_rotation_with_nullifiers`] to enforce
+/// FORS one-time leaf/escape nullifier tracking across rotations.
+#[allow(clippy::too_many_arguments)]
+pub fn check_multisig_escape_rotation(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: Option<&KeyRecord>,
+    previous_pubkey: &PublicKey,
+    new_pubkey: &PublicKey,
+    generation: u32,
+    effective_epoch: EpochId,
+    seal_epoch: EpochId,
+    limits: &RotationLimits<'_>,
+    policy: &MultisigEscapePolicy,
+    escape_shares: &[MultisigEscapeShare],
+    new_key_pop_sig: &Signature,
+) -> Result<KeyRecord, KeyRotationError> {
+    check_multisig_escape_rotation_with_nullifiers(
+        chain,
+        account,
+        current_key_record,
+        previous_pubkey,
+        new_pubkey,
+        generation,
+        effective_epoch,
+        seal_epoch,
+        limits,
+        policy,
+        escape_shares,
+        new_key_pop_sig,
+        |_| false,
+    )
+    .map(|(record, _)| record)
 }
 
 mod escape_root;
 pub use escape_root::{
-    ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeRootError, MAX_ESCAPE_SIGNATURES,
-    check_escape_root_registration, check_escape_root_replacement, escape_keypair,
-    escape_root_pop_digest, escape_root_register_digest, escape_root_register_digest_for,
-    escape_root_replace_digest, escape_sig_use_nullifier, sign_escape_root_register,
-    sign_escape_root_replace,
+    ESCAPE_KEY_SHAKE256_TAG, ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeRootError,
+    MAX_ESCAPE_SIGNATURES, check_escape_root_registration, check_escape_root_replacement,
+    escape_keypair, escape_keypair_shake256, escape_root_pop_digest, escape_root_register_digest,
+    escape_root_register_digest_for, escape_root_replace_digest, escape_sig_use_nullifier,
+    sign_escape_root_register, sign_escape_root_replace,
 };
 
 #[cfg(test)]
@@ -1960,5 +2315,323 @@ mod tests {
         assert_eq!(rec_escaped.generation, 1);
         assert_eq!(rec_escaped.active_pubkey, slh_target.public_key());
         assert_eq!(rec_escaped.active_pubkey.scheme, SignatureScheme::SlhDsa);
+    }
+
+    #[test]
+    fn rotate_account_to_slh_dsa_256s_and_spend_roundtrips_without_bricking() {
+        use crate::cheques::DigitalCheque;
+        use crate::wire::{Codec, Pubkey, Sig};
+
+        let mut old_kp = account_keypair(&[0x31; 32]);
+        let account = old_kp.address();
+        let mut slh256 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x32; 32]);
+        let slh256_pk = slh256.public_key();
+        assert_eq!(slh256_pk.scheme, SignatureScheme::SlhDsa256s);
+
+        let limits = RotationLimits {
+            max_future_epochs: 2,
+            max_age_epochs: 100,
+            allowed_new_schemes: &[
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                SignatureScheme::HybridMlDsa87,
+                SignatureScheme::SlhDsa,
+                SignatureScheme::SlhDsa256s,
+            ],
+            escape_signed_only: false,
+        };
+
+        // 1. Rotate Hybrid ML-DSA-65 -> SLH-DSA-256s (`0x07`) via `sign_key_rotation_with_keypairs`.
+        let cert = sign_key_rotation_with_keypairs(
+            &crate::TEST_CHAIN,
+            &account,
+            1,
+            &mut old_kp,
+            &mut slh256,
+            E,
+        )
+        .unwrap();
+        assert_eq!(
+            cert.new_key_pop_sig.to_bytes().len(),
+            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+        );
+        let rotated_record =
+            check_key_rotation(&crate::TEST_CHAIN, &account, None, &cert, E, &limits).unwrap();
+        assert_eq!(rotated_record.generation, 1);
+        assert_eq!(rotated_record.active_pubkey, slh256_pk);
+
+        // 2. Spend after rotation: SLH-DSA-256s (`29,857 B`) passes wire `Sig` codec + account sig verification!
+        let spend_digest = Hash32([0x4c; 32]);
+        let spend_sig = crate::keys::sign_self_contained(&mut slh256, spend_digest.as_bytes());
+        assert_eq!(spend_sig.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+        let mut wire_buf = Vec::new();
+        Pubkey.try_put(&slh256_pk, &mut wire_buf).unwrap();
+        Sig.try_put(&spend_sig, &mut wire_buf).unwrap();
+        let mut pos = 0;
+        let dec_pk = Pubkey.take(&wire_buf, &mut pos).unwrap();
+        let dec_sig = Sig.take(&wire_buf, &mut pos).unwrap();
+        let ledger_keys = (account, Some(rotated_record));
+        assert!(verify_account_sig_in(
+            &ledger_keys,
+            &account,
+            &dec_pk,
+            &spend_digest,
+            &dec_sig
+        ));
+        assert!(verify_agile_account_sig_in(
+            &ledger_keys,
+            &account,
+            &dec_pk,
+            &spend_digest,
+            &dec_sig
+        ));
+        // Old outgoing key is permanently revoked after rotation.
+        let old_sig = crate::keys::sign_self_contained(&mut old_kp, spend_digest.as_bytes());
+        assert!(!verify_agile_account_sig_in(
+            &ledger_keys,
+            &account,
+            &old_kp.public_key(),
+            &spend_digest,
+            &old_sig
+        ));
+
+        // 3. Issue and decode a DigitalCheque under the rotated SLH-DSA-256s key!
+        let cheque = DigitalCheque::issue_with_keypair(
+            &crate::TEST_CHAIN,
+            account,
+            &mut slh256,
+            Address::from_bytes([0x99; 32]),
+            Amount::from_credits(5).unwrap(),
+            2_000_000_000,
+            [0x12; 16],
+        )
+        .unwrap();
+        let raw_cheque = cheque.to_bytes();
+        assert!(raw_cheque.len() <= DigitalCheque::MAX_RAW_LEN);
+        let decoded_cheque =
+            DigitalCheque::from_bytes_in(&ledger_keys, &crate::TEST_CHAIN, &raw_cheque).unwrap();
+        assert_eq!(decoded_cheque, cheque);
+    }
+
+    #[test]
+    fn multisig_escape_policy_enforces_fors_nullifiers_shake256_and_slh_dsa_256s() {
+        use alloc::collections::BTreeSet;
+        use xcr_crypto::MultisigPolicy;
+
+        let mut m0 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xe1; 32]);
+        let mut m1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xe2; 32]);
+        let msig_policy =
+            MultisigPolicy::new(2, alloc::vec![m0.public_key(), m1.public_key()]).unwrap();
+        let msig_pk = msig_policy.account_public_key();
+        let msig_account = msig_pk.to_address();
+
+        // Post-lattice Year-150 hardened escape keys: FORS-SHAKE256-32x8 (V2) + SLH-DSA-256s (`0x07`).
+        let mut escape_fors_v2 = escape_keypair_shake256(&[0xf1; 32]);
+        let mut escape_slh256 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xf2; 32]);
+        let escape_policy = MultisigEscapePolicy::new(
+            msig_account,
+            2,
+            alloc::vec![
+                EscapeKeyKind::ForsShake256Root(escape_fors_v2.public_key().root),
+                EscapeKeyKind::SlhDsa256sKey(escape_slh256.public_key().merkle_root),
+            ],
+            false,
+        )
+        .unwrap();
+
+        // Canonical encode/decode roundtrip preserves tags 3 (ForsShake256Root) and 4 (SlhDsa256sKey).
+        assert_eq!(
+            MultisigEscapePolicy::decode(&escape_policy.encode()),
+            Some(escape_policy.clone())
+        );
+
+        let fors_idx = escape_policy
+            .escape_keys
+            .iter()
+            .position(|k| matches!(k, EscapeKeyKind::ForsShake256Root(_)))
+            .unwrap() as u8;
+        let slh_idx = escape_policy
+            .escape_keys
+            .iter()
+            .position(|k| matches!(k, EscapeKeyKind::SlhDsa256sKey(_)))
+            .unwrap() as u8;
+
+        // Register the multisig escape policy.
+        let fee = Amount::from_bits(1_000);
+        let reg_digest = escape_root_register_digest_for(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            &msig_pk,
+            &escape_policy.commitment(),
+            fee,
+            false,
+        );
+        let sh0 = msig_policy
+            .sign_share(&mut m0, reg_digest.as_bytes())
+            .unwrap();
+        let sh1 = msig_policy
+            .sign_share(&mut m1, reg_digest.as_bytes())
+            .unwrap();
+        let reg_sig = msig_policy
+            .combine(&[sh0, sh1], reg_digest.as_bytes())
+            .unwrap()
+            .to_bytes();
+
+        let rec0 = check_multisig_escape_registration(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            None,
+            &msig_pk,
+            &escape_policy,
+            fee,
+            &reg_sig,
+        )
+        .unwrap();
+
+        let limits = RotationLimits {
+            max_future_epochs: 2,
+            max_age_epochs: 100,
+            allowed_new_schemes: &[
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                SignatureScheme::HybridMlDsa87,
+                SignatureScheme::HybridMultisig,
+                SignatureScheme::SlhDsa,
+                SignatureScheme::SlhDsa256s,
+            ],
+            escape_signed_only: false,
+        };
+
+        // Target replacement key: NIST Level-5 SLH-DSA-256s (`0x07`).
+        let mut target_256s = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xf3; 32]);
+        let digest1 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            1,
+            &msig_pk,
+            &target_256s.public_key(),
+            E,
+        );
+        let pop1 = target_256s.sign(digest1.as_bytes());
+        let mut shares1 = alloc::vec![
+            MultisigEscapeShare::Fors {
+                index: fors_idx,
+                escape_pubkey: escape_fors_v2.public_key(),
+                escape_sig: escape_fors_v2.sign(digest1.as_bytes()).unwrap(),
+            },
+            MultisigEscapeShare::SlhDsa {
+                index: slh_idx,
+                signature: escape_slh256.sign(digest1.as_bytes()),
+            },
+        ];
+        shares1.sort_by_key(MultisigEscapeShare::index);
+
+        // `escape_nullifiers()` extracts 1 escape-use + 32 revealed leaf nullifiers (33 total).
+        let extracted_nfs = escape_policy.escape_nullifiers(&digest1, &shares1).unwrap();
+        assert_eq!(extracted_nfs.len(), 1 + xcr_crypto::FORS_TREES);
+
+        let mut spent_nullifiers = BTreeSet::new();
+        let (rec1, recorded_nfs) = check_multisig_escape_rotation_with_nullifiers(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            Some(&rec0),
+            &msig_pk,
+            &target_256s.public_key(),
+            1,
+            E,
+            E,
+            &limits,
+            &escape_policy,
+            &shares1,
+            &pop1,
+            |nf| spent_nullifiers.contains(nf),
+        )
+        .unwrap();
+        assert_eq!(rec1.active_pubkey, target_256s.public_key());
+        assert_eq!(rec1.active_pubkey.scheme, SignatureScheme::SlhDsa256s);
+        // Recorded nullifiers = 33 FORS nullifiers + 1 per-member budget slot nullifier = 34.
+        assert_eq!(recorded_nfs.len(), 1 + xcr_crypto::FORS_TREES + 1);
+        for nf in recorded_nfs {
+            assert!(spent_nullifiers.insert(nf));
+        }
+
+        // Reusing the exact FORS escape signature is rejected with `ForsEscapeNullifierReused`!
+        assert_eq!(
+            escape_policy.verify_escape_shares_with_nullifiers(&digest1, &shares1, |nf| {
+                spent_nullifiers.contains(nf)
+            }),
+            Err(KeyRotationError::ForsEscapeNullifierReused)
+        );
+
+        // Reusing EVEN A SINGLE previously revealed FORS leaf nullifier on a NEW rotation fails!
+        let mut target2 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xf4; 32]);
+        let digest2 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &msig_account,
+            2,
+            &target_256s.public_key(),
+            &target2.public_key(),
+            E,
+        );
+        let pop2 = target2.sign(digest2.as_bytes());
+        let mut shares2 = alloc::vec![
+            MultisigEscapeShare::Fors {
+                index: fors_idx,
+                escape_pubkey: escape_fors_v2.public_key(),
+                escape_sig: escape_fors_v2.sign(digest2.as_bytes()).unwrap(),
+            },
+            MultisigEscapeShare::SlhDsa {
+                index: slh_idx,
+                signature: escape_slh256.sign(digest2.as_bytes()),
+            },
+        ];
+        shares2.sort_by_key(MultisigEscapeShare::index);
+        let nfs2 = escape_policy.escape_nullifiers(&digest2, &shares2).unwrap();
+        // Inject one single leaf nullifier from `shares2` into `spent_nullifiers`:
+        let mut single_leaf_spent = BTreeSet::new();
+        single_leaf_spent.insert(nfs2[5]);
+        assert_eq!(
+            check_multisig_escape_rotation_with_nullifiers(
+                &crate::TEST_CHAIN,
+                &msig_account,
+                Some(&rec1),
+                &target_256s.public_key(),
+                &target2.public_key(),
+                2,
+                E,
+                E,
+                &limits,
+                &escape_policy,
+                &shares2,
+                &pop2,
+                |nf| single_leaf_spent.contains(nf),
+            ),
+            Err(KeyRotationError::ForsEscapeNullifierReused)
+        );
+
+        // Exhausting all `MAX_MULTISIG_FORS_ESCAPE_USES` (4) budget slots rejects further FORS escapes!
+        let mut slots_exhausted = BTreeSet::new();
+        for slot in 0..MAX_MULTISIG_FORS_ESCAPE_USES {
+            slots_exhausted.insert(multisig_fors_use_nullifier(
+                &escape_fors_v2.public_key().root,
+                slot,
+            ));
+        }
+        assert_eq!(
+            check_multisig_escape_rotation_with_nullifiers(
+                &crate::TEST_CHAIN,
+                &msig_account,
+                Some(&rec1),
+                &target_256s.public_key(),
+                &target2.public_key(),
+                2,
+                E,
+                E,
+                &limits,
+                &escape_policy,
+                &shares2,
+                &pop2,
+                |nf| slots_exhausted.contains(nf),
+            ),
+            Err(KeyRotationError::EscapeSignaturesExhausted)
+        );
     }
 }

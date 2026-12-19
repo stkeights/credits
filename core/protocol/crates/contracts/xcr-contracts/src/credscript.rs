@@ -217,6 +217,21 @@ pub struct CredScriptOutput {
     pub script_hash: Hash32,
 }
 
+impl CredScriptOutput {
+    /// Builds canonical [`CredScriptOutput`] descriptors for a `SpendScriptVault` payout slice.
+    pub fn vec_from_payouts(payouts: &[(Address, Amount)], asset: Hash32) -> Vec<Self> {
+        payouts
+            .iter()
+            .map(|&(recipient, amount)| Self {
+                recipient,
+                amount,
+                asset,
+                script_hash: Hash32::ZERO,
+            })
+            .collect()
+    }
+}
+
 /// Optional transaction introspection context for `CredScript v2` (`E-02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredScriptTxContext<'a> {
@@ -342,14 +357,38 @@ pub struct CredEvalContext {
 }
 
 /// Deterministic covenant evaluation context passed into [`CredScript::evaluate_with_covenant`]
-/// for [`OP_CHECK_RECIPIENT`], [`OP_CHECK_MIN_AMOUNT`], [`OP_CHECK_LOCK_EPOCHS`], and
-/// [`OP_CHECK_ORACLE_PRICE`].
+/// or [`CredScript::evaluate_payouts_with_context`] for [`OP_CHECK_RECIPIENT`],
+/// [`OP_CHECK_MIN_AMOUNT`], [`OP_CHECK_LOCK_EPOCHS`], and [`OP_CHECK_ORACLE_PRICE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CovenantEvalCtx {
     pub recipient: Address,
     pub amount_bits: u128,
     pub current_epoch: u64,
     pub oracle_price_bits: Option<u128>,
+}
+
+impl CovenantEvalCtx {
+    /// Constructs a deterministic [`CovenantEvalCtx`] from a live `SpendScriptVault` payout
+    /// slice, current consensus epoch, and optional on-chain median oracle price (`[S2-CRIT-3]`).
+    ///
+    /// Returns `None` if `payouts` is empty or the total payout sum overflows `u128`.
+    pub fn from_payouts(
+        payouts: &[(Address, Amount)],
+        current_epoch: u64,
+        oracle_price_bits: Option<u128>,
+    ) -> Option<Self> {
+        let first_recipient = payouts.first()?.0;
+        let mut total_bits = 0u128;
+        for (_, amt) in payouts {
+            total_bits = total_bits.checked_add(amt.bits())?;
+        }
+        Some(Self {
+            recipient: first_recipient,
+            amount_bits: total_bits,
+            current_epoch,
+            oracle_price_bits,
+        })
+    }
 }
 
 /// Bounded deterministic smart-vault predicate program (`xcrscript1_<hex>`).
@@ -471,12 +510,38 @@ impl CredScript {
         payouts: &[(Address, Amount)],
         tx_ctx: Option<&CredScriptTxContext<'_>>,
     ) -> bool {
+        self.evaluate_payouts_with_context(witness, spend_digest, now_unix, payouts, tx_ctx, None)
+    }
+
+    /// Evaluates `self` against the full `payouts` slice (`STATE-07`) with BOTH optional
+    /// `CredScript v2` transaction introspection (`tx_ctx`) AND native bounded covenant context
+    /// (`covenant_ctx`), ready for direct live wiring in `xcr-state-transition/src/script_vaults.rs`
+    /// (`[S2-CRIT-3]`).
+    ///
+    /// Security invariant: when `covenant_ctx` is provided, [`CredOp::CheckRecipient`] enforces
+    /// BOTH `covenant_ctx.recipient == expected` AND that EVERY payout in `payouts` goes to
+    /// `expected`, preventing multi-output siphon bypasses (`STATE-07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_payouts_with_context(
+        &self,
+        witness: &[CredWitnessItem],
+        spend_digest: &Hash32,
+        now_unix: u64,
+        payouts: &[(Address, Amount)],
+        tx_ctx: Option<&CredScriptTxContext<'_>>,
+        covenant_ctx: Option<&CovenantEvalCtx>,
+    ) -> bool {
         if payouts.is_empty() {
             return false;
         }
-        self.evaluate_inner(witness, spend_digest, now_unix, tx_ctx, None, |expected| {
-            payouts.iter().all(|(dest, _)| dest == expected)
-        })
+        self.evaluate_inner(
+            witness,
+            spend_digest,
+            now_unix,
+            tx_ctx,
+            covenant_ctx,
+            |expected| payouts.iter().all(|(dest, _)| dest == expected),
+        )
     }
 
     fn evaluate_inner(
@@ -1067,7 +1132,7 @@ fn eval_slice(
                 let Some(cov) = covenant_ctx else {
                     return false;
                 };
-                Some(cov.recipient == *expected)
+                Some(cov.recipient == *expected && recipient_matches(expected))
             }
             CredOp::CheckMinAmount(min_bits) => {
                 let Some(cov) = covenant_ctx else {
@@ -1619,5 +1684,92 @@ mod tests {
         }])
         .unwrap();
         assert!(!inverted.evaluate_with_covenant(&[], &eval_ctx, &valid_cov));
+    }
+
+    #[test]
+    fn evaluate_payouts_with_context_wires_covenants_v2_siphon_guard_and_slh_dsa_256s() {
+        let mut slh256_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x61; 32]);
+        let alice = slh256_kp.address();
+        let attacker = Address::from_bytes([0xde; 32]);
+        let native_asset = Hash32::ZERO;
+
+        let script = CredScript::new(vec![
+            CredOp::CheckSig(slh256_kp.public_key()),
+            CredOp::CheckRecipient(alice),
+            CredOp::And,
+            CredOp::CheckMinAmount(1_000_000),
+            CredOp::And,
+            CredOp::CheckLockEpochs(500),
+            CredOp::And,
+            CredOp::CheckOraclePrice {
+                min_price_bits: 90_000,
+                max_price_bits: 110_000,
+            },
+            CredOp::And,
+            CredOp::TxEpoch(500),
+            CredOp::And,
+            CredOp::MinOutCount(1),
+            CredOp::And,
+            CredOp::MaxOutCount(1),
+            CredOp::And,
+        ])
+        .unwrap();
+
+        // Roundtrip script with SLH-DSA-256s pubkey + covenant + v2 introspection opcodes.
+        assert_eq!(
+            CredScript::from_bytes(&script.try_to_bytes().unwrap()),
+            Some(script.clone())
+        );
+
+        let vault_id = Hash32([0x88; 32]);
+        let payouts = vec![(alice, Amount::from_bits(1_500_000))];
+        let digest = script_vault_spend_digest(&crate::TEST_CHAIN, &vault_id, &payouts);
+        let sig_256s = crate::keys::sign_self_contained(&mut slh256_kp, digest.as_bytes());
+        assert_eq!(sig_256s.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+
+        // SLH-DSA-256s (`29,857 B`) witness encodes & decodes cleanly inside CredScript!
+        let wit = vec![CredWitnessItem::SignatureBytes(sig_256s)];
+        let enc_wit = try_encode_witness_stack(&wit).unwrap();
+        let dec_wit = decode_witness_stack(&enc_wit).unwrap();
+        assert_eq!(dec_wit, wit);
+
+        let outputs = CredScriptOutput::vec_from_payouts(&payouts, native_asset);
+        let tx_ctx = CredScriptTxContext {
+            epoch: 500,
+            in_amount: Amount::from_bits(1_510_000),
+            in_asset: native_asset,
+            outputs: &outputs,
+        };
+        let cov_ctx = CovenantEvalCtx::from_payouts(&payouts, 500, Some(100_000)).unwrap();
+
+        assert!(script.evaluate_payouts_with_context(
+            &dec_wit,
+            &digest,
+            1_800_000_000,
+            &payouts,
+            Some(&tx_ctx),
+            Some(&cov_ctx),
+        ));
+
+        // Legacy `evaluate_payouts` without context still fails closed.
+        assert!(!script.evaluate_payouts(&dec_wit, &digest, 1_800_000_000, &payouts));
+
+        // Multi-output siphon guard (`STATE-07` extended to `CheckRecipient`):
+        // Paying 1 bit to Alice + 999_999 bits to attacker MUST fail even if `cov.recipient == alice`!
+        let recipient_only = CredScript::new(vec![CredOp::CheckRecipient(alice)]).unwrap();
+        let siphon_payouts = vec![
+            (alice, Amount::from_bits(1)),
+            (attacker, Amount::from_bits(999_999)),
+        ];
+        let siphon_cov = CovenantEvalCtx::from_payouts(&siphon_payouts, 500, None).unwrap();
+        assert_eq!(siphon_cov.recipient, alice);
+        assert!(!recipient_only.evaluate_payouts_with_context(
+            &[],
+            &digest,
+            1_800_000_000,
+            &siphon_payouts,
+            None,
+            Some(&siphon_cov),
+        ));
     }
 }

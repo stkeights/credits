@@ -251,15 +251,84 @@ fn largest_policy_fits_the_size_bound() {
     let p = policy_of(n as u8, &kps);
     let sig = p.combine(&shares(&p, &mut kps, MSG), MSG).unwrap();
     let bytes = sig.to_bytes();
-    assert_eq!(bytes.len(), MAX_MULTISIG_SIGNATURE_BYTES);
     assert_eq!(
-        MAX_MULTISIG_SIGNATURE_BYTES,
+        bytes.len(),
+        xcr_crypto::MAX_MULTISIG_HYBRID65_SIGNATURE_BYTES
+    );
+    assert!(bytes.len() <= MAX_MULTISIG_SIGNATURE_BYTES);
+    assert_eq!(
+        xcr_crypto::MAX_MULTISIG_HYBRID65_SIGNATURE_BYTES,
         1 + 2 + 33 * n + 1 + n * (3 + HYBRID_SIGNATURE_WITH_KEY_BYTES)
     );
     assert!(
         p.account_public_key()
             .verify(MSG, &Signature::from_bytes(&bytes).unwrap())
     );
+}
+
+#[test]
+fn slh_dsa_256s_and_mixed_post_lattice_multisig_round_trip() {
+    let mut slh256_a = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x71; 32]);
+    let mut slh256_b = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x72; 32]);
+    let mut h87 = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x87; 32]);
+    let mut slh128 = Keypair::from_slh_dsa_seed(xcr_crypto::SlhDsaParams::SHAKE_128F, [0x12; 48]);
+
+    // 1. Pure post-lattice 2-of-2 SLH-DSA-256s (0x07, 29,857 B per share) multisig:
+    let p_slh = MultisigPolicy::new(2, vec![slh256_a.public_key(), slh256_b.public_key()]).unwrap();
+    let account_slh = p_slh.account_public_key();
+    let s1 = p_slh.sign_share(&mut slh256_a, MSG).unwrap();
+    let s2 = p_slh.sign_share(&mut slh256_b, MSG).unwrap();
+    assert_eq!(
+        s1.1.to_bytes().len(),
+        xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+    );
+    let combined = p_slh.combine(&[s1, s2], MSG).unwrap();
+    let wire = combined.to_bytes();
+    assert!(wire.len() > 59_000);
+    assert!(wire.len() <= MAX_MULTISIG_SIGNATURE_BYTES);
+    let decoded = Signature::from_bytes(&wire).unwrap();
+    assert_eq!(decoded, combined);
+    assert!(account_slh.verify(MSG, &decoded));
+    assert!(!account_slh.verify(b"tampered", &decoded));
+    assert_eq!(
+        verify_account_spend(&account_slh, MSG, &decoded, None),
+        Ok(None)
+    );
+
+    // 2. Mixed 3-of-4 agile multisig (SLH-DSA-256s + HybridMlDsa87 + SLH-DSA-128f + SLH-DSA-256s):
+    let p_mixed = MultisigPolicy::new(
+        3,
+        vec![
+            slh256_a.public_key(),
+            h87.public_key(),
+            slh128.public_key(),
+            slh256_b.public_key(),
+        ],
+    )
+    .unwrap();
+    let m1 = p_mixed.sign_share(&mut slh256_a, MSG).unwrap();
+    let m2 = p_mixed.sign_share(&mut h87, MSG).unwrap();
+    let m3 = p_mixed.sign_share(&mut slh128, MSG).unwrap();
+    let mixed_sig = p_mixed.combine(&[m1, m2, m3], MSG).unwrap();
+    let mixed_wire = mixed_sig.to_bytes();
+    assert!(mixed_wire.len() <= MAX_MULTISIG_SIGNATURE_BYTES);
+    let mixed_decoded = Signature::from_bytes(&mixed_wire).unwrap();
+    assert!(p_mixed.account_public_key().verify(MSG, &mixed_decoded));
+    assert!(
+        xcr_crypto::verify_agile_account_signature_bytes(
+            &p_mixed.account_public_key(),
+            MSG,
+            &mixed_wire,
+            None,
+            None,
+        )
+        .is_ok()
+    );
+
+    // Nested multisig and stateful WOTS+ remain forbidden as members:
+    assert!(MultisigPolicy::new(1, vec![account_slh]).is_none());
+    let wots = Keypair::from_seed(SignatureScheme::WotsPlusMerkle, [0x33; 32]).public_key();
+    assert!(MultisigPolicy::new(1, vec![wots]).is_none());
 }
 
 /// A share with a valid Schnorr half and a broken ML-DSA-65 half (or the reverse) does not

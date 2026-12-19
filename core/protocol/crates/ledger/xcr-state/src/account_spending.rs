@@ -259,16 +259,23 @@ impl LedgerState {
             .get_mut(address)
             .expect("account verified by contract_debit_preview");
         let old_bal = account.state.balance;
+        let old_touched = account.state.last_touched_epoch;
         let old_leaf = account_leaf_hash(address, &account.public_key, &account.state);
         account.state = next;
         account.state.touch(active_epoch);
-        self.accounts_total_bits =
-            self.accounts_total_bits - old_bal.bits() + account.state.balance.bits();
+        let new_bal = account.state.balance;
+        let new_touched = account.state.last_touched_epoch;
+        self.accounts_total_bits = self.accounts_total_bits - old_bal.bits() + new_bal.bits();
         let new_leaf = account_leaf_hash(address, &account.public_key, &account.state);
         let result = account.state.clone();
         if update_acc && new_leaf != old_leaf {
             self.state_tree.replace(Some(&old_leaf), Some(new_leaf));
         }
+        self.update_dormancy_index(
+            *address,
+            Some((old_bal, old_touched)),
+            Some((new_bal, new_touched)),
+        );
         if let Some(clock) = self.seal_clock {
             self.touch_legacy_activity_mem(address, clock.epoch.0, update_acc);
         }
@@ -290,6 +297,8 @@ impl LedgerState {
                 continue;
             };
             let state = &mut account.state;
+            let old_bal = state.balance;
+            let old_touched = state.last_touched_epoch;
             if day > state.current_day {
                 state.current_day = day;
                 state.daily_spent = Amount::ZERO;
@@ -297,10 +306,16 @@ impl LedgerState {
             // Checked when the record was appended; a record read back from the log was too.
             state.daily_spent = state.daily_spent.saturating_add(taken);
             state.touch(active_epoch);
+            let new_touched = state.last_touched_epoch;
             let new_leaf = account_leaf_hash(&address, &account.public_key, state);
             if update_acc && new_leaf != old_leaf {
                 self.state_tree.replace(Some(&old_leaf), Some(new_leaf));
             }
+            self.update_dormancy_index(
+                address,
+                Some((old_bal, old_touched)),
+                Some((old_bal, new_touched)),
+            );
             if let Some(clock) = self.seal_clock {
                 self.touch_legacy_activity_mem(&address, clock.epoch.0, update_acc);
             }

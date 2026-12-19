@@ -19,6 +19,12 @@ pub enum DigestWidth {
 /// Width in use for genesis commitments.
 pub const ACTIVE_DIGEST_WIDTH: DigestWidth = DigestWidth::Bits256;
 
+/// Byte length of a 384-bit post-SHA-256 digest (`SHA3-384` / `SHAKE256-384`, `[E-06]`).
+pub const DIGEST_384_BYTES: usize = 48;
+
+/// 384-bit digest payload (`SHA3-384` / `SHAKE256-384`) for Year-150 SHA-256 migration.
+pub type Digest384 = [u8; DIGEST_384_BYTES];
+
 impl DigestWidth {
     pub const fn bits(self) -> usize {
         match self {

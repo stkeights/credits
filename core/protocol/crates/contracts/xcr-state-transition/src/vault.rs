@@ -168,6 +168,15 @@ pub fn owner_or_guardian_authorizes(
                 Signature::Hybrid { .. },
                 SignatureScheme::HybridSchnorr25519MlDsa65
             )
+            | (Signature::Hybrid87 { .. }, SignatureScheme::HybridMlDsa87)
+    ) || matches!(
+        (&signature, actor_pubkey.scheme),
+        (Signature::SlhDsa(body), SignatureScheme::SlhDsa256s)
+            if body.len() == xcr_crypto::SLH_DSA_256S_SIG_WITH_PK_BYTES
+    ) || matches!(
+        (&signature, actor_pubkey.scheme),
+        (Signature::SlhDsa(body), SignatureScheme::SlhDsa)
+            if body.len() != xcr_crypto::SLH_DSA_256S_SIG_WITH_PK_BYTES
     );
     scheme_matches
         && record.key_in_force(now_unix) == Some(actor_pubkey.merkle_root)

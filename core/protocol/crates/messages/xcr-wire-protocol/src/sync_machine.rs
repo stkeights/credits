@@ -65,8 +65,8 @@ pub const DEFAULT_SYNC_RETRY_INTERVAL_MS: u64 = 300;
 pub const DEFAULT_SYNC_STALL_TIMEOUT_MS: u64 = 2_000;
 /// Default maximum retries for a single stalled cursor before aborting.
 pub const DEFAULT_MAX_SYNC_RETRIES_PER_CURSOR: u32 = 8;
-/// Default cap on total pages accepted in one sync session.
-pub const DEFAULT_MAX_SYNC_PAGES: u32 = 65_536;
+/// Default cap on total pages accepted in one sync session (`u64`, `[H-01]`).
+pub const DEFAULT_MAX_SYNC_PAGES: u64 = 65_536;
 /// Default pre-certificate byte budget (`4 MiB`).
 pub const DEFAULT_MAX_SYNC_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -188,7 +188,7 @@ pub struct SyncTarget {
 pub struct WanSyncConfig {
     /// Maximum framed bytes accepted in one chunk (strictly clamped to `<= MAX_SYNC_PAGE_BYTES`).
     pub max_chunk_bytes: usize,
-    pub max_pages: u32,
+    pub max_pages: u64,
     pub max_total_bytes: usize,
     pub retry_interval_ms: u64,
     pub stall_timeout_ms: u64,
@@ -269,7 +269,7 @@ impl core::error::Error for SyncAbortReason {}
 /// Action emitted by [`WanSyncMachine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncAction {
-    RequestChunk { cursor: u32 },
+    RequestChunk { cursor: u64 },
     Complete { verified_items: Vec<SyncItem> },
     Abort { reason: SyncAbortReason },
 }
@@ -290,8 +290,8 @@ pub struct WanSyncMachine {
     phase: SyncPhase,
     target: Option<SyncTarget>,
     snapshot_id: Option<u64>,
-    total_pages: Option<u32>,
-    next_cursor: u32,
+    total_pages: Option<u64>,
+    next_cursor: u64,
     received_items: Vec<SyncItem>,
     accumulated_bytes: usize,
     digest: StreamingSyncDigest,
@@ -374,8 +374,8 @@ impl WanSyncMachine {
     pub fn on_chunk(
         &mut self,
         snapshot_id: u64,
-        page: u32,
-        total_pages: u32,
+        page: u64,
+        total_pages: u64,
         items: Vec<SyncItem>,
         now_ms: u64,
     ) -> Option<SyncAction> {
@@ -550,7 +550,7 @@ impl WanSyncMachine {
 
     /// Next expected chunk cursor.
     #[must_use]
-    pub const fn next_cursor(&self) -> u32 {
+    pub const fn next_cursor(&self) -> u64 {
         self.next_cursor
     }
 
@@ -803,14 +803,14 @@ mod tests {
             SyncAction::RequestChunk { cursor: 0 }
         );
 
-        let total_pages = pages.len() as u32;
+        let total_pages = pages.len() as u64;
         let mut final_items = None;
         for (idx, &(s, e)) in pages.iter().enumerate() {
             let page_items = items[s..e].to_vec();
             let action = machine
                 .on_chunk(
                     77,
-                    idx as u32,
+                    idx as u64,
                     total_pages,
                     page_items,
                     1_000 + idx as u64 * 50,
@@ -820,7 +820,7 @@ mod tests {
                 assert_eq!(
                     action,
                     SyncAction::RequestChunk {
-                        cursor: (idx + 1) as u32
+                        cursor: (idx + 1) as u64
                     }
                 );
             } else {
@@ -870,7 +870,7 @@ mod tests {
             0,
         );
         let action = digest_check
-            .on_chunk(2, 0, tampered_pages.len() as u32, tampered, 10)
+            .on_chunk(2, 0, tampered_pages.len() as u64, tampered, 10)
             .unwrap();
         assert!(matches!(
             action,
@@ -976,7 +976,7 @@ mod tests {
             mismatch_machine.on_chunk(
                 55,
                 0,
-                two_pages.len() as u32,
+                two_pages.len() as u64,
                 two_page_items[s0..e0].to_vec(),
                 10
             ),
@@ -987,7 +987,7 @@ mod tests {
             mismatch_machine.on_chunk(
                 55,
                 0,
-                two_pages.len() as u32,
+                two_pages.len() as u64,
                 two_page_items[s0..e0].to_vec(),
                 20
             ),
@@ -998,7 +998,7 @@ mod tests {
             mismatch_machine.on_chunk(
                 55,
                 1,
-                two_pages.len() as u32 + 1,
+                two_pages.len() as u64 + 1,
                 two_page_items[s1..e1].to_vec(),
                 30
             ),

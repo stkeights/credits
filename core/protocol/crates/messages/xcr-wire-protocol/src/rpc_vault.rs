@@ -43,8 +43,9 @@ use xcr_contracts::wire::{Addr, Amt, Flag01, Hash, List8, NonEmptyBytes, Pubkey,
 use xcr_crypto::PublicKey;
 use xcr_primitives::{Address, Amount, Hash32};
 
-/// Maximum WOTS+ or hybrid multisig signature bytes accepted on Vault/Legacy actions.
-pub const MAX_VAULT_OR_LEGACY_SIG_BYTES: usize = xcr_crypto::MAX_MULTISIG_SIGNATURE_BYTES;
+/// Maximum WOTS+ or suite-agile hybrid/SLH-DSA-256s multisig signature bytes accepted on
+/// Vault/Legacy actions (`295,204` bytes, `[E-04]`).
+pub const MAX_VAULT_OR_LEGACY_SIG_BYTES: usize = xcr_contracts::wire::MAX_MULTISIG_AGILE_SIG_BYTES;
 /// Maximum pending withdrawals returned in a `VaultInfo` snapshot.
 pub const MAX_VAULT_PENDING_WIRE: usize = 64;
 

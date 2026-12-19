@@ -74,7 +74,12 @@ pub struct LedgerState {
     pub stealth_utxos_total_bits: u128,
     pub miner_balances_total_bits: u128,
     pub locked_contracts_total_bits: u128,
-    pub open_script_vaults_count: u32,
+    /// Exact locked state-rent bonds per canonical object ID (`[C-01]`), ensuring deletion refunds
+    /// can never exceed the originally locked bond even when dynamic bond prices rise.
+    pub state_bond_locks: BTreeMap<Hash32, u128>,
+    /// Cached sum of [`Self::state_bond_locks`] (also folded into [`Self::locked_contracts_total_bits`]).
+    pub state_bonds_total_bits: u128,
+    pub open_script_vaults_count: u64,
     pub max_order_seq: u64,
     pub latest_epoch: EpochId,
     /// `true` once at least one `RecordEpochSettlement` has been applied to this state, allowing
@@ -95,8 +100,14 @@ pub struct LedgerState {
     pub key_bundles: BTreeMap<Address, HybridKeyBundle>,
     /// LRU recency index keeping [`Self::key_bundles`] bounded without altering consensus state.
     pub key_bundle_lru: KeyBundleLru,
-    /// Dense canonical `Address <-> u64` index registry for compact `AccountRef` resolution (`T-01`).
+    /// Retired no-op legacy account index compatibility stub (`[E-03]`, always empty in consensus).
     pub account_index: AccountIndexRegistry,
+    /// Activity-bucketed dormancy expiry index (`(tier, last_touched_epoch, address)`) enabling
+    /// `O(k)` proportional archival selection without scanning active accounts (`[S2-CRIT-1]`).
+    /// Tiers: `0 = empty (balance == 0)`, `1 = dust (0 < balance < DUST_ACCOUNT_THRESHOLD_BITS)`,
+    /// `2 = funded (balance >= DUST_ACCOUNT_THRESHOLD_BITS)`. Query/archival index only (not a
+    /// `state_tree` leaf).
+    pub dormancy_index: BTreeSet<(u8, u64, Address)>,
     pub stealth_utxos: BTreeMap<Address, Amount>,
     pub miner_balances: BTreeMap<Address, Amount>,
     pub vaults: BTreeMap<Address, VaultState>,
@@ -123,8 +134,24 @@ pub struct LedgerState {
     pub polls: BTreeMap<Hash32, StoredPoll>,
     pub poll_delegations: BTreeMap<Address, Address>,
     pub deposit_filters: BTreeMap<Address, StoredDepositFilter>,
-    /// Quantum-safe pool: encoded encrypted notes in tree order.
+    /// Bounded hot DA window of encrypted shielded-pool notes (capped to
+    /// [`crate::ledger_apply::MAX_HOT_POOL_NOTE_CIPHERTEXTS`]; decoupled from consensus
+    /// `state_tree` hashing so validator RAM stays `O(1)` across 100B+ historical notes, `[E-05]`).
     pub pq_pool_notes: Vec<Vec<u8>>,
+    /// Global note index corresponding to `pq_pool_notes[0]` after sliding-window eviction.
+    pub pq_pool_notes_window_start: u64,
+    /// Authoritative consensus counter of total shielded-pool notes appended across all eras
+    /// (`[E-05]`; never derived from `pq_pool_notes.len()`).
+    pub pq_pool_total_notes: u64,
+    /// Authoritative active shielded-pool era index advancing deterministically from
+    /// [`Self::pq_pool_total_notes`] (`[E-05]`).
+    pub pq_pool_active_era: u32,
+    /// Compact `O(1)` running commitment over appended pool note ciphertexts (committed in
+    /// `state_tree` via [`crate::state_leaves::pq_pool_meta_leaf_hash`] instead of per-note blobs).
+    pub pq_pool_note_acc: Hash32,
+    /// Parallel `SHAKE256-384` `BackupNoteTree384` root enabling Year-200 Suite `0x03` emergency
+    /// exit if Goldilocks / RPO-256 weakens (`[E-05]`, `[E-06]`).
+    pub pq_pool_backup_root_384: [u8; 48],
     /// Active spend-anchor roots of the quantum-safe pool: at most
     /// [`crate::ledger_apply::MAX_RECENT_PQ_POOL_ROOTS`] rolling per-tx anchors plus permanent
     /// frozen Era roots.
@@ -181,6 +208,13 @@ pub struct LedgerState {
     /// keys retired at (`release_handover`).
     pub release_handover: crate::release_handover::ReleaseHandoverState,
     pub finalized_legacy_owners: BTreeSet<Address>,
+    /// `O(log N)` secondary index mapping each finalized legacy owner to their finalized legacy IDs
+    /// (`GetFinalizedLegacyByOwner`, eliminating the 4,096-estate linear scan brick `[S5-E4]`).
+    pub finalized_legacies_by_owner: BTreeMap<Address, Vec<Hash32>>,
+    /// Compact rolling commitment over settled finalized legacies evicted from hot RAM (`[C-06]`).
+    pub compacted_legacy_root: Hash32,
+    /// Total count of settled finalized legacies compacted into [`Self::compacted_legacy_root`].
+    pub compacted_legacy_count: u64,
     /// Heirs' claim windows of distributed estates, keyed by the deceased owner
     /// (`legacy_splits::CascadingEstateEscrow`).
     pub estate_escrows: BTreeMap<Address, crate::inheritance::CascadingEstateEscrow>,
@@ -190,8 +224,12 @@ pub struct LedgerState {
     pub archive_roots: BTreeMap<Hash32, u32>,
     /// Root-only cold-archive batch roots (`0 B` hot stub per account, `T-02`).
     pub archived_batch_roots: BTreeMap<Hash32, ArchivedBatchRoot>,
-    /// Global post-archive minimum nonce waterline enforced when reopening absent accounts after
-    /// `RootOnly` cold-archival so evicted accounts cannot have pre-archive fast-path txs replayed.
+    /// Per-account `(revival_epoch, nonce_floor)` recorded upon `RootOnly` revival (`[C-02]`),
+    /// replacing the poisoned global waterline so a high-nonce dust attacker can never brick or
+    /// shift any unrelated account's nonce.
+    pub revived_account_nonces: BTreeMap<Address, (EpochId, u64)>,
+    /// Deprecated legacy global waterline field retained at `0` for wire compatibility (`[C-02]`).
+    /// Never populated or enforced on revival/reopen.
     pub root_only_min_post_archive_nonce: u64,
     /// Highest archival epoch recorded by `RootOnly` cold-archival batches.
     pub root_only_archive_epoch_waterline: EpochId,
@@ -225,18 +263,33 @@ pub struct LedgerState {
     /// the oldest entries first rather than the lexicographically lowest hashes.
     pub finalized_tx_order: crate::shared_set::SharedSet<(EpochId, Hash32)>,
     /// Per-epoch set of `state_tree` leaf keys mutated during `apply_record_in_memory`
-    /// (`Upgrade #13b`). Ephemeral (not a `state_tree` leaf); drained by
-    /// [`Self::take_epoch_state_diff_root`] at epoch boundaries.
+    /// (`Upgrade #13b`). Ephemeral (not a `state_tree` leaf); automatically consumed on epoch
+    /// advance (`OpenSeal`) and drained by [`Self::take_epoch_state_diff_root`] so it never leaks
+    /// across epochs (`[C-06]`).
     pub epoch_mutated_keys: BTreeSet<Hash32>,
+    /// Most recent epoch state-diff Merkle root captured when [`Self::epoch_mutated_keys`] was
+    /// consumed at an epoch boundary (`[C-06]`).
+    pub last_epoch_state_diff_root: Hash32,
     /// Per-era index of hot shielded-pool nullifiers tracked for rolling era compaction
     /// (`Upgrade #15b`).
     pub pq_pool_era_nullifiers: BTreeMap<u32, BTreeSet<Hash32>>,
+    /// Per-era raw 32-byte RPO spend nullifiers (pre-keyed) retained only for active/uncompacted
+    /// eras so compaction can build the exact 128-bit sorted `RetiredEraNullifierSet` gap root
+    /// and immediately free the raw set from hot RAM (`[E-05]`).
+    pub pq_pool_era_raw_nullifiers: BTreeMap<u32, BTreeSet<[u8; 32]>>,
     /// Explicit retirement epoch recorded for each retired shielded-pool era awaiting grace-window
     /// compaction (`Upgrade #15b`).
     pub pq_pool_era_retired_at: BTreeMap<u32, u64>,
     /// Permanent compact archival commitments for shielded-pool eras whose hot nullifiers have
     /// been compacted out of `spent_nullifiers` (`Upgrade #15b`).
     pub retired_era_archives: BTreeMap<u32, RetiredEraRecord>,
+    /// Per-retired-era compacted sorted non-membership nullifier gap roots (`[E-05]`).
+    pub retired_era_nullifier_roots: BTreeMap<u32, [u8; 32]>,
+    /// Per-retired-era frozen note-tree roots (`[E-05]`).
+    pub retired_era_note_roots: BTreeMap<u32, [u8; 32]>,
+    /// One-time nullifiers for era-migration revivals and Suite `0x03` emergency pool exits
+    /// preventing any retired or exited note from being claimed twice (`[E-05]`).
+    pub revival_nullifiers: BTreeSet<[u8; 32]>,
 }
 
 impl LedgerState {
@@ -249,6 +302,8 @@ impl LedgerState {
             stealth_utxos_total_bits: 0,
             miner_balances_total_bits: 0,
             locked_contracts_total_bits: 0,
+            state_bond_locks: BTreeMap::new(),
+            state_bonds_total_bits: 0,
             open_script_vaults_count: 0,
             max_order_seq: 0,
             latest_epoch: EpochId(0),
@@ -261,6 +316,7 @@ impl LedgerState {
             key_bundles: BTreeMap::new(),
             key_bundle_lru: KeyBundleLru::default(),
             account_index: AccountIndexRegistry::new(),
+            dormancy_index: BTreeSet::new(),
             stealth_utxos: BTreeMap::new(),
             miner_balances: BTreeMap::new(),
             vaults: BTreeMap::new(),
@@ -282,6 +338,11 @@ impl LedgerState {
             poll_delegations: BTreeMap::new(),
             deposit_filters: BTreeMap::new(),
             pq_pool_notes: Vec::new(),
+            pq_pool_notes_window_start: 0,
+            pq_pool_total_notes: 0,
+            pq_pool_active_era: 0,
+            pq_pool_note_acc: Hash32::ZERO,
+            pq_pool_backup_root_384: [0u8; 48],
             pq_pool_roots: BTreeSet::new(),
             pq_pool_recent_roots: VecDeque::new(),
             pq_pool_frozen_era_roots: BTreeSet::new(),
@@ -312,9 +373,13 @@ impl LedgerState {
             estate_escrows: BTreeMap::new(),
             release_handover: Default::default(),
             finalized_legacy_owners: BTreeSet::new(),
+            finalized_legacies_by_owner: BTreeMap::new(),
+            compacted_legacy_root: Hash32::ZERO,
+            compacted_legacy_count: 0,
             archived_stubs: BTreeMap::new(),
             archive_roots: BTreeMap::new(),
             archived_batch_roots: BTreeMap::new(),
+            revived_account_nonces: BTreeMap::new(),
             root_only_min_post_archive_nonce: 0,
             root_only_archive_epoch_waterline: EpochId(0),
             dust_swept_bits: 0,
@@ -331,9 +396,14 @@ impl LedgerState {
             finalized_txs: crate::shared_set::SharedSet::new(),
             finalized_tx_order: crate::shared_set::SharedSet::new(),
             epoch_mutated_keys: BTreeSet::new(),
+            last_epoch_state_diff_root: Hash32::ZERO,
             pq_pool_era_nullifiers: BTreeMap::new(),
+            pq_pool_era_raw_nullifiers: BTreeMap::new(),
             pq_pool_era_retired_at: BTreeMap::new(),
             retired_era_archives: BTreeMap::new(),
+            retired_era_nullifier_roots: BTreeMap::new(),
+            retired_era_note_roots: BTreeMap::new(),
+            revival_nullifiers: BTreeSet::new(),
         }
     }
 }
@@ -485,6 +555,222 @@ impl LedgerState {
         if self.finalized_txs.insert(tx_id) {
             self.finalized_tx_order.insert((epoch, tx_id));
         }
+    }
+
+    /// Prunes all epoch-tagged non-nullifier entries in [`Self::finalized_txs`] finalized strictly
+    /// before `cutoff_epoch` (`ep < cutoff_epoch`), keeping `finalized_txs` RAM bounded over
+    /// 1,000 years while preserving consensus replay protection (`spent_nullifiers`, account
+    /// nonces, and the active epoch TTL window, `[C-06]` / `[S2-HIGH-1]`).
+    pub fn prune_finalized_txs_before(&mut self, cutoff_epoch: EpochId) -> usize {
+        let expired: Vec<(EpochId, Hash32)> = self
+            .finalized_tx_order
+            .iter()
+            .take_while(|(ep, _)| *ep < cutoff_epoch)
+            .copied()
+            .collect();
+        let mut pruned = 0usize;
+        for (ep, tx_id) in expired {
+            self.finalized_tx_order.remove(&(ep, tx_id));
+            if !self.spent_nullifiers.contains(&tx_id) && self.finalized_txs.remove(&tx_id) {
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Canonical dormancy tier (`0 = empty`, `1 = dust`, `2 = funded`) for [`Self::dormancy_index`].
+    #[inline]
+    pub const fn account_dormancy_tier(balance: Amount) -> u8 {
+        let bits = balance.bits();
+        if bits == 0 {
+            0
+        } else if bits < crate::archival::DUST_ACCOUNT_THRESHOLD_BITS {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Updates [`Self::dormancy_index`] when an account's `(balance, last_touched_epoch)` changes
+    /// (or when inserting/removing an account).
+    #[inline]
+    pub(crate) fn update_dormancy_index(
+        &mut self,
+        address: Address,
+        old: Option<(Amount, EpochId)>,
+        new: Option<(Amount, EpochId)>,
+    ) {
+        if let Some((bal, ep)) = old {
+            self.dormancy_index
+                .remove(&(Self::account_dormancy_tier(bal), ep.0, address));
+        }
+        if let Some((bal, ep)) = new {
+            self.dormancy_index
+                .insert((Self::account_dormancy_tier(bal), ep.0, address));
+        }
+    }
+
+    /// Rebuilds [`Self::dormancy_index`] from [`Self::accounts`].
+    pub fn rebuild_dormancy_index(&mut self) {
+        self.dormancy_index.clear();
+        for (&addr, sp) in &self.accounts {
+            self.dormancy_index.insert((
+                Self::account_dormancy_tier(sp.state.balance),
+                sp.state.last_touched_epoch.0,
+                addr,
+            ));
+        }
+    }
+
+    /// Records or updates the exact state-rent bond locked for `object_id` (`[C-01]`), updating
+    /// [`Self::state_bond_locks`], [`Self::state_bonds_total_bits`],
+    /// [`Self::locked_contracts_total_bits`], and `state_tree`. Passing `locked_bond_bits == 0`
+    /// releases the lock.
+    pub fn set_state_bond_lock_mem(
+        &mut self,
+        object_id: Hash32,
+        locked_bond_bits: u128,
+        update_acc: bool,
+    ) -> u128 {
+        let old = if locked_bond_bits == 0 {
+            self.state_bond_locks.remove(&object_id)
+        } else {
+            self.state_bond_locks.insert(object_id, locked_bond_bits)
+        };
+        let old_bits = old.unwrap_or(0);
+        self.state_bonds_total_bits = self
+            .state_bonds_total_bits
+            .saturating_sub(old_bits)
+            .saturating_add(locked_bond_bits);
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_bits)
+            .saturating_add(locked_bond_bits);
+        if update_acc && old_bits != locked_bond_bits {
+            let old_h = (old_bits > 0)
+                .then(|| crate::state_leaves::state_bond_lock_leaf_hash(&object_id, old_bits));
+            let new_h = (locked_bond_bits > 0).then(|| {
+                crate::state_leaves::state_bond_lock_leaf_hash(&object_id, locked_bond_bits)
+            });
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        old_bits
+    }
+
+    /// Convenience alias locking `locked_bond_bits` for `object_id` (`[C-01]`).
+    #[inline]
+    pub fn lock_state_bond_mem(
+        &mut self,
+        object_id: Hash32,
+        locked_bond_bits: u128,
+        update_acc: bool,
+    ) -> u128 {
+        self.set_state_bond_lock_mem(object_id, locked_bond_bits, update_acc)
+    }
+
+    /// Releases the locked state-rent bond for `object_id` and returns the exact originally locked
+    /// amount in bits (`0` if none was recorded), preventing dynamic bond-price refund inflation
+    /// (`[C-01]`).
+    #[inline]
+    pub fn release_state_bond_mem(&mut self, object_id: &Hash32, update_acc: bool) -> u128 {
+        self.set_state_bond_lock_mem(*object_id, 0, update_acc)
+    }
+
+    /// Returns the exact originally locked state-rent bond (in bits) for `object_id`, or `0`.
+    #[inline]
+    pub fn locked_state_bond(&self, object_id: &Hash32) -> u128 {
+        self.state_bond_locks.get(object_id).copied().unwrap_or(0)
+    }
+
+    /// Appends [`crate::WalRecord::SetStateBondLock`] records for all non-zero state bond locks.
+    pub fn push_state_bond_locks_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        for (&object_id, &locked_bond_bits) in &self.state_bond_locks {
+            if locked_bond_bits > 0 {
+                out.push(crate::WalRecord::SetStateBondLock {
+                    object_id,
+                    locked_bond_bits,
+                });
+            }
+        }
+    }
+
+    /// Prunes all parallel `lane_nonces` entries belonging to `owner` (called on archival or
+    /// cleanup so dormant accounts never leak `lane_nonces` RAM forever, `[C-06]`), returning the
+    /// number of removed lane entries.
+    pub fn prune_account_lane_nonces(&mut self, owner: &Address, update_acc: bool) -> usize {
+        let lanes: Vec<(u32, u64)> = self
+            .lane_nonces
+            .range((*owner, 0u32)..=(*owner, u32::MAX))
+            .map(|(&(_, lane), &seq)| (lane, seq))
+            .collect();
+        let count = lanes.len();
+        for (lane, seq) in lanes {
+            self.lane_nonces.remove(&(*owner, lane));
+            if update_acc {
+                self.state_tree
+                    .remove(&crate::state_leaves::lane_leaf_hash(owner, lane, seq));
+            }
+        }
+        count
+    }
+
+    /// Evicts all zero-balance entries from [`Self::miner_balances`] (`[C-06]`), returning the
+    /// number of removed entries (zero-balance entries are never committed to `state_tree`).
+    pub fn evict_zero_miner_balances(&mut self) -> usize {
+        let before = self.miner_balances.len();
+        self.miner_balances.retain(|_, amt| !amt.is_zero());
+        before - self.miner_balances.len()
+    }
+
+    /// Sweeps dormant dust/zero entries from [`Self::miner_balances`] whose balance is strictly
+    /// below `dust_threshold` and whose owner is absent from hot `accounts` (`[C-06]`), updating
+    /// `miner_balances_total_bits` and `state_tree` and returning `(swept_count, swept_bits)`.
+    pub fn sweep_dormant_miner_balances(
+        &mut self,
+        dust_threshold: Amount,
+        max_sweep: usize,
+        update_acc: bool,
+    ) -> (usize, u128) {
+        if max_sweep == 0 {
+            return (0, 0);
+        }
+        let victims: Vec<(Address, Amount)> = self
+            .miner_balances
+            .iter()
+            .filter(|&(addr, &amt)| {
+                amt.is_zero() || (amt < dust_threshold && !self.accounts.contains_key(addr))
+            })
+            .take(max_sweep)
+            .map(|(&addr, &amt)| (addr, amt))
+            .collect();
+        let mut swept_bits = 0u128;
+        for (addr, amt) in &victims {
+            self.miner_balances.remove(addr);
+            if !amt.is_zero() {
+                self.miner_balances_total_bits =
+                    self.miner_balances_total_bits.saturating_sub(amt.bits());
+                swept_bits = swept_bits.saturating_add(amt.bits());
+                if update_acc {
+                    self.state_tree
+                        .remove(&crate::state_leaves::miner_balance_leaf_hash(addr, *amt));
+                }
+            }
+        }
+        (victims.len(), swept_bits)
+    }
+
+    /// Post-seal hygiene hook (`[C-06]`): deterministically consumes `epoch_mutated_keys` into
+    /// [`Self::last_epoch_state_diff_root`], evicts zero `miner_balances`, and optionally prunes
+    /// non-nullifier `finalized_txs` older than `finalized_tx_cutoff_epoch`.
+    pub fn run_post_seal_hygiene(
+        &mut self,
+        finalized_tx_cutoff_epoch: Option<EpochId>,
+    ) -> (Hash32, usize, usize) {
+        let diff_root = self.take_epoch_state_diff_root();
+        let zero_miners = self.evict_zero_miner_balances();
+        let pruned_txs =
+            finalized_tx_cutoff_epoch.map_or(0, |cutoff| self.prune_finalized_txs_before(cutoff));
+        (diff_root, zero_miners, pruned_txs)
     }
 
     /// Appends a [`crate::WalRecord::UpsertSwapOffer`] snapshot record for every active swap offer.

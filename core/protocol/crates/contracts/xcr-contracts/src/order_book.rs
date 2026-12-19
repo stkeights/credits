@@ -63,6 +63,30 @@ pub struct BatchAuctionOrder {
     pub fee_bits: u128,
 }
 
+impl BatchAuctionOrder {
+    /// Checked order notional `units * limit_price_bits`, returning `None` on `u128` overflow
+    /// (`[H-07]`).
+    #[inline]
+    pub const fn checked_notional_bits(&self) -> Option<u128> {
+        self.units.checked_mul(self.limit_price_bits)
+    }
+
+    /// Validates admission bounds: `units > 0`, `limit_price_bits > 0`, and neither
+    /// `units * limit_price_bits` nor `notional + fee_bits` overflows `u128` (`[H-07]`).
+    pub fn validate(&self) -> Result<u128, &'static str> {
+        if self.units == 0 || self.limit_price_bits == 0 {
+            return Err("batch auction order units and limit_price_bits must be > 0");
+        }
+        let notional = self
+            .checked_notional_bits()
+            .ok_or("batch auction order notional units * limit_price_bits overflows u128")?;
+        notional
+            .checked_add(self.fee_bits)
+            .ok_or("batch auction order notional + fee_bits overflows u128")?;
+        Ok(notional)
+    }
+}
+
 /// Deterministic fill produced by [`clear_uniform_price_batch_auction`] at the single uniform
 /// clearing price.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +98,14 @@ pub struct BatchAuctionFill {
     pub clearing_price_bits: u128,
 }
 
+impl BatchAuctionFill {
+    /// Checked settlement notional `filled_units * clearing_price_bits` (`[H-07]`).
+    #[inline]
+    pub const fn checked_notional_bits(&self) -> Option<u128> {
+        self.filled_units.checked_mul(self.clearing_price_bits)
+    }
+}
+
 /// Output of [`clear_uniform_price_batch_auction`]: single uniform clearing price, exact matched
 /// unit volume, and canonically ordered per-order fills.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +113,15 @@ pub struct BatchAuctionClearResult {
     pub clearing_price_bits: u128,
     pub total_matched_units: u128,
     pub fills: Vec<BatchAuctionFill>,
+}
+
+impl BatchAuctionClearResult {
+    /// Checked total single-side cleared notional `total_matched_units * clearing_price_bits`.
+    #[inline]
+    pub const fn total_notional_bits(&self) -> Option<u128> {
+        self.total_matched_units
+            .checked_mul(self.clearing_price_bits)
+    }
 }
 
 /// Allocates `target_units` across `side_orders` (already grouped in price-priority order, with
@@ -93,6 +134,7 @@ fn allocate_batch_side(
     out_fills: &mut Vec<BatchAuctionFill>,
 ) -> Result<(), &'static str> {
     let mut remaining = target_units;
+    let mut cumulative_notional = 0u128;
     let mut i = 0usize;
     while i < side_orders.len() && remaining > 0 {
         let price = side_orders[i].limit_price_bits;
@@ -107,6 +149,13 @@ fn allocate_batch_side(
         let level = &side_orders[start..i];
         if remaining >= level_total {
             for ord in level {
+                let fill_notional = ord
+                    .units
+                    .checked_mul(clearing_price_bits)
+                    .ok_or("batch auction fill notional overflow")?;
+                cumulative_notional = cumulative_notional
+                    .checked_add(fill_notional)
+                    .ok_or("batch auction cumulative side notional overflow")?;
                 out_fills.push(BatchAuctionFill {
                     order_id: ord.order_id,
                     owner: ord.owner,
@@ -115,7 +164,9 @@ fn allocate_batch_side(
                     clearing_price_bits,
                 });
             }
-            remaining -= level_total;
+            remaining = remaining
+                .checked_sub(level_total)
+                .ok_or("batch auction remaining volume underflow")?;
         } else {
             let mut shares: Vec<(usize, u128, u128)> = Vec::with_capacity(level.len());
             let mut allocated_sum = 0u128;
@@ -147,12 +198,23 @@ fn allocate_batch_side(
                     break;
                 }
                 if shares[idx].1 < level[idx].units {
-                    shares[idx].1 += 1;
-                    leftover -= 1;
+                    shares[idx].1 = shares[idx]
+                        .1
+                        .checked_add(1)
+                        .ok_or("batch auction pro-rata remainder overflow")?;
+                    leftover = leftover
+                        .checked_sub(1)
+                        .ok_or("batch auction leftover underflow")?;
                 }
             }
             for (idx, filled, _) in shares {
                 if filled > 0 {
+                    let fill_notional = filled
+                        .checked_mul(clearing_price_bits)
+                        .ok_or("batch auction fill notional overflow")?;
+                    cumulative_notional = cumulative_notional
+                        .checked_add(fill_notional)
+                        .ok_or("batch auction cumulative side notional overflow")?;
                     let ord = &level[idx];
                     out_fills.push(BatchAuctionFill {
                         order_id: ord.order_id,
@@ -177,7 +239,8 @@ fn allocate_batch_side(
 /// `order_id` ascending) and pro-rata fills at the marginal price level.
 ///
 /// Order-permutation invariant: any permutation of `orders` produces bit-for-bit identical output,
-/// eliminating intra-epoch front-running and sandwich MEV.
+/// eliminating intra-epoch front-running and sandwich MEV. Enforces checked `u128` notional
+/// arithmetic across order admission, clearing, and per-fill settlement (`[H-07]`).
 pub fn clear_uniform_price_batch_auction(
     orders: &[BatchAuctionOrder],
 ) -> Result<BatchAuctionClearResult, &'static str> {
@@ -194,9 +257,7 @@ pub fn clear_uniform_price_batch_auction(
 
     let mut canonical: Vec<BatchAuctionOrder> = orders.to_vec();
     for ord in &canonical {
-        if ord.units == 0 || ord.limit_price_bits == 0 {
-            return Err("batch auction order units and limit_price_bits must be > 0");
-        }
+        ord.validate()?;
     }
     canonical.sort_by(|a, b| a.order_id.as_bytes().cmp(b.order_id.as_bytes()));
     if canonical.windows(2).any(|w| w[0].order_id == w[1].order_id) {
@@ -253,7 +314,9 @@ pub fn clear_uniform_price_batch_auction(
         let mut b_vol = 0u128;
         for b in &bids {
             if b.limit_price_bits >= p {
-                b_vol += b.units;
+                b_vol = b_vol
+                    .checked_add(b.units)
+                    .ok_or("batch auction bid cumulative volume overflow")?;
             } else {
                 break;
             }
@@ -261,7 +324,9 @@ pub fn clear_uniform_price_batch_auction(
         let mut s_vol = 0u128;
         for a in &asks {
             if a.limit_price_bits <= p {
-                s_vol += a.units;
+                s_vol = s_vol
+                    .checked_add(a.units)
+                    .ok_or("batch auction ask cumulative volume overflow")?;
             } else {
                 break;
             }
@@ -289,7 +354,15 @@ pub fn clear_uniform_price_batch_auction(
         });
     }
 
-    let clearing_price_bits = p_lo + (p_hi - p_lo) / 2;
+    let clearing_price_bits = p_lo
+        .checked_add((p_hi - p_lo) / 2)
+        .ok_or("batch auction clearing price overflow")?;
+    // Guarantee total cleared settlement notional (`best_volume * clearing_price_bits`) fits u128
+    // before emitting fills so downstream bid/ask settlement can never overflow (`[H-07]`).
+    best_volume.checked_mul(clearing_price_bits).ok_or(
+        "batch auction cleared notional total_matched_units * clearing_price_bits overflows u128",
+    )?;
+
     let eligible_bids: Vec<BatchAuctionOrder> = bids
         .into_iter()
         .filter(|b| b.limit_price_bits >= clearing_price_bits)
@@ -627,5 +700,95 @@ mod tests {
             clear_uniform_price_batch_auction(&[mk(1, true, 100, 10), mk(1, false, 100, 10)])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn batch_auction_rejects_u128_notional_overflows_without_panicking() {
+        let mk =
+            |id_byte: u8, is_bid: bool, price: u128, units: u128, fee: u128| BatchAuctionOrder {
+                order_id: Hash32([id_byte; 32]),
+                owner: Address::from_bytes([id_byte; 32]),
+                is_bid,
+                limit_price_bits: price,
+                units,
+                fee_bits: fee,
+            };
+
+        // 1. Direct `units * limit_price_bits` overflow on `u128::MAX` rejects cleanly.
+        let huge_bid = mk(1, true, u128::MAX, 2, 0);
+        assert!(huge_bid.validate().is_err());
+        let normal_ask = mk(2, false, 1, 2, 0);
+        assert!(clear_uniform_price_batch_auction(&[huge_bid, normal_ask]).is_err());
+
+        // 2. `2^70 * 2^70` overflows `u128` -> rejected cleanly without panic or wrap.
+        let big_bid = mk(3, true, 1u128 << 70, 1u128 << 70, 0);
+        let big_ask = mk(4, false, 1, 1u128 << 70, 0);
+        assert!(clear_uniform_price_batch_auction(&[big_bid, big_ask]).is_err());
+
+        // 3. `notional + fee_bits` overflow rejected at admission.
+        let fee_overflow = mk(5, true, u128::MAX, 1, 1);
+        assert!(fee_overflow.validate().is_err());
+        assert!(clear_uniform_price_batch_auction(&[fee_overflow, mk(6, false, 1, 1, 0)]).is_err());
+
+        // 4. Multi-order aggregate clearing notional overflow:
+        //    Each order individually satisfies `units * limit_price_bits <= u128::MAX` (`2e38 <= 3.4e38`),
+        //    yet cleared `total_matched_units * clearing_price_bits` = `4e38 > u128::MAX`!
+        let bid_a = mk(
+            10,
+            true,
+            10_000_000_000_000_000_000,
+            20_000_000_000_000_000_000,
+            0,
+        );
+        let bid_b = mk(
+            11,
+            true,
+            10_000_000_000_000_000_000,
+            20_000_000_000_000_000_000,
+            0,
+        );
+        let ask_c = mk(
+            12,
+            false,
+            10_000_000_000_000_000_000,
+            20_000_000_000_000_000_000,
+            0,
+        );
+        let ask_d = mk(
+            13,
+            false,
+            10_000_000_000_000_000_000,
+            20_000_000_000_000_000_000,
+            0,
+        );
+        assert!(bid_a.validate().is_ok());
+        assert!(bid_b.validate().is_ok());
+        assert!(ask_c.validate().is_ok());
+        assert!(ask_d.validate().is_ok());
+        assert!(clear_uniform_price_batch_auction(&[bid_a, bid_b, ask_c, ask_d]).is_err());
+
+        // 5. Large valid non-overflowing auction succeeds and reports exact checked notionals.
+        let safe_bid = mk(
+            20,
+            true,
+            1_000_000_000_000_000_000,
+            100_000_000_000_000_000_000,
+            5,
+        );
+        let safe_ask = mk(
+            21,
+            false,
+            1_000_000_000_000_000_000,
+            100_000_000_000_000_000_000,
+            5,
+        );
+        let res = clear_uniform_price_batch_auction(&[safe_bid, safe_ask]).unwrap();
+        assert_eq!(
+            res.total_notional_bits(),
+            Some(100_000_000_000_000_000_000_000_000_000_000_000_000)
+        );
+        for fill in &res.fills {
+            assert_eq!(fill.checked_notional_bits(), res.total_notional_bits());
+        }
     }
 }

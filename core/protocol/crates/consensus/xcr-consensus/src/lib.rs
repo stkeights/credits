@@ -59,8 +59,8 @@ pub mod vote_batch;
 pub mod work_credit;
 
 pub use vote_batch::{
-    BatchVote, InclusionProof, MAX_VOTE_BATCH, QuorumCertificate, VerifiedVoteCache, VoteBatch,
-    batch_vote_message,
+    BatchVote, InclusionProof, MAX_VOTE_BATCH, MAX_VOTE_SIGNATURE_BYTES, QuorumCertificate,
+    VerifiedVoteCache, VoteBatch, batch_vote_message,
 };
 
 pub use btc_genesis::{
@@ -73,7 +73,7 @@ pub use btc_genesis::{
     MAINNET_CHECKPOINT_MIN_LEAD_SECS, MAX_BTC_MERKLE_DEPTH, MAX_GENESIS_CHAIN_HEADERS,
     MIN_GENESIS_CHAIN_HEADERS, bitcoin_block_hash_from_hex, bitcoin_header_bits,
     bitcoin_header_time, bitcoin_next_work_required, bitcoin_sha256d, compact_from_bitcoin_target,
-    expand_bitcoin_compact_target, mine_bitcoin_header_for_test,
+    expand_bitcoin_compact_target, min_genesis_seal_time_unix, mine_bitcoin_header_for_test,
     mine_bitcoin_header_with_merkle_for_test, verify_bitcoin_header_pow,
     verify_btc_merkle_inclusion, verify_btc_tx_inclusion, verify_mainnet_genesis_chain,
 };
@@ -96,8 +96,9 @@ pub use fee_floor::{
     TxResourceUsage, VerifyComputeClass, local_contention_multiplier, step_fee_floor,
 };
 pub use genesis_beacon::{
-    GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX, NetworkProfile,
-    PRACTICE_NETWORK_RUN, VerifiableGenesisBeacon,
+    GenesisStandbyStatus, MAINNET_GENESIS_CONVERGENCE_EPOCHS, MAINNET_GENESIS_ISO8601,
+    MAINNET_GENESIS_UNIX, MAINNET_MIN_GENESIS_OPEN_SECS, NetworkProfile, PRACTICE_NETWORK_RUN,
+    TESTNET_GENESIS_CONVERGENCE_EPOCHS, TESTNET_MIN_GENESIS_OPEN_SECS, VerifiableGenesisBeacon,
 };
 pub use governance::{
     DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, DEFAULT_ZOMBIE_VERSION_LAG,
@@ -147,7 +148,8 @@ pub use upgrade_weight_freeze::{
 };
 pub use work_credit::{
     EquivocationPenalty, INACTIVITY_LEAK_START_EPOCHS, MAX_CORRELATION_JAIL_EPOCHS,
-    REPORTER_BOUNTY_BPS, WorkCreditRecord, WorkPerCreditEma, apply_inactivity_leak_weight,
+    MAX_WORK_PER_CREDIT_MICROS, MAX_WORK_PER_CREDIT_MICROS_U128, REPORTER_BOUNTY_BPS,
+    WorkCreditRecord, WorkPerCreditEma, WorkPerCreditEma128, apply_inactivity_leak_weight,
     compute_correlation_jail_epochs,
 };
 

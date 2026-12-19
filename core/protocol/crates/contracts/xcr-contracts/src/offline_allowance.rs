@@ -84,7 +84,8 @@ pub const OFFLINE_CLOCK_SLACK_SECS: u64 = 600;
 /// Prefix of an offline payment's text.
 pub const OFFLINE_PAYMENT_PREFIX: &str = "xcroffline1_";
 
-/// Largest encoded offline payment (a hybrid signature with its key bundle).
+/// Largest encoded offline payment (suite-agile PQ signature up to `MAX_ACCOUNT_SIG_BYTES`,
+/// including `SLH-DSA-256s` `0x07`).
 pub const MAX_OFFLINE_PAYMENT_BYTES: usize = OfflineAllowanceTerms::ENCODED_LEN
     + 4
     + 16
@@ -92,7 +93,7 @@ pub const MAX_OFFLINE_PAYMENT_BYTES: usize = OfflineAllowanceTerms::ENCODED_LEN
     + 32
     + 8
     + 2
-    + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
 /// The terms of an offline allowance, fixed when it is set aside. They travel inside every
 /// payment, so a receiver sees what the payer locked without asking the network.
@@ -302,7 +303,7 @@ impl OfflinePayment {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(MAX_OFFLINE_PAYMENT_BYTES);
+        let mut out = Vec::with_capacity(OfflineAllowanceTerms::ENCODED_LEN + 78 + self.sig.len());
         self.terms.encode_into(&mut out);
         out.extend_from_slice(&self.counter.to_le_bytes());
         out.extend_from_slice(&self.slice_start.bits().to_le_bytes());

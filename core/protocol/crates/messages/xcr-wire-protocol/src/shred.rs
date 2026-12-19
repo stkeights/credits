@@ -33,13 +33,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! `S-03`: Pure-Rust systematic Reed-Solomon erasure coding over `GF(2^8)` (primitive polynomial
-//! `0x11D`: `x^8 + x^4 + x^3 + x^2 + 1`) with per-shred SHA-256 Merkle authentication.
+//! `S-03` / `[E-06]`: Pure-Rust systematic Reed-Solomon erasure coding over `GF(2^8)` (primitive
+//! polynomial `0x11D`: `x^8 + x^4 + x^3 + x^2 + 1`) with per-shred **SHAKE256-256** Merkle
+//! authentication (`domain_hash_shake256_256`) so 1D/2D Data Availability survives a Year-150
+//! SHA-256 break.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[P2P-WIRE-FROZEN]`: Cauchy matrix construction, `GF(2^8)` polynomial (`0x11D`), Merkle
-//!   domains (`XCR.SHRED.LEAF.V1` / `XCR.SHRED.NODE.V1`), and [`Shred`] wire layout must stay
-//!   identical across peers for authenticated erasure-coded blob reconstruction.
+//! - `[P2P-WIRE-FROZEN]`: Cauchy matrix construction, `GF(2^8)` polynomial (`0x11D`), SHAKE256
+//!   Merkle domains (`XCR.SHRED.LEAF.SHAKE256.V2` / `XCR.SHRED.NODE.SHAKE256.V2`), and [`Shred`]
+//!   wire layout must stay identical across peers for authenticated erasure-coded blob
+//!   reconstruction.
 //!
 //! Splits a blob into `k` systematic data shreds and `m` Cauchy parity shreds (`k + m <= 255`)
 //! bound to a canonical batch `merkle_root`. Every [`Shred`] carries its Merkle inclusion proof
@@ -49,7 +52,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use xcr_crypto::{ct_eq_slice, domain_hash};
+use xcr_crypto::{ct_eq_slice, domain_hash_shake256_256};
 
 /// Primitive polynomial for `GF(2^8)`: `x^8 + x^4 + x^3 + x^2 + 1`.
 const GF_POLY: u16 = 0x11D;
@@ -57,14 +60,18 @@ const GF_POLY: u16 = 0x11D;
 /// Maximum total shreds (`k + m`) supported by `GF(2^8)` Cauchy Reed-Solomon coding.
 pub const MAX_TOTAL_SHREDS: usize = 255;
 
-/// Canonical wire format version for [`Shred`].
-pub const SHRED_WIRE_VERSION: u8 = 1;
+/// Canonical wire format version for [`Shred`] (`V2`: SHAKE256-256 Merkle commitments, `[E-06]`).
+pub const SHRED_WIRE_VERSION: u8 = 2;
 
-/// Domain-separation tag for shred Merkle tree leaves (`SHA-256` via [`domain_hash`]).
-pub const SHRED_LEAF_DOMAIN: &str = "XCR.SHRED.LEAF.V1";
+/// Cryptographic hash suite identifier for SHAKE256-256 shred & 2D DA commitments (`[E-06]`).
+pub const SHRED_HASH_SUITE_SHAKE256: u8 = 0x02;
 
-/// Domain-separation tag for shred Merkle tree internal nodes (`SHA-256` via [`domain_hash`]).
-pub const SHRED_NODE_DOMAIN: &str = "XCR.SHRED.NODE.V1";
+/// Domain-separation tag for shred Merkle tree leaves (`SHAKE256-256` via [`domain_hash_shake256_256`]).
+pub const SHRED_LEAF_DOMAIN: &str = "XCR.SHRED.LEAF.SHAKE256.V2";
+
+/// Domain-separation tag for shred Merkle tree internal nodes (`SHAKE256-256` via
+/// [`domain_hash_shake256_256`]).
+pub const SHRED_NODE_DOMAIN: &str = "XCR.SHRED.NODE.SHAKE256.V2";
 
 /// Maximum Merkle proof depth (`ceil(log2(MAX_TOTAL_SHREDS)) = 8`).
 pub const MAX_MERKLE_PROOF_DEPTH: usize = 8;
@@ -113,21 +120,21 @@ const fn expected_merkle_depth(total: usize) -> usize {
     }
 }
 
-/// Computes the domain-separated SHA-256 leaf hash (`XCR.SHRED.LEAF.V1`) binding the shred's
-/// index, batch parameters `(k, m, total_len)`, and `payload`.
+/// Computes the domain-separated SHAKE256-256 leaf hash (`XCR.SHRED.LEAF.SHAKE256.V2`) binding
+/// the shred's index, batch parameters `(k, m, total_len)`, and `payload`.
 #[inline]
 pub fn shred_leaf_hash(index: u8, k: u8, m: u8, total_len: u32, payload: &[u8]) -> [u8; 32] {
-    domain_hash(
+    domain_hash_shake256_256(
         SHRED_LEAF_DOMAIN,
         &[&[index], &[k], &[m], &total_len.to_le_bytes(), payload],
     )
     .0
 }
 
-/// Computes the domain-separated SHA-256 internal node hash (`XCR.SHRED.NODE.V1`).
+/// Computes the domain-separated SHAKE256-256 internal node hash (`XCR.SHRED.NODE.SHAKE256.V2`).
 #[inline]
 pub fn shred_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    domain_hash(SHRED_NODE_DOMAIN, &[left, right]).0
+    domain_hash_shake256_256(SHRED_NODE_DOMAIN, &[left, right]).0
 }
 
 /// Builds all levels of the canonical binary SHA-256 Merkle tree over `leaves` (`!leaves.is_empty()`).
@@ -604,29 +611,31 @@ pub const MAX_DA_2D_K: usize = 64;
 /// Maximum Merkle proof depth for a 2D DA row, column, or root tree (`ceil(log2(128)) = 7`).
 pub const MAX_DA_2D_MERKLE_PROOF_DEPTH: usize = 7;
 
-/// Domain-separation tag for 2D DA row Merkle leaves (`SHA-256` via [`domain_hash`]).
-pub const DA2D_ROW_LEAF_DOMAIN: &str = "XCR.DA2D.ROW_LEAF.V1";
+/// Domain-separation tag for 2D DA row Merkle leaves (`SHAKE256-256` via
+/// [`domain_hash_shake256_256`]).
+pub const DA2D_ROW_LEAF_DOMAIN: &str = "XCR.DA2D.ROW_LEAF.SHAKE256.V2";
 
-/// Domain-separation tag for 2D DA column Merkle leaves (`SHA-256` via [`domain_hash`]).
-pub const DA2D_COL_LEAF_DOMAIN: &str = "XCR.DA2D.COL_LEAF.V1";
+/// Domain-separation tag for 2D DA column Merkle leaves (`SHAKE256-256` via
+/// [`domain_hash_shake256_256`]).
+pub const DA2D_COL_LEAF_DOMAIN: &str = "XCR.DA2D.COL_LEAF.SHAKE256.V2";
 
-/// Domain-separation tag for leaves of the 2D DA row-roots Merkle tree.
-pub const DA2D_ROW_ROOT_LEAF_DOMAIN: &str = "XCR.DA2D.ROW_ROOT_LEAF.V1";
+/// Domain-separation tag for leaves of the 2D DA row-roots Merkle tree (`SHAKE256-256`).
+pub const DA2D_ROW_ROOT_LEAF_DOMAIN: &str = "XCR.DA2D.ROW_ROOT_LEAF.SHAKE256.V2";
 
-/// Domain-separation tag for leaves of the 2D DA column-roots Merkle tree.
-pub const DA2D_COL_ROOT_LEAF_DOMAIN: &str = "XCR.DA2D.COL_ROOT_LEAF.V1";
+/// Domain-separation tag for leaves of the 2D DA column-roots Merkle tree (`SHAKE256-256`).
+pub const DA2D_COL_ROOT_LEAF_DOMAIN: &str = "XCR.DA2D.COL_ROOT_LEAF.SHAKE256.V2";
 
-/// Domain-separation tag for internal nodes of all 2D DA Merkle trees.
-pub const DA2D_NODE_DOMAIN: &str = "XCR.DA2D.NODE.V1";
+/// Domain-separation tag for internal nodes of all 2D DA Merkle trees (`SHAKE256-256`).
+pub const DA2D_NODE_DOMAIN: &str = "XCR.DA2D.NODE.SHAKE256.V2";
 
-/// Domain-separation tag for the 2D DA matrix root commitment.
-pub const DA2D_COMMIT_DOMAIN: &str = "XCR.DA2D.COMMIT.V1";
+/// Domain-separation tag for the 2D DA matrix root commitment (`SHAKE256-256`).
+pub const DA2D_COMMIT_DOMAIN: &str = "XCR.DA2D.COMMIT.SHAKE256.V2";
 
-/// Computes the domain-separated SHA-256 leaf hash (`XCR.DA2D.ROW_LEAF.V1`) for cell `(row, col)`
-/// inside row `row`'s Merkle tree.
+/// Computes the domain-separated SHAKE256-256 leaf hash (`XCR.DA2D.ROW_LEAF.SHAKE256.V2`) for
+/// cell `(row, col)` inside row `row`'s Merkle tree.
 #[inline]
 pub fn da2d_row_leaf_hash(k: usize, row: u16, col: u16, cell: &[u8]) -> [u8; 32] {
-    domain_hash(
+    domain_hash_shake256_256(
         DA2D_ROW_LEAF_DOMAIN,
         &[
             &(k as u16).to_le_bytes(),
@@ -638,11 +647,11 @@ pub fn da2d_row_leaf_hash(k: usize, row: u16, col: u16, cell: &[u8]) -> [u8; 32]
     .0
 }
 
-/// Computes the domain-separated SHA-256 leaf hash (`XCR.DA2D.COL_LEAF.V1`) for cell `(row, col)`
-/// inside column `col`'s Merkle tree.
+/// Computes the domain-separated SHAKE256-256 leaf hash (`XCR.DA2D.COL_LEAF.SHAKE256.V2`) for
+/// cell `(row, col)` inside column `col`'s Merkle tree.
 #[inline]
 pub fn da2d_col_leaf_hash(k: usize, row: u16, col: u16, cell: &[u8]) -> [u8; 32] {
-    domain_hash(
+    domain_hash_shake256_256(
         DA2D_COL_LEAF_DOMAIN,
         &[
             &(k as u16).to_le_bytes(),
@@ -654,41 +663,44 @@ pub fn da2d_col_leaf_hash(k: usize, row: u16, col: u16, cell: &[u8]) -> [u8; 32]
     .0
 }
 
-/// Computes the domain-separated SHA-256 leaf hash (`XCR.DA2D.ROW_ROOT_LEAF.V1`) for `row_roots[row]`.
+/// Computes the domain-separated SHAKE256-256 leaf hash (`XCR.DA2D.ROW_ROOT_LEAF.SHAKE256.V2`)
+/// for `row_roots[row]`.
 #[inline]
 pub fn da2d_row_root_leaf_hash(k: usize, row: u16, row_root: &[u8; 32]) -> [u8; 32] {
-    domain_hash(
+    domain_hash_shake256_256(
         DA2D_ROW_ROOT_LEAF_DOMAIN,
         &[&(k as u16).to_le_bytes(), &row.to_le_bytes(), row_root],
     )
     .0
 }
 
-/// Computes the domain-separated SHA-256 leaf hash (`XCR.DA2D.COL_ROOT_LEAF.V1`) for `col_roots[col]`.
+/// Computes the domain-separated SHAKE256-256 leaf hash (`XCR.DA2D.COL_ROOT_LEAF.SHAKE256.V2`)
+/// for `col_roots[col]`.
 #[inline]
 pub fn da2d_col_root_leaf_hash(k: usize, col: u16, col_root: &[u8; 32]) -> [u8; 32] {
-    domain_hash(
+    domain_hash_shake256_256(
         DA2D_COL_ROOT_LEAF_DOMAIN,
         &[&(k as u16).to_le_bytes(), &col.to_le_bytes(), col_root],
     )
     .0
 }
 
-/// Computes the domain-separated SHA-256 internal node hash (`XCR.DA2D.NODE.V1`) for 2D DA trees.
+/// Computes the domain-separated SHAKE256-256 internal node hash (`XCR.DA2D.NODE.SHAKE256.V2`)
+/// for 2D DA trees.
 #[inline]
 pub fn da2d_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    domain_hash(DA2D_NODE_DOMAIN, &[left, right]).0
+    domain_hash_shake256_256(DA2D_NODE_DOMAIN, &[left, right]).0
 }
 
-/// Computes the 2D DA matrix commitment (`XCR.DA2D.COMMIT.V1`) from `k` and the Merkle roots of
-/// the `2k` row roots and `2k` column roots.
+/// Computes the 2D DA matrix commitment (`XCR.DA2D.COMMIT.SHAKE256.V2`) from `k` and the Merkle
+/// roots of the `2k` row roots and `2k` column roots.
 #[inline]
 pub fn da2d_commitment(
     k: usize,
     row_roots_merkle_root: &[u8; 32],
     col_roots_merkle_root: &[u8; 32],
 ) -> [u8; 32] {
-    domain_hash(
+    domain_hash_shake256_256(
         DA2D_COMMIT_DOMAIN,
         &[
             &(k as u16).to_le_bytes(),
@@ -1898,5 +1910,70 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn shred_and_da2d_commitments_use_shake256_not_sha256() {
+        assert_eq!(SHRED_WIRE_VERSION, 2);
+        assert_eq!(SHRED_HASH_SUITE_SHAKE256, 0x02);
+
+        let payload = b"post-sha256-shake256-shred-payload";
+        let leaf = shred_leaf_hash(0, 2, 1, payload.len() as u32, payload);
+        let expected_shake = domain_hash_shake256_256(
+            SHRED_LEAF_DOMAIN,
+            &[
+                &[0u8],
+                &[2u8],
+                &[1u8],
+                &(payload.len() as u32).to_le_bytes(),
+                payload,
+            ],
+        )
+        .0;
+        let legacy_sha256 = xcr_crypto::domain_hash(
+            SHRED_LEAF_DOMAIN,
+            &[
+                &[0u8],
+                &[2u8],
+                &[1u8],
+                &(payload.len() as u32).to_le_bytes(),
+                payload,
+            ],
+        )
+        .0;
+        assert_eq!(leaf, expected_shake);
+        assert_ne!(leaf, legacy_sha256);
+
+        let shreds = encode(payload, 2, 1).unwrap();
+        let wire = shreds[0].encode();
+        assert_eq!(wire[0], SHRED_WIRE_VERSION);
+        let mut v1_wire = wire;
+        v1_wire[0] = 1;
+        assert!(Shred::decode(&v1_wire).is_none());
+
+        let m = Da2DMatrix::encode(payload, 2, 16).unwrap();
+        let row_leaf = da2d_row_leaf_hash(2, 0, 0, &m.cells[0][0]);
+        let expected_row_shake = domain_hash_shake256_256(
+            DA2D_ROW_LEAF_DOMAIN,
+            &[
+                &2u16.to_le_bytes(),
+                &0u16.to_le_bytes(),
+                &0u16.to_le_bytes(),
+                &m.cells[0][0],
+            ],
+        )
+        .0;
+        let legacy_row_sha256 = xcr_crypto::domain_hash(
+            DA2D_ROW_LEAF_DOMAIN,
+            &[
+                &2u16.to_le_bytes(),
+                &0u16.to_le_bytes(),
+                &0u16.to_le_bytes(),
+                &m.cells[0][0],
+            ],
+        )
+        .0;
+        assert_eq!(row_leaf, expected_row_shake);
+        assert_ne!(row_leaf, legacy_row_sha256);
     }
 }

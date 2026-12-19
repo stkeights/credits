@@ -220,8 +220,9 @@ impl MeteredCheque {
     pub const PREFIX: &'static str = "xcrmeter1_";
     /// Length of the fixed body before the drawer's signature.
     pub const BODY_LEN: usize = 32 + 32 + 33 + 32 + 16 + 8 + 33 + 16; // 202 bytes
-    /// Largest encoded cheque (a hybrid drawer signature with its key bundle).
-    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// Largest encoded cheque (suite-agile PQ drawer signature up to `MAX_ACCOUNT_SIG_BYTES`,
+    /// including `SLH-DSA-256s` `0x07`).
+    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
     /// The cheque's id: a hash of every field under the metered cheque's own domain.
     #[allow(clippy::too_many_arguments)]
@@ -509,8 +510,8 @@ impl MeterReading {
     pub const PREFIX: &'static str = "xcrreading1_";
     /// Length of the fixed body before the meter key's signature.
     pub const BODY_LEN: usize = 32 + 16;
-    /// Largest encoded reading (a hybrid signature with its key bundle).
-    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// Largest encoded reading (suite-agile PQ meter signature up to `MAX_ACCOUNT_SIG_BYTES`).
+    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
     /// Signs the next reading with the meter key of `meter_secret`. `last_signed` is the total
     /// of the last reading this device signed for the cheque, if any: a lower total is refused,
@@ -883,7 +884,11 @@ mod tests {
             MeteredCheque::from_uri(&crate::TEST_CHAIN, &uri),
             Some(chk.clone())
         );
-        assert_eq!(chk.to_bytes().len(), MeteredCheque::MAX_RAW_LEN);
+        assert!(chk.to_bytes().len() <= MeteredCheque::MAX_RAW_LEN);
+        assert_eq!(
+            chk.to_bytes().len(),
+            MeteredCheque::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES
+        );
         let r = reading(&chk, 12);
         let uri = r.to_uri();
         assert!(uri.starts_with("xcrreading1_"));

@@ -53,8 +53,15 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroU64;
 
-use xcr_crypto::{domain_hash, domain_hash_384};
+use xcr_crypto::{domain_hash, domain_hash_shake256_384};
 use xcr_primitives::Hash32;
+
+/// Native 384-bit (`48`-byte) Keccak/SHAKE256 digest used as keys and node hashes in
+/// [`RadixMerkleSet384`] (`[E-06]`).
+pub type Digest384 = [u8; 48];
+
+/// Canonical zero 384-bit digest representing an empty [`RadixMerkleSet384`].
+pub const ZERO_DIGEST_384: Digest384 = [0u8; 48];
 
 /// 1-based slab arena node handle (`slot + 1`). Wrapping in [`Option`] eliminates any sentinel
 /// collision with valid indices while supporting up to `u64::MAX - 1` (`~1.84 * 10^19`) nodes.
@@ -802,8 +809,11 @@ impl RadixMerkleSet {
     }
 }
 
-/// Optional incremental 384-bit (`SHA3-384`) variant of [`RadixMerkleSet`] using `u64` 1-based
-/// arena indices so callers needing native 384-bit Merkle roots never scan all leaves linearly.
+/// Native 384-bit (`SHAKE256-384`) incremental compressed binary radix Merkle set (`[E-06]`).
+///
+/// Keyed directly on native 48-byte [`Digest384`] leaf keys (`0..=383` MSB-first crit-bits) and
+/// hashed with `domain_hash_shake256_384`, eliminating every 256-bit SHA-256 collision bottleneck
+/// from 384-bit state commitments while maintaining `u64` 1-based arena handles (`NonZeroU64`).
 #[derive(Clone, Debug)]
 pub struct RadixMerkleSet384 {
     nodes: Arc<Vec<Node384>>,
@@ -813,19 +823,110 @@ pub struct RadixMerkleSet384 {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum NodeKind384 {
+    Leaf {
+        key: Digest384,
+    },
+    Branch {
+        bit_idx: u16,
+        left: NodeIdx,
+        right: NodeIdx,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Node384 {
-    hash: [u8; 48],
-    kind: NodeKind,
+    hash: Digest384,
+    kind: NodeKind384,
 }
 
+/// Computes the native 384-bit domain-separated leaf hash for a 48-byte key (`[E-06]`).
 #[inline]
-fn smt384_leaf_hash(h: &Hash32) -> [u8; 48] {
-    domain_hash_384("XCR.SMT384.LEAF.V1", &[h.as_bytes()])
+pub fn smt384_leaf_hash(key: &Digest384) -> Digest384 {
+    domain_hash_shake256_384("XCR.SMT384.LEAF.V2", &[key])
 }
 
+/// Computes the native 384-bit domain-separated branch hash splitting at `bit_idx` (`0..=383`).
 #[inline]
-fn smt384_branch_hash(bit_idx: u8, left_hash: &[u8; 48], right_hash: &[u8; 48]) -> [u8; 48] {
-    domain_hash_384("XCR.SMT384.BRANCH.V1", &[&[bit_idx], left_hash, right_hash])
+pub fn smt384_branch_hash(
+    bit_idx: u16,
+    left_hash: &Digest384,
+    right_hash: &Digest384,
+) -> Digest384 {
+    domain_hash_shake256_384(
+        "XCR.SMT384.BRANCH.V2",
+        &[&bit_idx.to_le_bytes(), left_hash, right_hash],
+    )
+}
+
+/// Extracts MSB-first bit `bit_idx` (`0..=383`) from a 48-byte [`Digest384`].
+#[inline]
+pub(crate) fn bit_at_384(key: &Digest384, bit_idx: u16) -> bool {
+    let byte = key[(bit_idx >> 3) as usize];
+    let shift = 7 - (bit_idx & 7);
+    ((byte >> shift) & 1) != 0
+}
+
+/// Returns the smallest MSB-first bit index (`0..=383`) where `a` and `b` differ, or `None` if equal.
+#[inline]
+fn first_diff_bit_384(a: &Digest384, b: &Digest384) -> Option<u16> {
+    for word_idx in 0..6usize {
+        let off = word_idx * 8;
+        let wa = u64::from_be_bytes(a[off..off + 8].try_into().unwrap());
+        let wb = u64::from_be_bytes(b[off..off + 8].try_into().unwrap());
+        let xor = wa ^ wb;
+        if xor != 0 {
+            return Some((word_idx as u16) * 64 + (xor.leading_zeros() as u16));
+        }
+    }
+    None
+}
+
+/// One bottom-up branch step in a native 384-bit [`RadixInclusionProof384`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadixProofStep384 {
+    pub bit_idx: u16,
+    pub sibling_is_left: bool,
+    pub sibling_hash: Digest384,
+}
+
+/// Compact `O(log N)` native 384-bit inclusion proof for a [`Digest384`] inside [`RadixMerkleSet384`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadixInclusionProof384 {
+    pub steps: Vec<RadixProofStep384>,
+}
+
+impl RadixInclusionProof384 {
+    /// Verifies that 48-byte `key` is a member of the [`RadixMerkleSet384`] with `expected_root`
+    /// and that split bit indices (`0..=383`) are strictly increasing along root-to-leaf paths.
+    pub fn verify(&self, key: &Digest384, expected_root: &Digest384) -> bool {
+        if *expected_root == ZERO_DIGEST_384 {
+            return false;
+        }
+        let mut cur = smt384_leaf_hash(key);
+        let mut prev_bit: Option<u16> = None;
+        for step in &self.steps {
+            if step.bit_idx >= 384 {
+                return false;
+            }
+            if let Some(child_bit) = prev_bit
+                && step.bit_idx >= child_bit
+            {
+                return false;
+            }
+            let key_goes_right = bit_at_384(key, step.bit_idx);
+            if key_goes_right != step.sibling_is_left {
+                return false;
+            }
+            cur = if key_goes_right {
+                smt384_branch_hash(step.bit_idx, &step.sibling_hash, &cur)
+            } else {
+                smt384_branch_hash(step.bit_idx, &cur, &step.sibling_hash)
+            };
+            prev_bit = Some(step.bit_idx);
+        }
+        &cur == expected_root
+    }
 }
 
 impl Default for RadixMerkleSet384 {
@@ -833,6 +934,14 @@ impl Default for RadixMerkleSet384 {
         Self::new()
     }
 }
+
+impl PartialEq for RadixMerkleSet384 {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.root() == other.root()
+    }
+}
+
+impl Eq for RadixMerkleSet384 {}
 
 impl RadixMerkleSet384 {
     /// Creates an empty [`RadixMerkleSet384`] with root `[0u8; 48]`.
@@ -858,9 +967,9 @@ impl RadixMerkleSet384 {
 
     /// Returns the canonical 384-bit Merkle root in `O(1)`.
     #[inline]
-    pub fn root(&self) -> [u8; 48] {
+    pub fn root(&self) -> Digest384 {
         match self.root_idx {
-            None => [0u8; 48],
+            None => ZERO_DIGEST_384,
             Some(idx) => self.nodes[to_slot(idx)].hash,
         }
     }
@@ -885,12 +994,84 @@ impl RadixMerkleSet384 {
         self.len = 0;
     }
 
-    /// Inserts `key` in `O(log N)`. Returns `true` if newly inserted.
-    pub fn try_insert(&mut self, key: Hash32) -> Result<bool, RadixArenaOverflow> {
+    /// Checks whether 48-byte `key` is present in `O(log N)` bit tests (zero hashes computed).
+    pub fn contains(&self, key: &Digest384) -> bool {
+        let Some(mut cur) = self.root_idx else {
+            return false;
+        };
+        loop {
+            match self.nodes[to_slot(cur)].kind {
+                NodeKind384::Leaf { key: ref k } => return k == key,
+                NodeKind384::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => {
+                    cur = if bit_at_384(key, bit_idx) {
+                        right
+                    } else {
+                        left
+                    };
+                }
+            }
+        }
+    }
+
+    /// Visits every live 48-byte leaf key in deterministic ascending key order.
+    pub fn for_each_leaf(&self, mut f: impl FnMut(Digest384)) {
+        let Some(root) = self.root_idx else {
+            return;
+        };
+        let mut stack = Vec::with_capacity(64);
+        stack.push(root);
+        while let Some(idx) = stack.pop() {
+            match self.nodes[to_slot(idx)].kind {
+                NodeKind384::Leaf { key } => f(key),
+                NodeKind384::Branch { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+        }
+    }
+
+    /// Generates an `O(log N)` native 384-bit inclusion proof for `key`, if present.
+    pub fn prove(&self, key: &Digest384) -> Option<RadixInclusionProof384> {
+        let mut cur = self.root_idx?;
+        let mut steps = Vec::with_capacity(48);
+        loop {
+            match self.nodes[to_slot(cur)].kind {
+                NodeKind384::Leaf { key: ref k } => {
+                    if k != key {
+                        return None;
+                    }
+                    steps.reverse();
+                    return Some(RadixInclusionProof384 { steps });
+                }
+                NodeKind384::Branch {
+                    bit_idx,
+                    left,
+                    right,
+                } => {
+                    let go_right = bit_at_384(key, bit_idx);
+                    let sibling_id = if go_right { left } else { right };
+                    steps.push(RadixProofStep384 {
+                        bit_idx,
+                        sibling_is_left: go_right,
+                        sibling_hash: self.nodes[to_slot(sibling_id)].hash,
+                    });
+                    cur = if go_right { right } else { left };
+                }
+            }
+        }
+    }
+
+    /// Inserts native 48-byte `key` in `O(log N)`. Returns `true` if newly inserted.
+    pub fn try_insert(&mut self, key: Digest384) -> Result<bool, RadixArenaOverflow> {
         let Some(mut cur) = self.root_idx else {
             let id = self.alloc(Node384 {
                 hash: smt384_leaf_hash(&key),
-                kind: NodeKind::Leaf { key },
+                kind: NodeKind384::Leaf { key },
             })?;
             self.root_idx = Some(id);
             self.len = 1;
@@ -898,19 +1079,25 @@ impl RadixMerkleSet384 {
         };
         let rep = loop {
             match self.nodes[to_slot(cur)].kind {
-                NodeKind::Leaf { key: k } => break k,
-                NodeKind::Branch {
+                NodeKind384::Leaf { key: k } => break k,
+                NodeKind384::Branch {
                     bit_idx,
                     left,
                     right,
-                } => cur = if bit_at(&key, bit_idx) { right } else { left },
+                } => {
+                    cur = if bit_at_384(&key, bit_idx) {
+                        right
+                    } else {
+                        left
+                    }
+                }
             }
         };
-        let Some(crit) = first_diff_bit(&key, &rep) else {
+        let Some(crit) = first_diff_bit_384(&key, &rep) else {
             return Ok(false);
         };
         // Ensure both the new leaf and new branch fit before mutating the arena.
-        let free_avail = self.free_list.len() as u64;
+        let free_avail = u64::try_from(self.free_list.len()).unwrap_or(u64::MAX);
         if free_avail < 2 {
             let needed_new = 2 - free_avail;
             let current = u64::try_from(self.nodes.len()).map_err(|_| RadixArenaOverflow)?;
@@ -921,9 +1108,9 @@ impl RadixMerkleSet384 {
                 return Err(RadixArenaOverflow);
             }
         }
-        let mut ancestors = Vec::with_capacity(32);
+        let mut ancestors = Vec::with_capacity(48);
         let mut target = self.root_idx.expect("non-empty");
-        while let NodeKind::Branch {
+        while let NodeKind384::Branch {
             bit_idx,
             left,
             right,
@@ -932,24 +1119,25 @@ impl RadixMerkleSet384 {
             if bit_idx > crit {
                 break;
             }
-            let right_dir = bit_at(&key, bit_idx);
+            debug_assert_ne!(bit_idx, crit);
+            let right_dir = bit_at_384(&key, bit_idx);
             ancestors.push((target, right_dir));
             target = if right_dir { right } else { left };
         }
         let lh_new = smt384_leaf_hash(&key);
         let leaf_id = self.alloc(Node384 {
             hash: lh_new,
-            kind: NodeKind::Leaf { key },
+            kind: NodeKind384::Leaf { key },
         })?;
         let th = self.nodes[to_slot(target)].hash;
-        let (l, r, bh) = if bit_at(&key, crit) {
+        let (l, r, bh) = if bit_at_384(&key, crit) {
             (target, leaf_id, smt384_branch_hash(crit, &th, &lh_new))
         } else {
             (leaf_id, target, smt384_branch_hash(crit, &lh_new, &th))
         };
         let branch_id = self.alloc(Node384 {
             hash: bh,
-            kind: NodeKind::Branch {
+            kind: NodeKind384::Branch {
                 bit_idx: crit,
                 left: l,
                 right: r,
@@ -965,33 +1153,33 @@ impl RadixMerkleSet384 {
         Ok(true)
     }
 
-    /// Inserts `key` in `O(log N)`, returning `true` if newly inserted.
-    pub fn insert(&mut self, key: Hash32) -> bool {
+    /// Inserts native 48-byte `key` in `O(log N)`, returning `true` if newly inserted.
+    pub fn insert(&mut self, key: Digest384) -> bool {
         self.try_insert(key)
             .expect("RadixMerkleSet384 node arena overflow")
     }
 
-    /// Removes `key` from the set in `O(log N)`, collapsing its parent branch and updating hashes.
-    /// Returns `true` if `key` was present and removed, or `false` if absent.
-    pub fn remove(&mut self, key: &Hash32) -> bool {
+    /// Removes 48-byte `key` from the set in `O(log N)`, collapsing its parent branch and updating
+    /// hashes. Returns `true` if `key` was present and removed, or `false` if absent.
+    pub fn remove(&mut self, key: &Digest384) -> bool {
         let Some(mut cur) = self.root_idx else {
             return false;
         };
-        let mut ancestors: Vec<(NodeIdx, bool)> = Vec::with_capacity(32);
+        let mut ancestors: Vec<(NodeIdx, bool)> = Vec::with_capacity(48);
         loop {
             match self.nodes[to_slot(cur)].kind {
-                NodeKind::Leaf { key: ref k } => {
+                NodeKind384::Leaf { key: ref k } => {
                     if k != key {
                         return false;
                     }
                     break;
                 }
-                NodeKind::Branch {
+                NodeKind384::Branch {
                     bit_idx,
                     left,
                     right,
                 } => {
-                    let go_right = bit_at(key, bit_idx);
+                    let go_right = bit_at_384(key, bit_idx);
                     ancestors.push((cur, go_right));
                     cur = if go_right { right } else { left };
                 }
@@ -1005,14 +1193,14 @@ impl RadixMerkleSet384 {
             return true;
         };
         let sibling_id = match self.nodes[to_slot(parent_id)].kind {
-            NodeKind::Branch { left, right, .. } => {
+            NodeKind384::Branch { left, right, .. } => {
                 if went_right {
                     left
                 } else {
                     right
                 }
             }
-            NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
+            NodeKind384::Leaf { .. } => unreachable!("ancestor must be a branch"),
         };
         self.free_node(parent_id);
 
@@ -1025,10 +1213,10 @@ impl RadixMerkleSet384 {
         true
     }
 
-    /// Replaces an optional old leaf digest with an optional new leaf digest, short-circuiting in
-    /// `O(1)` (zero hashes) when `old_key == new_key`.
+    /// Replaces an optional old 48-byte leaf key with an optional new 48-byte leaf key,
+    /// short-circuiting in `O(1)` (zero hashes) when `old_key == new_key`.
     #[inline]
-    pub fn replace(&mut self, old_key: Option<&Hash32>, new_key: Option<Hash32>) {
+    pub fn replace(&mut self, old_key: Option<&Digest384>, new_key: Option<Digest384>) {
         match (old_key, new_key) {
             (Some(old), Some(new)) if *old == new => {}
             (old, new) => {
@@ -1062,7 +1250,7 @@ impl RadixMerkleSet384 {
 
     #[inline]
     fn set_branch_child(&mut self, branch_id: NodeIdx, right_side: bool, child_id: NodeIdx) {
-        if let NodeKind::Branch { left, right, .. } =
+        if let NodeKind384::Branch { left, right, .. } =
             &mut Arc::make_mut(&mut self.nodes)[to_slot(branch_id)].kind
         {
             if right_side {
@@ -1076,12 +1264,12 @@ impl RadixMerkleSet384 {
     fn rehash_ancestors(&mut self, ancestors: &[(NodeIdx, bool)]) {
         for &(branch_id, _) in ancestors.iter().rev() {
             let (bit_idx, left, right) = match self.nodes[to_slot(branch_id)].kind {
-                NodeKind::Branch {
+                NodeKind384::Branch {
                     bit_idx,
                     left,
                     right,
                 } => (bit_idx, left, right),
-                NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
+                NodeKind384::Leaf { .. } => unreachable!("ancestor must be a branch"),
             };
             let lh = self.nodes[to_slot(left)].hash;
             let rh = self.nodes[to_slot(right)].hash;
@@ -1600,17 +1788,45 @@ mod tests {
     }
 
     #[test]
-    fn radix_merkle_set_384_is_order_independent() {
-        let keys: Vec<Hash32> = (0..16u64).map(|i| sample_hash("SMT384", i)).collect();
+    fn radix_merkle_set_384_is_native_48_byte_order_independent_and_splits_past_bit_255() {
+        let keys: Vec<Digest384> = (0..16u64)
+            .map(|i| domain_hash_shake256_384("SMT384.KEY", &[&i.to_le_bytes()]))
+            .collect();
         let mut a = RadixMerkleSet384::new();
         let mut b = RadixMerkleSet384::new();
         for &k in &keys {
             assert!(a.try_insert(k).unwrap());
+            assert!(a.contains(&k));
         }
         for &k in keys.iter().rev() {
             assert!(b.try_insert(k).unwrap());
         }
+        assert_eq!(a, b);
         assert_eq!(a.root(), b.root());
-        assert_ne!(a.root(), [0u8; 48]);
+        assert_ne!(a.root(), ZERO_DIGEST_384);
+        for &k in &keys {
+            let proof = a.prove(&k).expect("384-bit inclusion proof");
+            assert!(proof.verify(&k, &a.root()));
+        }
+
+        // `[E-06]`: Two 48-byte keys sharing identical first 32 bytes (bits 0..255) and differing
+        // ONLY at bit 383 (byte 47 LSB) MUST remain distinct and produce a valid proof splitting
+        // at `bit_idx == 383` (proving zero 256-bit truncation!).
+        let mut k_lo = [0xA5u8; 48];
+        let mut k_hi = [0xA5u8; 48];
+        k_lo[47] &= !1;
+        k_hi[47] |= 1;
+        let mut tail_tree = RadixMerkleSet384::new();
+        assert!(tail_tree.insert(k_lo));
+        assert!(tail_tree.insert(k_hi));
+        assert_eq!(tail_tree.len(), 2);
+        let proof_hi = tail_tree.prove(&k_hi).expect("bit-383 proof");
+        assert_eq!(proof_hi.steps.len(), 1);
+        assert_eq!(proof_hi.steps[0].bit_idx, 383);
+        assert!(proof_hi.verify(&k_hi, &tail_tree.root()));
+        assert!(!proof_hi.verify(&k_lo, &tail_tree.root()));
+        assert!(tail_tree.remove(&k_hi));
+        assert_eq!(tail_tree.len(), 1);
+        assert_eq!(tail_tree.root(), smt384_leaf_hash(&k_lo));
     }
 }

@@ -349,6 +349,10 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_UPSERT_SWAP_OFFER
         || tag == crate::wal_record::TAG_REMOVE_SWAP_OFFER
         || tag == crate::wal_record::TAG_SET_EXTENSION_LOCKED
+        || tag == crate::wal_record::TAG_SET_PQ_POOL_META
+        || tag == crate::wal_record::TAG_UPSERT_LIQUIDITY_POOL_V2
+        || tag == crate::wal_record::TAG_SET_STATE_BOND_LOCK
+        || tag == crate::wal_record::TAG_SET_COMPACTED_LEGACIES
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

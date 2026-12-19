@@ -44,11 +44,12 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use xcr_consensus::{NetworkProfile, SealVote, SealVoteKind};
-use xcr_crypto::{HybridKeyBundle, domain_hash};
+use xcr_crypto::{HybridKeyBundle, HybridKeyBundle87, PublicKey, domain_hash};
 use xcr_ponc::{
-    MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH, MAX_RELAY_RECEIPTS_PER_BUNDLE,
-    MIN_DISTINCT_RELAY_PEERS_DEVNET, MIN_DISTINCT_RELAY_PEERS_MAINNET, RELAY_RECEIPT_DOMAIN,
-    RelayTrafficKind, SignedRelayReceipt, TARGET_GENESIS_MS, TARGET_MAX_MS, compute_receipt_root,
+    MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH, MAX_RELAY_RECEIPT_SIGNATURE_BYTES,
+    MAX_RELAY_RECEIPTS_PER_BUNDLE, MIN_DISTINCT_RELAY_PEERS_DEVNET,
+    MIN_DISTINCT_RELAY_PEERS_MAINNET, RELAY_RECEIPT_DOMAIN, RelayTrafficKind, SignedRelayReceipt,
+    TARGET_GENESIS_MS, TARGET_MAX_MS, compute_receipt_root,
 };
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 use xcr_wire_protocol::p2p::{SealRelayRef, SealReserves};
@@ -254,6 +255,31 @@ pub fn verify_relay_receipt_bundle(
     receipts: &[SignedRelayReceipt],
     receiver_bundles: &BTreeMap<Address, HybridKeyBundle>,
 ) -> Result<Hash32, RelayBundleVerifyError> {
+    let empty_pks = BTreeMap::new();
+    let empty_b87 = BTreeMap::new();
+    verify_relay_receipt_bundle_with_keys(
+        chain,
+        epoch,
+        relay_node,
+        receipts,
+        receiver_bundles,
+        &empty_pks,
+        &empty_b87,
+    )
+}
+
+/// Suite-agile version of [`verify_relay_receipt_bundle`] supporting `HybridSchnorr25519MlDsa65`,
+/// `HybridMlDsa87`, `SLH-DSA-128s`, and post-lattice `SLH-DSA-256s` (`0x07`, `29,857 B`) receipts
+/// up to [`MAX_RELAY_RECEIPT_SIGNATURE_BYTES`] (`36,864 B`) (`[E-04]`).
+pub fn verify_relay_receipt_bundle_with_keys(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    relay_node: Address,
+    receipts: &[SignedRelayReceipt],
+    receiver_bundles: &BTreeMap<Address, HybridKeyBundle>,
+    receiver_pks: &BTreeMap<Address, PublicKey>,
+    receiver_bundles87: &BTreeMap<Address, HybridKeyBundle87>,
+) -> Result<Hash32, RelayBundleVerifyError> {
     if receipts.is_empty() || receipts.len() > MAX_RELAY_RECEIPTS_PER_BUNDLE {
         return Err(RelayBundleVerifyError::Invalid);
     }
@@ -262,15 +288,24 @@ pub fn verify_relay_receipt_bundle(
             || receipt.epoch != epoch
             || receipt.relay_node != relay_node
             || receipt.receiver_node == relay_node
+            || receipt.signature.is_empty()
+            || receipt.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
         {
             return Err(RelayBundleVerifyError::Invalid);
         }
-        let Some(bundle) = receiver_bundles.get(&receipt.receiver_node) else {
+        let bundle = receiver_bundles.get(&receipt.receiver_node);
+        let pk = receiver_pks.get(&receipt.receiver_node);
+        let valid = if let Some(receiver_pk) = pk {
+            let b87 = receiver_bundles87.get(&receipt.receiver_node);
+            receipt.verify_with_public_key(chain, epoch, receiver_pk, bundle, b87, None)
+        } else if let Some(b) = bundle {
+            receipt.verify_with_bundle(chain, epoch, b)
+        } else {
             return Err(RelayBundleVerifyError::MissingReceiverBundle(
                 receipt.receiver_node,
             ));
         };
-        if !receipt.verify_with_bundle(chain, epoch, bundle) {
+        if !valid {
             return Err(RelayBundleVerifyError::Invalid);
         }
     }

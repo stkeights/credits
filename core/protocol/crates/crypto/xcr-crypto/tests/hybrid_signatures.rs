@@ -545,3 +545,107 @@ fn hybrid_ml_dsa_87_and_sig_suite_id_behave_as_specified() {
     assert!(pk.verify_with_key_bundle87(b"cat5", &bare, &bundle, Some(&cache)));
     assert!(!pk.verify_with_key_bundle87(b"other", &bare, &bundle, Some(&cache)));
 }
+
+#[test]
+fn canonical_agile_signature_verifier_accepts_all_pq_suites_including_slh_dsa_256s() {
+    use xcr_crypto::{
+        AgileSigError, AgileStoredKey, MAX_AGILE_SIG_BYTES, PreparedKeyCache,
+        SLH_DSA_256S_WIRE_SIG_BYTES, SlhDsaParams, sign_agile_envelope, verify_agile_signature,
+        verify_agile_signature_bytes,
+    };
+
+    assert_eq!(MAX_AGILE_SIG_BYTES, 36_864);
+    assert_eq!(SLH_DSA_256S_WIRE_SIG_BYTES, 29_857);
+
+    let msg = b"bft-seal-vote|edge-relay-receipt|archival-revive|release-manifest";
+    let cache = PreparedKeyCache::with_capacity(8);
+
+    // 1. HybridSchnorr25519MlDsa65
+    let mut h65 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+    let h65_env = sign_agile_envelope(&mut h65, msg).unwrap();
+    assert!(verify_agile_signature(&h65.public_key(), msg, &h65_env));
+    assert!(!verify_agile_signature(
+        &h65.public_key(),
+        b"tampered",
+        &h65_env
+    ));
+    let h65_bare = h65.sign(msg).to_bytes();
+    assert_eq!(
+        verify_agile_signature_bytes(&h65.public_key(), msg, &h65_bare, None, None),
+        Err(AgileSigError::KeyMaterialRequired)
+    );
+    assert_eq!(
+        verify_agile_signature_bytes(
+            &h65.public_key(),
+            msg,
+            &h65_bare,
+            Some(AgileStoredKey::Hybrid65(h65.hybrid_key_bundle().unwrap())),
+            Some(&cache),
+        ),
+        Ok(())
+    );
+
+    // 2. HybridMlDsa87
+    let mut h87 = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x22; 32]);
+    let h87_env = sign_agile_envelope(&mut h87, msg).unwrap();
+    assert!(verify_agile_signature(&h87.public_key(), msg, &h87_env));
+    let h87_bare = h87.sign(msg).to_bytes();
+    assert_eq!(
+        verify_agile_signature_bytes(
+            &h87.public_key(),
+            msg,
+            &h87_bare,
+            Some(AgileStoredKey::Hybrid87(h87.hybrid_key_bundle87().unwrap())),
+            Some(&cache),
+        ),
+        Ok(())
+    );
+
+    // 3. SLH-DSA-SHAKE-128f (`0x03`)
+    let mut slh128 = Keypair::from_slh_dsa_seed(SlhDsaParams::SHAKE_128F, [0x33; 48]);
+    let slh128_env = sign_agile_envelope(&mut slh128, msg).unwrap();
+    assert!(verify_agile_signature(
+        &slh128.public_key(),
+        msg,
+        &slh128_env
+    ));
+
+    // 4. SLH-DSA-SHAKE-256s (`0x07`, 29,857 B self-contained + raw 29,792 B with stored key)
+    let mut slh256 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x44; 32]);
+    let slh256_env = sign_agile_envelope(&mut slh256, msg).unwrap();
+    assert_eq!(slh256_env.len(), SLH_DSA_256S_WIRE_SIG_BYTES);
+    assert!(verify_agile_signature(
+        &slh256.public_key(),
+        msg,
+        &slh256_env
+    ));
+    assert!(!verify_agile_signature(
+        &slh256.public_key(),
+        b"tampered",
+        &slh256_env
+    ));
+    let raw_pk = slh256.slh_dsa_256s_public_key().unwrap();
+    let raw_sig = &slh256_env[1 + xcr_crypto::SLH_DSA_256S_PK_BYTES..];
+    assert_eq!(
+        verify_agile_signature_bytes(
+            &slh256.public_key(),
+            msg,
+            raw_sig,
+            Some(AgileStoredKey::SlhDsa256s(&raw_pk)),
+            None,
+        ),
+        Ok(())
+    );
+
+    // 5. Classical schemes and oversized payloads are strictly rejected.
+    let mut classical = Keypair::from_seed(SignatureScheme::Ed25519, [0x55; 32]);
+    assert_eq!(
+        sign_agile_envelope(&mut classical, msg),
+        Err(AgileSigError::UnsupportedScheme)
+    );
+    let oversized = vec![0u8; MAX_AGILE_SIG_BYTES + 1];
+    assert_eq!(
+        verify_agile_signature_bytes(&slh256.public_key(), msg, &oversized, None, None),
+        Err(AgileSigError::TooLarge)
+    );
+}

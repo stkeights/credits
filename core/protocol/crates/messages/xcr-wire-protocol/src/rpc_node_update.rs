@@ -45,10 +45,10 @@ use xcr_primitives::Hash32;
 
 pub const MAX_RELEASE_CHUNK_WIRE_BYTES: usize = 32 * 1024;
 pub const MAX_SEED_RELEASE_CHUNK_CAP_BYTES: usize = 65_536;
-/// Largest release manifest text on the wire. A manifest carries one hybrid signature and, for a
-/// `k`-of-`n` release policy, `k` more, each about `10.5 KiB` as hex; `88 KiB` holds a 6-signature
-/// policy and still leaves room for a full chunk in the same packet.
-pub const MAX_RELEASE_MANIFEST_WIRE_BYTES: usize = 88 * 1024;
+/// Largest release manifest text on the wire (`768 KiB`, sized for hex-encoded `SLH-DSA-SHAKE-256s`
+/// (`0x07`) single-signer and 8-of-8 multisig release manifests plus a full `32 KiB` chunk, `[E-04]`).
+pub const MAX_RELEASE_MANIFEST_WIRE_BYTES: usize =
+    crate::release_wire::MAX_NODE_RELEASE_MANIFEST_BYTES;
 pub const MAX_RELEASE_MERKLE_PROOF_LEN: usize = 16;
 const MAX_TRANSPORT_PAYLOAD: usize = crate::MAX_FRAGMENTED_PACKET_BYTES;
 

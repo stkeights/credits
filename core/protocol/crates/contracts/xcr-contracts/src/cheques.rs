@@ -45,7 +45,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
+use xcr_crypto::{
+    Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash,
+    is_agile_pq_scheme, sign_agile_envelope, verify_agile_signature_bytes,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
@@ -69,8 +72,9 @@ impl DigitalCheque {
     pub const PREFIX: &'static str = "xcrcheck1_";
     /// Length of the fixed body before the drawer signature.
     pub const BODY_LEN: usize = 32 + 32 + 1 + 32 + 32 + 16 + 8 + 16; // 169 bytes
-    /// Largest encoded check (hybrid drawer signature with embedded key bundle).
-    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// Largest encoded check (suite-agile PQ drawer signature up to `MAX_ACCOUNT_SIG_BYTES`,
+    /// including `SLH-DSA-256s` `0x07`).
+    pub const MAX_RAW_LEN: usize = Self::BODY_LEN + crate::wire::MAX_ACCOUNT_SIG_BYTES;
 
     pub fn compute_id(
         chain: &ChainDomain,
@@ -94,6 +98,45 @@ impl DigitalCheque {
                 salt,
             ],
         )
+    }
+
+    /// Issues and signs an "up-to-`max_amount`" `DigitalCheque` with an explicit drawer
+    /// `Keypair` (supporting rotated accounts and `SLH-DSA-256s` `0x07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_keypair(
+        chain: &ChainDomain,
+        drawer: Address,
+        drawer_kp: &mut Keypair,
+        payee: Address,
+        max_amount: Amount,
+        expiry_unix: u64,
+        salt: [u8; 16],
+    ) -> Result<Self, &'static str> {
+        if max_amount.is_zero() {
+            return Err("check max_amount must be > 0");
+        }
+        let drawer_pubkey = drawer_kp.public_key();
+        let check_id = Self::compute_id(
+            chain,
+            &drawer,
+            &drawer_pubkey,
+            &payee,
+            max_amount,
+            expiry_unix,
+            &salt,
+        );
+        let drawer_signature_bytes =
+            crate::keys::sign_self_contained(drawer_kp, check_id.as_bytes());
+        Ok(Self {
+            check_id,
+            drawer,
+            drawer_pubkey,
+            payee,
+            max_amount,
+            expiry_unix,
+            salt,
+            drawer_signature_bytes,
+        })
     }
 
     /// Issues and signs an "up-to-`max_amount`" `DigitalCheque` without moving funds yet.
@@ -371,22 +414,30 @@ pub fn check_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u8
 }
 // xcr-rename: keep-end
 
-/// Delay-Tolerant Offline Store-and-Forward Voucher (`Stage-2 #16b`) for interplanetary,
-/// satellite-relay, and disaster-recovery settlement across partitioned networks.
+/// Delay-Tolerant Offline Store-and-Forward Voucher (`Stage-2 #16b`, hardened for `[H-06]`) for
+/// interplanetary, satellite-relay, and disaster-recovery settlement across partitioned networks.
+///
+/// Carries the issuer's [`PublicKey`] and a suite-agile post-quantum cryptographic signature
+/// (up to [`DtnOfflineVoucher::MAX_SIGNATURE_BYTES`] = `36,864` bytes, supporting
+/// `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, and `SLH-DSA-256s` `0x07`) over the
+/// canonical chain-bound [`DtnOfflineVoucher::signing_digest`] committing to `voucher_id`,
+/// `replay_id`, and all settlement terms so offline vouchers cannot be forged across DTN hops.
 ///
 /// Implements a canonical total [`Ord`] merge-priority order so independent partitions reconnecting
 /// after arbitrary delay deterministically resolve conflicting vouchers in the exact same order
 /// (earlier `issued_epoch`, then `tie_breaker`, then `voucher_id`, then remaining fields).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DtnOfflineVoucher {
     pub voucher_id: Hash32,
     pub issuer: Address,
+    pub issuer_pubkey: PublicKey,
     pub recipient: Address,
     pub amount: Amount,
     pub issued_epoch: u64,
     pub valid_until_epoch: u64,
     pub max_hops: u8,
     pub tie_breaker: Hash32,
+    pub signature: Vec<u8>,
 }
 
 impl Ord for DtnOfflineVoucher {
@@ -404,6 +455,16 @@ impl Ord for DtnOfflineVoucher {
             .then_with(|| self.issuer.as_bytes().cmp(other.issuer.as_bytes()))
             .then_with(|| self.recipient.as_bytes().cmp(other.recipient.as_bytes()))
             .then_with(|| self.max_hops.cmp(&other.max_hops))
+            .then_with(|| {
+                (self.issuer_pubkey.scheme as u8).cmp(&(other.issuer_pubkey.scheme as u8))
+            })
+            .then_with(|| {
+                self.issuer_pubkey
+                    .merkle_root
+                    .as_bytes()
+                    .cmp(other.issuer_pubkey.merkle_root.as_bytes())
+            })
+            .then_with(|| self.signature.cmp(&other.signature))
     }
 }
 
@@ -414,8 +475,15 @@ impl PartialOrd for DtnOfflineVoucher {
 }
 
 impl DtnOfflineVoucher {
-    /// Exact canonical encoded byte length (`32 + 32 + 32 + 16 + 8 + 8 + 1 + 32 = 161`).
-    pub const ENCODED_LEN: usize = 32 + 32 + 32 + 16 + 8 + 8 + 1 + 32;
+    /// Domain separation tag for [`Self::signing_digest`].
+    pub const SIGNING_DOMAIN: &'static str = "XCR.DTN_VOUCHER.SIGN.V1";
+    /// Fixed byte length of the unsigned voucher body before `sig_len(4) || signature`:
+    /// `voucher_id(32) + issuer(32) + issuer_pubkey(33) + recipient(32) + amount(16) + issued_epoch(8) + valid_until_epoch(8) + max_hops(1) + tie_breaker(32) = 194`.
+    pub const BODY_LEN: usize = 32 + 32 + 33 + 32 + 16 + 8 + 8 + 1 + 32;
+    /// Maximum allowed issuer signature length (`36,864` bytes, accommodating `SLH-DSA-256s` `0x07`).
+    pub const MAX_SIGNATURE_BYTES: usize = crate::wire::MAX_ACCOUNT_SIG_BYTES;
+    /// Maximum canonical encoded byte length (`BODY_LEN + 4 + MAX_SIGNATURE_BYTES`).
+    pub const MAX_ENCODED_LEN: usize = Self::BODY_LEN + 4 + Self::MAX_SIGNATURE_BYTES;
 
     /// Computes the canonical chain-bound `voucher_id` for a DTN offline voucher.
     #[allow(clippy::too_many_arguments)]
@@ -461,6 +529,108 @@ impl DtnOfflineVoucher {
         )
     }
 
+    /// Canonical chain-domain-separated signing digest binding `voucher_id`, `replay_id`,
+    /// `issuer`, `issuer_pubkey`, `recipient`, `amount`, epoch bounds, `max_hops`, and
+    /// `tie_breaker` (`[H-06]`).
+    pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
+        let replay = self.replay_id();
+        chain_domain_hash(
+            Self::SIGNING_DOMAIN,
+            chain,
+            &[
+                self.voucher_id.as_bytes(),
+                replay.as_bytes(),
+                self.issuer.as_bytes(),
+                &[self.issuer_pubkey.scheme as u8],
+                self.issuer_pubkey.merkle_root.as_bytes(),
+                self.recipient.as_bytes(),
+                &self.amount.bits().to_le_bytes(),
+                &self.issued_epoch.to_le_bytes(),
+                &self.valid_until_epoch.to_le_bytes(),
+                &[self.max_hops],
+                self.tie_breaker.as_bytes(),
+            ],
+        )
+    }
+
+    /// Creates and signs a [`DtnOfflineVoucher`] for `issuer` using any suite-agile stateless PQ
+    /// keypair (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SLH-DSA-256s` `0x07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        chain: &ChainDomain,
+        issuer_kp: &mut Keypair,
+        issuer: Address,
+        recipient: Address,
+        amount: Amount,
+        issued_epoch: u64,
+        valid_until_epoch: u64,
+        max_hops: u8,
+        tie_breaker: Hash32,
+    ) -> Result<Self, &'static str> {
+        if amount.is_zero() {
+            return Err("DTN voucher amount must be > 0");
+        }
+        if valid_until_epoch < issued_epoch {
+            return Err("DTN voucher valid_until_epoch must be >= issued_epoch");
+        }
+        let issuer_pubkey = issuer_kp.public_key();
+        if !is_agile_pq_scheme(issuer_pubkey.scheme) {
+            return Err("DTN voucher issuer key must be a stateless agile PQ scheme");
+        }
+        let voucher_id = Self::compute_voucher_id(
+            chain,
+            &issuer,
+            &recipient,
+            amount,
+            issued_epoch,
+            valid_until_epoch,
+            max_hops,
+            &tie_breaker,
+        );
+        let mut voucher = Self {
+            voucher_id,
+            issuer,
+            issuer_pubkey,
+            recipient,
+            amount,
+            issued_epoch,
+            valid_until_epoch,
+            max_hops,
+            tie_breaker,
+            signature: Vec::new(),
+        };
+        let digest = voucher.signing_digest(chain);
+        voucher.signature = sign_agile_envelope(issuer_kp, digest.as_bytes())
+            .map_err(|_| "failed to sign DTN offline voucher")?;
+        Ok(voucher)
+    }
+
+    /// Convenience wrapper over [`Self::sign`] using `issuer_kp.address()` as `issuer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_for_own_address(
+        chain: &ChainDomain,
+        issuer_kp: &mut Keypair,
+        recipient: Address,
+        amount: Amount,
+        issued_epoch: u64,
+        valid_until_epoch: u64,
+        max_hops: u8,
+        tie_breaker: Hash32,
+    ) -> Result<Self, &'static str> {
+        let issuer = issuer_kp.address();
+        Self::sign(
+            chain,
+            issuer_kp,
+            issuer,
+            recipient,
+            amount,
+            issued_epoch,
+            valid_until_epoch,
+            max_hops,
+            tie_breaker,
+        )
+    }
+
     /// Returns `true` when the voucher has positive amount, valid epoch window, is active at
     /// `current_epoch`, and has not exceeded `max_hops`.
     #[inline]
@@ -472,51 +642,142 @@ impl DtnOfflineVoucher {
             && hop_count <= self.max_hops
     }
 
-    /// Appends canonical bytes (`ENCODED_LEN = 161`) into `out`.
+    /// Cryptographically verifies `voucher_id`, issuer ownership (assuming an unrotated account),
+    /// and the suite-agile issuer signature over [`Self::signing_digest`] (`[H-06]`).
+    ///
+    /// Nodes checking rotated accounts must call [`Self::verify_in`].
+    pub fn verify(&self, chain: &ChainDomain) -> bool {
+        self.verify_in(&crate::key_rotation::NotRotated, chain)
+    }
+
+    /// Cryptographically verifies `self` against the ledger's [`crate::key_rotation::AccountKeys`]
+    /// view, accepting suite-agile PQ signatures up to [`Self::MAX_SIGNATURE_BYTES`] (`36,864 B`,
+    /// including `SLH-DSA-256s` `0x07`).
+    pub fn verify_in(
+        &self,
+        keys: &dyn crate::key_rotation::AccountKeys,
+        chain: &ChainDomain,
+    ) -> bool {
+        if self.amount.is_zero()
+            || self.valid_until_epoch < self.issued_epoch
+            || self.signature.is_empty()
+            || self.signature.len() > Self::MAX_SIGNATURE_BYTES
+        {
+            return false;
+        }
+        if !crate::key_rotation::may_act(keys, &self.issuer, &self.issuer_pubkey) {
+            return false;
+        }
+        let expected_id = Self::compute_voucher_id(
+            chain,
+            &self.issuer,
+            &self.recipient,
+            self.amount,
+            self.issued_epoch,
+            self.valid_until_epoch,
+            self.max_hops,
+            &self.tie_breaker,
+        );
+        if expected_id != self.voucher_id {
+            return false;
+        }
+        let digest = self.signing_digest(chain);
+        verify_agile_signature_bytes(
+            &self.issuer_pubkey,
+            digest.as_bytes(),
+            &self.signature,
+            None,
+            None,
+        )
+        .is_ok()
+    }
+
+    /// Verifies epoch/hop window AND full cryptographic signature validity against `keys`.
+    pub fn verify_at_in(
+        &self,
+        keys: &dyn crate::key_rotation::AccountKeys,
+        chain: &ChainDomain,
+        current_epoch: u64,
+        hop_count: u8,
+    ) -> bool {
+        self.is_valid_at(current_epoch, hop_count) && self.verify_in(keys, chain)
+    }
+
+    /// Appends canonical bytes (`BODY_LEN + 4 + signature.len()`) into `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.voucher_id.as_bytes());
         out.extend_from_slice(self.issuer.as_bytes());
+        out.push(self.issuer_pubkey.scheme as u8);
+        out.extend_from_slice(self.issuer_pubkey.merkle_root.as_bytes());
         out.extend_from_slice(self.recipient.as_bytes());
         out.extend_from_slice(&self.amount.bits().to_le_bytes());
         out.extend_from_slice(&self.issued_epoch.to_le_bytes());
         out.extend_from_slice(&self.valid_until_epoch.to_le_bytes());
         out.push(self.max_hops);
         out.extend_from_slice(self.tie_breaker.as_bytes());
+        out.extend_from_slice(&(self.signature.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.signature);
     }
 
-    /// Encodes `self` into canonical bytes (`ENCODED_LEN = 161`).
+    /// Checked canonical encoding returning `None` if `signature` is empty or exceeds
+    /// [`Self::MAX_SIGNATURE_BYTES`].
+    pub fn try_encode(&self) -> Option<Vec<u8>> {
+        if self.signature.is_empty() || self.signature.len() > Self::MAX_SIGNATURE_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(Self::BODY_LEN + 4 + self.signature.len());
+        self.encode_into(&mut out);
+        Some(out)
+    }
+
+    /// Encodes `self` into canonical bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::ENCODED_LEN);
+        let mut out = Vec::with_capacity(Self::BODY_LEN + 4 + self.signature.len());
         self.encode_into(&mut out);
         out
     }
 
-    /// Decodes a [`DtnOfflineVoucher`] at `*pos`, leaving `*pos` unchanged on failure.
+    /// Decodes a [`DtnOfflineVoucher`] at `*pos`, rejecting empty/oversized signatures, unknown
+    /// signature schemes, and truncated inputs; leaves `*pos` unchanged on failure.
     pub fn decode_at(bytes: &[u8], pos: &mut usize) -> Option<Self> {
-        let end = pos.checked_add(Self::ENCODED_LEN)?;
-        let slice = bytes.get(*pos..end)?;
+        let header_end = pos.checked_add(Self::BODY_LEN + 4)?;
+        let slice = bytes.get(*pos..header_end)?;
         let voucher_id = Hash32::from_bytes(slice[0..32].try_into().ok()?);
         let issuer = Address::from_bytes(slice[32..64].try_into().ok()?);
-        let recipient = Address::from_bytes(slice[64..96].try_into().ok()?);
-        let amount = Amount::from_bits(u128::from_le_bytes(slice[96..112].try_into().ok()?));
-        let issued_epoch = u64::from_le_bytes(slice[112..120].try_into().ok()?);
-        let valid_until_epoch = u64::from_le_bytes(slice[120..128].try_into().ok()?);
-        let max_hops = slice[128];
-        let tie_breaker = Hash32::from_bytes(slice[129..161].try_into().ok()?);
+        let scheme = SignatureScheme::from_u8(slice[64])?;
+        let merkle_root = Hash32::from_bytes(slice[65..97].try_into().ok()?);
+        let recipient = Address::from_bytes(slice[97..129].try_into().ok()?);
+        let amount = Amount::from_bits(u128::from_le_bytes(slice[129..145].try_into().ok()?));
+        let issued_epoch = u64::from_le_bytes(slice[145..153].try_into().ok()?);
+        let valid_until_epoch = u64::from_le_bytes(slice[153..161].try_into().ok()?);
+        let max_hops = slice[161];
+        let tie_breaker = Hash32::from_bytes(slice[162..194].try_into().ok()?);
+        let sig_len = u32::from_le_bytes(slice[194..198].try_into().ok()?) as usize;
+        if sig_len == 0 || sig_len > Self::MAX_SIGNATURE_BYTES {
+            return None;
+        }
+        let end = header_end.checked_add(sig_len)?;
+        let signature = bytes.get(header_end..end)?.to_vec();
         *pos = end;
         Some(Self {
             voucher_id,
             issuer,
+            issuer_pubkey: PublicKey {
+                scheme,
+                merkle_root,
+            },
             recipient,
             amount,
             issued_epoch,
             valid_until_epoch,
             max_hops,
             tie_breaker,
+            signature,
         })
     }
 
-    /// Decodes a canonical [`DtnOfflineVoucher`], rejecting short inputs and trailing bytes.
+    /// Decodes a canonical [`DtnOfflineVoucher`], rejecting short inputs, missing/oversized
+    /// signatures, and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let voucher = Self::decode_at(bytes, &mut pos)?;
@@ -592,54 +853,81 @@ mod tests {
     }
 
     #[test]
-    fn dtn_offline_voucher_roundtrip_merge_priority_and_replay_id() {
-        let issuer = Address::from_bytes([0x10; 32]);
+    fn dtn_offline_voucher_roundtrip_merge_priority_signature_and_replay_id() {
+        let mut issuer_kp = crate::keys::account_keypair(&[0x10; 32]);
         let recipient = Address::from_bytes([0x20; 32]);
-        let mk = |issued_epoch: u64, tie: u8| {
+        let mut mk = |issued_epoch: u64, tie: u8| {
             let tie_breaker = Hash32([tie; 32]);
             let amount = Amount::from_bits(5_000);
             let valid_until_epoch = issued_epoch + 1_000;
-            let voucher_id = DtnOfflineVoucher::compute_voucher_id(
+            DtnOfflineVoucher::sign_for_own_address(
                 &crate::TEST_CHAIN,
-                &issuer,
-                &recipient,
-                amount,
-                issued_epoch,
-                valid_until_epoch,
-                8,
-                &tie_breaker,
-            );
-            DtnOfflineVoucher {
-                voucher_id,
-                issuer,
+                &mut issuer_kp,
                 recipient,
                 amount,
                 issued_epoch,
                 valid_until_epoch,
-                max_hops: 8,
+                8,
                 tie_breaker,
-            }
+            )
+            .unwrap()
         };
 
         let v_early = mk(100, 0x99);
         let v_tie_low = mk(200, 0x01);
         let v_tie_high = mk(200, 0x02);
 
+        // Cryptographic verification succeeds on authentic voucher and rejects any tampering/forgery.
+        assert!(v_early.verify(&crate::TEST_CHAIN));
+        assert!(v_early.verify_at_in(&crate::key_rotation::NotRotated, &crate::TEST_CHAIN, 100, 0));
+        assert!(!v_early.verify(&ChainDomain::new("other-chain", Hash32([0x55; 32]))));
+
+        let mut forged_amount = v_early.clone();
+        forged_amount.amount = Amount::from_bits(9_999);
+        assert!(!forged_amount.verify(&crate::TEST_CHAIN));
+
+        let mut forged_sig = v_early.clone();
+        forged_sig.signature[10] ^= 0xff;
+        assert!(!forged_sig.verify(&crate::TEST_CHAIN));
+
+        let mut unsigned = v_early.clone();
+        unsigned.signature.clear();
+        assert!(!unsigned.verify(&crate::TEST_CHAIN));
+        assert!(unsigned.try_encode().is_none());
+
+        // Impersonation by a different keypair fails `may_act` + signature check.
+        let mut mallory = crate::keys::account_keypair(&[0x99; 32]);
+        let forged_impersonator = DtnOfflineVoucher::sign(
+            &crate::TEST_CHAIN,
+            &mut mallory,
+            issuer_kp.address(),
+            recipient,
+            Amount::from_bits(5_000),
+            100,
+            1_100,
+            8,
+            Hash32([0x99; 32]),
+        )
+        .unwrap();
+        assert!(!forged_impersonator.verify(&crate::TEST_CHAIN));
+
         // Canonical encode/decode roundtrip + trailing byte rejection.
-        let raw = v_early.encode();
-        assert_eq!(raw.len(), DtnOfflineVoucher::ENCODED_LEN);
-        assert_eq!(DtnOfflineVoucher::decode(&raw), Some(v_early));
+        let raw = v_early.try_encode().unwrap();
+        assert_eq!(DtnOfflineVoucher::decode(&raw), Some(v_early.clone()));
         assert!(DtnOfflineVoucher::decode(&raw[..raw.len() - 1]).is_none());
         let mut trailing = raw;
         trailing.push(0);
         assert!(DtnOfflineVoucher::decode(&trailing).is_none());
 
         // Deterministic merge-priority ordering is invariant to partition arrival order.
-        let mut partition_a = vec![v_tie_high, v_early, v_tie_low];
-        let mut partition_b = vec![v_tie_low, v_tie_high, v_early];
+        let mut partition_a = vec![v_tie_high.clone(), v_early.clone(), v_tie_low.clone()];
+        let mut partition_b = vec![v_tie_low.clone(), v_tie_high.clone(), v_early.clone()];
         partition_a.sort();
         partition_b.sort();
-        assert_eq!(partition_a, vec![v_early, v_tie_low, v_tie_high]);
+        assert_eq!(
+            partition_a,
+            vec![v_early.clone(), v_tie_low.clone(), v_tie_high.clone()]
+        );
         assert_eq!(partition_a, partition_b);
 
         // Replay ID is domain-separated from voucher_id and unique across vouchers.
@@ -652,5 +940,27 @@ mod tests {
         assert!(!v_early.is_valid_at(99, 0));
         assert!(!v_early.is_valid_at(1_101, 0));
         assert!(!v_early.is_valid_at(150, 9));
+
+        // NIST Level-5 SLH-DSA-256s (`0x07`, 29,857 B) DTN voucher signing, roundtrip & verify!
+        let mut slh256_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x77; 32]);
+        let v_slh = DtnOfflineVoucher::sign_for_own_address(
+            &crate::TEST_CHAIN,
+            &mut slh256_kp,
+            recipient,
+            Amount::from_credits(10).unwrap(),
+            500,
+            1_500,
+            4,
+            Hash32([0xab; 32]),
+        )
+        .unwrap();
+        assert_eq!(
+            v_slh.signature.len(),
+            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+        );
+        let raw_slh = v_slh.try_encode().unwrap();
+        let dec_slh = DtnOfflineVoucher::decode(&raw_slh).unwrap();
+        assert_eq!(dec_slh, v_slh);
+        assert!(dec_slh.verify(&crate::TEST_CHAIN));
     }
 }

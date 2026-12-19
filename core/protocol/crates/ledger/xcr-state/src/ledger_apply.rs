@@ -57,7 +57,10 @@ mod orders;
 mod paychan;
 mod polls;
 mod pq_pool;
-pub use pq_pool::MAX_RECENT_PQ_POOL_ROOTS;
+pub use pq_pool::{
+    MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA, MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY,
+    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH, compute_retired_era_nullifier_gap_root,
+};
 mod prices;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -363,6 +366,41 @@ impl LedgerState {
                 self.set_extension_locked_mem(extension_id, asset_id, amount, update_acc);
                 true
             }
+            WalRecord::SetPqPoolMeta {
+                total_notes,
+                active_era,
+                note_acc,
+                backup_root_384,
+                retired_era_note_roots,
+                retired_era_nullifier_roots,
+                revival_nullifiers,
+            } => {
+                self.apply_set_pq_pool_meta(
+                    total_notes,
+                    active_era,
+                    note_acc,
+                    backup_root_384,
+                    retired_era_note_roots,
+                    retired_era_nullifier_roots,
+                    revival_nullifiers,
+                    update_acc,
+                );
+                true
+            }
+            WalRecord::SetStateBondLock {
+                object_id,
+                locked_bond_bits,
+            } => {
+                let _ = self.set_state_bond_lock_mem(object_id, locked_bond_bits, update_acc);
+                true
+            }
+            WalRecord::SetCompactedLegacies {
+                compacted_root,
+                compacted_count,
+            } => {
+                self.apply_set_compacted_legacies_mem(compacted_root, compacted_count, update_acc);
+                true
+            }
             WalRecord::UpsertVault {
                 owner,
                 timelock_ms,
@@ -568,7 +606,7 @@ impl LedgerState {
                 self.apply_endorsement(endorsement, update_acc);
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.finalized_txs.insert(tx_id);
+                self.record_finalized_tx(tx_id);
                 true
             }
             WalRecord::UpsertGovOrShield {
@@ -583,7 +621,7 @@ impl LedgerState {
                 self.apply_shield(shield, update_acc);
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.finalized_txs.insert(tx_id);
+                self.record_finalized_tx(tx_id);
                 true
             }
             WalRecord::UpsertOfflineAllowance {
@@ -736,6 +774,15 @@ impl LedgerState {
                 asset_updates,
                 account_updates,
                 fee_burned,
+            }
+            | WalRecord::UpsertLiquidityPoolV2 {
+                tx_id,
+                pool,
+                lp_updates,
+                order_updates,
+                asset_updates,
+                account_updates,
+                fee_burned,
             } => {
                 self.apply_upsert_liquidity_pool(
                     tx_id,
@@ -760,7 +807,7 @@ impl LedgerState {
                 self.apply_free_slot(free_slot, update_acc);
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.finalized_txs.insert(tx_id);
+                self.record_finalized_tx(tx_id);
                 true
             }
             WalRecord::UpsertHeldFundsOrBurn {
@@ -784,7 +831,7 @@ impl LedgerState {
                     update_acc,
                 );
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.finalized_txs.insert(tx_id);
+                self.record_finalized_tx(tx_id);
                 true
             }
             WalRecord::UpsertTradeKey {
@@ -961,15 +1008,22 @@ impl LedgerState {
         for (addr, new_bal) in account_updates {
             if let Some(sp) = self.accounts.get_mut(&addr) {
                 let old_bal = sp.state.balance;
+                let old_touched = sp.state.last_touched_epoch;
                 let old_p = account_leaf_hash(&addr, &sp.public_key, &sp.state);
                 sp.state.balance = new_bal;
                 sp.state.touch(active_epoch);
+                let new_touched = sp.state.last_touched_epoch;
                 self.accounts_total_bits =
                     self.accounts_total_bits - old_bal.bits() + new_bal.bits();
                 if update_acc {
                     let new_p = account_leaf_hash(&addr, &sp.public_key, &sp.state);
                     self.state_tree.replace(Some(&old_p), Some(new_p));
                 }
+                self.update_dormancy_index(
+                    addr,
+                    Some((old_bal, old_touched)),
+                    Some((new_bal, new_touched)),
+                );
             }
         }
         if !fee_burned.is_zero() {

@@ -10,6 +10,62 @@ use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, EpochId, Hash32};
 /// Fixed-point unit `1.000000`.
 pub const MICRO_SCALE: u64 = 1_000_000;
 
+/// Safe headroom ceiling for [`WorkPerCreditEma`] (`u64::MAX / 2`) so 1B-node / 1,000-year
+/// physical hashpower growth never saturates `u64::MAX` or wraps during blending (`[C-03]`).
+pub const MAX_WORK_PER_CREDIT_MICROS: u64 = u64::MAX / 2;
+
+/// Safe headroom ceiling for [`WorkPerCreditEma128`] (`u128::MAX / 128`) so 1B-node / 1,000-year
+/// un-normalized physical PoNC work never saturates `u128::MAX` or wraps (`[C-03]`).
+pub const MAX_WORK_PER_CREDIT_MICROS_U128: u128 = u128::MAX / 128;
+
+#[inline]
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let mask = 0xffff_ffff_ffff_ffffu128;
+    let a_lo = a & mask;
+    let a_hi = a >> 64;
+    let b_lo = b & mask;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let (mid, carry1) = lh.overflowing_add(hl);
+    let (lo, carry2) = ll.overflowing_add(mid << 64);
+    let hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
+    (hi, lo)
+}
+
+/// Exact `floor(a * b / c)` for `c > 0` using 256-bit intermediate product so `work * 10^18`
+/// never prematurely saturates `u128::MAX` before dividing by `distributed_xcr.bits()` (`[C-03]`).
+#[inline]
+pub(crate) const fn mul_div_floor_u128(a: u128, b: u128, c: u128) -> u128 {
+    if let Some(prod) = a.checked_mul(b) {
+        return prod / c;
+    }
+    let (hi, lo) = mul_u128_wide(a, b);
+    if hi >= c {
+        return u128::MAX;
+    }
+    let mut rem = hi;
+    let mut q = 0u128;
+    let mut i = 128u32;
+    while i > 0 {
+        i -= 1;
+        let bit = (lo >> i) & 1;
+        let overflow = rem >> 127;
+        let next_rem = (rem << 1) | bit;
+        if overflow != 0 || next_rem >= c {
+            rem = next_rem.wrapping_sub(c);
+            q |= 1u128 << i;
+        } else {
+            rem = next_rem;
+        }
+    }
+    q
+}
+
 /// Credits paid (in 12-decimal bits) and verified work units for one observation, packed as 32
 /// bytes (`u128` each) so values exceeding `u64::MAX` (~18.45M XCR) never truncate. Not a WAL tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +119,8 @@ impl WorkPerCreditEma {
         Self {
             work_per_credit_micros_ema: if initial_work_per_credit_micros == 0 {
                 1
+            } else if initial_work_per_credit_micros > MAX_WORK_PER_CREDIT_MICROS {
+                MAX_WORK_PER_CREDIT_MICROS
             } else {
                 initial_work_per_credit_micros
             },
@@ -73,25 +131,80 @@ impl WorkPerCreditEma {
         self.work_per_credit_micros_ema
     }
 
-    /// Folds one epoch into the rate. Returns the rate after the fold.
+    /// Folds one epoch into the rate using exact 256-bit intermediate division and headroom
+    /// clamping (`[C-03]`). Returns the rate after the fold.
     pub fn observe_epoch(&mut self, epoch_verified_work: u128, distributed_xcr: Amount) -> u64 {
         if epoch_verified_work == 0 || distributed_xcr.is_zero() {
             return self.work_per_credit_micros_ema;
         }
-        let sample = ((epoch_verified_work
-            .saturating_mul(BITS_PER_CREDIT)
-            .saturating_mul(MICRO_SCALE as u128))
-            / distributed_xcr.bits())
-        .clamp(1, u64::MAX as u128) as u64;
-        let blended = (((self.work_per_credit_micros_ema as u128) * 63 + (sample as u128)) / 64)
-            .max(1) as u64;
-        let max_step = ((self.work_per_credit_micros_ema as u128) / 100).max(1) as u64;
-        self.work_per_credit_micros_ema = blended.clamp(
-            self.work_per_credit_micros_ema
-                .saturating_sub(max_step)
-                .max(1),
-            self.work_per_credit_micros_ema.saturating_add(max_step),
-        );
+        let scale = BITS_PER_CREDIT.saturating_mul(MICRO_SCALE as u128);
+        let sample = mul_div_floor_u128(epoch_verified_work, scale, distributed_xcr.bits())
+            .clamp(1, MAX_WORK_PER_CREDIT_MICROS as u128) as u64;
+        let cur = self
+            .work_per_credit_micros_ema
+            .clamp(1, MAX_WORK_PER_CREDIT_MICROS);
+        let blended = (((cur as u128) * 63 + (sample as u128)) / 64)
+            .clamp(1, MAX_WORK_PER_CREDIT_MICROS as u128) as u64;
+        let max_step = ((cur as u128) / 100).max(1) as u64;
+        let lo = cur.saturating_sub(max_step).max(1);
+        let hi = cur.saturating_add(max_step).min(MAX_WORK_PER_CREDIT_MICROS);
+        self.work_per_credit_micros_ema = blended.clamp(lo, hi);
+        self.work_per_credit_micros_ema
+    }
+}
+
+/// Wide `u128` work-per-credit EMA (`[C-03]`) immune to 1B-node / 1,000-year physical PoNC hashpower
+/// growth saturation (`MAX_WORK_PER_CREDIT_MICROS_U128 = u128::MAX / 128`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkPerCreditEma128 {
+    pub work_per_credit_micros_ema: u128,
+}
+
+impl WorkPerCreditEma128 {
+    pub const fn new(initial_work_per_credit_micros: u128) -> Self {
+        Self {
+            work_per_credit_micros_ema: if initial_work_per_credit_micros == 0 {
+                1
+            } else if initial_work_per_credit_micros > MAX_WORK_PER_CREDIT_MICROS_U128 {
+                MAX_WORK_PER_CREDIT_MICROS_U128
+            } else {
+                initial_work_per_credit_micros
+            },
+        }
+    }
+
+    pub const fn rate_micros(&self) -> u128 {
+        self.work_per_credit_micros_ema
+    }
+
+    /// Folds one epoch of un-normalized physical PoNC work into the 128-bit smoothed rate with
+    /// exact 256-bit division and overflow-free 64-epoch blending + 1% per-epoch step clamp.
+    pub fn observe_epoch(&mut self, epoch_physical_work: u128, distributed_xcr: Amount) -> u128 {
+        if epoch_physical_work == 0 || distributed_xcr.is_zero() {
+            return self.work_per_credit_micros_ema;
+        }
+        let scale = BITS_PER_CREDIT.saturating_mul(MICRO_SCALE as u128);
+        let sample = mul_div_floor_u128(epoch_physical_work, scale, distributed_xcr.bits())
+            .clamp(1, MAX_WORK_PER_CREDIT_MICROS_U128);
+        let cur = self
+            .work_per_credit_micros_ema
+            .clamp(1, MAX_WORK_PER_CREDIT_MICROS_U128);
+        // Overflow-free `(cur * 63 + sample) / 64`:
+        let q_cur = cur / 64;
+        let r_cur = cur % 64;
+        let q_s = sample / 64;
+        let r_s = sample % 64;
+        let blended = q_cur
+            .saturating_mul(63)
+            .saturating_add(q_s)
+            .saturating_add((r_cur * 63 + r_s) / 64)
+            .clamp(1, MAX_WORK_PER_CREDIT_MICROS_U128);
+        let max_step = (cur / 100).max(1);
+        let lo = cur.saturating_sub(max_step).max(1);
+        let hi = cur
+            .saturating_add(max_step)
+            .min(MAX_WORK_PER_CREDIT_MICROS_U128);
+        self.work_per_credit_micros_ema = blended.clamp(lo, hi);
         self.work_per_credit_micros_ema
     }
 }
@@ -280,5 +393,38 @@ mod tests {
         assert_eq!(apply_inactivity_leak_weight(1_000, 100, 10_000), 0);
         assert_eq!(apply_inactivity_leak_weight(1_000, u64::MAX, 10_000), 0);
         assert_eq!(apply_inactivity_leak_weight(1_000, 1, 0), 0);
+    }
+
+    #[test]
+    fn c03_work_per_credit_ema_1b_nodes_1000_years_never_saturates_or_wraps() {
+        // 1. Exact 256-bit intermediate division avoids premature u128::MAX saturation before
+        //    dividing by distributed_xcr (5 XCR = 5 * 10^12 bits).
+        let five_xcr = Amount::from_credits(5).unwrap();
+        let huge_work: u128 = 1u128 << 72; // ~4.7e21 (exceeds u128::MAX / 10^18!)
+        let mut ema128 = WorkPerCreditEma128::new(MICRO_SCALE as u128);
+        let first = ema128.observe_epoch(huge_work, five_xcr);
+        assert!(first > MICRO_SCALE as u128);
+        assert!(first <= (MICRO_SCALE as u128) + (MICRO_SCALE as u128) / 100);
+
+        // Simulate extreme 1,000-year compounding near ceiling: never saturates u128::MAX or wraps.
+        let mut near_cap = WorkPerCreditEma128::new(MAX_WORK_PER_CREDIT_MICROS_U128);
+        for _ in 0..1_000 {
+            let r = near_cap.observe_epoch(u128::MAX, Amount::from_bits(1));
+            assert_eq!(r, MAX_WORK_PER_CREDIT_MICROS_U128);
+            assert!(r < u128::MAX);
+        }
+        // Dropping work steps down cleanly from ceiling without getting stuck!
+        let dropped = near_cap.observe_epoch(1, five_xcr);
+        assert!(dropped < MAX_WORK_PER_CREDIT_MICROS_U128);
+
+        // u64 WorkPerCreditEma also clamps cleanly at MAX_WORK_PER_CREDIT_MICROS (< u64::MAX).
+        let mut u64_cap = WorkPerCreditEma::new(u64::MAX);
+        assert_eq!(u64_cap.rate_micros(), MAX_WORK_PER_CREDIT_MICROS);
+        for _ in 0..100 {
+            let r = u64_cap.observe_epoch(u128::MAX, Amount::from_bits(1));
+            assert_eq!(r, MAX_WORK_PER_CREDIT_MICROS);
+        }
+        let u64_down = u64_cap.observe_epoch(1, five_xcr);
+        assert!(u64_down < MAX_WORK_PER_CREDIT_MICROS);
     }
 }

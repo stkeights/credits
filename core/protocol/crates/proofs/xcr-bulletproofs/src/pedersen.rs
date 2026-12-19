@@ -67,10 +67,35 @@ pub(crate) const fn scalar_from_u128(v: u128) -> Scalar {
     Scalar(out)
 }
 
+/// Homomorphic Curve25519 Pedersen commitment (`v*B + r*H`).
+///
+/// # Quantum-Inflation L1 Prohibition (`[M-04]`)
+///
+/// Computationally binding ONLY under classical Curve25519 ECDLP. **MUST NOT** be activated for
+/// post-quantum L1 Mainnet value conservation (use hash-based STARK commitments such as
+/// [`BlindedCommitment`] or RPO-256 note commitments instead).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PedersenCommitment(pub EdwardsPoint);
 
 impl PedersenCommitment {
+    /// Explicit marker that Curve25519 Pedersen commitments are classical-only and prohibited on
+    /// post-quantum L1 consensus (`[M-04]`).
+    pub const DEPRECATED_CLASSICAL_ONLY: bool = crate::DEPRECATED_CLASSICAL_ONLY;
+
+    /// Runtime L1 domain fence rejecting Mainnet / PQ-L1 chain domains (`[M-04]`).
+    #[inline]
+    pub fn assert_not_mainnet_l1(
+        chain: &xcr_primitives::ChainDomain,
+    ) -> Result<(), crate::PedersenDomainError> {
+        crate::assert_not_mainnet_l1(chain)
+    }
+
+    /// Runtime domain fence rejecting Mainnet / PQ-L1 / consensus domain strings (`[M-04]`).
+    #[inline]
+    pub fn assert_classical_only_domain(domain: &str) -> Result<(), crate::PedersenDomainError> {
+        crate::verify_rejects_pq_l1_domain(domain)
+    }
+
     #[inline]
     pub fn commit(amount: Amount, blinding: Scalar) -> Self {
         let mut val_scalar = scalar_from_u128(amount.bits());

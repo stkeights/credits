@@ -34,12 +34,16 @@
 
 //! The order book: place and cancel a limit order, and read the open orders.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec;
-use xcr_consensus::StateHygieneRules;
+use alloc::vec::Vec;
+use xcr_consensus::{CommitRevealOrderPool, StateHygieneRules};
 use xcr_contracts::lanes::verify_lane_sig_in;
-use xcr_contracts::order_book::{LimitOrder, order_cancel_digest};
-use xcr_primitives::{Amount, ChainDomain};
+use xcr_contracts::order_book::{
+    BatchAuctionOrder, LimitOrder, clear_uniform_price_batch_auction, order_cancel_digest,
+};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredOrder, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
@@ -368,6 +372,178 @@ pub fn book(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
         })
         .collect();
     Outcome::Answer(NodeRpcResponse::OrderBookSnapshot { orders })
+}
+
+/// Encodes a [`BatchAuctionOrder`] canonically for [`CommitRevealOrderPool`] commit-reveal
+/// hashing (`order_id(32) || owner(32) || is_bid(1) || limit_price(16) || units(16) || fee(16)`).
+pub fn encode_batch_auction_order(order: &BatchAuctionOrder) -> [u8; 113] {
+    let mut out = [0u8; 113];
+    out[0..32].copy_from_slice(order.order_id.as_bytes());
+    out[32..64].copy_from_slice(order.owner.as_bytes());
+    out[64] = u8::from(order.is_bid);
+    out[65..81].copy_from_slice(&order.limit_price_bits.to_le_bytes());
+    out[81..97].copy_from_slice(&order.units.to_le_bytes());
+    out[97..113].copy_from_slice(&order.fee_bits.to_le_bytes());
+    out
+}
+
+/// Deterministically clears and settles a uniform-price epoch batch auction over `orders` for
+/// `asset_id` using [`clear_uniform_price_batch_auction`] with overflow-safe `u128` notional
+/// settlement (`[H-07]`, `[E-07]`).
+pub fn execute_batch_auction_clear(
+    asset_id: &Hash32,
+    auction_id: Hash32,
+    orders: &[BatchAuctionOrder],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    if state.spent_nullifiers.contains(&auction_id) {
+        return unchanged(
+            state,
+            auction_id,
+            Amount::ZERO,
+            "batch auction already cleared",
+        );
+    }
+    if !state.tokens.contains_key(asset_id) {
+        return reject(state, auction_id, "unknown asset for batch auction");
+    }
+    let cleared = match clear_uniform_price_batch_auction(orders) {
+        Ok(res) => res,
+        Err(err) => return reject(state, auction_id, err),
+    };
+    if cleared.total_matched_units == 0 || cleared.fills.is_empty() {
+        return unchanged(
+            state,
+            auction_id,
+            Amount::ZERO,
+            "batch auction cleared with zero crossing volume",
+        );
+    }
+
+    let order_fees: BTreeMap<Hash32, u128> =
+        orders.iter().map(|o| (o.order_id, o.fee_bits)).collect();
+    let mut stage = StagedLedger::new(state);
+    let mut touched_owners: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut total_fee_bits: u128 = 0;
+
+    for fill in &cleared.fills {
+        let Ok(filled_u64) = u64::try_from(fill.filled_units) else {
+            return reject(state, auction_id, "batch auction fill units exceed u64");
+        };
+        let Some(notional_bits) = fill.checked_notional_bits() else {
+            return reject(state, auction_id, "batch auction fill notional overflow");
+        };
+        let fee_bits = order_fees.get(&fill.order_id).copied().unwrap_or(0);
+        let Some(next_total_fee) = total_fee_bits.checked_add(fee_bits) else {
+            return reject(state, auction_id, "batch auction fee overflow");
+        };
+        total_fee_bits = next_total_fee;
+
+        if let Some(init_bal) = state.accounts.get(&fill.owner).map(|a| a.state.balance) {
+            touched_owners.entry(fill.owner).or_insert(init_bal);
+        }
+        if fee_bits > 0
+            && let Err(e) = stage.debit_xcr(&fill.owner, Amount::from_bits(fee_bits))
+        {
+            return reject(state, auction_id, e);
+        }
+        if fill.is_bid {
+            if !stage.account_exists(&fill.owner) {
+                return reject(state, auction_id, "batch auction buyer Pocket not found");
+            }
+            if let Err(e) = stage.debit_xcr(&fill.owner, Amount::from_bits(notional_bits)) {
+                return reject(state, auction_id, e);
+            }
+            if let Err(e) = stage.credit_asset(&fill.owner, asset_id, filled_u64) {
+                return reject(state, auction_id, e);
+            }
+        } else {
+            if let Err(e) = stage.debit_asset(&fill.owner, asset_id, filled_u64) {
+                return reject(state, auction_id, e);
+            }
+            if let Err(e) = stage.credit_xcr(&fill.owner, Amount::from_bits(notional_bits)) {
+                return reject(state, auction_id, e);
+            }
+        }
+    }
+
+    // Enforce account daily_limit on every net-XCR-debited participant.
+    for (owner, init_bal) in touched_owners {
+        let final_bal = stage.account_bal(&owner).unwrap_or(Amount::ZERO);
+        if let Some(net_debit) = init_bal.checked_sub(final_bal)
+            && !net_debit.is_zero()
+            && let Err(e) = debit_balance_checked(state, &owner, net_debit)
+        {
+            return reject(state, auction_id, e);
+        }
+    }
+
+    let total_notional_bits = match cleared.total_notional_bits() {
+        Some(v) => v,
+        None => return reject(state, auction_id, "batch auction total notional overflow"),
+    };
+    let fee_split = (total_fee_bits > 0).then(|| {
+        charge_split(
+            ctx.legacy_supply_floor_bps,
+            Amount::from_bits(total_fee_bits),
+        )
+    });
+    let ((order_updates, asset_updates, account_updates), archive_rec) =
+        stage.into_deltas_with_archive();
+    let mut records = vec![WalRecord::UpsertOrderBook {
+        tx_id: auction_id,
+        order_updates,
+        asset_updates,
+        account_updates,
+        fee_burned: fee_split.map_or(Amount::ZERO, |fs| fs.burned),
+    }];
+    records.extend(archive_rec);
+    Change::receipt(
+        records,
+        fee_split,
+        auction_id,
+        Amount::from_bits(total_notional_bits),
+        format!(
+            "batch auction cleared {} units @ {} bits/unit ({} fills)",
+            cleared.total_matched_units,
+            cleared.clearing_price_bits,
+            cleared.fills.len()
+        ),
+    )
+}
+
+/// Verifies revealed orders against a [`CommitRevealOrderPool`] at `reveal_wave` and settles the
+/// verified batch via [`execute_batch_auction_clear`] (`[E-07]`).
+///
+/// Each item in `reveals` is `(commit_id, order, salt)`. Any commit that fails verification
+/// rejects the reveal without mutating the pool for invalid commits, and valid revealed orders
+/// clear deterministically at a single uniform price.
+pub fn execute_commit_reveal_batch_auction(
+    pool: &mut CommitRevealOrderPool,
+    reveal_wave: u64,
+    asset_id: &Hash32,
+    auction_id: Hash32,
+    reveals: &[(Hash32, BatchAuctionOrder, [u8; 32])],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let mut verified_orders = Vec::with_capacity(reveals.len());
+    for (commit_id, order, salt) in reveals {
+        let encoded = encode_batch_auction_order(order);
+        if pool
+            .reveal_and_verify(commit_id, &encoded, salt, reveal_wave)
+            .is_err()
+        {
+            return reject(
+                state,
+                auction_id,
+                "commit-reveal batch auction reveal verification failed",
+            );
+        }
+        verified_orders.push(*order);
+    }
+    execute_batch_auction_clear(asset_id, auction_id, &verified_orders, state, ctx)
 }
 
 #[cfg(test)]

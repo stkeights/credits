@@ -197,6 +197,16 @@ fn check_recorded_crossing(
     }
 }
 
+/// Earliest legal Unix timestamp for sealing `Epoch 0` on `network` given the Bitcoin
+/// 6th-confirmation unlock timestamp (`btc_6th_conf_time_unix`) (`[LB-2]`).
+#[inline]
+pub const fn min_genesis_seal_time_unix(
+    network: crate::NetworkProfile,
+    btc_6th_conf_time_unix: u64,
+) -> u64 {
+    btc_6th_conf_time_unix.saturating_add(network.min_genesis_open_secs())
+}
+
 /// Computes standard Bitcoin `SHA256d(header_80)` in internal byte order.
 pub fn bitcoin_sha256d(header_80: &[u8; 80]) -> [u8; 32] {
     let first = sha256(header_80);
@@ -788,6 +798,15 @@ impl BitcoinGenesisChainProof {
             out.extend_from_slice(hdr);
         }
         out
+    }
+
+    /// Returns the Unix timestamp (`nTime`) of the 6th confirmation Bitcoin header burying
+    /// `crossing` (`headers[crossing.index + GENESIS_CROSSING_CONFIRMATIONS]`), or `None` if the
+    /// proof does not include enough confirmation headers past `crossing.index` (`[LB-2]`).
+    pub fn sixth_confirmation_time_unix(&self, crossing: &GenesisCrossing) -> Option<u64> {
+        let conf_idx = crossing.index.checked_add(GENESIS_CROSSING_CONFIRMATIONS)?;
+        let hdr = self.headers.get(conf_idx)?;
+        Some(u64::from(bitcoin_header_time(hdr)))
     }
 
     /// Parses back-to-back headers. `None` unless the length is a whole number of headers
@@ -2033,6 +2052,51 @@ mod tests {
         assert_eq!(
             verify_btc_tx_inclusion(&cp, &bad_bits, 1, &proof, 6, &TEST_RULES),
             Err("Bitcoin header nBits is not the target Bitcoin requires at its height")
+        );
+    }
+
+    #[test]
+    fn lb2_min_genesis_open_secs_and_sixth_confirmation_time_unix() {
+        use crate::NetworkProfile;
+
+        assert_eq!(NetworkProfile::Mainnet.min_genesis_open_secs(), 1_800);
+        assert_eq!(NetworkProfile::TestnetBeta.min_genesis_open_secs(), 120);
+        assert_eq!(NetworkProfile::LocalDevnet.min_genesis_open_secs(), 0);
+        assert_eq!(NetworkProfile::Mainnet.genesis_convergence_epochs(), 60);
+        assert_eq!(NetworkProfile::TestnetBeta.genesis_convergence_epochs(), 10);
+        assert_eq!(NetworkProfile::LocalDevnet.genesis_convergence_epochs(), 0);
+
+        let cp =
+            BitcoinCheckpoint::mine_for_test(100, 1_798_750_000, 1_798_700_000, TEST_BITS, 0, 1);
+        let target_unix = 1_798_761_600u64;
+        let mut prev = bitcoin_sha256d(&cp.header);
+        let mut headers = Vec::new();
+        for i in 0..8u32 {
+            let t = 1_798_761_000 + i * 600; // index 1 crosses 1_798_761_600, index 7 is 6th conf
+            let hdr = mine_bitcoin_header_for_test(prev, t, TEST_BITS, 0, i as u8 + 2);
+            prev = bitcoin_sha256d(&hdr);
+            headers.push(hdr);
+        }
+        let proof = BitcoinGenesisChainProof::new(headers).unwrap();
+        let crossing = proof
+            .verify_from_checkpoint(&cp, &TEST_RULES, target_unix, target_unix + 7_200)
+            .unwrap();
+        assert_eq!(crossing.index, 1);
+        let t6 = proof
+            .sixth_confirmation_time_unix(&crossing)
+            .expect("6th confirmation header must exist");
+        assert_eq!(t6, 1_798_761_000 + 7 * 600);
+        assert_eq!(
+            min_genesis_seal_time_unix(NetworkProfile::Mainnet, t6),
+            t6 + 1_800
+        );
+        assert_eq!(
+            min_genesis_seal_time_unix(NetworkProfile::TestnetBeta, t6),
+            t6 + 120
+        );
+        assert_eq!(
+            min_genesis_seal_time_unix(NetworkProfile::LocalDevnet, t6),
+            t6
         );
     }
 }

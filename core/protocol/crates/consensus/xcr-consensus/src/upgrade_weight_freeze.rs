@@ -75,11 +75,12 @@ pub fn pin_vector() -> Vec<(&'static str, u64)> {
     ]
 }
 
-/// Mainnet genesis rules: RecursiveZk active at genesis and class capped at `MAINNET_MAX_ZK_WORK_SHARE_BPS`.
+/// Mainnet genesis rules: RecursiveZk disabled at genesis (`[E-01]`) and class capped at
+/// `MAINNET_MAX_ZK_WORK_SHARE_BPS`.
 pub fn mainnet_recursive_zk_class_is_capped() -> bool {
     let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let rules = schedule.rules_at(EpochId(0));
-    rules.recursive_zk_fold_enabled && rules.max_zk_work_share_bps == MAINNET_MAX_ZK_WORK_SHARE_BPS
+    !rules.recursive_zk_fold_enabled && rules.max_zk_work_share_bps == MAINNET_MAX_ZK_WORK_SHARE_BPS
 }
 
 #[cfg(test)]

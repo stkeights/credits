@@ -545,7 +545,7 @@ fn p2p_decisions() -> Result<(), String> {
         "sync page 0 of 1 did not round-trip",
         P2pMessage::decode(&page.encode()) == Some(page),
     )?;
-    for (page, total) in [(0u32, 0u32), (1, 1)] {
+    for (page, total) in [(0u64, 0u64), (1, 1)] {
         let refused = P2pMessage::SyncChunkResponse {
             snapshot_id: 0,
             page,

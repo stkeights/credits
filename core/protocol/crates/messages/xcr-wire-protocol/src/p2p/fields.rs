@@ -53,8 +53,9 @@ use xcr_contracts::consensus_tx::{
     MODE_THRESHOLD_LWE_RESERVED,
 };
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Bytes, Codec, Epoch, Hash, NonEmptyBytes, Opt, Pubkey, Raw, SampleMode,
-    Sampler, Sig, Str, U8, U16, U32, U64, U128, Unique32, UniqueSorted32, VarU128, ZeroIsUnset,
+    Addr, Amt, Bundle, Bytes, Codec, Epoch, Hash, List8, NonEmptyBytes, Opt, Pubkey, Raw,
+    SampleMode, Sampler, Sig, Str, U8, U16, U32, U64, U128, Unique32, UniqueSorted32, VarU128,
+    ZeroIsUnset,
 };
 
 use super::*;
@@ -1150,7 +1151,8 @@ impl Codec<ChainDomain> for ChainDomainCodec {
 }
 
 /// Signed forwarding receipt (`CLAIM-MINE-02`), checking `RelayTrafficKind::from_u8` and
-/// bounding signature length to `1..=HYBRID_SIGNATURE_WITH_KEY_BYTES`.
+/// bounding signature length to `1..=MAX_AGILE_SIG_BYTES` (`36,864` B, accommodating
+/// `SLH-DSA-256s` `29,857 B`, `[E-04]`).
 pub(super) struct RelayReceiptCodec;
 impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
     fn put(&self, value: &SignedRelayReceipt, out: &mut Vec<u8>) {
@@ -1160,7 +1162,7 @@ impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
         Addr.put(&value.receiver_node, out);
         U8.put(&value.traffic_kind.as_u8(), out);
         Hash.put(&value.packet_digest, out);
-        NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).put(&value.signature, out);
+        NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).put(&value.signature, out);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SignedRelayReceipt> {
         let chain = ChainDomainCodec.take(bytes, pos)?;
@@ -1169,7 +1171,7 @@ impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
         let receiver_node = Addr.take(bytes, pos)?;
         let traffic_kind = RelayTrafficKind::from_u8(U8.take(bytes, pos)?)?;
         let packet_digest = Hash.take(bytes, pos)?;
-        let signature = NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).take(bytes, pos)?;
+        let signature = NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).take(bytes, pos)?;
         Some(SignedRelayReceipt {
             chain,
             epoch,
@@ -1187,7 +1189,7 @@ impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
             + Addr.len(&value.receiver_node)
             + 1
             + Hash.len(&value.packet_digest)
-            + NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).len(&value.signature)
+            + NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).len(&value.signature)
     }
     fn sample(&self, s: &mut Sampler) -> SignedRelayReceipt {
         let kind_u8 = 1 + (s.next() % 4) as u8;
@@ -1237,7 +1239,7 @@ impl Codec<DagVertex> for DagVertexCodec {
         Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).put(&value.shared_tx_ids, out);
         U64.put(&value.timestamp_ms, out);
         let sig_bytes = value.signature.to_bytes();
-        NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).put(&sig_bytes, out);
+        NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).put(&sig_bytes, out);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<DagVertex> {
         let id = Hash.take(bytes, pos)?;
@@ -1249,11 +1251,14 @@ impl Codec<DagVertex> for DagVertexCodec {
         let parents = Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).take(bytes, pos)?;
         let shared_tx_ids = Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).take(bytes, pos)?;
         let timestamp_ms = U64.take(bytes, pos)?;
-        let sig_bytes = NonEmptyBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES).take(bytes, pos)?;
+        let sig_bytes = NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).take(bytes, pos)?;
         let signature = Signature::from_bytes(&sig_bytes)?;
         if !matches!(
             signature,
-            Signature::FastSchnorr { .. } | Signature::Hybrid { .. }
+            Signature::FastSchnorr { .. }
+                | Signature::Hybrid { .. }
+                | Signature::Hybrid87 { .. }
+                | Signature::SlhDsa(_)
         ) {
             return None;
         }
@@ -1352,3 +1357,112 @@ consensus_codec!(
             .collect(),
     }
 );
+
+/// Wire codec for signed agile [`PeerEndpointRecord`] (`[S3-02]`, `[S3-09]`).
+pub(super) struct PeerEndpointRecordCodec;
+impl Codec<PeerEndpointRecord> for PeerEndpointRecordCodec {
+    fn put(&self, value: &PeerEndpointRecord, out: &mut Vec<u8>) {
+        Addr.put(&value.address, out);
+        Epoch.put(&value.epoch, out);
+        U64.put(&value.seq, out);
+        U8.put(&value.nat_kind, out);
+        List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr).put(&value.direct_addrs, out);
+        List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).put(&value.relay_peers, out);
+        Pubkey.put(&value.public_key, out);
+        NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).put(&value.signature, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<PeerEndpointRecord> {
+        let address = Addr.take(bytes, pos)?;
+        let epoch = Epoch.take(bytes, pos)?;
+        let seq = U64.take(bytes, pos)?;
+        let nat_kind = U8.take(bytes, pos)?;
+        if nat_kind > 3 {
+            return None;
+        }
+        let direct_addrs = List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr).take(bytes, pos)?;
+        let relay_peers = List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).take(bytes, pos)?;
+        let public_key = Pubkey.take(bytes, pos)?;
+        let signature = NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).take(bytes, pos)?;
+        Some(PeerEndpointRecord {
+            address,
+            epoch,
+            seq,
+            nat_kind,
+            direct_addrs,
+            relay_peers,
+            public_key,
+            signature,
+        })
+    }
+    fn len(&self, value: &PeerEndpointRecord) -> usize {
+        Addr.len(&value.address)
+            + Epoch.len(&value.epoch)
+            + U64.len(&value.seq)
+            + 1
+            + List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr).len(&value.direct_addrs)
+            + List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).len(&value.relay_peers)
+            + Pubkey.len(&value.public_key)
+            + NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).len(&value.signature)
+    }
+    fn sample(&self, s: &mut Sampler) -> PeerEndpointRecord {
+        PeerEndpointRecord {
+            address: Addr.sample(s),
+            epoch: Epoch.sample(s),
+            seq: U64.sample(s),
+            nat_kind: (s.next() % 4) as u8,
+            direct_addrs: List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr).sample(s),
+            relay_peers: List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).sample(s),
+            public_key: Pubkey.sample(s),
+            signature: sample_seal_signature(s),
+        }
+    }
+}
+
+/// Wire codec for [`SwarmBitfieldWire`], enforcing `total_chunks in 1..=2048`, exact
+/// `bitfield.len() == ceil(total_chunks / 8) <= 256`, and zero unused trailing bits (`[S3-10]`).
+pub(super) struct SwarmBitfieldCodec;
+impl Codec<SwarmBitfieldWire> for SwarmBitfieldCodec {
+    fn put(&self, value: &SwarmBitfieldWire, out: &mut Vec<u8>) {
+        U64.put(&value.build_number, out);
+        NonEmptyStr(32).put(&value.target, out);
+        U32.put(&value.total_chunks, out);
+        Bytes(MAX_SWARM_BITFIELD_BYTES).put(&value.bitfield, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SwarmBitfieldWire> {
+        let build_number = U64.take(bytes, pos)?;
+        let target = NonEmptyStr(32).take(bytes, pos)?;
+        let total_chunks = U32.take(bytes, pos)?;
+        let bitfield = Bytes(MAX_SWARM_BITFIELD_BYTES).take(bytes, pos)?;
+        let wire = SwarmBitfieldWire {
+            build_number,
+            target,
+            total_chunks,
+            bitfield,
+        };
+        wire.is_canonical().then_some(wire)
+    }
+    fn len(&self, value: &SwarmBitfieldWire) -> usize {
+        8 + NonEmptyStr(32).len(&value.target) + 4 + 4 + value.bitfield.len()
+    }
+    fn sample(&self, s: &mut Sampler) -> SwarmBitfieldWire {
+        let total_chunks = match s.mode {
+            SampleMode::Smallest => 1,
+            SampleMode::Typical => 1 + (s.next() % 128) as u32,
+            SampleMode::Largest => MAX_SWARM_BITFIELD_CHUNKS,
+        };
+        let byte_len = (total_chunks as usize).div_ceil(8);
+        let mut bitfield = s.bytes(byte_len);
+        let rem = (total_chunks % 8) as u8;
+        if rem != 0
+            && let Some(last) = bitfield.last_mut()
+        {
+            *last &= (1u8 << rem) - 1;
+        }
+        SwarmBitfieldWire {
+            build_number: U64.sample(s),
+            target: NonEmptyStr(32).sample(s),
+            total_chunks,
+            bitfield,
+        }
+    }
+}

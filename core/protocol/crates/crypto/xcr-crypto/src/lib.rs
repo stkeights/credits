@@ -88,6 +88,7 @@ pub mod wallet_derivation;
 pub mod wots;
 pub mod wots_merkle;
 pub mod x25519;
+pub mod xmss_hypertree;
 pub mod zeroize;
 
 pub use address_text::{
@@ -107,14 +108,17 @@ pub use backend::{
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
 pub use domain_hash::{
-    chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512, domain_hash, domain_hash_384,
-    domain_hash_512,
+    chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512,
+    chain_domain_hash_shake256_256, chain_domain_hash_shake256_384, domain_hash, domain_hash_384,
+    domain_hash_512, domain_hash_shake256_256, domain_hash_shake256_384, domain_hash_shake256_xof,
 };
 pub use domain_inventory::{ACTIVE as DOMAIN_INVENTORY_ACTIVE, RESERVED_SUCCESSORS};
 pub use edwards25519::{EdwardsPoint, PrecomputedPointTable, Scalar};
 pub use fors::{
-    FORS_SIGNATURE_BYTES, FORS_TREES, ForsError, ForsFewTimeKeypair, ForsFewTimePublicKey,
-    ForsFewTimeSignature, MAX_FORS_ESCAPE_SIGNATURES, MAX_FORS_SAFE_PQ_SIGNATURES,
+    FORS_SIGNATURE_BYTES, FORS_TREES, FORS_VERSIONED_SIGNATURE_BYTES, ForsError,
+    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, ForsHashSuite,
+    MAX_FORS_ESCAPE_SIGNATURES, MAX_FORS_SAFE_PQ_SIGNATURES, fors_escape_use_nullifier,
+    fors_revealed_leaf_indices, fors_signature_leaf_nullifiers, fors_signature_nullifier,
 };
 pub use hash_sig_reserve::{
     SLH_DSA_256S_ACCOUNT_CONTEXT, SLH_DSA_256S_SIG_WITH_PK_BYTES, SLH_DSA_ACCOUNT_CONTEXT,
@@ -134,17 +138,27 @@ pub use hybrid::{
     HybridKeyBundle87, SpendSignatureError, verify_account_spend, verify_hybrid_with_cache,
 };
 pub use hybrid_handshake::{
-    AuthenticatedPeer, DEFAULT_SUPPORTED_SUITES, DEFAULT_TICKET_REPLAY_CACHE_CAPACITY,
-    HANDSHAKE_ML_DSA_CONTEXT, HANDSHAKE_VERSION, HandshakeAuth, HandshakeAuthError, HandshakeInit,
-    HandshakeResp, InitiatorHandshake, PeerIdentity, RESUMPTION_TICKET_BYTES, ResponderHandshake,
-    ResumptionState, ResumptionTicket, SUITE_MASK_768_65, SUITE_MASK_1024_87,
-    SUITE_X25519_MLKEM768_HYBRID65, SUITE_X25519_MLKEM1024_HYBRID87, TicketReplayCache,
+    AgilePeerIdentity, AuthenticatedAgilePeer, AuthenticatedPeer, DEFAULT_SUPPORTED_SUITES,
+    DEFAULT_TICKET_REPLAY_CACHE_CAPACITY, DEFAULT_V4_SUPPORTED_SUITES,
+    HANDSHAKE_MAX_AUTH_SIG_BYTES, HANDSHAKE_ML_DSA_CONTEXT, HANDSHAKE_V4_AUTH_CONTEXT,
+    HANDSHAKE_VERSION, HANDSHAKE_VERSION_V4, HandshakeAuth, HandshakeAuthError, HandshakeAuthV4,
+    HandshakeInit, HandshakeInitV4, HandshakeResp, HandshakeRespV4, InitiatorHandshake,
+    InitiatorHandshakeV4, KEM_SUITE_CODE_BASED_RESERVED, KEM_SUITE_X25519_MLKEM768,
+    KEM_SUITE_X25519_MLKEM1024_SHAKE256, KemSuiteId, MAX_VERSIONED_KEM_PAYLOAD_BYTES, PeerIdentity,
+    RESUMPTION_TICKET_BYTES, ResponderHandshake, ResponderHandshakeV4, ResumptionState,
+    ResumptionTicket, SUITE_MASK_768_65, SUITE_MASK_1024_87, SUITE_MASK_V4_CODEKEM_SLHDSA256S,
+    SUITE_MASK_V4_MLKEM768_HYBRID65, SUITE_MASK_V4_MLKEM768_SLHDSA256S,
+    SUITE_MASK_V4_MLKEM1024_HYBRID87, SUITE_MASK_V4_MLKEM1024_SLHDSA256S,
+    SUITE_V4_CODEKEM_SLHDSA256S_RESERVED, SUITE_V4_MLKEM768_HYBRID65, SUITE_V4_MLKEM768_SLHDSA256S,
+    SUITE_V4_MLKEM1024_HYBRID87, SUITE_V4_MLKEM1024_SLHDSA256S, SUITE_X25519_MLKEM768_HYBRID65,
+    SUITE_X25519_MLKEM1024_HYBRID87, TicketReplayCache, VersionedKemEnvelope,
     compute_stateless_cookie, derive_resumption_session, handshake_network_id,
     verify_stateless_cookie,
 };
 pub use keccak::{
-    Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256, ShakeReader, keccak_f1600,
-    sha3_224, sha3_256, sha3_384, sha3_512, shake128, shake256,
+    SHA3_384_BYTES, SHAKE256_256_BYTES, SHAKE256_384_BYTES, Sha3_224, Sha3_256, Sha3_384, Sha3_512,
+    Shake128, Shake256, ShakeReader, keccak_f1600, sha3_224, sha3_256, sha3_384, sha3_512,
+    shake128, shake256, shake256_256, shake256_384, shake256_xof,
 };
 pub use key_rotation_cert::{KeyRotationCert, RotationAuth, StoredKeyBundle};
 pub use keystore_codec::{
@@ -174,7 +188,11 @@ pub use ml_kem::{
     ML_KEM_512, ML_KEM_768, ML_KEM_1024, ML_KEM_SHARED_SECRET_BYTES, MlKemDecapsulationKey,
     MlKemError, MlKemParams, PreparedMlKemDecapsKey,
 };
-pub use multisig::{MAX_MULTISIG_MEMBERS, MAX_MULTISIG_SIGNATURE_BYTES, MultisigPolicy};
+pub use multisig::{
+    MAX_MULTISIG_AGILE_SIGNATURE_BYTES, MAX_MULTISIG_HYBRID65_SIGNATURE_BYTES,
+    MAX_MULTISIG_MEMBER_SIG_BYTES, MAX_MULTISIG_MEMBERS, MAX_MULTISIG_SIGNATURE_BYTES,
+    MultisigPolicy, is_multisig_member_scheme,
+};
 pub use os_random::{OS_RNG_CONTRACT, os_random_16, os_random_32, os_random_fill};
 pub use p256::{
     P256_COMPRESSED_PK_BYTES, P256_SIGNATURE_BYTES, P256_UNCOMPRESSED_PK_BYTES, P256Point,
@@ -190,7 +208,12 @@ pub use session_cipher::{MAX_SESSION_PACKET_BYTES, SessionCipher};
 pub use sha256::{
     SHA256_IV, Sha256, Sha512, hmac_sha512, sha256, sha256_compress_words, sha512, sha512_half,
 };
-pub use signing_keys::{Keypair, PublicKey, SigSuiteId, Signature, SignatureScheme};
+pub use signing_keys::{
+    AgileSigError, AgileStoredKey, Keypair, MAX_AGILE_SIG_BYTES, PublicKey,
+    SLH_DSA_256S_WIRE_SIG_BYTES, SigSuiteId, Signature, SignatureScheme, is_agile_pq_scheme,
+    max_signature_bytes_for_scheme, sign_agile_envelope, verify_agile_account_signature_bytes,
+    verify_agile_signature, verify_agile_signature_bytes,
+};
 pub use slh_dsa::{
     SLH_DSA_256S_N, SLH_DSA_256S_PK_BYTES, SLH_DSA_256S_PK_COMMITMENT_DOMAIN,
     SLH_DSA_256S_SEED_BYTES, SLH_DSA_256S_SK_BYTES, SLH_DSA_MAX_CONTEXT_BYTES, SLH_DSA_N,
@@ -203,24 +226,39 @@ pub use slh_dsa::{
     verify_256s as verify_slh_dsa_256s, verify_any as verify_slh_dsa_any,
 };
 pub use stealth::{
-    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_MEMO_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES,
-    STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES,
-    STEALTH_OUTPUT_MIN_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, STEALTH_URI_MAX_LEN,
-    STEALTH_VIEW_KEY_BYTES, StealthClaim, StealthClaimMode, StealthKeypair, StealthMetaAddress,
-    StealthOutput, StealthViewKey, compute_view_tag, compute_view_tag_v2, decrypt_stealth_memo,
-    derive_stealth_output, derive_stealth_output_with_memo_key, derive_stealth_output_with_ovk,
-    is_valid_stealth_announcement, matches_view_tag, matches_view_tag_v2, one_time_address_for,
-    open_legacy_stealth_memo_v1, open_outgoing_receipt, open_stealth_memo,
+    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_CLAIM_BYTES, MAX_STEALTH_MEMO_BYTES,
+    MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES,
+    STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES, STEALTH_OUTPUT_MIN_BYTES,
+    STEALTH_OUTPUT_V4_VERSION, STEALTH_POST_LATTICE_CLAIM_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES,
+    STEALTH_URI_MAX_LEN, STEALTH_VIEW_KEY_BYTES, StealthClaim, StealthClaimMode, StealthKeypair,
+    StealthKeypairV4, StealthMetaAddress, StealthMetaAddressV4, StealthOutput, StealthOutputV4,
+    StealthViewKey, StealthViewKeyV4, compute_view_tag, compute_view_tag_v2, decrypt_stealth_memo,
+    derive_stealth_output, derive_stealth_output_v4, derive_stealth_output_with_memo_key,
+    derive_stealth_output_with_ovk, is_valid_stealth_announcement,
+    is_valid_versioned_stealth_announcement, matches_view_tag, matches_view_tag_v2,
+    one_time_address_for, open_legacy_stealth_memo_v1, open_outgoing_receipt, open_stealth_memo,
     parse_stealth_short_code, seal_outgoing_receipt, seal_stealth_memo, stealth_address_id,
-    stealth_v3_one_time_address, verify_stealth_claim,
+    stealth_v3_one_time_address, stealth_v4_one_time_address_for, stealth_v4_spend_auth_commit,
+    verify_stealth_claim,
 };
 pub use wallet_derivation::{DurableWotsLeafSink, ReservedWotsLeaf, WotsLeafError, WotsLeafGuard};
+pub use wots::{
+    wots_shake256_chain_advance, wots_shake256_message_digits, wots_shake256_one_time_keygen,
+    wots_shake256_one_time_sign, wots_shake256_one_time_verify, wots_shake256_pub_seed,
+    wots_shake256_secret_seed,
+};
 pub use wots_merkle::{
     EphemeralLeafStore, LeafIndexStore, OneTimeLeafStore, OneTimeSignError, WOTS_MAX_SIGNATURES,
     WOTS_MERKLE_HEIGHT, WOTS_SIGNATURE_BYTES,
 };
 pub use x25519::{
     X25519_LOW_ORDER_POINTS, is_canonical_high_order_x25519_point, x25519, x25519_basepoint,
+};
+pub use xmss_hypertree::{
+    EphemeralHypertreeLeafStore, XMSS_BFT_STEPS_PER_ROUND, XMSS_HYPERTREE_DEFAULT_HEIGHT,
+    XMSS_HYPERTREE_DEFAULT_MAX_LEAVES, XMSS_HYPERTREE_SIG_VERSION, XmssHypertreeKeypair,
+    XmssHypertreeParams, XmssHypertreePublicKey, XmssHypertreeSignature, XmssRootRolloverCert,
+    XmssSubtreeLayerSig, hypertree_leaf_index, xmss_shake256_message_digest,
 };
 pub use zeroize::{ZeroizingPassphrase, ZeroizingSeed, zeroize_bytes, zeroize_slice, zeroize_vec};
 

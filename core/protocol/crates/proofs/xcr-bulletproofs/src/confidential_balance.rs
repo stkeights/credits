@@ -41,6 +41,13 @@ use xcr_primitives::Amount;
 use crate::borromean_range::RangeProof64;
 use crate::pedersen::{PedersenCommitment, scalar_from_u128};
 
+/// Zero-knowledge homomorphic Curve25519 Pedersen balance-conservation proof.
+///
+/// # Quantum-Inflation L1 Prohibition (`[M-04]`)
+///
+/// Computationally binding ONLY under classical Curve25519 ECDLP. **FORBIDDEN** on post-quantum
+/// Layer-1 Mainnet consensus. Use [`Self::verify_in_domain`] / [`Self::verify_for_chain`] /
+/// [`Self::verify_rejects_pq_l1_domain`] to enforce the runtime L1 domain fence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfidentialTransferProof {
     pub inputs: Vec<PedersenCommitment>,
@@ -83,6 +90,10 @@ fn ct_io_transcript_digest(
 }
 
 impl ConfidentialTransferProof {
+    /// Explicit marker that Curve25519 Pedersen balance proofs are classical-only and prohibited
+    /// on post-quantum L1 consensus (`[M-04]`).
+    pub const DEPRECATED_CLASSICAL_ONLY: bool = crate::DEPRECATED_CLASSICAL_ONLY;
+
     /// Constructs a full confidential transfer proof from secret input `(amount, blinding)` notes
     /// and desired `(output_amount, bit_width)` targets plus `public_fee`.
     ///
@@ -275,6 +286,31 @@ impl ConfidentialTransferProof {
         EdwardsPoint::vartime_multiscalar_mul_with_tables(&[(excess_s, h_tbl)], &[(-e, excess_pt)])
             == r_pt
     }
+
+    /// Domain-fenced verification (`[M-04]`): rejects any Mainnet / PQ-L1 / consensus domain with
+    /// `Err(PedersenDomainError::ProhibitedPqL1Domain)` before verifying the Pedersen balance proof.
+    pub fn verify_in_domain(&self, domain: &str) -> Result<bool, crate::PedersenDomainError> {
+        crate::verify_rejects_pq_l1_domain(domain)?;
+        Ok(self.verify())
+    }
+
+    /// Chain-fenced verification (`[M-04]`): rejects Mainnet / PQ-L1 [`xcr_primitives::ChainDomain`]s
+    /// with `Err(PedersenDomainError::ProhibitedPqL1Domain)` so Pedersen commitments can never be
+    /// activated silently on L1 consensus.
+    pub fn verify_for_chain(
+        &self,
+        chain: &xcr_primitives::ChainDomain,
+    ) -> Result<bool, crate::PedersenDomainError> {
+        crate::assert_not_mainnet_l1(chain)?;
+        Ok(self.verify())
+    }
+
+    /// Fail-closed boolean verification under a caller-supplied domain string (`[M-04]`):
+    /// always returns `false` on any Mainnet / PQ-L1 / consensus domain, even for a mathematically
+    /// valid Curve25519 proof.
+    pub fn verify_rejects_pq_l1_domain(&self, domain: &str) -> bool {
+        self.verify_in_domain(domain).unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -356,5 +392,46 @@ mod tests {
             proof.outputs[1].0,
             PedersenCommitment::commit(Amount::from_bits(70), blinds[1])
         );
+    }
+
+    #[test]
+    fn confidential_transfer_rejects_pq_l1_and_mainnet_domains() {
+        let b_in = Scalar::hash_from_parts("TEST.CT.L1GUARD", &[b"in"]);
+        let proof = ConfidentialTransferProof::create(
+            &[(Amount::from_bits(200), b_in)],
+            &[(Amount::from_bits(120), 8), (Amount::from_bits(70), 8)],
+            Amount::from_bits(10),
+            &[0x44; 32],
+        )
+        .unwrap();
+        const { assert!(ConfidentialTransferProof::DEPRECATED_CLASSICAL_ONLY) };
+        assert!(proof.verify());
+
+        let mainnet = xcr_primitives::ChainDomain::new(
+            "xcr-mainnet-2027",
+            xcr_primitives::Hash32([0x11; 32]),
+        );
+        assert_eq!(
+            proof.verify_for_chain(&mainnet),
+            Err(crate::PedersenDomainError::ProhibitedPqL1Domain)
+        );
+        assert_eq!(
+            proof.verify_in_domain("XCR.PQ.L1.TRANSFER.V1"),
+            Err(crate::PedersenDomainError::ProhibitedPqL1Domain)
+        );
+        assert!(!proof.verify_rejects_pq_l1_domain("xcr-mainnet-2027"));
+        assert!(!proof.verify_rejects_pq_l1_domain("xcr.l1.consensus"));
+        assert!(!proof.verify_rejects_pq_l1_domain(""));
+
+        let classical_ui = xcr_primitives::ChainDomain::new(
+            "xcr-classical-auditor-offchain",
+            xcr_primitives::Hash32([0x22; 32]),
+        );
+        assert_eq!(proof.verify_for_chain(&classical_ui), Ok(true));
+        assert_eq!(
+            proof.verify_in_domain("xcr.classical.ui.receipt.v1"),
+            Ok(true)
+        );
+        assert!(proof.verify_rejects_pq_l1_domain("xcr.classical.ui.receipt.v1"));
     }
 }

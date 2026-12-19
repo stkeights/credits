@@ -236,6 +236,32 @@ pub(super) fn liquidity_pool(m: &mut Maker) -> WalRecord {
             reserve_xcr: m.amt(),
             reserve_asset: m.u64(),
             total_lp_shares: m.u64(),
+            curve: xcr_contracts::amm_pools::PoolCurve::ConstantProduct,
+        }),
+        lp_updates: m.assets(m.many()),
+        order_updates: m.orders(m.many()),
+        asset_updates: m.assets(m.many()),
+        account_updates: m.accounts(m.many()),
+        fee_burned: m.amt(),
+    }
+}
+
+pub(super) fn liquidity_pool_v2(m: &mut Maker) -> WalRecord {
+    WalRecord::UpsertLiquidityPoolV2 {
+        tx_id: m.hash(),
+        pool: m.opt(|m| {
+            let amp = 1 + (m.u64() % xcr_contracts::amm_pools::MAX_STABLESWAP_AMP);
+            StoredLiquidityPool {
+                asset_id: m.hash(),
+                reserve_xcr: m.amt(),
+                reserve_asset: m.u64(),
+                total_lp_shares: m.u64(),
+                curve: if m.flag() {
+                    xcr_contracts::amm_pools::PoolCurve::StableSwap { amp }
+                } else {
+                    xcr_contracts::amm_pools::PoolCurve::ConstantProduct
+                },
+            }
         }),
         lp_updates: m.assets(m.many()),
         order_updates: m.orders(m.many()),

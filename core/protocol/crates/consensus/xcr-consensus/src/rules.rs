@@ -141,9 +141,10 @@ pub struct ProtocolRules {
     /// Always `false` on Mainnet so no public constant can ever co-sign an escrow.
     pub demo_fiat_mediator_enabled: bool,
     /// Whether `WorkProof::RecursiveZkState` shares are accepted into the Epoch Share-DAG.
-    /// `true` at genesis on Mainnet (capped at `max_zk_work_share_bps: 3_000` = 30% with epoch-scaled
-    /// minimum difficulty and `CanonicalZkFoldVerifier` installed by default); `false` at genesis
-    /// on TestnetBeta and LocalDevnet.
+    /// `false` at genesis on Mainnet, TestnetBeta, and LocalDevnet (`[E-01]`): stays disabled
+    /// until a real verified STARK state-transition proof bound to `(prev_state_root,
+    /// new_state_root, verified_tx_count, epoch_seed)` is activated, and even when enabled is
+    /// capped strictly at `max_zk_work_share_bps: 3_000` (30%).
     pub recursive_zk_fold_enabled: bool,
     /// Whether autonomous per-epoch `Q8.8` Share-DAG difficulty scaling & Dead-Man silence decay
     /// (`xcr_ponc::DynamicDifficultyController`) are active (`docs/LONG_TERM_SUSTAINABILITY.md` §3).
@@ -647,7 +648,7 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         polls_enabled: false,
         legacy_window: LegacyWindowRules::MAINNET_GENERATIONAL,
         demo_fiat_mediator_enabled: false,
-        recursive_zk_fold_enabled: true,
+        recursive_zk_fold_enabled: false,
         dynamic_ponc_difficulty: true,
         max_zk_work_share_bps: 3_000,
         handle_expiry: HandleExpiryRules::FIVE_YEARS,
@@ -1480,7 +1481,7 @@ mod tests {
                 reward_bound_shares: true,
                 legacy_window: LegacyWindowRules::MAINNET_GENERATIONAL,
                 demo_fiat_mediator_enabled: false,
-                recursive_zk_fold_enabled: true,
+                recursive_zk_fold_enabled: false,
                 dynamic_ponc_difficulty: true,
                 max_zk_work_share_bps: 3_000,
                 // Added before genesis (`docs/LONG_TERM_SUSTAINABILITY.md` #9).

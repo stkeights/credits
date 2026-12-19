@@ -251,3 +251,70 @@ fn every_public_field_is_bound_to_the_proof() {
     let (o, _) = create_note(&bob.address(), 40, b"", &[4; 32]).unwrap();
     assert!(prove_spend(tree.root(), &[stolen], &[o], [9; 32], [3; 32]).is_err());
 }
+
+#[test]
+fn u64_note_position_above_u32_max_proves_and_verifies_cleanly() {
+    use xcr_primitives::Hash32;
+    use xcr_stark_circuits::pool::{
+        TREE_DEPTH, nullifier_global, root_from_path_u64, split_global_position,
+    };
+    use xcr_stark_circuits::pool_air::{GlobalSpendInput, prove_spend_global};
+
+    let alice = SpendingKey::from_seed(&[0x61; 32]);
+    let bob = SpendingKey::from_seed(&[0x62; 32]);
+    let (note, _) = create_note(&alice.address(), 10_000, b"era1-note", &[0x63; 32]).unwrap();
+    let (out, _) = create_note(&bob.address(), 9_500, b"payment", &[0x64; 32]).unwrap();
+
+    // Global note position strictly above u32::MAX (Era 1, local index 705_032_704):
+    let global_pos: u64 = 5_000_000_000;
+    assert!(global_pos > u64::from(u32::MAX));
+    let (era, local_pos) = split_global_position(global_pos).unwrap();
+    assert_eq!(era, 1);
+    assert_eq!(local_pos, 705_032_704);
+
+    let path: Vec<[Fp; 4]> = (0..TREE_DEPTH)
+        .map(|d| {
+            [
+                Fp::new((d as u64) + 101),
+                Fp::new(7),
+                Fp::new(13),
+                Fp::new(19),
+            ]
+        })
+        .collect();
+    let era1_root = root_from_path_u64(&note.commitment(), u64::from(local_pos), &path);
+
+    let input = GlobalSpendInput {
+        note: note.clone(),
+        global_position: global_pos,
+        path,
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+    let (stmt, proof) = prove_spend_global(
+        era1_root,
+        Hash32::ZERO,
+        &[input],
+        &[out],
+        [0x65; 32],
+        [0x66; 32],
+    )
+    .unwrap();
+    assert_eq!(stmt.era, 1);
+    assert_eq!(stmt.value_balance, 500);
+    assert_eq!(
+        stmt.nullifiers[0],
+        nullifier_global(&note.commitment(), &alice.nk, global_pos).unwrap()
+    );
+    assert!(
+        alice
+            .full_viewing_key()
+            .is_own_spend_global(&note, global_pos, &stmt.nullifiers[0])
+    );
+    assert_eq!(verify_spend(&stmt, &proof), Ok(()));
+
+    // Era-0 statement with same proof MUST fail (cross-era replay rejected):
+    let mut wrong_era = stmt;
+    wrong_era.era = 0;
+    assert!(verify_spend(&wrong_era, &proof).is_err());
+}

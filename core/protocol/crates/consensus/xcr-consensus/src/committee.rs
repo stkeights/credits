@@ -376,6 +376,8 @@ pub struct QuorumCommittee {
     /// Hybrid (Schnorr + ML-DSA-65) validators' key bundles, needed to verify their votes.
     /// Only bundles matching a member's committed key are kept.
     key_bundles: BTreeMap<Address, HybridKeyBundle>,
+    /// Hybrid (Schnorr + ML-DSA-87) validators' key bundles (`[E-04]`).
+    key_bundles_87: BTreeMap<Address, xcr_crypto::HybridKeyBundle87>,
 }
 
 impl QuorumCommittee {
@@ -430,6 +432,7 @@ impl QuorumCommittee {
             total_weight_u128,
             quorum_latency_ms,
             key_bundles: BTreeMap::new(),
+            key_bundles_87: BTreeMap::new(),
         }
     }
 
@@ -477,6 +480,42 @@ impl QuorumCommittee {
     /// The key bundle recorded for member `addr`, if any.
     pub fn key_bundle(&self, addr: &Address) -> Option<&HybridKeyBundle> {
         self.key_bundles.get(addr)
+    }
+
+    /// Records a Hybrid ML-DSA-87 validator's key bundle if it belongs to a member of this
+    /// committee (`[E-04]`). Returns `true` if newly recorded.
+    pub fn attach_key_bundle87(&mut self, bundle: &xcr_crypto::HybridKeyBundle87) -> bool {
+        let pk = PublicKey {
+            scheme: SignatureScheme::HybridMlDsa87,
+            merkle_root: bundle.commitment(),
+        };
+        let addr = pk.to_address();
+        if self.key_bundles_87.contains_key(&addr)
+            || !self.get_member(&addr).is_some_and(|m| m.public_key == pk)
+        {
+            return false;
+        }
+        self.key_bundles_87.insert(addr, bundle.clone());
+        true
+    }
+
+    /// The Hybrid ML-DSA-87 key bundle recorded for member `addr`, if any (`[E-04]`).
+    pub fn key_bundle87(&self, addr: &Address) -> Option<&xcr_crypto::HybridKeyBundle87> {
+        self.key_bundles_87.get(addr)
+    }
+
+    /// Returns `true` iff `scheme` is a supported post-quantum validator BFT signature suite
+    /// (`ML-DSA-65 Hybrid`, `ML-DSA-87 Hybrid`, `SLH-DSA-128s/f`, or post-lattice `SLH-DSA-256s`
+    /// `0x07`) (`[E-04]`).
+    #[inline]
+    pub const fn is_post_quantum_validator_scheme(scheme: SignatureScheme) -> bool {
+        matches!(
+            scheme,
+            SignatureScheme::HybridSchnorr25519MlDsa65
+                | SignatureScheme::HybridMlDsa87
+                | SignatureScheme::SlhDsa
+                | SignatureScheme::SlhDsa256s
+        )
     }
 
     /// Hybrid members whose key bundle hasn't been recorded yet (their votes can't be checked).

@@ -422,17 +422,17 @@ fn replies_past_their_limits_are_refused() {
     over_vault.extend_from_slice(&0u64.to_le_bytes());
     assert_eq!(NodeRpcResponse::decode(&over_vault), None);
 
-    // Over-limit entries in FinalizedLegacyPage (tag 112).
+    // Over-limit entries in FinalizedLegacyPage (tag 112: tag + u64 total + u64 start).
     let mut over_page = Vec::new();
     page(MAX_FINALIZED_LEGACY_PAGE, vec![allocation(1, 0)]).encode_into(&mut over_page);
-    over_page[1 + 4 + 4] = (MAX_FINALIZED_LEGACY_PAGE + 1) as u8;
+    over_page[1 + 8 + 8] = (MAX_FINALIZED_LEGACY_PAGE + 1) as u8;
     assert_eq!(NodeRpcResponse::decode(&over_page), None);
 
     // Empty or over-limit allocations inside a FinalizedLegacyEntryWire.
     for bad_allocs in [0u8, (most + 1) as u8] {
         let mut bad_page = vec![112u8];
-        bad_page.extend_from_slice(&1u32.to_le_bytes());
-        bad_page.extend_from_slice(&0u32.to_le_bytes());
+        bad_page.extend_from_slice(&1u64.to_le_bytes());
+        bad_page.extend_from_slice(&0u64.to_le_bytes());
         bad_page.push(1); // 1 entry
         bad_page.extend_from_slice(&[1u8; 32]);
         bad_page.extend_from_slice(&568_820u64.to_le_bytes());

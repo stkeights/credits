@@ -138,7 +138,7 @@ impl Codec<SignatureScheme> for Scheme {
     }
     fn sample(&self, s: &mut Sampler) -> SignatureScheme {
         loop {
-            if let Some(scheme) = SignatureScheme::from_u8((s.next() % 8) as u8) {
+            if let Some(scheme) = SignatureScheme::from_u8((s.next() % 9) as u8) {
                 return scheme;
             }
         }
@@ -175,9 +175,17 @@ impl Codec<PublicKey> for Pubkey {
 }
 
 /// An account signature: 65 bytes for Schnorr keys, 3,375 or 5,359 bytes for hybrid
-/// Schnorr + ML-DSA-65 keys (`docs/QUANTUM_READINESS.md` item 6), or larger PQ suites
-/// (up to `MAX_ACCOUNT_SIG_BYTES`).
-pub const MAX_ACCOUNT_SIG_BYTES: usize = xcr_crypto::SLH_DSA_SHAKE_128S_SIG_BYTES + 64;
+/// Schnorr + ML-DSA-65 keys (`docs/QUANTUM_READINESS.md` item 6), 7,317 bytes for Hybrid
+/// ML-DSA-87, 7,857 / 17,089 bytes for SLH-DSA-SHAKE-128s/f, or 29,857 bytes for NIST Level-5
+/// `SLH-DSA-SHAKE-256s` (`0x07`), up to [`MAX_ACCOUNT_SIG_BYTES`] (`36,864` bytes, `[E-04]`).
+pub const MAX_ACCOUNT_SIG_BYTES: usize = xcr_primitives::MAX_AGILE_SIG_BYTES;
+
+/// Maximum wire bytes for a legacy hybrid ML-DSA-65 `HybridMultisig` signature (`149,568` bytes).
+pub const MAX_MULTISIG_SIG_BYTES: usize = xcr_crypto::MAX_MULTISIG_SIGNATURE_BYTES;
+
+/// Maximum wire bytes for a suite-agile `HybridMultisig` signature including `SLH-DSA-256s`
+/// (`0x07`) members (`295,204` bytes, `[E-04]`).
+pub const MAX_MULTISIG_AGILE_SIG_BYTES: usize = xcr_crypto::MAX_MULTISIG_AGILE_SIGNATURE_BYTES;
 
 pub struct Sig;
 impl Codec<Vec<u8>> for Sig {
@@ -201,6 +209,35 @@ impl Codec<Vec<u8>> for Sig {
             SampleMode::Smallest => 0,
             SampleMode::Typical => 65,
             SampleMode::Largest => MAX_ACCOUNT_SIG_BYTES,
+        };
+        s.bytes(len)
+    }
+}
+
+/// Wire codec for suite-agile `HybridMultisig` signature payloads up to
+/// [`MAX_MULTISIG_AGILE_SIG_BYTES`] (`295,204` bytes), accommodating `SLH-DSA-256s` members.
+pub struct MultisigSig;
+impl Codec<Vec<u8>> for MultisigSig {
+    fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
+        Bytes(MAX_MULTISIG_AGILE_SIG_BYTES).put(value, out);
+    }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        Bytes(MAX_MULTISIG_AGILE_SIG_BYTES).try_put(value, out)
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+        Bytes(MAX_MULTISIG_AGILE_SIG_BYTES).take(bytes, pos)
+    }
+    fn len(&self, value: &Vec<u8>) -> usize {
+        4 + value.len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<u8> {
+        let len = match s.mode {
+            SampleMode::Smallest => 0,
+            SampleMode::Typical => 65,
+            SampleMode::Largest => MAX_MULTISIG_AGILE_SIG_BYTES,
         };
         s.bytes(len)
     }
@@ -283,5 +320,48 @@ impl Codec<Hash32> for ZeroIsUnset {
             SampleMode::Smallest => Hash32::ZERO,
             _ => Hash.sample(s),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slh_dsa_256s_signature_roundtrips_through_wire_sig_and_scheme_codecs() {
+        const { assert!(MAX_ACCOUNT_SIG_BYTES >= xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES) };
+        assert_eq!(MAX_ACCOUNT_SIG_BYTES, xcr_primitives::MAX_AGILE_SIG_BYTES);
+
+        let mut kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x29; 32]);
+        let pk = kp.public_key();
+        let sig_bytes = crate::keys::sign_self_contained(&mut kp, b"slh-dsa-256s-wire-roundtrip");
+        assert_eq!(sig_bytes.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+
+        let mut buf = Vec::new();
+        Pubkey.try_put(&pk, &mut buf).unwrap();
+        Sig.try_put(&sig_bytes, &mut buf).unwrap();
+
+        let mut pos = 0usize;
+        let dec_pk = Pubkey.take(&buf, &mut pos).unwrap();
+        let dec_sig = Sig.take(&buf, &mut pos).unwrap();
+        assert_eq!(pos, buf.len());
+        assert_eq!(dec_pk, pk);
+        assert_eq!(dec_sig, sig_bytes);
+        assert!(xcr_crypto::verify_agile_signature(
+            &dec_pk,
+            b"slh-dsa-256s-wire-roundtrip",
+            &dec_sig
+        ));
+
+        // Oversized signature past MAX_ACCOUNT_SIG_BYTES is cleanly refused.
+        let too_big = alloc::vec![0u8; MAX_ACCOUNT_SIG_BYTES + 1];
+        assert!(Sig.try_put(&too_big, &mut Vec::new()).is_err());
+
+        // Agile multisig codec accepts payloads up to MAX_MULTISIG_AGILE_SIG_BYTES.
+        let msig_payload = alloc::vec![0x5a; MAX_MULTISIG_SIG_BYTES];
+        let mut mbuf = Vec::new();
+        MultisigSig.try_put(&msig_payload, &mut mbuf).unwrap();
+        let mut mpos = 0;
+        assert_eq!(MultisigSig.take(&mbuf, &mut mpos).unwrap(), msig_payload);
     }
 }

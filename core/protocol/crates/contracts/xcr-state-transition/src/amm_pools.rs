@@ -40,9 +40,11 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_contracts::amm_pools::{
-    POOL_FEE_TIER_STANDARD_BPS, isqrt_u128, mul_div_floor_u128, pool_liquidity_digest,
-    pool_liquidity_digest_v2, resolve_base_asset_and_tier, verify_pool_sig_in,
+    POOL_FEE_TIER_STANDARD_BPS, PoolCurve, isqrt_u128, mul_div_floor_u128, pool_liquidity_digest,
+    pool_liquidity_digest_v2, resolve_base_asset_and_tier, stableswap_invariant_d,
+    verify_pool_sig_in,
 };
+use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredLiquidityPool, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
@@ -62,7 +64,23 @@ pub fn pool_liquidity(
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
-    pool_liquidity_inner(chain, req, None, None, state, ctx)
+    pool_liquidity_inner(chain, req, None, None, None, state, ctx)
+}
+
+/// Runs a [`NodeRpcRequest::PoolLiquidity`] targeting an explicit [`PoolCurve`]
+/// (`PoolCurve::ConstantProduct` or `PoolCurve::StableSwap { amp }`, `[E-07]`).
+///
+/// Creating a new `StableSwap` pool validates `MIN_STABLESWAP_AMP <= amp <= MAX_STABLESWAP_AMP`
+/// and `stableswap_invariant_d(reserve_xcr, reserve_asset, amp) > 0`, and persists the pool via
+/// [`WalRecord::UpsertLiquidityPoolV2`]. Existing pools reject curve mismatches.
+pub fn pool_liquidity_with_curve(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    curve: PoolCurve,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    pool_liquidity_inner(chain, req, None, None, Some(curve), state, ctx)
 }
 
 /// Runs a [`NodeRpcRequest::PoolLiquidity`] signed under [`pool_liquidity_digest_v2`], enforcing
@@ -80,16 +98,19 @@ pub fn pool_liquidity_v2(
         req,
         Some(min_token_out),
         Some(deadline_unix),
+        None,
         state,
         ctx,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pool_liquidity_inner(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     min_token_out: Option<u64>,
     deadline_unix: Option<u64>,
+    requested_curve: Option<PoolCurve>,
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
@@ -177,17 +198,33 @@ fn pool_liquidity_inner(
             .get(&(*provider, *asset_id))
             .copied()
             .unwrap_or(0);
-        let mut pool =
-            state
-                .liquidity_pools
-                .get(asset_id)
-                .cloned()
-                .unwrap_or(StoredLiquidityPool {
-                    asset_id: *asset_id,
-                    reserve_xcr: Amount::ZERO,
-                    reserve_asset: 0,
-                    total_lp_shares: 0,
-                });
+        if let Some(curve) = requested_curve
+            && !curve.is_valid()
+        {
+            return reject(state, *tx_id, "invalid liquidity pool curve parameters");
+        }
+        let mut pool = if let Some(existing) = state.liquidity_pools.get(asset_id) {
+            if let Some(curve) = requested_curve
+                && existing.curve != curve
+            {
+                return reject(
+                    state,
+                    *tx_id,
+                    "liquidity pool curve mismatch against existing pool",
+                );
+            }
+            existing.clone()
+        } else {
+            let curve = requested_curve.unwrap_or(PoolCurve::ConstantProduct);
+            match curve {
+                PoolCurve::ConstantProduct => {
+                    StoredLiquidityPool::constant_product(*asset_id, Amount::ZERO, 0, 0)
+                }
+                PoolCurve::StableSwap { amp } => {
+                    StoredLiquidityPool::stable_swap(*asset_id, Amount::ZERO, 0, 0, amp)
+                }
+            }
+        };
 
         if !*is_remove {
             let add_units = *asset_units_or_lp_shares;
@@ -287,6 +324,20 @@ fn pool_liquidity_inner(
             pool.reserve_xcr = new_rxcr;
             pool.reserve_asset = new_rast;
             pool.total_lp_shares = new_tot_lp;
+            if let PoolCurve::StableSwap { amp } = pool.curve
+                && stableswap_invariant_d(
+                    pool.reserve_xcr.bits(),
+                    u128::from(pool.reserve_asset),
+                    amp,
+                )
+                .is_none_or(|d| d == 0)
+            {
+                return reject(
+                    state,
+                    *tx_id,
+                    "StableSwap invariant D failed to converge for reserves",
+                );
+            }
 
             let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
             let zero_addr = Address::from_bytes([0u8; 32]);
@@ -311,15 +362,29 @@ fn pool_liquidity_inner(
                 return reject(state, *tx_id, "provider LP balance overflow");
             };
             lp_updates.push((*provider, *asset_id, provider_lp_next));
-            records.push(WalRecord::UpsertLiquidityPool {
-                tx_id: *tx_id,
-                pool: Some(pool),
-                lp_updates,
-                order_updates: Vec::new(),
-                asset_updates: vec![(*provider, base_asset_id, cur_units - actual_token_in)],
-                account_updates: vec![(*provider, new_xcr)],
-                fee_burned: fs.burned,
-            });
+            let is_v2 = pool.curve != PoolCurve::ConstantProduct;
+            let rec = if is_v2 {
+                WalRecord::UpsertLiquidityPoolV2 {
+                    tx_id: *tx_id,
+                    pool: Some(pool),
+                    lp_updates,
+                    order_updates: Vec::new(),
+                    asset_updates: vec![(*provider, base_asset_id, cur_units - actual_token_in)],
+                    account_updates: vec![(*provider, new_xcr)],
+                    fee_burned: fs.burned,
+                }
+            } else {
+                WalRecord::UpsertLiquidityPool {
+                    tx_id: *tx_id,
+                    pool: Some(pool),
+                    lp_updates,
+                    order_updates: Vec::new(),
+                    asset_updates: vec![(*provider, base_asset_id, cur_units - actual_token_in)],
+                    account_updates: vec![(*provider, new_xcr)],
+                    fee_burned: fs.burned,
+                }
+            };
+            records.push(rec);
             Change::receipt(
                 records,
                 Some(fs),
@@ -387,15 +452,29 @@ fn pool_liquidity_inner(
             pool.total_lp_shares -= burn_lp;
 
             let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
-            records.push(WalRecord::UpsertLiquidityPool {
-                tx_id: *tx_id,
-                pool: Some(pool),
-                lp_updates: vec![(*provider, *asset_id, cur_lp - burn_lp)],
-                order_updates: Vec::new(),
-                asset_updates: vec![(*provider, base_asset_id, next_units)],
-                account_updates: vec![(*provider, new_xcr)],
-                fee_burned: fs.burned,
-            });
+            let is_v2 = pool.curve != PoolCurve::ConstantProduct;
+            let rec = if is_v2 {
+                WalRecord::UpsertLiquidityPoolV2 {
+                    tx_id: *tx_id,
+                    pool: Some(pool),
+                    lp_updates: vec![(*provider, *asset_id, cur_lp - burn_lp)],
+                    order_updates: Vec::new(),
+                    asset_updates: vec![(*provider, base_asset_id, next_units)],
+                    account_updates: vec![(*provider, new_xcr)],
+                    fee_burned: fs.burned,
+                }
+            } else {
+                WalRecord::UpsertLiquidityPool {
+                    tx_id: *tx_id,
+                    pool: Some(pool),
+                    lp_updates: vec![(*provider, *asset_id, cur_lp - burn_lp)],
+                    order_updates: Vec::new(),
+                    asset_updates: vec![(*provider, base_asset_id, next_units)],
+                    account_updates: vec![(*provider, new_xcr)],
+                    fee_burned: fs.burned,
+                }
+            };
+            records.push(rec);
             Change::receipt(
                 records,
                 Some(fs),
@@ -450,4 +529,232 @@ fn mul_div_ceil_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
             Some(floor)
         }
     }
+}
+
+/// Canonical signing digest for a direct [`PoolCurve::StableSwap`] pool swap (`[E-07]`).
+#[allow(clippy::too_many_arguments)]
+pub fn stableswap_swap_digest(
+    chain: &ChainDomain,
+    trader: &Address,
+    pool_key: &Hash32,
+    is_buy_asset: bool,
+    amount_in: u128,
+    min_out: u128,
+    fee: Amount,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.POOL.STABLESWAP_SWAP.V1",
+        chain,
+        &[
+            trader.as_bytes(),
+            pool_key.as_bytes(),
+            &[u8::from(is_buy_asset)],
+            &amount_in.to_le_bytes(),
+            &min_out.to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
+/// Executes a signed swap directly against a [`PoolCurve::StableSwap`] pool stored at `pool_key`,
+/// enforcing Newton-Raphson invariant `D` conservation (`d_after >= d_before`) and persisting via
+/// [`WalRecord::UpsertLiquidityPoolV2`] (`[E-07]`).
+#[allow(clippy::too_many_arguments)]
+pub fn swap_stableswap(
+    chain: &ChainDomain,
+    tx_id: Hash32,
+    trader: &Address,
+    trader_pubkey: &PublicKey,
+    pool_key: &Hash32,
+    is_buy_asset: bool,
+    amount_in: u128,
+    min_out: u128,
+    fee: Amount,
+    salt: &[u8; 16],
+    signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    if state.spent_nullifiers.contains(&tx_id) {
+        return unchanged(state, tx_id, Amount::ZERO, "StableSwap swap recorded");
+    }
+    let expected = stableswap_swap_digest(
+        chain,
+        trader,
+        pool_key,
+        is_buy_asset,
+        amount_in,
+        min_out,
+        fee,
+        salt,
+    );
+    if expected != tx_id
+        || amount_in == 0
+        || fee < ctx.min_fee
+        || !verify_pool_sig_in(state, trader_pubkey, trader, &tx_id, signature_bytes)
+    {
+        return reject(state, tx_id, "invalid StableSwap swap signature or fee");
+    }
+    let Some(pool) = state.liquidity_pools.get(pool_key) else {
+        return reject(state, tx_id, "StableSwap pool not found");
+    };
+    let PoolCurve::StableSwap { amp } = pool.curve else {
+        return reject(state, tx_id, "target pool is not a StableSwap curve");
+    };
+    if !pool.curve.is_valid() || pool.reserve_xcr.is_zero() || pool.reserve_asset == 0 {
+        return reject(state, tx_id, "invalid or empty StableSwap pool");
+    }
+    let resolved_tier = if state.tokens.contains_key(pool_key) {
+        Some((*pool_key, POOL_FEE_TIER_STANDARD_BPS))
+    } else {
+        resolve_base_asset_and_tier(pool_key, state.tokens.keys())
+    };
+    let Some((base_asset_id, fee_bps)) = resolved_tier else {
+        return reject(state, tx_id, "unknown token for StableSwap pool");
+    };
+    let Some(d_before) =
+        stableswap_invariant_d(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset), amp)
+    else {
+        return reject(state, tx_id, "StableSwap invariant D failed");
+    };
+    let Some(trader_xcr) = state.accounts.get(trader).map(|p| p.state.balance) else {
+        return reject(state, tx_id, "trader Pocket not found");
+    };
+    let trader_units = state
+        .asset_balances
+        .get(&(*trader, base_asset_id))
+        .copied()
+        .unwrap_or(0);
+
+    let (updated_pool, new_trader_xcr, new_trader_units, dy) = if is_buy_asset {
+        let Some(dy) = pool.curve.swap_out(
+            pool.reserve_xcr.bits(),
+            u128::from(pool.reserve_asset),
+            amount_in,
+            fee_bps,
+        ) else {
+            return reject(state, tx_id, "StableSwap swap_out failed");
+        };
+        let Ok(dy_u64) = u64::try_from(dy) else {
+            return reject(state, tx_id, "StableSwap output exceeds u64");
+        };
+        if dy == 0 || dy < min_out {
+            return reject(state, tx_id, "StableSwap output below min_out");
+        }
+        let Some(new_rxcr) = pool.reserve_xcr.checked_add(Amount::from_bits(amount_in)) else {
+            return reject(state, tx_id, "StableSwap XCR reserve overflow");
+        };
+        let Some(new_rast) = pool.reserve_asset.checked_sub(dy_u64) else {
+            return reject(state, tx_id, "StableSwap asset reserve underflow");
+        };
+        if new_rast == 0 {
+            return reject(state, tx_id, "StableSwap cannot drain asset reserve");
+        }
+        let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), u128::from(new_rast), amp)
+        else {
+            return reject(state, tx_id, "StableSwap post-swap invariant failed");
+        };
+        if d_after < d_before {
+            return reject(state, tx_id, "StableSwap invariant D decreased");
+        }
+        let Some(total_debit) = Amount::from_bits(amount_in).checked_add(fee) else {
+            return reject(state, tx_id, "XCR debit overflow");
+        };
+        let next_xcr = match debit_balance_checked(state, trader, total_debit) {
+            Ok(b) => b,
+            Err(e) => return reject(state, tx_id, e),
+        };
+        let Some(next_units) = trader_units.checked_add(dy_u64) else {
+            return reject(state, tx_id, "trader token balance overflow");
+        };
+        (
+            StoredLiquidityPool::stable_swap(
+                pool.asset_id,
+                new_rxcr,
+                new_rast,
+                pool.total_lp_shares,
+                amp,
+            ),
+            next_xcr,
+            next_units,
+            dy,
+        )
+    } else {
+        let Ok(dx_u64) = u64::try_from(amount_in) else {
+            return reject(state, tx_id, "StableSwap sell units exceed u64");
+        };
+        if trader_units < dx_u64 {
+            return reject(state, tx_id, "insufficient token units for StableSwap sell");
+        }
+        let Some(dy) = pool.curve.swap_out(
+            u128::from(pool.reserve_asset),
+            pool.reserve_xcr.bits(),
+            amount_in,
+            fee_bps,
+        ) else {
+            return reject(state, tx_id, "StableSwap swap_out failed");
+        };
+        if dy == 0 || dy < min_out {
+            return reject(state, tx_id, "StableSwap output below min_out");
+        }
+        let Some(new_rast) = pool.reserve_asset.checked_add(dx_u64) else {
+            return reject(state, tx_id, "StableSwap asset reserve overflow");
+        };
+        let Some(new_rxcr) = pool.reserve_xcr.checked_sub(Amount::from_bits(dy)) else {
+            return reject(state, tx_id, "StableSwap XCR reserve underflow");
+        };
+        if new_rxcr.is_zero() {
+            return reject(state, tx_id, "StableSwap cannot drain XCR reserve");
+        }
+        let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), u128::from(new_rast), amp)
+        else {
+            return reject(state, tx_id, "StableSwap post-swap invariant failed");
+        };
+        if d_after < d_before {
+            return reject(state, tx_id, "StableSwap invariant D decreased");
+        }
+        if let Some(net_debit) = fee
+            .checked_sub(Amount::from_bits(dy))
+            .filter(|d| !d.is_zero())
+            && let Err(e) = debit_balance_checked(state, trader, net_debit)
+        {
+            return reject(state, tx_id, e);
+        }
+        let Some(next_xcr) = trader_xcr
+            .checked_add(Amount::from_bits(dy))
+            .and_then(|v| v.checked_sub(fee))
+        else {
+            return reject(state, tx_id, "insufficient XCR for fee");
+        };
+        (
+            StoredLiquidityPool::stable_swap(
+                pool.asset_id,
+                new_rxcr,
+                new_rast,
+                pool.total_lp_shares,
+                amp,
+            ),
+            next_xcr,
+            trader_units - dx_u64,
+            dy,
+        )
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    Change::receipt(
+        vec![WalRecord::UpsertLiquidityPoolV2 {
+            tx_id,
+            pool: Some(updated_pool),
+            lp_updates: Vec::new(),
+            order_updates: Vec::new(),
+            asset_updates: vec![(*trader, base_asset_id, new_trader_units)],
+            account_updates: vec![(*trader, new_trader_xcr)],
+            fee_burned: fs.burned,
+        }],
+        Some(fs),
+        tx_id,
+        Amount::from_bits(if is_buy_asset { amount_in } else { dy }),
+        format!("StableSwap (A={amp}) settled: out={dy}"),
+    )
 }

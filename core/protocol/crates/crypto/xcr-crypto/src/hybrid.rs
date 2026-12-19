@@ -558,6 +558,14 @@ impl HybridSecret87 {
     }
 
     pub(crate) fn sign(&self, message: &[u8]) -> ([u8; 64], Box<[u8]>) {
+        self.sign_with_context(message, HYBRID_ML_DSA_CONTEXT)
+    }
+
+    pub(crate) fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> ([u8; 64], Box<[u8]>) {
         let mut aux_schnorr = os_random_32();
         let mut raw_os = os_random_32();
         let schnorr_bound = bound_message(&self.commitment, message);
@@ -577,7 +585,7 @@ impl HybridSecret87 {
             .sign(
                 self.ml_dsa_sk.as_bytes(),
                 &ml_bound,
-                HYBRID_ML_DSA_CONTEXT,
+                context,
                 &hedged_ml_rnd,
             )
             .expect("ML-DSA-87 secret key and context have valid lengths");
@@ -597,6 +605,28 @@ pub(crate) fn verify_hybrid87(
     ml_dsa_sig: &[u8],
     cache: Option<&PreparedKeyCache>,
 ) -> bool {
+    verify_hybrid87_with_context(
+        expected_commitment,
+        bundle,
+        message,
+        sig64,
+        ml_dsa_sig,
+        HYBRID_ML_DSA_CONTEXT,
+        cache,
+    )
+}
+
+/// Verifies both halves of a `HybridMlDsa87` signature against `bundle` under an explicit FIPS 204
+/// context string.
+pub(crate) fn verify_hybrid87_with_context(
+    expected_commitment: &Hash32,
+    bundle: &HybridKeyBundle87,
+    message: &[u8],
+    sig64: &[u8; 64],
+    ml_dsa_sig: &[u8],
+    context: &[u8],
+    cache: Option<&PreparedKeyCache>,
+) -> bool {
     if !crate::ct_eq_slice(
         bundle.commitment().as_bytes(),
         expected_commitment.as_bytes(),
@@ -612,14 +642,9 @@ pub(crate) fn verify_hybrid87(
     match cache {
         Some(c) => {
             let prepared = c.get_or_prepare87(bundle);
-            ML_DSA_87.verify_prepared(&prepared, &ml_bound, HYBRID_ML_DSA_CONTEXT, ml_dsa_sig)
+            ML_DSA_87.verify_prepared(&prepared, &ml_bound, context, ml_dsa_sig)
         }
-        None => ML_DSA_87.verify(
-            &bundle.ml_dsa_pk,
-            &ml_bound,
-            HYBRID_ML_DSA_CONTEXT,
-            ml_dsa_sig,
-        ),
+        None => ML_DSA_87.verify(&bundle.ml_dsa_pk, &ml_bound, context, ml_dsa_sig),
     }
 }
 

@@ -318,6 +318,15 @@ impl FullViewingKey {
         owner_ok && nf_ok
     }
 
+    /// `true` if `nf` spends this wallet's note `note` at 64-bit `global_position` (supports
+    /// Era 1+ note positions `> u32::MAX` with zero truncation).
+    pub fn is_own_spend_global(&self, note: &Note, global_position: u64, nf: &Digest) -> bool {
+        let Some((era, local_idx)) = super::notes::split_global_position(global_position) else {
+            return false;
+        };
+        self.is_own_spend_in_era(note, era, local_idx, nf)
+    }
+
     /// `xcrfvk1_`: the incoming viewing key followed by `nk` (32 bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = self.incoming.to_bytes();

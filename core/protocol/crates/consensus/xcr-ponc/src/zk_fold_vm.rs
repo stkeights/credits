@@ -171,34 +171,124 @@ impl ZkStateVerifier for RejectAllZkStateVerifier {
 /// [`crate::canonical_zk_share_weight`].
 pub const MAX_ZK_VERIFIED_TX_COUNT: u32 = 10_000;
 
+/// Domain tag binding a real verified STARK state-transition proof commitment to
+/// `(epoch, prev_state_root, new_state_root, verified_tx_count, epoch_seed, stark_proof_digest)`.
+pub const ZK_STATE_PROOF_COMMITMENT_DOMAIN: &str = "XCR.PONC.ZK_STATE_PROOF_COMMIT.V1";
+
+/// Computes the canonical non-zero cryptographic commitment tying a verified STARK
+/// state-transition proof to `(epoch, prev_state_root, new_state_root, verified_tx_count,
+/// epoch_seed, stark_proof_digest)`.
+pub fn zk_state_proof_commitment(
+    epoch: EpochId,
+    prev_state_root: &Hash32,
+    new_state_root: &Hash32,
+    verified_tx_count: u32,
+    epoch_seed: &Hash32,
+    stark_proof_digest: &Hash32,
+) -> Hash32 {
+    domain_hash(
+        ZK_STATE_PROOF_COMMITMENT_DOMAIN,
+        &[
+            &epoch.0.to_le_bytes(),
+            prev_state_root.as_bytes(),
+            new_state_root.as_bytes(),
+            &verified_tx_count.to_le_bytes(),
+            epoch_seed.as_bytes(),
+            stark_proof_digest.as_bytes(),
+        ],
+    )
+}
+
 /// Default genesis [`ZkStateVerifier`] installed by [`crate::EpochShareDag::new`].
 ///
-/// Validates structural and cryptographic preconditions on top of `EpochShareDag`'s exact 8-round
-/// SHA-256 fold verification (`execute_zk_fold_vm`) and scaled ZK difficulty check:
-/// - `state_root` MUST be non-zero (and equal to `expected_state_root` when pinned).
-/// - `verified_tx_count` MUST lie in `1..=MAX_ZK_VERIFIED_TX_COUNT`.
-/// - `proof_digest` MUST be non-zero and meet at least [`crate::MIN_ZK_ZERO_BITS`].
+/// **Fail-closed by default (`[E-01]`):** [`Self::new`] leaves `expected_state_root` and
+/// `verified_proof_commitment` unset (`None`) and unconditionally rejects all
+/// `WorkProof::RecursiveZkState` shares so placeholder 8-round SHA-256 folds can NEVER be
+/// accepted as valid ZK work on Mainnet or consensus sealing.
 ///
-/// Callers with an external STARK verifier may replace this via
+/// Shares are accepted ONLY when **both** an authoritative non-zero `expected_state_root` AND a
+/// non-zero cryptographic `verified_proof_commitment` (produced from a real verified STARK
+/// state-transition proof bound to `(prev_state_root, new_state_root, verified_tx_count,
+/// epoch_seed)`) are explicitly pinned via [`Self::with_verified_transition`] or
+/// [`Self::with_proof_commitment`].
+///
+/// Callers with a custom external STARK verifier may also install it via
 /// [`crate::EpochShareDag::with_zk_verifier`] or [`crate::EpochShareDag::set_zk_verifier`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CanonicalZkFoldVerifier {
-    /// Optional authoritative epoch state root that `state_root` must match.
+    /// Mandatory authoritative epoch state root that `state_root` MUST match (`None` fails closed).
     pub expected_state_root: Option<Hash32>,
+    /// Mandatory non-zero cryptographic proof commitment binding a verified STARK state-transition
+    /// proof to `expected_state_root` (`None` or `Some(Hash32::ZERO)` fails closed).
+    pub verified_proof_commitment: Option<Hash32>,
+    /// Optional pinned epoch that `epoch` must match when set.
+    pub expected_epoch: Option<EpochId>,
+    /// Optional pinned transaction count that `verified_tx_count` must match when set.
+    pub expected_tx_count: Option<u32>,
 }
 
 impl CanonicalZkFoldVerifier {
-    /// Constructs a stateless genesis verifier accepting any non-zero `state_root`.
+    /// Constructs a fail-closed verifier (`expected_state_root: None`,
+    /// `verified_proof_commitment: None`) that rejects all placeholder ZK shares until a real
+    /// verified state-transition proof commitment is explicitly bound.
     pub const fn new() -> Self {
         Self {
             expected_state_root: None,
+            verified_proof_commitment: None,
+            expected_epoch: None,
+            expected_tx_count: None,
         }
     }
 
-    /// Constructs a verifier pinned to a specific authoritative `expected_state_root`.
+    /// Constructs a verifier pinned to an authoritative `expected_state_root`.
+    /// Remains fail-closed until a non-zero cryptographic proof commitment is attached via
+    /// [`Self::with_proof_commitment`].
     pub const fn with_expected_state_root(expected_state_root: Hash32) -> Self {
         Self {
             expected_state_root: Some(expected_state_root),
+            verified_proof_commitment: None,
+            expected_epoch: None,
+            expected_tx_count: None,
+        }
+    }
+
+    /// Attaches a non-zero verified cryptographic proof commitment to this verifier.
+    pub const fn with_proof_commitment(mut self, commitment: Hash32) -> Self {
+        self.verified_proof_commitment = Some(commitment);
+        self
+    }
+
+    /// Constructs a verifier cryptographically bound to a real verified STARK state transition
+    /// `(epoch, prev_state_root -> new_state_root, verified_tx_count, epoch_seed, stark_proof_digest)`.
+    /// Returns a fail-closed verifier if any required input is zero or `verified_tx_count == 0`.
+    pub fn with_verified_transition(
+        epoch: EpochId,
+        prev_state_root: Hash32,
+        new_state_root: Hash32,
+        verified_tx_count: u32,
+        epoch_seed: Hash32,
+        stark_proof_digest: Hash32,
+    ) -> Self {
+        if new_state_root == Hash32::ZERO
+            || stark_proof_digest == Hash32::ZERO
+            || verified_tx_count == 0
+            || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
+        {
+            return Self::new();
+        }
+        let commitment = zk_state_proof_commitment(
+            epoch,
+            &prev_state_root,
+            &new_state_root,
+            verified_tx_count,
+            &epoch_seed,
+            &stark_proof_digest,
+        );
+        Self {
+            expected_state_root: Some(new_state_root),
+            verified_proof_commitment: Some(commitment),
+            expected_epoch: Some(epoch),
+            expected_tx_count: Some(verified_tx_count),
         }
     }
 }
@@ -206,12 +296,21 @@ impl CanonicalZkFoldVerifier {
 impl ZkStateVerifier for CanonicalZkFoldVerifier {
     fn verify_state_proof(
         &self,
-        _epoch: EpochId,
+        epoch: EpochId,
         state_root: &Hash32,
         verified_tx_count: u32,
         proof_digest: &Hash32,
     ) -> bool {
-        if *state_root == Hash32::ZERO
+        let Some(expected_root) = self.expected_state_root else {
+            return false;
+        };
+        let Some(commitment) = self.verified_proof_commitment else {
+            return false;
+        };
+        if expected_root == Hash32::ZERO
+            || commitment == Hash32::ZERO
+            || *state_root == Hash32::ZERO
+            || *state_root != expected_root
             || *proof_digest == Hash32::ZERO
             || verified_tx_count == 0
             || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
@@ -219,8 +318,13 @@ impl ZkStateVerifier for CanonicalZkFoldVerifier {
         {
             return false;
         }
-        if let Some(expected) = &self.expected_state_root
-            && state_root != expected
+        if let Some(expected_epoch) = self.expected_epoch
+            && epoch != expected_epoch
+        {
+            return false;
+        }
+        if let Some(expected_txs) = self.expected_tx_count
+            && verified_tx_count != expected_txs
         {
             return false;
         }

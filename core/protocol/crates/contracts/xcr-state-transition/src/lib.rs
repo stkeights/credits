@@ -37,7 +37,8 @@
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: Contract state transitions, `NodeRpcRequest` payload decoding,
-//!   `weight_min_fee()`, and `AccountIndexRegistry` resolution for `BuilderTip::recipient` are
+//!   `weight_min_fee()`, and `LedgerState::resolve_account_ref` resolution for
+//!   `BuilderTip::recipient` (`[E-03]`: `AccountRef::Index` retired in consensus) are
 //!   mainnet consensus rules; any change requires a coordinated network upgrade.
 //!
 //! This crate is part of the rules layer (`docs/UPGRADES.md` §10). Every node runs the same
@@ -77,6 +78,7 @@ pub mod estate_cascade;
 pub mod extension_rollup;
 pub mod family;
 pub mod fast_pay;
+pub mod fee_market;
 pub mod free_transfers;
 pub mod group_pledges;
 pub mod guardian;
@@ -114,6 +116,9 @@ pub mod vault;
 mod release_probe;
 #[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
+
+#[cfg(test)]
+mod pw5c_wiring_tests;
 
 use alloc::format;
 use alloc::string::String;
@@ -670,6 +675,14 @@ pub fn execute(
         NodeRpcRequest::AnnounceStealthOutputV3 { .. } => account_ops::announce_stealth_v3(req),
         NodeRpcRequest::ClaimStealthUtxoV3 { .. } => {
             account_ops::claim_stealth(chain, req, state, ctx, None)
+        }
+        NodeRpcRequest::SubmitEraMigrationRevival { tx_id, .. } => {
+            pq_pool::submit_era_migration_revival(chain, req, state, ctx)
+                .unwrap_or_else(|_| reject(state, *tx_id, pq_pool::CorruptFrontier::MESSAGE))
+        }
+        NodeRpcRequest::SubmitEmergencyPoolExit { tx_id, .. } => {
+            pq_pool::submit_emergency_pool_exit(chain, req, state, ctx)
+                .unwrap_or_else(|_| reject(state, *tx_id, pq_pool::CorruptFrontier::MESSAGE))
         }
         _ => return None,
     })

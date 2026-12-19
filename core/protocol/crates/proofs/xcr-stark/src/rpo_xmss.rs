@@ -50,7 +50,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
-use xcr_crypto::{domain_hash, zeroize_bytes, zeroize_slice};
+use xcr_crypto::{Shake256, zeroize_bytes, zeroize_slice};
 
 use crate::field::{Fp, P};
 use crate::par;
@@ -84,11 +84,44 @@ pub const RPO_XMSS_PUBLIC_KEY_BYTES: usize = 32;
 /// `2 (leaf_index) + 32 (pub_seed) + 67 * 32 (wots) + 10 * 32 (auth_path) = 2,498` bytes.
 pub const RPO_XMSS_SIGNATURE_BYTES: usize = 2 + 32 + RPO_WOTS_CHAINS * 32 + RPO_XMSS_HEIGHT * 32;
 
+/// Height of the 2-layer [`RpoXmssHypertreeKeypair`] (`2^20 = 1,048,576` one-time leaves =
+/// `262,144` 4-step BFT rounds, solving `[M-05]` 1,024-leaf exhaustion while keeping lazy
+/// O(1,024) keygen cost).
+pub const RPO_XMSS_HYPERTREE_HEIGHT: usize = 2 * RPO_XMSS_HEIGHT;
+
+/// Maximum one-time signatures per [`RpoXmssHypertreeKeypair`] (`1,048,576`).
+pub const RPO_XMSS_HYPERTREE_MAX_LEAVES: u32 = 1 << RPO_XMSS_HYPERTREE_HEIGHT;
+
+/// Canonical wire length of an [`RpoXmssHypertreeSignature`]:
+/// `4 (global_leaf_index) + 32 (subtree_root) + 2,498 (bottom_sig) + 2,498 (top_sig) = 5,032` bytes.
+pub const RPO_XMSS_HYPERTREE_SIGNATURE_BYTES: usize =
+    4 + RPO_XMSS_PUBLIC_KEY_BYTES + 2 * RPO_XMSS_SIGNATURE_BYTES;
+
+/// Maps `(round, step)` to a unique 20-bit leaf index in `0..RPO_XMSS_HYPERTREE_MAX_LEAVES`
+/// (supports up to `262,144` 4-step BFT rounds per hypertree keypair).
+#[inline]
+#[must_use]
+pub const fn hypertree_leaf_index(round: u64, step: u8) -> Option<u32> {
+    if step >= RPO_XMSS_STEPS_PER_ROUND {
+        return None;
+    }
+    let Some(base) = round.checked_mul(RPO_XMSS_STEPS_PER_ROUND as u64) else {
+        return None;
+    };
+    let Some(idx) = base.checked_add(step as u64) else {
+        return None;
+    };
+    if idx >= RPO_XMSS_HYPERTREE_MAX_LEAVES as u64 {
+        return None;
+    }
+    Some(idx as u32)
+}
+
 /// RPO domain tags (spaced by `0x0010_0000`, all strictly below `2^32` and disjoint from pool/AIR tags).
-const DOMAIN_CHAIN: u64 = 0x5810_0000;
-const DOMAIN_LEAF: u64 = 0x5820_0000;
-const DOMAIN_NODE: u64 = 0x5830_0000;
-const DOMAIN_MSG: u64 = 0x5840_0000;
+pub(crate) const DOMAIN_CHAIN: u64 = 0x5810_0000;
+pub(crate) const DOMAIN_LEAF: u64 = 0x5820_0000;
+pub(crate) const DOMAIN_NODE: u64 = 0x5830_0000;
+pub(crate) const DOMAIN_MSG: u64 = 0x5840_0000;
 const DOMAIN_CHAIN_SK: u64 = 0x5850_0000;
 
 /// Deterministic mapping from consensus `(round, step)` to a unique leaf index in
@@ -165,25 +198,30 @@ impl RpoXmssPublicKey {
     /// Verifies `sig` over `message` against this Merkle root.
     #[must_use]
     pub fn verify(&self, message: &[u8], sig: &RpoXmssSignature) -> bool {
-        let Some(expected_root) = limbs_to_digest(&self.0) else {
-            return false;
-        };
+        self.verify_and_leaf_hash(message, sig).is_some()
+    }
+
+    /// Verifies `sig` over `message` against this Merkle root, returning the authenticated WOTS+
+    /// leaf digest on success.
+    #[must_use]
+    pub(crate) fn verify_and_leaf_hash(
+        &self,
+        message: &[u8],
+        sig: &RpoXmssSignature,
+    ) -> Option<Digest> {
+        let expected_root = limbs_to_digest(&self.0)?;
         let leaf_idx = sig.leaf_index as usize;
         if leaf_idx >= RPO_XMSS_MAX_LEAVES {
-            return false;
+            return None;
         }
-        let Some(pub_seed) = limbs_to_digest(&sig.pub_seed) else {
-            return false;
-        };
+        let pub_seed = limbs_to_digest(&sig.pub_seed)?;
         let msg_digest = hash_message(&pub_seed, &expected_root, leaf_idx as u32, message);
         let digits = message_digits(&msg_digest);
 
         let mut endpoints = [Fp::ZERO; 4 + RPO_WOTS_CHAINS * 4];
         endpoints[..4].copy_from_slice(&pub_seed);
         for (c, &d) in digits.iter().enumerate() {
-            let Some(cur) = limbs_to_digest(&sig.wots[c]) else {
-                return false;
-            };
+            let cur = limbs_to_digest(&sig.wots[c])?;
             let end = wots_chain(
                 cur,
                 &pub_seed,
@@ -195,14 +233,13 @@ impl RpoXmssPublicKey {
             let off = 4 + c * 4;
             endpoints[off..off + 4].copy_from_slice(&end);
         }
-        let mut node =
+        let leaf_hash =
             rpo::hash_elements_in_domain(&endpoints, Fp::new(DOMAIN_LEAF + leaf_idx as u64));
+        let mut node = leaf_hash;
 
         let mut idx = leaf_idx;
         for (lvl, sib_limbs) in sig.auth_path.iter().enumerate() {
-            let Some(sib) = limbs_to_digest(sib_limbs) else {
-                return false;
-            };
+            let sib = limbs_to_digest(sib_limbs)?;
             let parent_idx = idx >> 1;
             let domain = node_domain(lvl + 1, parent_idx);
             node = if (idx & 1) == 0 {
@@ -212,10 +249,10 @@ impl RpoXmssPublicKey {
             };
             idx = parent_idx;
         }
-        if idx != 0 {
-            return false;
+        if idx != 0 || digest_to_limbs(&node) != self.0 {
+            return None;
         }
-        digest_to_limbs(&node) == self.0
+        Some(leaf_hash)
     }
 }
 
@@ -322,19 +359,19 @@ impl RpoXmssKeypair {
         Self::from_seed(xcr_crypto::os_random_32())
     }
 
-    /// Deterministically expands a height-10 RPO-XMSS keypair from `master_seed`, immediately
-    /// zeroizing `master_seed` once the per-leaf secrets are derived.
+    /// Deterministically expands a height-10 RPO-XMSS keypair from `master_seed` using
+    /// `SHAKE256` (zero SHA-256 dependency `[M-05]`), immediately zeroizing `master_seed` once
+    /// the per-leaf secrets are derived.
     #[must_use]
     pub fn from_seed(mut master_seed: [u8; 32]) -> Self {
         let pub_seed_digest = derive_pub_seed(&master_seed);
         let pub_seed = digest_to_limbs(&pub_seed_digest);
         let leaf_secrets: Vec<[u8; 32]> = (0..RPO_XMSS_MAX_LEAVES)
             .map(|i| {
-                domain_hash(
-                    "XCR.RPO_XMSS.LEAF_SEED.V1",
+                shake256_32(
+                    "XCR.RPO_XMSS.LEAF_SEED.SHAKE256.V2",
                     &[&master_seed, &(i as u32).to_le_bytes()],
                 )
-                .0
             })
             .collect();
         zeroize_bytes(&mut master_seed);
@@ -446,6 +483,249 @@ impl RpoXmssKeypair {
             auth_path,
         })
     }
+
+    /// Deterministically derives an epoch-scoped ephemeral [`RpoXmssKeypair`] for validator
+    /// epoch rollover (`[M-05]`), using `SHAKE256`.
+    #[must_use]
+    pub fn for_epoch(validator_master_seed: &[u8; 32], epoch: u64) -> Self {
+        let seed = shake256_32(
+            "XCR.RPO_XMSS.EPOCH_KEY.SHAKE256.V2",
+            &[validator_master_seed, &epoch.to_le_bytes()],
+        );
+        Self::from_seed(seed)
+    }
+}
+
+// ============================================================================================== //
+// 2-Layer Lazy RPO-XMSS Hypertree (`2^20 = 1,048,576` leaves, `[M-05]`)                          //
+// ============================================================================================== //
+
+/// Public key of a 2-layer [`RpoXmssHypertreeKeypair`] (identical 32-byte RPO Merkle root).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RpoXmssHypertreePublicKey(pub RpoXmssPublicKey);
+
+impl RpoXmssHypertreePublicKey {
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; RPO_XMSS_PUBLIC_KEY_BYTES] {
+        self.0.to_bytes()
+    }
+
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        RpoXmssPublicKey::from_bytes(bytes).map(Self)
+    }
+
+    /// Verifies a 2-layer [`RpoXmssHypertreeSignature`] over `message`:
+    /// 1. Bottom subtree signature verifies `message` under `sig.subtree_root` at
+    ///    `leaf_index == global_leaf_index & 0x3ff`.
+    /// 2. Top tree signature certifies `(subtree_index, subtree_root)` under `self.0` at
+    ///    `leaf_index == global_leaf_index >> 10`.
+    #[must_use]
+    pub fn verify(&self, message: &[u8], sig: &RpoXmssHypertreeSignature) -> bool {
+        if sig.global_leaf_index >= RPO_XMSS_HYPERTREE_MAX_LEAVES {
+            return false;
+        }
+        let sub_idx = (sig.global_leaf_index >> RPO_XMSS_HEIGHT) as u16;
+        let bot_idx = (sig.global_leaf_index & ((RPO_XMSS_MAX_LEAVES as u32) - 1)) as u16;
+        if sig.top_sig.leaf_index != sub_idx || sig.bottom_sig.leaf_index != bot_idx {
+            return false;
+        }
+        let cert_msg = hypertree_subtree_cert_msg(sub_idx, &sig.subtree_root);
+        sig.subtree_root.verify(message, &sig.bottom_sig) && self.0.verify(&cert_msg, &sig.top_sig)
+    }
+}
+
+/// 2-layer RPO-XMSS hypertree signature (`5,032` bytes canonical).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpoXmssHypertreeSignature {
+    pub global_leaf_index: u32,
+    pub subtree_root: RpoXmssPublicKey,
+    pub bottom_sig: RpoXmssSignature,
+    pub top_sig: RpoXmssSignature,
+}
+
+impl RpoXmssHypertreeSignature {
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RPO_XMSS_HYPERTREE_SIGNATURE_BYTES);
+        out.extend_from_slice(&self.global_leaf_index.to_le_bytes());
+        out.extend_from_slice(&self.subtree_root.to_bytes());
+        out.extend_from_slice(&self.bottom_sig.to_bytes());
+        out.extend_from_slice(&self.top_sig.to_bytes());
+        debug_assert_eq!(out.len(), RPO_XMSS_HYPERTREE_SIGNATURE_BYTES);
+        out
+    }
+
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != RPO_XMSS_HYPERTREE_SIGNATURE_BYTES {
+            return None;
+        }
+        let global_leaf_index = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        if global_leaf_index >= RPO_XMSS_HYPERTREE_MAX_LEAVES {
+            return None;
+        }
+        let subtree_root = RpoXmssPublicKey::from_bytes(&bytes[4..36])?;
+        let bot_end = 36 + RPO_XMSS_SIGNATURE_BYTES;
+        let bottom_sig = RpoXmssSignature::from_bytes(&bytes[36..bot_end])?;
+        let top_sig = RpoXmssSignature::from_bytes(&bytes[bot_end..])?;
+        Some(Self {
+            global_leaf_index,
+            subtree_root,
+            bottom_sig,
+            top_sig,
+        })
+    }
+}
+
+/// 2-layer lazy stateful RPO-XMSS hypertree keypair (`1,048,576` one-time leaves = `262,144`
+/// 4-step BFT rounds).
+///
+/// Expands ONLY the top height-10 tree and the currently active bottom height-10 subtree in RAM,
+/// rolling seamlessly across up to `1,024` subtrees while preserving forward-secure leaf
+/// zeroization and enforcing strict monotonic / non-reusable leaf indices.
+pub struct RpoXmssHypertreeKeypair {
+    top: RpoXmssKeypair,
+    subtree_master_seed: [u8; 32],
+    active_subtree_idx: u16,
+    active_subtree: RpoXmssKeypair,
+    active_top_sig: RpoXmssSignature,
+    next_leaf: u32,
+}
+
+impl fmt::Debug for RpoXmssHypertreeKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpoXmssHypertreeKeypair")
+            .field("public_key", &self.public_key())
+            .field("active_subtree_idx", &self.active_subtree_idx)
+            .field("next_leaf", &self.next_leaf)
+            .field("subtree_master_seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for RpoXmssHypertreeKeypair {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.subtree_master_seed);
+    }
+}
+
+impl RpoXmssHypertreeKeypair {
+    /// Generates a fresh 1,048,576-leaf RPO-XMSS hypertree keypair using OS CSPRNG.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self::from_seed(xcr_crypto::os_random_32())
+    }
+
+    /// Deterministically initializes a 2-layer RPO-XMSS hypertree keypair from `master_seed`,
+    /// immediately zeroizing `master_seed`.
+    #[must_use]
+    pub fn from_seed(mut master_seed: [u8; 32]) -> Self {
+        let top_seed = shake256_32("XCR.RPO_XMSS.HT_TOP.SHAKE256.V2", &[&master_seed]);
+        let subtree_master_seed =
+            shake256_32("XCR.RPO_XMSS.HT_SUB_MASTER.SHAKE256.V2", &[&master_seed]);
+        zeroize_bytes(&mut master_seed);
+
+        let mut top = RpoXmssKeypair::from_seed(top_seed);
+        let sub0_seed = shake256_32(
+            "XCR.RPO_XMSS.HT_SUBTREE.SHAKE256.V2",
+            &[&subtree_master_seed, &0u16.to_le_bytes()],
+        );
+        let active_subtree = RpoXmssKeypair::from_seed(sub0_seed);
+        let cert0 = hypertree_subtree_cert_msg(0, &active_subtree.public_key());
+        let active_top_sig = top
+            .sign_leaf(0, &cert0)
+            .expect("top leaf 0 is fresh on keygen");
+        Self {
+            top,
+            subtree_master_seed,
+            active_subtree_idx: 0,
+            active_subtree,
+            active_top_sig,
+            next_leaf: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn public_key(&self) -> RpoXmssHypertreePublicKey {
+        RpoXmssHypertreePublicKey(self.top.public_key())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn remaining_leaves(&self) -> u32 {
+        RPO_XMSS_HYPERTREE_MAX_LEAVES.saturating_sub(self.next_leaf)
+    }
+
+    /// Signs `message` at deterministic `(round, step)` mapped across `1,048,576` leaves.
+    pub fn sign_for_slot(
+        &mut self,
+        round: u64,
+        step: u8,
+        message: &[u8],
+    ) -> Result<RpoXmssHypertreeSignature, RpoXmssError> {
+        let idx = hypertree_leaf_index(round, step).ok_or(RpoXmssError::IndexOutOfRange)?;
+        self.sign_leaf(idx, message)
+    }
+
+    /// Signs `message` at strictly non-decreasing global leaf `index` in `0..1_048_576`, lazily
+    /// rolling over to a fresh bottom height-10 subtree whenever crossing a 1,024-leaf boundary.
+    pub fn sign_leaf(
+        &mut self,
+        index: u32,
+        message: &[u8],
+    ) -> Result<RpoXmssHypertreeSignature, RpoXmssError> {
+        if index >= RPO_XMSS_HYPERTREE_MAX_LEAVES {
+            return Err(RpoXmssError::IndexOutOfRange);
+        }
+        if index < self.next_leaf {
+            return Err(RpoXmssError::LeafAlreadySpent(index as usize));
+        }
+        let target_sub = (index >> RPO_XMSS_HEIGHT) as u16;
+        let bot_idx = (index & ((RPO_XMSS_MAX_LEAVES as u32) - 1)) as usize;
+        if target_sub != self.active_subtree_idx {
+            let sub_seed = shake256_32(
+                "XCR.RPO_XMSS.HT_SUBTREE.SHAKE256.V2",
+                &[&self.subtree_master_seed, &target_sub.to_le_bytes()],
+            );
+            let next_sub = RpoXmssKeypair::from_seed(sub_seed);
+            let cert = hypertree_subtree_cert_msg(target_sub, &next_sub.public_key());
+            let top_sig = self.top.sign_leaf(usize::from(target_sub), &cert)?;
+            self.active_subtree_idx = target_sub;
+            self.active_subtree = next_sub;
+            self.active_top_sig = top_sig;
+        }
+        let bottom_sig = self.active_subtree.sign_leaf(bot_idx, message)?;
+        self.next_leaf = index + 1;
+        Ok(RpoXmssHypertreeSignature {
+            global_leaf_index: index,
+            subtree_root: self.active_subtree.public_key(),
+            bottom_sig,
+            top_sig: self.active_top_sig.clone(),
+        })
+    }
+}
+
+fn hypertree_subtree_cert_msg(subtree_idx: u16, subtree_root: &RpoXmssPublicKey) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    out[0..2].copy_from_slice(&subtree_idx.to_le_bytes());
+    out[2..34].copy_from_slice(&subtree_root.to_bytes());
+    out
+}
+
+fn shake256_32(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
+    let mut s = Shake256::new();
+    s.update(&(tag.len() as u32).to_le_bytes());
+    s.update(tag.as_bytes());
+    s.update(&(parts.len() as u32).to_le_bytes());
+    for part in parts {
+        s.update(&(part.len() as u64).to_le_bytes());
+        s.update(part);
+    }
+    let mut out = [0u8; 32];
+    s.finalize_xof().squeeze(&mut out);
+    out
 }
 
 #[inline]
@@ -477,7 +757,7 @@ fn digest_to_limbs(d: &Digest) -> [u64; 4] {
 }
 
 #[inline]
-fn limbs_to_digest(limbs: &[u64; 4]) -> Option<Digest> {
+pub(crate) fn limbs_to_digest(limbs: &[u64; 4]) -> Option<Digest> {
     if limbs.iter().any(|&v| v >= P) {
         return None;
     }
@@ -490,7 +770,7 @@ fn limbs_to_digest(limbs: &[u64; 4]) -> Option<Digest> {
 }
 
 #[inline]
-fn node_domain(height: usize, node_index: usize) -> Fp {
+pub(crate) fn node_domain(height: usize, node_index: usize) -> Fp {
     Fp::new(DOMAIN_NODE + ((height as u64) << 12) + (node_index as u64))
 }
 
@@ -499,11 +779,10 @@ fn derive_pub_seed(master_seed: &[u8; 32]) -> Digest {
     let mut counter = 0u64;
     let mut idx = 0usize;
     while idx < 4 {
-        let h = domain_hash(
-            "XCR.RPO_XMSS.PUB_SEED.V1",
+        let h = shake256_32(
+            "XCR.RPO_XMSS.PUB_SEED.SHAKE256.V2",
             &[master_seed, &counter.to_le_bytes()],
-        )
-        .0;
+        );
         counter += 1;
         for chunk in h.as_chunks::<8>().0 {
             let v = u64::from_le_bytes(*chunk);
@@ -576,19 +855,32 @@ fn wots_leaf_pk(leaf_secret: &[u8; 32], pub_seed: &Digest, leaf_idx: u32) -> Dig
     rpo::hash_elements_in_domain(&endpoints, Fp::new(DOMAIN_LEAF + leaf_idx as u64))
 }
 
-fn hash_message(pub_seed: &Digest, root: &Digest, leaf_idx: u32, message: &[u8]) -> Digest {
-    let ps_bytes = RpoXmssPublicKey(digest_to_limbs(pub_seed)).to_bytes();
-    let rt_bytes = RpoXmssPublicKey(digest_to_limbs(root)).to_bytes();
-    let h = domain_hash(
-        "XCR.RPO_XMSS.MSG.V1",
-        &[&ps_bytes, &rt_bytes, &leaf_idx.to_le_bytes(), message],
-    )
-    .0;
-    let elems = bytes32_to_fp8(&h);
+pub(crate) fn hash_message(
+    pub_seed: &Digest,
+    root: &Digest,
+    leaf_idx: u32,
+    message: &[u8],
+) -> Digest {
+    // Pure RPO-256 message digest (removes SHA-256 dependency `[M-05]` and enables direct
+    // 3-permutation in-circuit verification inside `CommitteeQuorumLayer0Air`).
+    let mut elems = Vec::with_capacity(10 + message.len().div_ceil(4));
+    elems.extend_from_slice(pub_seed);
+    elems.extend_from_slice(root);
+    elems.push(Fp::new(u64::from(leaf_idx)));
+    elems.push(Fp::new(message.len() as u64));
+    let (chunks, rem) = message.as_chunks::<4>();
+    for chunk in chunks {
+        elems.push(Fp::new(u64::from(u32::from_le_bytes(*chunk))));
+    }
+    if !rem.is_empty() {
+        let mut last = [0u8; 4];
+        last[..rem.len()].copy_from_slice(rem);
+        elems.push(Fp::new(u64::from(u32::from_le_bytes(last))));
+    }
     rpo::hash_elements_in_domain(&elems, Fp::new(DOMAIN_MSG))
 }
 
-fn message_digits(digest: &Digest) -> [u32; RPO_WOTS_CHAINS] {
+pub(crate) fn message_digits(digest: &Digest) -> [u32; RPO_WOTS_CHAINS] {
     let mut digits = [0u32; RPO_WOTS_CHAINS];
     let mut csum = 0u32;
     let mut pos = 0usize;
@@ -750,5 +1042,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rpo_xmss_hypertree_crosses_1024_leaf_boundary_and_rejects_replay_or_tamper() {
+        assert_eq!(RPO_XMSS_HYPERTREE_HEIGHT, 20);
+        assert_eq!(RPO_XMSS_HYPERTREE_MAX_LEAVES, 1_048_576);
+        assert_eq!(hypertree_leaf_index(256, 0), Some(1_024));
+        assert_eq!(hypertree_leaf_index(262_143, 3), Some(1_048_575));
+        assert_eq!(hypertree_leaf_index(262_144, 0), None);
+
+        let mut ht = RpoXmssHypertreeKeypair::from_seed([0x77; 32]);
+        let pk = ht.public_key();
+        assert_eq!(
+            RpoXmssHypertreePublicKey::from_bytes(&pk.to_bytes()),
+            Some(pk)
+        );
+        assert!(format!("{ht:?}").contains("[REDACTED]"));
+
+        // Sign in subtree 0 (round 0, step 0 -> leaf 0):
+        let sig0 = ht.sign_for_slot(0, 0, b"round-0-vote").unwrap();
+        assert_eq!(sig0.global_leaf_index, 0);
+        assert!(pk.verify(b"round-0-vote", &sig0));
+        assert!(!pk.verify(b"wrong-vote", &sig0));
+
+        // Cross the 1,024-leaf boundary cleanly into subtree 1 (round 256 -> leaf 1,024)
+        // AND into subtree 500 (round 128,000 -> leaf 512,000)!
+        let sig_sub1 = ht.sign_for_slot(256, 0, b"round-256-vote").unwrap();
+        assert_eq!(sig_sub1.global_leaf_index, 1_024);
+        assert!(pk.verify(b"round-256-vote", &sig_sub1));
+        assert_eq!(
+            RpoXmssHypertreeSignature::from_bytes(&sig_sub1.to_bytes()),
+            Some(sig_sub1.clone())
+        );
+
+        let sig_sub500 = ht.sign_for_slot(128_000, 2, b"round-128000-vote").unwrap();
+        assert_eq!(sig_sub500.global_leaf_index, 512_002);
+        assert!(pk.verify(b"round-128000-vote", &sig_sub500));
+
+        // Reusing or going backwards is strictly rejected:
+        assert!(ht.sign_for_slot(256, 0, b"replay").is_err());
+        assert!(ht.sign_for_slot(128_000, 2, b"replay").is_err());
+
+        // Tampering global_leaf_index or top/bottom sig fails verification:
+        let mut bad_idx = sig_sub1.clone();
+        bad_idx.global_leaf_index += 1;
+        assert!(!pk.verify(b"round-256-vote", &bad_idx));
+
+        let mut bad_top = sig_sub1;
+        bad_top.top_sig.wots[0][0] ^= 1;
+        assert!(!pk.verify(b"round-256-vote", &bad_top));
+
+        // Deterministic epoch rollover produces distinct keys per epoch:
+        let ep1 = RpoXmssKeypair::for_epoch(&[0xab; 32], 1);
+        let ep2 = RpoXmssKeypair::for_epoch(&[0xab; 32], 2);
+        assert_ne!(ep1.public_key(), ep2.public_key());
     }
 }

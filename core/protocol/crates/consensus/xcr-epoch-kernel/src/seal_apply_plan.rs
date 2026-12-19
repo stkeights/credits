@@ -99,6 +99,16 @@ impl fmt::Display for SealApplyPlanError {
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
 /// ([`SupplyBeforeSeal`]).
 pub fn supply_before_seal(ledger: &LedgerState) -> SupplyBeforeSeal {
+    supply_before_seal_with_dust_dripped(ledger, 0)
+}
+
+/// Same as [`supply_before_seal`], passing the cumulative `dust_swept_dripped_bits` already
+/// credited into the Security Endurance Pool by earlier seals so [`LedgerState::dust_swept_bits`]
+/// drips cleanly once into the Endurance Pool without being stranded or double-credited (`[M-01]`).
+pub fn supply_before_seal_with_dust_dripped(
+    ledger: &LedgerState,
+    dust_swept_dripped_bits: u128,
+) -> SupplyBeforeSeal {
     SupplyBeforeSeal {
         circulating: ledger.circulating_supply,
         burned: ledger.total_burned,
@@ -110,6 +120,8 @@ pub fn supply_before_seal(ledger: &LedgerState) -> SupplyBeforeSeal {
             .forwarding_phi_bytes
             .and_then(|b| ForwardingPhi::from_bytes(&b))
             .unwrap_or_else(ForwardingPhi::genesis),
+        dust_swept_bits: ledger.dust_swept_bits,
+        dust_swept_dripped_bits,
     }
 }
 
@@ -402,6 +414,8 @@ pub struct DailyArchivalPlan {
     pub wal_records: Vec<WalRecord>,
     /// When `Some(cap)`, caller prunes superseded non-nullifier `finalized_txs` down to `cap`.
     pub prune_fast_tx_ids_keep: Option<usize>,
+    /// Cumulative `ledger.dust_swept_bits` surfaced for Endurance Pool drip settlement (`[M-01]`).
+    pub dust_swept_for_endurance_bits: u128,
 }
 
 /// Computes the deterministic daily cold-Account archival and fast-tx pruning plan at
@@ -427,6 +441,7 @@ pub fn build_daily_archival_plan(
         newly_archived_bits: 0,
         wal_records: Vec::new(),
         prune_fast_tx_ids_keep: Some(MAX_RECENT_FAST_TX_IDS),
+        dust_swept_for_endurance_bits: ledger.dust_swept_bits,
     };
 
     if archive_dormancy > 0 || empty_archival > 0 {

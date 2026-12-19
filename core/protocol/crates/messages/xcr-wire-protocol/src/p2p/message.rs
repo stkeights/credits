@@ -93,17 +93,17 @@ pub enum P2pMessage {
         merkle_proof: Vec<Hash32>,
     },
     /// Asks for page `page` of catch-up snapshot `snapshot_id`. A `snapshot_id` of 0 asks
-    /// for a new snapshot, starting at page 0.
+    /// for a new snapshot, starting at page 0 (`u64` page index, `[H-01]`).
     SyncChunkRequest {
         snapshot_id: u64,
-        page: u32,
+        page: u64,
     },
     /// Page `page` of `total_pages` of snapshot `snapshot_id`. If the requested snapshot is
-    /// gone, the peer answers with page 0 of a new one, and the joiner must start over.
+    /// gone, the peer answers with page 0 of a new one, and the joiner must start over (`[H-01]`).
     SyncChunkResponse {
         snapshot_id: u64,
-        page: u32,
-        total_pages: u32,
+        page: u64,
+        total_pages: u64,
         items: Vec<SyncItem>,
     },
     CommitSummary {
@@ -418,6 +418,61 @@ pub enum P2pMessage {
         boundary_proof: Vec<u8>,
         has_more: bool,
     },
+    /// Direct Kademlia iterative `FIND_NODE` lookup (`tag 82`, `[S3-02]`) for locating committee
+    /// members and shard peers in O(log N) hops across 1B-node meshes.
+    KademliaFindNode {
+        query_id: u64,
+        target: Address,
+        max_results: u8,
+    },
+    /// Kademlia `FIND_NODE` reply (`tag 83`, `[S3-02]`) returning up to 20 closest known peers.
+    KademliaFindNodeReply {
+        query_id: u64,
+        target: Address,
+        closest_peers: Vec<PeerDescriptor>,
+    },
+    /// Publishes a signed agile [`PeerEndpointRecord`] to the DHT (`tag 84`, `[S3-02]`, `[S3-09]`)
+    /// advertising direct socket endpoints and circuit-relay fallback peers.
+    PublishPeerEndpoint {
+        record: PeerEndpointRecord,
+    },
+    /// Looks up a target node's signed [`PeerEndpointRecord`] in the DHT (`tag 85`, `[S3-02]`).
+    LookupPeerEndpoint {
+        query_id: u64,
+        target: Address,
+    },
+    /// DHT response returning either the requested [`PeerEndpointRecord`] or up to 20 closer
+    /// peers for iterative resolution (`tag 86`, `[S3-02]`).
+    PeerEndpointRecordReply {
+        query_id: u64,
+        target: Address,
+        record: Option<PeerEndpointRecord>,
+        closer_peers: Vec<PeerDescriptor>,
+    },
+    /// Circuit-relay NAT traversal / hole-punch coordination frame (`tag 87`, `[S3-09]`),
+    /// carrying either a rendezvous punch signal (`is_circuit_data = false`) or a bounded
+    /// circuit-relayed datagram (`is_circuit_data = true`, `<= 2,048` bytes).
+    HolePunchRelay {
+        session_nonce: u64,
+        initiator: Address,
+        target: Address,
+        initiator_addr: SocketAddr,
+        is_circuit_data: bool,
+        payload: Vec<u8>,
+    },
+    /// Advertises which verified `32 KiB` release chunks a peer holds for rarest-first P2P binary
+    /// swarm swarming (`tag 88`, `[S3-10]`).
+    SwarmBitfield {
+        bitfield: SwarmBitfieldWire,
+    },
+    /// Explicit negative response when a peer does not currently hold a requested release chunk
+    /// (`tag 89`, `[S3-10]`), letting requesters immediately pivot to another seeder without
+    /// waiting for a timeout.
+    ReleaseChunkNotHeld {
+        build_number: u64,
+        target: String,
+        chunk_index: u32,
+    },
 }
 
 /// Retired P2P message tags that are never reused and always rejected on decode:
@@ -426,8 +481,9 @@ pub enum P2pMessage {
 /// `28` (`CertifiedEpochSeal`), `29` (`ContractVoteRequest`), `30` (`CertifiedContractCommit`).
 pub const RETIRED_P2P_TAGS: [u8; 9] = [6, 12, 16, 18, 20, 22, 28, 29, 30];
 
-/// Maximum canonical `ConsensusTx` bytes carried in [`P2pMessage::ConsensusTxOp`].
-pub const MAX_CONSENSUS_TX_BYTES: usize = 128 * 1024;
+/// Maximum canonical `ConsensusTx` bytes carried in [`P2pMessage::ConsensusTxOp`] (`384 KiB`,
+/// accommodating agile `SLH-DSA-256s` multisigs & STARK exit proofs, `[E-04]`).
+pub const MAX_CONSENSUS_TX_BYTES: usize = 384 * 1024;
 
 /// Maximum 6-byte short IDs carried in [`P2pMessage::CompactBlockAnnounce`] (`S-03`).
 pub const MAX_COMPACT_BLOCK_SHORT_IDS: usize = 4_096;
@@ -485,8 +541,8 @@ impl WireProofEnvelope {
 
 /// Maximum encoded byte length of one signed transport locator record carried in
 /// [`P2pMessage::AnnounceTransportLocators`] and `NodeRpcResponse::TransportLocators`
-/// (`CLAIM-SAFE-07b`).
-pub const MAX_TRANSPORT_LOCATOR_RECORD_BYTES: usize = 2_048;
+/// (`CLAIM-SAFE-07b`, `40 KiB` to fit `SLH-DSA-256s` `29,857 B` signatures, `[E-04]`).
+pub const MAX_TRANSPORT_LOCATOR_RECORD_BYTES: usize = 40 * 1024;
 
 /// Maximum number of salted 64-bit short IDs carried in one [`P2pMessage::GossipSketch`] or
 /// [`P2pMessage::RequestSketchMissing`] (`IFR-20`).
@@ -495,6 +551,198 @@ pub const MAX_GOSSIP_SKETCH_IDS: usize = 256;
 pub const GOSSIP_SKETCH_KIND_SHARES: u8 = 0;
 /// Gossip sketch domain `1`: pending contract operations.
 pub const GOSSIP_SKETCH_KIND_CONTRACT_OPS: u8 = 1;
+
+/// Maximum direct socket addresses advertised in one signed [`PeerEndpointRecord`].
+pub const MAX_PEER_ENDPOINT_DIRECT_ADDRS: usize = 4;
+/// Maximum circuit-relay peer addresses advertised in one signed [`PeerEndpointRecord`].
+pub const MAX_PEER_ENDPOINT_RELAYS: usize = 4;
+/// Maximum payload bytes carried inside one [`P2pMessage::HolePunchRelay`] message.
+pub const MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES: usize = 2_048;
+/// Maximum `32 KiB` binary release chunks represented by one [`SwarmBitfieldWire`] (`2,048` = `64 MiB`).
+pub const MAX_SWARM_BITFIELD_CHUNKS: u32 = 2_048;
+/// Maximum bitfield byte length in one [`SwarmBitfieldWire`] (`ceil(2,048 / 8) = 256` bytes).
+pub const MAX_SWARM_BITFIELD_BYTES: usize = 256;
+/// SHAKE256-256 signing domain for [`PeerEndpointRecord`] (`[S3-02]`, `[S3-09]`).
+pub const PEER_ENDPOINT_RECORD_DOMAIN: &str = "XCR.P2P.ENDPOINT_RECORD.V1";
+
+/// Signed DHT endpoint & circuit-relay reachability record (`[S3-02]`, `[S3-09]`), supporting all
+/// agile post-quantum signature schemes including `SLH-DSA-SHAKE-256s` (`29,857 B`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerEndpointRecord {
+    pub address: Address,
+    pub epoch: EpochId,
+    pub seq: u64,
+    /// NAT classification (`0 = unknown`, `1 = public`, `2 = cone`, `3 = symmetric`).
+    pub nat_kind: u8,
+    pub direct_addrs: Vec<SocketAddr>,
+    pub relay_peers: Vec<Address>,
+    pub public_key: PublicKey,
+    pub signature: Vec<u8>,
+}
+
+impl PeerEndpointRecord {
+    /// Computes the canonical SHAKE256-256 signing digest covering every endpoint and relay field.
+    pub fn signing_digest(&self) -> Hash32 {
+        let mut body = Vec::with_capacity(
+            32 + 8
+                + 8
+                + 1
+                + 1
+                + self.direct_addrs.len() * 19
+                + 1
+                + self.relay_peers.len() * 32
+                + 33,
+        );
+        body.extend_from_slice(self.address.as_bytes());
+        body.extend_from_slice(&self.epoch.0.to_le_bytes());
+        body.extend_from_slice(&self.seq.to_le_bytes());
+        body.push(self.nat_kind);
+        body.push(self.direct_addrs.len().min(MAX_PEER_ENDPOINT_DIRECT_ADDRS) as u8);
+        for addr in self
+            .direct_addrs
+            .iter()
+            .take(MAX_PEER_ENDPOINT_DIRECT_ADDRS)
+        {
+            encode_socket_addr(addr, &mut body);
+        }
+        body.push(self.relay_peers.len().min(MAX_PEER_ENDPOINT_RELAYS) as u8);
+        for relay in self.relay_peers.iter().take(MAX_PEER_ENDPOINT_RELAYS) {
+            body.extend_from_slice(relay.as_bytes());
+        }
+        body.push(self.public_key.scheme as u8);
+        body.extend_from_slice(self.public_key.merkle_root.as_bytes());
+        xcr_crypto::domain_hash_shake256_256(PEER_ENDPOINT_RECORD_DOMAIN, &[&body])
+    }
+
+    /// Signs this endpoint record with an agile post-quantum keypair (`HybridMlDsa65`,
+    /// `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`).
+    pub fn sign(&mut self, kp: &mut xcr_crypto::Keypair) -> bool {
+        if self.direct_addrs.len() > MAX_PEER_ENDPOINT_DIRECT_ADDRS
+            || self.relay_peers.len() > MAX_PEER_ENDPOINT_RELAYS
+            || self.nat_kind > 3
+        {
+            return false;
+        }
+        self.public_key = kp.public_key();
+        self.address = kp.address();
+        let digest = self.signing_digest();
+        let Ok(sig) = xcr_crypto::sign_agile_envelope(kp, digest.as_bytes()) else {
+            return false;
+        };
+        self.signature = sig;
+        true
+    }
+
+    /// Verifies that `public_key` derives `address`, structural bounds hold, and `signature`
+    /// cryptographically authenticates [`Self::signing_digest`].
+    pub fn verify(&self) -> bool {
+        if self.nat_kind > 3
+            || self.direct_addrs.len() > MAX_PEER_ENDPOINT_DIRECT_ADDRS
+            || self.relay_peers.len() > MAX_PEER_ENDPOINT_RELAYS
+            || self.public_key.to_address() != self.address
+        {
+            return false;
+        }
+        let digest = self.signing_digest();
+        xcr_crypto::verify_agile_signature_bytes(
+            &self.public_key,
+            digest.as_bytes(),
+            &self.signature,
+            None,
+            None,
+        )
+        .is_ok()
+    }
+}
+
+/// Compact rarest-first release binary chunk bitfield (`<= 256` bytes for up to `2,048` 32 KiB
+/// chunks = `64 MiB`, `[S3-10]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmBitfieldWire {
+    pub build_number: u64,
+    pub target: String,
+    pub total_chunks: u32,
+    pub bitfield: Vec<u8>,
+}
+
+impl SwarmBitfieldWire {
+    /// Creates an empty bitfield for `total_chunks` (`1..=MAX_SWARM_BITFIELD_CHUNKS`).
+    pub fn new(build_number: u64, target: String, total_chunks: u32) -> Option<Self> {
+        if target.is_empty()
+            || target.len() > 32
+            || total_chunks == 0
+            || total_chunks > MAX_SWARM_BITFIELD_CHUNKS
+        {
+            return None;
+        }
+        let byte_len = (total_chunks as usize).div_ceil(8);
+        Some(Self {
+            build_number,
+            target,
+            total_chunks,
+            bitfield: alloc::vec![0u8; byte_len],
+        })
+    }
+
+    /// Returns `true` iff chunk `index` is marked present.
+    #[inline]
+    pub fn has_chunk(&self, index: u32) -> bool {
+        if index >= self.total_chunks {
+            return false;
+        }
+        let byte_idx = (index / 8) as usize;
+        let bit = 1u8 << (index % 8);
+        self.bitfield.get(byte_idx).is_some_and(|b| (b & bit) != 0)
+    }
+
+    /// Marks chunk `index` present, returning `true` if `index < total_chunks`.
+    #[inline]
+    pub fn set_chunk(&mut self, index: u32) -> bool {
+        if index >= self.total_chunks {
+            return false;
+        }
+        let byte_idx = (index / 8) as usize;
+        let bit = 1u8 << (index % 8);
+        if let Some(slot) = self.bitfield.get_mut(byte_idx) {
+            *slot |= bit;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Total number of chunks marked present in this bitfield.
+    #[inline]
+    pub fn have_count(&self) -> u32 {
+        self.bitfield.iter().map(|b| b.count_ones()).sum()
+    }
+
+    /// Returns `true` iff `total_chunks`, `bitfield.len()`, and trailing unused padding bits are
+    /// all canonical.
+    pub fn is_canonical(&self) -> bool {
+        if self.target.is_empty()
+            || self.target.len() > 32
+            || self.total_chunks == 0
+            || self.total_chunks > MAX_SWARM_BITFIELD_CHUNKS
+        {
+            return false;
+        }
+        let expected_bytes = (self.total_chunks as usize).div_ceil(8);
+        if self.bitfield.len() != expected_bytes || expected_bytes > MAX_SWARM_BITFIELD_BYTES {
+            return false;
+        }
+        let rem = (self.total_chunks % 8) as u8;
+        if rem != 0 {
+            let valid_mask = (1u8 << rem) - 1;
+            if let Some(&last) = self.bitfield.last()
+                && (last & !valid_mask) != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// The network commitment carried in [`P2pMessage::Hello`]: the chain id, which run of that
 /// network the sender is on (`NetworkProfile::run`), and its `genesis_hash`, so two networks or

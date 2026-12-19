@@ -51,17 +51,38 @@ use alloc::vec::Vec;
 use xcr_primitives::Hash32;
 
 use crate::{
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, PublicKey, Signature, SignatureScheme, domain_hash,
+    HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, MAX_AGILE_SIG_BYTES, PublicKey,
+    SLH_DSA_256S_SIG_WITH_PK_BYTES, SLH_DSA_256S_WIRE_SIG_BYTES, SLH_DSA_SHAKE_128F_SIG_BYTES,
+    SLH_DSA_SHAKE_128S_SIG_BYTES, Signature, SignatureScheme, domain_hash,
 };
 
-/// Most members a policy may list (keeps a spend of `k` full hybrid signatures within one
-/// transport packet).
+/// Most members a policy may list (keeps a spend of `k` post-quantum signatures bounded).
 pub const MAX_MULTISIG_MEMBERS: usize = 8;
+
+/// Maximum per-member wire signature length inside a multisig (`36,864` bytes, accommodating
+/// `SLH-DSA-SHAKE-256s` `29,857 B`, `SLH-DSA-128f` `17,089 B`, `SLH-DSA-128s` `7,857 B`,
+/// `HybridMlDsa87` `7,317 B`, and `HybridMlDsa65` `5,359 B`).
+pub const MAX_MULTISIG_MEMBER_SIG_BYTES: usize = MAX_AGILE_SIG_BYTES;
+
+/// Returns `true` for stateless post-quantum single-key schemes allowed as members of a
+/// [`MultisigPolicy`]: `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa` (`128s`/`128f`),
+/// and `SlhDsa256s` (`0x07`). Rejects classical, stateful, and nested multisig keys.
+#[inline]
+pub const fn is_multisig_member_scheme(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        SignatureScheme::HybridSchnorr25519MlDsa65
+            | SignatureScheme::HybridMlDsa87
+            | SignatureScheme::SlhDsa
+            | SignatureScheme::SlhDsa256s
+    )
+}
 
 const POLICY_TAG: &str = "XCR.MULTISIG.POLICY.V1";
 const SIGN_TAG: &str = "XCR.MULTISIG.SIGN.V1";
 
-/// A k-of-n policy over hybrid member keys.
+/// A k-of-n policy over post-quantum member keys (`HybridMlDsa65`, `HybridMlDsa87`, `SlhDsa`,
+/// and/or `SlhDsa256s`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultisigPolicy {
     threshold: u8,
@@ -70,19 +91,22 @@ pub struct MultisigPolicy {
 
 impl MultisigPolicy {
     /// `1 <= threshold <= members.len() <= MAX_MULTISIG_MEMBERS`, every member a distinct
-    /// hybrid key. Members are kept in canonical (sorted) order, so the same set always yields
-    /// the same account.
+    /// stateless post-quantum key ([`is_multisig_member_scheme`]). Members are kept in canonical
+    /// (sorted) order, so the same set always yields the same account.
     pub fn new(threshold: u8, mut members: Vec<PublicKey>) -> Option<Self> {
-        members.sort_by(|a, b| a.merkle_root.as_bytes().cmp(b.merkle_root.as_bytes()));
+        members.sort_by(|a, b| {
+            a.merkle_root
+                .as_bytes()
+                .cmp(b.merkle_root.as_bytes())
+                .then_with(|| (a.scheme as u8).cmp(&(b.scheme as u8)))
+        });
         let distinct = members.windows(2).all(|w| w[0] != w[1]);
-        let all_hybrid = members
-            .iter()
-            .all(|m| m.scheme == SignatureScheme::HybridSchnorr25519MlDsa65);
+        let all_pq_member = members.iter().all(|m| is_multisig_member_scheme(m.scheme));
         (threshold >= 1
             && usize::from(threshold) <= members.len()
             && members.len() <= MAX_MULTISIG_MEMBERS
             && distinct
-            && all_hybrid)
+            && all_pq_member)
             .then_some(Self { threshold, members })
     }
 
@@ -149,19 +173,17 @@ impl MultisigPolicy {
         domain_hash(SIGN_TAG, &[self.commitment().as_bytes(), message])
     }
 
-    /// A member's share of a spend: their self-contained hybrid signature (it embeds their key
-    /// bundle, so anyone can check it from the 33-byte member key). `None` if `member` isn't
-    /// in the policy or isn't a hybrid key.
+    /// A member's share of a spend: their self-contained post-quantum signature (embedding key
+    /// bundles for hybrid keys or the 64-byte public key for `SLH-DSA-256s`, so anyone can check
+    /// it from the 33-byte member key). `None` if `member` isn't in the policy or uses an
+    /// unsupported scheme.
     pub fn sign_share(&self, member: &mut Keypair, message: &[u8]) -> Option<(u8, Signature)> {
         let index = self
             .members
             .iter()
             .position(|m| *m == member.public_key())?;
         let msg = self.member_message(message);
-        Some((
-            index as u8,
-            member.sign_publishing_key_bundle(msg.as_bytes())?,
-        ))
+        Some((index as u8, member.sign_self_contained(msg.as_bytes())?))
     }
 
     /// Checks one share against this policy and `message`.
@@ -225,12 +247,25 @@ pub(crate) fn verify_multisig(
         .all(|(index, sig)| policy.verify_share(*index, sig, message))
 }
 
-/// Largest encoded multisig signature: a full policy and one embedded-bundle hybrid signature
-/// per member.
-pub const MAX_MULTISIG_SIGNATURE_BYTES: usize = 1
+/// Exact encoded size of a full 8-of-8 `HybridSchnorr25519MlDsa65` multisig (`43,164` bytes).
+pub const MAX_MULTISIG_HYBRID65_SIGNATURE_BYTES: usize = 1
     + (2 + 33 * MAX_MULTISIG_MEMBERS)
     + 1
     + MAX_MULTISIG_MEMBERS * (1 + 2 + HYBRID_SIGNATURE_WITH_KEY_BYTES);
+
+/// Standard wire ceiling for encoded multisig signatures (`149,568` bytes): fits up to 5-of-8
+/// `SLH-DSA-SHAKE-256s` (`29,857 B` each), 8-of-8 `SLH-DSA-128f`, 8-of-8 `SLH-DSA-128s`,
+/// 8-of-8 `HybridMlDsa87`, and 8-of-8 `HybridMlDsa65`, while staying within air-gapped 250-part
+/// QR limits.
+pub const MAX_MULTISIG_SIGNATURE_BYTES: usize =
+    1 + (2 + 33 * MAX_MULTISIG_MEMBERS) + 1 + 5 * (1 + 2 + SLH_DSA_256S_WIRE_SIG_BYTES);
+
+/// Full suite-agile ceiling for 8-of-8 [`MAX_MULTISIG_MEMBER_SIG_BYTES`] (`36,864 B`) multisigs
+/// (`295,204` bytes), accommodating 8-of-8 `SLH-DSA-SHAKE-256s` (`239,148 B`).
+pub const MAX_MULTISIG_AGILE_SIGNATURE_BYTES: usize = 1
+    + (2 + 33 * MAX_MULTISIG_MEMBERS)
+    + 1
+    + MAX_MULTISIG_MEMBERS * (1 + 2 + MAX_MULTISIG_MEMBER_SIG_BYTES);
 
 /// `[scheme 5][policy][share count][(index, length u16, signature)...]`.
 pub(crate) fn encode(policy: &MultisigPolicy, shares: &[(u8, Signature)], out: &mut Vec<u8>) {
@@ -267,11 +302,24 @@ pub(crate) fn decode(body: &[u8]) -> Option<Signature> {
             body.get(pos + 1..pos + 3)?.try_into().ok()?,
         ));
         pos += 3;
-        if len > HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if len > MAX_MULTISIG_MEMBER_SIG_BYTES {
             return None;
         }
         let sig = Signature::from_bytes(body.get(pos..pos + len)?)?;
-        if !matches!(sig, Signature::Hybrid { .. }) {
+        let member_scheme = policy.members[usize::from(index)].scheme;
+        let matches_member_scheme = match (&sig, member_scheme) {
+            (Signature::Hybrid { .. }, SignatureScheme::HybridSchnorr25519MlDsa65)
+            | (Signature::Hybrid87 { .. }, SignatureScheme::HybridMlDsa87) => true,
+            (Signature::SlhDsa(raw), SignatureScheme::SlhDsa) => matches!(
+                raw.len(),
+                SLH_DSA_SHAKE_128S_SIG_BYTES | SLH_DSA_SHAKE_128F_SIG_BYTES
+            ),
+            (Signature::SlhDsa(raw), SignatureScheme::SlhDsa256s) => {
+                raw.len() == SLH_DSA_256S_SIG_WITH_PK_BYTES
+            }
+            _ => false,
+        };
+        if !matches_member_scheme {
             return None;
         }
         pos += len;

@@ -52,6 +52,7 @@ use crate::zk_fold_vm::{CanonicalZkFoldVerifier, ZkStateVerifier};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
     canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight, execute_zk_fold_vm,
+    physical_share_work_u128,
 };
 
 /// Default bounded top-K capacity of [`EpochShareDag`]. When full, the weakest share within its
@@ -62,6 +63,14 @@ pub const MAX_DAG_SHARES: usize = 2_048;
 /// `WorkProof::EdgeRelay` shares when `allow_edge_relay` is enabled, guaranteeing relay
 /// commitments are never starved or evicted by `CpuVm` / `RecursiveZkState` shares.
 pub const EDGE_RELAY_DAG_QUOTA_BPS: usize = 1_500;
+
+/// Hard basis-point ceiling (`30%`) on the fraction of `EpochShareDag::max_shares` that
+/// `WorkProof::RecursiveZkState` shares may ever occupy (`[E-01]`).
+pub const MAX_ZK_DAG_QUOTA_BPS: usize = 3_000;
+
+/// Minimum basis-point fraction (`70%`) of `EpochShareDag::max_shares` strictly reserved for
+/// memory-hard `WorkProof::CpuVm` shares (`[E-01]`).
+pub const MIN_CPU_DAG_RESERVE_BPS: usize = 7_000;
 
 #[inline]
 const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
@@ -224,14 +233,20 @@ pub struct EpochShareDag {
     /// Incrementally maintained `(cpu, zk)` slot indices per effective beneficiary for `O(log K)`
     /// cap checks and weakest-slot lookup without scanning `self.shares`.
     beneficiary_slots: BTreeMap<Address, BeneficiaryShareSlots>,
-    /// Min-ordered active compute share index `(verified_weight, share_id)` for `O(log K)` top-K
-    /// eviction of `CpuVm` and `RecursiveZkState` shares without touching reserved `EdgeRelay` slots.
-    compute_weight_order: BTreeSet<(u128, Hash32)>,
+    /// Min-ordered active `CpuVm` share index `(verified_weight, share_id)` for `O(log K)` top-K
+    /// eviction strictly partitioned from `RecursiveZkState` and `EdgeRelay` slots (`[E-01]`).
+    cpu_weight_order: BTreeSet<(u128, Hash32)>,
+    /// Min-ordered active `RecursiveZkState` share index `(verified_weight, share_id)` capped
+    /// strictly at [`Self::max_zk_dag_slots`] so ZK shares can NEVER evict `CpuVm` shares (`[E-01]`).
+    zk_weight_order: BTreeSet<(u128, Hash32)>,
     /// Min-ordered active `EdgeRelay` share index `(relayed_packets, share_id)` bounded to the
     /// dedicated `EdgeRelay` slot quota (`reserved_edge_relay_slots`).
     relay_order: BTreeSet<(u32, Hash32)>,
     /// Running sum of `verified_weight` across all active shares.
     total_verified_weight: u128,
+    /// Running sum of un-normalized physical PoNC expected work across all active `CpuVm` shares
+    /// (`[C-03]` fork-choice metric, immune to silence-decay difficulty re-normalization).
+    total_physical_work: u128,
 }
 
 impl fmt::Debug for EpochShareDag {
@@ -249,8 +264,11 @@ impl fmt::Debug for EpochShareDag {
             .field("allow_edge_relay", &self.allow_edge_relay)
             .field("has_zk_verifier", &self.zk_verifier.is_some())
             .field("shares_len", &self.shares.len())
+            .field("cpu_shares_len", &self.cpu_weight_order.len())
+            .field("zk_shares_len", &self.zk_weight_order.len())
             .field("retired_len", &self.retired_ids.len())
             .field("total_verified_weight", &self.total_verified_weight)
+            .field("total_physical_work", &self.total_physical_work)
             .finish()
     }
 }
@@ -299,9 +317,11 @@ impl EpochShareDag {
             worker_index: BTreeMap::new(),
             beneficiary_counts: BTreeMap::new(),
             beneficiary_slots: BTreeMap::new(),
-            compute_weight_order: BTreeSet::new(),
+            cpu_weight_order: BTreeSet::new(),
+            zk_weight_order: BTreeSet::new(),
             relay_order: BTreeSet::new(),
             total_verified_weight: 0,
+            total_physical_work: 0,
         }
     }
 
@@ -357,10 +377,66 @@ impl EpochShareDag {
         self
     }
 
+    /// Minimum number of `EpochShareDag` slots (`>= 70%` of `max_shares`) strictly reserved for
+    /// memory-hard `CpuVm` shares so `RecursiveZkState` or `EdgeRelay` floods can never crowd out
+    /// honest laptop miners (`[E-01]`).
+    #[inline]
+    pub const fn reserved_cpu_dag_slots(&self) -> usize {
+        self.max_shares
+            .saturating_mul(MIN_CPU_DAG_RESERVE_BPS)
+            .div_ceil(10_000)
+    }
+
+    /// Strict upper bound (`<= 30%` of `max_shares`, and never encroaching on
+    /// [`Self::reserved_cpu_dag_slots`] or [`Self::reserved_edge_relay_slots`]) on the number of
+    /// `RecursiveZkState` shares admitted into this Share-DAG (`[E-01]`).
+    #[inline]
+    pub const fn max_zk_dag_slots(&self) -> usize {
+        if !self.allow_recursive_zk {
+            return 0;
+        }
+        let eff_bps = if self.max_zk_share_bps > 0
+            && (self.max_zk_share_bps as usize) < MAX_ZK_DAG_QUOTA_BPS
+        {
+            self.max_zk_share_bps as usize
+        } else {
+            MAX_ZK_DAG_QUOTA_BPS
+        };
+        let by_bps = self.max_shares.saturating_mul(eff_bps) / 10_000;
+        let available = self
+            .max_shares
+            .saturating_sub(self.reserved_cpu_dag_slots())
+            .saturating_sub(self.reserved_edge_relay_slots());
+        if by_bps < available {
+            by_bps
+        } else {
+            available
+        }
+    }
+
+    /// Number of currently active `WorkProof::CpuVm` shares in this DAG.
+    #[inline]
+    pub fn cpu_share_count(&self) -> usize {
+        self.cpu_weight_order.len()
+    }
+
+    /// Number of currently active `WorkProof::RecursiveZkState` shares in this DAG.
+    #[inline]
+    pub fn zk_share_count(&self) -> usize {
+        self.zk_weight_order.len()
+    }
+
     /// Returns the sum of `verified_weight` across all currently active shares in this DAG.
     #[inline]
     pub const fn cumulative_work_u128(&self) -> u128 {
         self.total_verified_weight
+    }
+
+    /// Returns the sum of un-normalized physical PoNC expected work across all currently active
+    /// `CpuVm` shares in this DAG (`[C-03]` fork-choice metric).
+    #[inline]
+    pub const fn cumulative_physical_work_u128(&self) -> u128 {
+        self.total_physical_work
     }
 
     /// Returns `true` iff `id` was previously accepted and later retired (evicted/upgraded).
@@ -779,6 +855,7 @@ impl EpochShareDag {
         let new_beneficiary = new_share.reward.unwrap_or(new_author);
         let new_id = new_share.id;
         let new_weight_u128 = u128::from(new_share.verified_weight);
+        let new_phys_work = physical_share_work_u128(&new_share, &self.vm_config);
         let new_is_cpu = matches!(new_share.work, WorkProof::CpuVm { .. });
         let new_is_zk = matches!(new_share.work, WorkProof::RecursiveZkState { .. });
         let new_is_relay = matches!(new_share.work, WorkProof::EdgeRelay { .. });
@@ -787,6 +864,7 @@ impl EpochShareDag {
         let old_author = old_share.author;
         let old_beneficiary = old_share.reward.unwrap_or(old_author);
         let old_weight_u128 = u128::from(old_share.verified_weight);
+        let old_phys_work = physical_share_work_u128(&old_share, &self.vm_config);
 
         self.id_index.remove(&old_share.id);
         self.parent_refcounts.remove(&old_share.id);
@@ -797,12 +875,17 @@ impl EpochShareDag {
             } => {
                 self.relay_order.remove(&(relayed_packets, old_share.id));
             }
-            _ => {
-                self.compute_weight_order
+            WorkProof::RecursiveZkState { .. } => {
+                self.zk_weight_order
+                    .remove(&(old_weight_u128, old_share.id));
+            }
+            WorkProof::CpuVm { .. } | WorkProof::EarnOnlyCpu { .. } => {
+                self.cpu_weight_order
                     .remove(&(old_weight_u128, old_share.id));
             }
         }
         self.total_verified_weight = self.total_verified_weight.saturating_sub(old_weight_u128);
+        self.total_physical_work = self.total_physical_work.saturating_sub(old_phys_work);
 
         for p in &old_share.parents {
             if let Some(rc) = self.parent_refcounts.get_mut(p) {
@@ -850,11 +933,15 @@ impl EpochShareDag {
             } => {
                 self.relay_order.insert((relayed_packets, new_id));
             }
-            _ => {
-                self.compute_weight_order.insert((new_weight_u128, new_id));
+            WorkProof::RecursiveZkState { .. } => {
+                self.zk_weight_order.insert((new_weight_u128, new_id));
+            }
+            WorkProof::CpuVm { .. } | WorkProof::EarnOnlyCpu { .. } => {
+                self.cpu_weight_order.insert((new_weight_u128, new_id));
             }
         }
         self.total_verified_weight = self.total_verified_weight.saturating_add(new_weight_u128);
+        self.total_physical_work = self.total_physical_work.saturating_add(new_phys_work);
 
         let new_work = self.shares[replace_idx].work.clone();
         self.insert_into_beneficiary_index(new_beneficiary, &new_work, replace_idx);
@@ -872,13 +959,14 @@ impl EpochShareDag {
 
     /// Validates PoNC proof + DAG parent links and inserts `share` into the Epoch Share-DAG.
     ///
-    /// When `allow_edge_relay` is enabled, `EdgeRelay` shares receive a dedicated ~15% slot quota
-    /// ([`Self::reserved_edge_relay_slots`]):
-    /// - Incoming `CpuVm` / `RecursiveZkState` shares never evict `EdgeRelay` shares inside that
-    ///   quota; they compete strictly within `compute_weight_order` by `(verified_weight, id)`.
-    /// - Incoming `EdgeRelay` shares below the quota can reclaim the weakest compute slot if the
-    ///   DAG is full; once the relay quota is full, they compete strictly within `relay_order` by
-    ///   `(relayed_packets, id)`.
+    /// Admission & eviction slots are strictly partitioned by work class (`[E-01]`):
+    /// - `CpuVm` shares have at least `70%` of `max_shares` strictly reserved
+    ///   ([`Self::reserved_cpu_dag_slots`]) and can NEVER be evicted by `RecursiveZkState` shares.
+    /// - `RecursiveZkState` shares are strictly capped at [`Self::max_zk_dag_slots`] (`<= 30%` of
+    ///   `max_shares`), compete strictly inside `zk_weight_order`, and never touch `CpuVm` or
+    ///   `EdgeRelay` slots.
+    /// - When `allow_edge_relay` is enabled, `EdgeRelay` shares receive a dedicated ~15% slot quota
+    ///   ([`Self::reserved_edge_relay_slots`]) and compete strictly within `relay_order` once full.
     pub fn submit_share(&mut self, share: ComputeShare) -> Result<(), ShareError> {
         self.precheck_share_header(&share)?;
         let evict_target_id: Option<Hash32> = match share.work {
@@ -907,9 +995,20 @@ impl EpochShareDag {
                     }
                     Some(weak_id)
                 } else if self.shares.len() >= self.max_shares {
-                    // Reclaim a reserved relay slot from the weakest compute share so weight-0
-                    // relays are never starved by CPU shares filling the DAG first.
-                    let Some(&(_, weak_id)) = self.compute_weight_order.first() else {
+                    // Reclaim a reserved relay slot without reducing `CpuVm` below its reserved
+                    // 70% floor: prefer reclaiming from `zk_weight_order` when CPU is at/below its
+                    // reserve, otherwise from whichever non-empty compute pool borrowed the slot.
+                    let candidate = if self.cpu_weight_order.len() <= self.reserved_cpu_dag_slots()
+                    {
+                        self.zk_weight_order
+                            .first()
+                            .or_else(|| self.cpu_weight_order.first())
+                    } else {
+                        self.cpu_weight_order
+                            .first()
+                            .or_else(|| self.zk_weight_order.first())
+                    };
+                    let Some(&(_, weak_id)) = candidate else {
                         return Err(ShareError::DagFull {
                             min_weight: 0,
                             claimed: share.verified_weight,
@@ -920,10 +1019,19 @@ impl EpochShareDag {
                     None
                 }
             }
-            _ => {
-                if self.shares.len() >= self.max_shares {
+            WorkProof::RecursiveZkState { .. } => {
+                // [E-01] Hard-partition ZK admission & eviction: strictly <= max_zk_dag_slots()
+                // (<= 30% of max_shares) and NEVER permitted to evict a CpuVm or EdgeRelay share.
+                let zk_cap = self.max_zk_dag_slots();
+                if zk_cap == 0 {
+                    return Err(ShareError::DagFull {
+                        min_weight: 0,
+                        claimed: share.verified_weight,
+                    });
+                }
+                if self.zk_weight_order.len() >= zk_cap || self.shares.len() >= self.max_shares {
                     let claimed_u128 = u128::from(share.verified_weight);
-                    let Some(&(weak_w, weak_id)) = self.compute_weight_order.first() else {
+                    let Some(&(weak_w, weak_id)) = self.zk_weight_order.first() else {
                         return Err(ShareError::DagFull {
                             min_weight: 0,
                             claimed: share.verified_weight,
@@ -936,6 +1044,32 @@ impl EpochShareDag {
                         });
                     }
                     Some(weak_id)
+                } else {
+                    None
+                }
+            }
+            WorkProof::CpuVm { .. } | WorkProof::EarnOnlyCpu { .. } => {
+                if self.shares.len() >= self.max_shares {
+                    if self.zk_weight_order.len() > self.max_zk_dag_slots()
+                        && let Some(&(_, weak_zk_id)) = self.zk_weight_order.first()
+                    {
+                        Some(weak_zk_id)
+                    } else {
+                        let claimed_u128 = u128::from(share.verified_weight);
+                        let Some(&(weak_w, weak_id)) = self.cpu_weight_order.first() else {
+                            return Err(ShareError::DagFull {
+                                min_weight: 0,
+                                claimed: share.verified_weight,
+                            });
+                        };
+                        if (claimed_u128, share.id) <= (weak_w, weak_id) {
+                            return Err(ShareError::DagFull {
+                                min_weight: weak_w as u64,
+                                claimed: share.verified_weight,
+                            });
+                        }
+                        Some(weak_id)
+                    }
                 } else {
                     None
                 }
@@ -957,6 +1091,7 @@ impl EpochShareDag {
             }
         }
         let weight_u128 = u128::from(share.verified_weight);
+        let phys_work = physical_share_work_u128(&share, &self.vm_config);
         self.id_index.insert(share.id, idx);
         match share.work {
             WorkProof::EdgeRelay {
@@ -964,11 +1099,15 @@ impl EpochShareDag {
             } => {
                 self.relay_order.insert((relayed_packets, share.id));
             }
-            _ => {
-                self.compute_weight_order.insert((weight_u128, share.id));
+            WorkProof::RecursiveZkState { .. } => {
+                self.zk_weight_order.insert((weight_u128, share.id));
+            }
+            WorkProof::CpuVm { .. } | WorkProof::EarnOnlyCpu { .. } => {
+                self.cpu_weight_order.insert((weight_u128, share.id));
             }
         }
         self.total_verified_weight = self.total_verified_weight.saturating_add(weight_u128);
+        self.total_physical_work = self.total_physical_work.saturating_add(phys_work);
         if let Some(key) = nonce_key {
             self.record_seen_nonce(key);
         }
@@ -1463,21 +1602,27 @@ impl EpochShareDag {
             .values()
             .map(|e| e.zk_weight as u128)
             .sum();
-        let zk_cap_opt: Option<u128> =
-            if self.max_zk_share_bps < 10_000 && raw_cpu_total > 0 && raw_zk_total > 0 {
-                let cap = if self.max_zk_share_bps == 0 {
-                    0
-                } else {
-                    mul_div_floor_u128(
-                        raw_cpu_total,
-                        self.max_zk_share_bps as u128,
-                        (10_000 - self.max_zk_share_bps) as u128,
-                    )
-                };
-                (raw_zk_total > cap).then_some(cap)
+        let zk_cap_opt: Option<u128> = if raw_zk_total == 0 {
+            None
+        } else if raw_cpu_total == 0 {
+            // [E-01] Never allow uncapped ZK takeover when CPU shares are absent.
+            // ZK credit is strictly bounded to `<= max_zk_share_bps / (10_000 - max_zk_share_bps)`
+            // of `raw_cpu_total`, which equals `0` whenever `raw_cpu_total == 0`.
+            Some(0)
+        } else if self.max_zk_share_bps < 10_000 {
+            let cap = if self.max_zk_share_bps == 0 {
+                0
             } else {
-                None
+                mul_div_floor_u128(
+                    raw_cpu_total,
+                    self.max_zk_share_bps as u128,
+                    (10_000 - self.max_zk_share_bps) as u128,
+                )
             };
+            (raw_zk_total > cap).then_some(cap)
+        } else {
+            None
+        };
 
         let zk_top_bonus_addrs: BTreeSet<Address> = match zk_cap_opt {
             Some(cap) if cap > 0 => {

@@ -61,6 +61,10 @@ fn ct_select_scalar(a: Scalar, b: Scalar, bit: u8) -> Scalar {
 
 /// Zero-knowledge range proof attesting `amount in [0, 2^bit_width)` (`bit_width <= 64`)
 /// for a `PedersenCommitment`.
+///
+/// # Quantum-Inflation L1 Prohibition (`[M-04]`)
+///
+/// Classical Curve25519 Pedersen primitive; **FORBIDDEN** on post-quantum L1 Mainnet consensus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RangeProof64 {
     pub bit_width: u8,
@@ -68,6 +72,10 @@ pub struct RangeProof64 {
 }
 
 impl RangeProof64 {
+    /// Explicit marker that Borromean Pedersen range proofs are classical-only and prohibited on
+    /// post-quantum L1 consensus (`[M-04]`).
+    pub const DEPRECATED_CLASSICAL_ONLY: bool = crate::DEPRECATED_CLASSICAL_ONLY;
+
     /// Generates a zero-knowledge range proof for `amount < 2^bit_width` (`1 <= bit_width <= 64`).
     pub fn prove(
         amount: Amount,
@@ -272,6 +280,27 @@ impl RangeProof64 {
         }
 
         reconstructed == commitment.0
+    }
+
+    /// Domain-fenced verification (`[M-04]`): rejects any Mainnet / PQ-L1 / consensus domain with
+    /// `Err(PedersenDomainError::ProhibitedPqL1Domain)`.
+    pub fn verify_in_domain(
+        &self,
+        commitment: &PedersenCommitment,
+        domain: &str,
+    ) -> Result<bool, crate::PedersenDomainError> {
+        crate::verify_rejects_pq_l1_domain(domain)?;
+        Ok(self.verify(commitment))
+    }
+
+    /// Fail-closed boolean verification under a domain string (`[M-04]`): returns `false` on any
+    /// Mainnet / PQ-L1 / consensus domain.
+    pub fn verify_rejects_pq_l1_domain(
+        &self,
+        commitment: &PedersenCommitment,
+        domain: &str,
+    ) -> bool {
+        self.verify_in_domain(commitment, domain).unwrap_or(false)
     }
 }
 

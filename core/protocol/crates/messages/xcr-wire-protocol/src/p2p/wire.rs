@@ -554,8 +554,9 @@ pub(super) fn take_u128(bytes: &[u8], pos: &mut usize) -> Option<u128> {
 /// 28 KB; 1,024 pool roots are 32 KB).
 pub const MAX_SYNC_CONTRACT_RECORD_BYTES: usize = 96 * 1024;
 
-/// Largest contract RPC a peer gossips (a pool transaction plus its RPC framing).
-pub const MAX_GOSSIPED_CONTRACT_RPC_BYTES: usize = crate::rpc::MAX_PQ_POOL_TX_BYTES + 1024;
+/// Largest contract RPC a peer gossips (a pool transaction, agile multisig vault/rotation op,
+/// or emergency exit plus its RPC framing, `[E-04]`).
+pub const MAX_GOSSIPED_CONTRACT_RPC_BYTES: usize = 384 * 1024 + 1024;
 
 pub(super) fn take_bytes_bounded(bytes: &[u8], pos: &mut usize, max: usize) -> Option<Vec<u8>> {
     let len = take_u32(bytes, pos)? as usize;

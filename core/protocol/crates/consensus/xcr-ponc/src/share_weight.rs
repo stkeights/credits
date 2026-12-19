@@ -37,7 +37,52 @@
 use xcr_primitives::Hash32;
 
 use crate::difficulty::{digest_difficulty_q8, extract_post_one_frac8};
-use crate::share::DIFFICULTY_Q8_ONE_BIT;
+use crate::share::{ComputeShare, DIFFICULTY_Q8_ONE_BIT, WorkProof};
+use crate::vm::PoncVmConfig;
+
+/// Maximum leading-zero shift (`108` bits) applied when computing un-normalized physical hash
+/// work in `u128`, giving `2^108` expected hashes with `>= 20` bits of headroom for memory
+/// scaling and multi-century accumulation without overflow.
+pub const MAX_PHYSICAL_WORK_ZERO_BITS: u32 = 108;
+
+/// Computes the un-normalized **physical expected hash work** (`E[hashes] * mem_mib_factor`) of a
+/// `CpuVm` digest, NEVER dividing by `2^base_z` (`[C-03]`):
+///
+/// $$\text{physical\_work} = \left\lfloor \frac{256 \cdot 2^{\min(z,\,108)}}{\text{denom}} \right\rfloor \cdot \max\!\left(1,\,\left\lfloor \frac{\text{scratchpad\_bytes}}{1\text{ MiB}} \right\rfloor\right)$$
+///
+/// where `z = digest.leading_zeros()` and `denom in [256, 511]` is the exact 8-bit sub-bit
+/// mantissa. Because this metric is invariant to the epoch's `weight_base_q8` / silence decay, a
+/// silence-decayed attacker fork with `16,384x` less physical work can never overtake honest
+/// Mainnet in fork choice.
+pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) -> u128 {
+    let raw_z = digest.leading_zeros();
+    let z = raw_z.min(MAX_PHYSICAL_WORK_ZERO_BITS);
+    let denom = if raw_z < 64 {
+        let top64 = u64::from_be_bytes(digest.0[0..8].try_into().unwrap());
+        (((top64 << raw_z) >> 55) as u128).clamp(256, 511)
+    } else {
+        (256 + extract_post_one_frac8(digest, raw_z)) as u128
+    };
+    let expected_hashes = ((256u128) << z) / denom;
+    let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
+    let mem_mib_factor = (scratchpad_bytes / (1024 * 1024)).max(1);
+    expected_hashes.saturating_mul(mem_mib_factor).max(1)
+}
+
+/// Computes the un-normalized physical PoNC work (`u128`) contributed by a single verified
+/// [`ComputeShare`] toward chain fork-choice (`cumulative_ponc_work`, `[C-03]`).
+///
+/// Strictly counts memory-hard `WorkProof::CpuVm` shares; `RecursiveZkState`, `EdgeRelay`, and
+/// retired `EarnOnlyCpu` shares contribute `0` physical PoNC fork-choice work so cheap or
+/// non-memory-hard proofs can never hijack fork choice.
+pub fn physical_share_work_u128(share: &ComputeShare, vm_config: &PoncVmConfig) -> u128 {
+    match &share.work {
+        WorkProof::CpuVm { digest, .. } => physical_cpu_digest_work_u128(digest, vm_config),
+        WorkProof::RecursiveZkState { .. }
+        | WorkProof::EdgeRelay { .. }
+        | WorkProof::EarnOnlyCpu { .. } => 0,
+    }
+}
 
 pub fn canonical_zk_share_weight(
     proof_digest: &Hash32,

@@ -351,7 +351,7 @@ pub fn check_fast_transfer_signature(
         };
         let digest = tx_signing_digest(chain, &tx.kind);
         if tx.id != digest
-            || sender.public_key.scheme != SignatureScheme::HybridSchnorr25519MlDsa65
+            || !sender.public_key.scheme.is_quantum_safe_account()
             || sender.public_key.merkle_root != Hash32(*spend_pub)
             || !verify_stealth_claim(chain, input_one_time_address, &Address(digest.0), &claim)
         {

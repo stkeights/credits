@@ -187,18 +187,28 @@ pub(super) fn push_era_and_asset(v: &mut Vec<u8>, era: u32, asset_id: &Hash32) {
     }
 }
 
+mod era_migration;
 mod legacy_sweep;
 mod spend;
 
+pub use era_migration::{
+    ERA_MIGRATION_REVIVAL_AIR_ID, ERA_MIGRATION_REVIVAL_STATEMENT_BYTES, EraMigrationRevivalAir,
+    EraMigrationRevivalProof, EraMigrationRevivalStatement, EraMigrationRevivalWitness,
+    MAX_REVIVAL_GAP_DEPTH, NullifierGapWitness, REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_NF_DOMAIN,
+    RetiredEraNullifierSet, compute_revival_nullifier, prove_era_migration_revival,
+    prove_era_migration_revival_pq128, prove_era_migration_revival_with_suite, revival_gap_leaf,
+    revival_nullifier_key, verify_era_migration_revival,
+};
 pub use legacy_sweep::{
     LegacySweepAir, LegacySweepInput, LegacySweepStatement, prove_legacy_sweep,
     prove_legacy_sweep_in_era, prove_legacy_sweep_pq128, prove_legacy_sweep_pq128_in_era,
     verify_legacy_sweep, verify_legacy_sweep_envelope, verify_legacy_sweep_pq128,
 };
 pub use spend::{
-    SpendAir, SpendInput, SpendStatement, prove_spend, prove_spend_asset_in_era,
-    prove_spend_envelope_in_era, prove_spend_in_era, prove_spend_pq128, prove_spend_pq128_asset,
-    prove_spend_pq128_asset_in_era, prove_spend_pq128_in_era, spend_trace, spend_trace_in_era,
+    GlobalSpendInput, SpendAir, SpendInput, SpendStatement, prove_spend, prove_spend_asset_in_era,
+    prove_spend_envelope_in_era, prove_spend_global, prove_spend_in_era, prove_spend_pq128,
+    prove_spend_pq128_asset, prove_spend_pq128_asset_in_era, prove_spend_pq128_global,
+    prove_spend_pq128_in_era, spend_trace, spend_trace_global, spend_trace_in_era,
     spend_trace_in_era_for_asset, verify_spend, verify_spend_envelope, verify_spend_pq128,
 };
 

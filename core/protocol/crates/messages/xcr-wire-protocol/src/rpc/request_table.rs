@@ -51,8 +51,10 @@ use super::NodeRpcRequest;
 use super::fields::CookieInner;
 use super::offline_wire::{MAX_OFFLINE_ALLOWANCE_QUERY, MAX_OFFLINE_PAYMENT_WIRE_BYTES};
 use super::wire::{
-    MAX_LIMITED_KEY_GRANT_BYTES, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES,
-    MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES, MAX_STEALTH_CLAIM_V3_BYTES,
+    MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES, MAX_LIMITED_KEY_GRANT_BYTES,
+    MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES, MAX_OMR_CLUE_KEY_BYTES,
+    MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY,
+    MAX_PQ_POOL_TX_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_CLAIM_V3_BYTES,
     MAX_STEALTH_MEMO_V3_BYTES, MAX_STEALTH_OUTPUT_V3_BYTES,
 };
 use xcr_codec::wire_table;
@@ -187,7 +189,7 @@ wire_table! {
     },
     43 => GetDeedsAndEndorsements { owner_or_subject: Opt(Addr), lane_id: U32 },
     44 => ExecuteBundle {
-        batch_id: Hash, sender: Addr, sender_pubkey: Pubkey, ops_bytes: NonEmptyBytes(1400),
+        batch_id: Hash, sender: Addr, sender_pubkey: Pubkey, ops_bytes: NonEmptyBytes(2_048),
         max_xcr_debit: Amt, fee: Amt, salt: Raw, signature_bytes: Sig,
     },
     45 => IssueOrTransferDeed {
@@ -346,7 +348,7 @@ wire_table! {
     },
     208 => GetMilestonePledge { group_pledge_id: Hash, backer: Opt(Addr) },
     // Legacy Split status (XCR-12): finalized plans for anyone, a living plan for its owner only.
-    209 => GetFinalizedLegacies { start_index: U32 },
+    209 => GetFinalizedLegacies { start_index: U64 },
     210 => GetOwnLegacyStatus(query: StatusQuery),
     // Handle release (docs/LONG_TERM_SUSTAINABILITY.md #9).
     212 => ReleaseHandle {
@@ -408,6 +410,62 @@ wire_table! {
         from_seq: U64,
         view_tag_filter: Opt(U8),
         max_items: U16,
+    },
+    // 1B-user / 1,000-year wallet, OMR, recursive checkpoint, and post-SHA256 exit RPCs
+    // (`[S5-E2]`, `[S5-E3]`, `[S5-E4]`, `[S5-E6]`, `[E-05]`, `[E-06]`, `[E-07]`).
+    247 => GetPoolWitnesses {
+        positions: List8(1..=MAX_POOL_WITNESS_POSITIONS, U64),
+        era: Opt(U32),
+    },
+    248 => GetStealthHeadersSince {
+        since_seq: U64,
+        limit: U32,
+        birthday_epoch: Opt(U64),
+    },
+    249 => GetStealthAnnouncementsBySeq {
+        seqs: List8(1..=MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, U64),
+    },
+    250 => GetFinalizedLegacyByOwner {
+        owner: Addr,
+        cursor: U64,
+        limit: U32,
+    },
+    251 => SubmitOmrHint {
+        hint_id: Hash,
+        clue_key_bytes: NonEmptyBytes(MAX_OMR_CLUE_KEY_BYTES),
+        from_epoch: U64,
+        max_matches: U16,
+        fee: Amt,
+    },
+    252 => FetchOmrDigest {
+        hint_id: Hash,
+        from_epoch: U64,
+        to_epoch: U64,
+    },
+    253 => GetRecursiveCheckpoint {
+        from_epoch: U64,
+        to_epoch: Opt(U64),
+    },
+    254 => SubmitEraMigrationRevival {
+        tx_id: Hash,
+        source_era: U32,
+        note_position: U64,
+        nullifier: Hash,
+        archive_root: Hash,
+        revival_proof_bytes: NonEmptyBytes(MAX_ERA_REVIVAL_PROOF_BYTES),
+        new_encrypted_note: NonEmptyBytes(MAX_PQ_NOTE_WIRE_BYTES),
+        fee: Amt,
+    },
+    228 => SubmitEmergencyPoolExit {
+        tx_id: Hash,
+        proof_suite_id: U8,
+        era: U32,
+        note_position: U64,
+        nullifier: Hash,
+        recipient: Addr,
+        amount: Amt,
+        fee: Amt,
+        exit_proof_bytes: NonEmptyBytes(MAX_EMERGENCY_EXIT_PROOF_BYTES),
     },
 }
 

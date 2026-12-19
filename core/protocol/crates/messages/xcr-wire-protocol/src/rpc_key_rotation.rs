@@ -43,11 +43,12 @@ use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::KeyRecord;
 use xcr_contracts::wire::{
-    Addr, Amt, Codec, Epoch, ExactBytes, Flag, Hash, Opt, Pubkey, Sampler, Sig, U8, U32,
+    Addr, Amt, Bytes, Codec, Epoch, Flag, Hash, MultisigSig, Opt, Pubkey, SampleMode, Sampler, U8,
+    U32,
 };
 use xcr_crypto::{
-    FORS_SIGNATURE_BYTES, ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, PublicKey,
-    RotationAuth, Signature,
+    FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimePublicKey,
+    ForsFewTimeSignature, KeyRotationCert, PublicKey, RotationAuth, Signature,
 };
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
@@ -139,6 +140,36 @@ pub struct EscapeKeyReplacementWire {
     pub escape_sig: Vec<u8>,
 }
 
+/// A FORS escape signature: accepts both legacy V1 (`FORS_SIGNATURE_BYTES` = `16,896` B) and
+/// versioned SHAKE256 V2 (`FORS_VERSIONED_SIGNATURE_BYTES` = `16,897` B, `[E-06]`).
+struct ForsSig;
+impl Codec<Vec<u8>> for ForsSig {
+    fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
+        Bytes(FORS_VERSIONED_SIGNATURE_BYTES).put(value, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+        Bytes(FORS_VERSIONED_SIGNATURE_BYTES)
+            .take(bytes, pos)
+            .filter(|v| {
+                v.len() == FORS_SIGNATURE_BYTES || v.len() == FORS_VERSIONED_SIGNATURE_BYTES
+            })
+    }
+    fn len(&self, value: &Vec<u8>) -> usize {
+        4 + value.len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4 + FORS_SIGNATURE_BYTES
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<u8> {
+        let len = if matches!(s.mode, SampleMode::Largest) {
+            FORS_VERSIONED_SIGNATURE_BYTES
+        } else {
+            FORS_SIGNATURE_BYTES
+        };
+        s.bytes(len)
+    }
+}
+
 /// A key rotation certificate; enforces `outgoing_sig.is_some() != escape.is_some()` on decode.
 pub(crate) struct KeyRotation;
 impl Codec<KeyRotationWire> for KeyRotation {
@@ -148,9 +179,9 @@ impl Codec<KeyRotationWire> for KeyRotation {
         Pubkey.put(&value.previous_pubkey, out);
         Pubkey.put(&value.new_pubkey, out);
         Epoch.put(&value.effective_epoch, out);
-        Opt(Sig).put(&value.outgoing_sig, out);
-        Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))).put(&value.escape, out);
-        Sig.put(&value.new_key_pop_sig, out);
+        Opt(MultisigSig).put(&value.outgoing_sig, out);
+        Opt((Hash, ForsSig)).put(&value.escape, out);
+        MultisigSig.put(&value.new_key_pop_sig, out);
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<KeyRotationWire> {
         let account = Addr.take(bytes, pos)?;
@@ -158,12 +189,12 @@ impl Codec<KeyRotationWire> for KeyRotation {
         let previous_pubkey = Pubkey.take(bytes, pos)?;
         let new_pubkey = Pubkey.take(bytes, pos)?;
         let effective_epoch = Epoch.take(bytes, pos)?;
-        let outgoing_sig = Opt(Sig).take(bytes, pos)?;
-        let escape = Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))).take(bytes, pos)?;
+        let outgoing_sig = Opt(MultisigSig).take(bytes, pos)?;
+        let escape = Opt((Hash, ForsSig)).take(bytes, pos)?;
         if outgoing_sig.is_some() == escape.is_some() {
             return None;
         }
-        let new_key_pop_sig = Sig.take(bytes, pos)?;
+        let new_key_pop_sig = MultisigSig.take(bytes, pos)?;
         Some(KeyRotationWire {
             account,
             generation,
@@ -181,9 +212,9 @@ impl Codec<KeyRotationWire> for KeyRotation {
             + Pubkey.len(&value.previous_pubkey)
             + Pubkey.len(&value.new_pubkey)
             + Epoch.len(&value.effective_epoch)
-            + Opt(Sig).len(&value.outgoing_sig)
-            + Opt((Hash, ExactBytes(FORS_SIGNATURE_BYTES))).len(&value.escape)
-            + Sig.len(&value.new_key_pop_sig)
+            + Opt(MultisigSig).len(&value.outgoing_sig)
+            + Opt((Hash, ForsSig)).len(&value.escape)
+            + MultisigSig.len(&value.new_key_pop_sig)
     }
     fn sample(&self, s: &mut Sampler) -> KeyRotationWire {
         let account = Addr.sample(s);
@@ -192,14 +223,11 @@ impl Codec<KeyRotationWire> for KeyRotation {
         let new_pubkey = Pubkey.sample(s);
         let effective_epoch = Epoch.sample(s);
         let (outgoing_sig, escape) = if s.next() & 1 == 0 {
-            (Some(Sig.sample(s)), None)
+            (Some(MultisigSig.sample(s)), None)
         } else {
-            (
-                None,
-                Some((Hash.sample(s), ExactBytes(FORS_SIGNATURE_BYTES).sample(s))),
-            )
+            (None, Some((Hash.sample(s), ForsSig.sample(s))))
         };
-        let new_key_pop_sig = Sig.sample(s);
+        let new_key_pop_sig = MultisigSig.sample(s);
         KeyRotationWire {
             account,
             generation,
@@ -217,7 +245,7 @@ struct_codec! {
     /// An escape key registration.
     pub(crate) EscapeRegistration for EscapeKeyRegistrationWire {
         tx_id: Hash, account: Addr, pubkey: Pubkey, escape_root: Hash, fee: Amt,
-        escape_signed_only: Flag, sig: Sig,
+        escape_signed_only: Flag, sig: MultisigSig,
     }
 }
 
@@ -225,7 +253,7 @@ struct_codec! {
     /// An escape key replacement (escape-signed).
     pub(crate) EscapeReplacement for EscapeKeyReplacementWire {
         tx_id: Hash, account: Addr, old_escape_root: Hash, new_escape_root: Hash, fee: Amt,
-        escape_sig_slot: U8, escape_sig: ExactBytes(FORS_SIGNATURE_BYTES),
+        escape_sig_slot: U8, escape_sig: ForsSig,
     }
 }
 

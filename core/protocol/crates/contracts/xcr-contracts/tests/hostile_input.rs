@@ -42,7 +42,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::bundles::{
-    AtomicBundleOp, AtomicOpBundle, BundleOp, decode_bundle_ops, encode_bundle_ops,
+    AtomicBundleOp, AtomicOpBundle, BundleOp, BundleOpV2, decode_bundle_ops, decode_bundle_ops_v2,
+    encode_bundle_ops, encode_bundle_ops_v2,
 };
 use xcr_contracts::cheques::{DigitalCheque, DtnOfflineVoucher};
 use xcr_contracts::cosigner_cancel::{CopilotChange, parse_copilot_key_code};
@@ -283,6 +284,19 @@ fn hostile_contract_records_never_panic() {
         },
     ]);
     never_panics("bundle", &mut rng, &ops, decode_bundle_ops);
+    let ops_v2 = encode_bundle_ops_v2(&[
+        BundleOpV2::BuyToken {
+            asset_id: id(6),
+            units: 7,
+            max_price_bits: u128::from(u64::MAX) + 100,
+        },
+        BundleOpV2::SellToken {
+            asset_id: id(9),
+            units: 10,
+            min_price_bits: u128::from(u64::MAX) + 200,
+        },
+    ]);
+    never_panics("bundle v2", &mut rng, &ops_v2, decode_bundle_ops_v2);
 
     let metered = MeteredCheque {
         check_id: id(1),
@@ -424,9 +438,10 @@ fn hostile_contract_records_never_panic() {
 
     let spv = BtcSpvClaimWitness {
         expected_btc_txid_le: [0x12; 32],
-        expected_min_confirmations: 6,
+        expected_min_confirmations: 2,
         merkle_branch: vec![[0x34; 32], [0x56; 32]],
         tx_index: 1,
+        header_chain: vec![[0x78; 80], [0x9a; 80]],
     };
     never_panics(
         "btc spv witness",
@@ -438,12 +453,14 @@ fn hostile_contract_records_never_panic() {
     let dtn = DtnOfflineVoucher {
         voucher_id: id(1),
         issuer: addr(2),
+        issuer_pubkey: key(2),
         recipient: addr(3),
         amount: Amount::from_bits(100),
         issued_epoch: 10,
         valid_until_epoch: 20,
         max_hops: 5,
         tie_breaker: id(4),
+        signature: vec![0xab; 65],
     };
     never_panics(
         "dtn offline voucher",
@@ -472,6 +489,8 @@ fn hostile_contract_records_never_panic() {
         vec![
             EscapeKeyKind::ForsRoot(id(9)),
             EscapeKeyKind::SlhDsaKey(id(10)),
+            EscapeKeyKind::ForsShake256Root(id(11)),
+            EscapeKeyKind::SlhDsa256sKey(id(12)),
         ],
         false,
     )

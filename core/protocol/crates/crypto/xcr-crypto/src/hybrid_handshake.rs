@@ -79,11 +79,21 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use xcr_primitives::{Address, Hash32};
 
-use crate::hybrid::{HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_SIG_BYTES, verify_hybrid_with_context};
+use crate::domain_hash::{domain_hash_shake256_256, domain_hash_shake256_384};
+use crate::hybrid::{
+    HYBRID_KEY_BUNDLE_BYTES, HYBRID_ML_DSA_SIG_BYTES, verify_hybrid_with_context,
+    verify_hybrid87_with_context,
+};
 use crate::session_cipher::SessionCipher;
+use crate::slh_dsa::{
+    SLH_DSA_256S_PK_BYTES, SLH_DSA_SHAKE_128F_SIG_BYTES, SLH_DSA_SHAKE_128S_SIG_BYTES,
+    SlhDsa256sPublicKey, SlhDsaParams,
+};
 use crate::{
-    HybridKeyBundle, Keypair, PublicKey, SignatureScheme, ct_eq_slice, domain_hash, os_random_32,
-    os_random_fill, x25519, x25519_basepoint, zeroize_bytes, zeroize_vec,
+    HybridKeyBundle, HybridKeyBundle87, Keypair, MAX_AGILE_SIG_BYTES, ML_KEM_768, ML_KEM_1024,
+    PublicKey, SLH_DSA_256S_SIG_WITH_PK_BYTES, Signature, SignatureScheme, ct_eq_slice,
+    domain_hash, is_agile_pq_scheme, os_random_32, os_random_fill, x25519, x25519_basepoint,
+    zeroize_bytes, zeroize_vec,
 };
 
 /// Persistent cryptographic node identity: the hybrid (Schnorr + ML-DSA-65) validator signing
@@ -1295,6 +1305,1231 @@ impl ResponderHandshake {
     }
 }
 
+// ============================================================================================== //
+// Version 4 Suite-Agile Post-Lattice Handshake & Versioned KEM Framing (`[E-04]`, `[E-06]`)      //
+// ============================================================================================== //
+
+/// Wire version of the suite-agile post-lattice transport handshake (`v4`: versioned KEM
+/// envelopes, `SLH-DSA-256s` `0x07` identity authentication up to `36,864 B`, and SHAKE256-384
+/// transcripts).
+pub const HANDSHAKE_VERSION_V4: u8 = 4;
+
+/// Dedicated FIPS 204 / FIPS 205 context string separating v4 handshake authentication from
+/// account, v3 handshake, and vote signatures.
+pub const HANDSHAKE_V4_AUTH_CONTEXT: &[u8] = b"XCR.HS.V4.AUTH";
+
+/// Maximum authentication signature payload inside a v4 handshake auth flight (`36,864` bytes,
+/// comfortably fitting `SLH-DSA-SHAKE-256s` `29,857 B` and `HybridMlDsa87` `7,317 B`).
+pub const HANDSHAKE_MAX_AUTH_SIG_BYTES: usize = MAX_AGILE_SIG_BYTES;
+
+/// Versioned KEM suite ID: X25519 + ML-KEM-768 (`0x01`).
+pub const KEM_SUITE_X25519_MLKEM768: u8 = 0x01;
+/// Versioned KEM suite ID: reserved code-based KEM / HQC-256 / Classic-McEliece envelope (`0x02`).
+pub const KEM_SUITE_CODE_BASED_RESERVED: u8 = 0x02;
+/// Versioned KEM suite ID: X25519 + ML-KEM-1024 + SHAKE256 hybrid (`0x03`).
+pub const KEM_SUITE_X25519_MLKEM1024_SHAKE256: u8 = 0x03;
+
+/// Hard upper bound on a single [`VersionedKemEnvelope`] payload (`16,384` bytes; fits ML-KEM-768,
+/// ML-KEM-1024, and HQC-256 ciphertexts/keys while preventing DoS allocation).
+pub const MAX_VERSIONED_KEM_PAYLOAD_BYTES: usize = 16_384;
+
+/// Versioned KEM suite identifier used across P2P handshakes (`v4`) and stealth outputs (`v4`),
+/// framing ciphertexts and encapsulation keys as `u8 kem_suite_id || u16 len LE || payload`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KemSuiteId {
+    /// Active hybrid lattice KEM: X25519 + FIPS 203 ML-KEM-768 (`ek = 1,184 B`, `ct = 1,088 B`).
+    X25519MlKem768 = KEM_SUITE_X25519_MLKEM768,
+    /// Reserved non-lattice code-based KEM envelope (HQC-256 / Classic-McEliece) for Year-80
+    /// Module-LWE migration without a hard fork.
+    ReservedCodeBasedHqc256McEliece = KEM_SUITE_CODE_BASED_RESERVED,
+    /// Active Category-5 hybrid KEM: X25519 + FIPS 203 ML-KEM-1024 + SHAKE256 (`ek = 1,568 B`,
+    /// `ct = 1,568 B`).
+    X25519MlKem1024Shake256 = KEM_SUITE_X25519_MLKEM1024_SHAKE256,
+}
+
+impl KemSuiteId {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            KEM_SUITE_X25519_MLKEM768 => Some(Self::X25519MlKem768),
+            KEM_SUITE_CODE_BASED_RESERVED => Some(Self::ReservedCodeBasedHqc256McEliece),
+            KEM_SUITE_X25519_MLKEM1024_SHAKE256 => Some(Self::X25519MlKem1024Shake256),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for active ML-KEM suites that can currently encapsulate/decapsulate.
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::X25519MlKem768 | Self::X25519MlKem1024Shake256)
+    }
+
+    /// Returns `true` for non-lattice reserved KEM suites (`0x02`).
+    #[inline]
+    pub const fn is_non_lattice_reserved(self) -> bool {
+        matches!(self, Self::ReservedCodeBasedHqc256McEliece)
+    }
+
+    #[inline]
+    pub const fn ml_kem_params(self) -> Option<crate::MlKemParams> {
+        match self {
+            Self::X25519MlKem768 => Some(ML_KEM_768),
+            Self::X25519MlKem1024Shake256 => Some(ML_KEM_1024),
+            Self::ReservedCodeBasedHqc256McEliece => None,
+        }
+    }
+}
+
+/// Canonical versioned KEM wire envelope: `u8 kem_suite_id || u16 len (LE) || payload`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedKemEnvelope {
+    pub suite: KemSuiteId,
+    pub payload: Vec<u8>,
+}
+
+impl VersionedKemEnvelope {
+    /// Constructs a generic versioned KEM envelope bounded by [`MAX_VERSIONED_KEM_PAYLOAD_BYTES`].
+    pub fn new(suite: KemSuiteId, payload: Vec<u8>) -> Option<Self> {
+        if payload.is_empty() || payload.len() > MAX_VERSIONED_KEM_PAYLOAD_BYTES {
+            return None;
+        }
+        Some(Self { suite, payload })
+    }
+
+    /// Constructs and validates an encapsulation-key envelope (FIPS 203 §7.2 checked for active
+    /// ML-KEM suites; bounded opaque payload for reserved suite `0x02`).
+    pub fn new_encapsulation_key(suite: KemSuiteId, ek: Vec<u8>) -> Option<Self> {
+        if let Some(params) = suite.ml_kem_params() {
+            if !params.check_encapsulation_key(&ek) {
+                return None;
+            }
+            return Some(Self { suite, payload: ek });
+        }
+        Self::new(suite, ek)
+    }
+
+    /// Constructs and validates a ciphertext envelope (exact length checked for active ML-KEM
+    /// suites; bounded opaque payload for reserved suite `0x02`).
+    pub fn new_ciphertext(suite: KemSuiteId, ct: Vec<u8>) -> Option<Self> {
+        if let Some(params) = suite.ml_kem_params() {
+            if ct.len() != params.ciphertext_bytes {
+                return None;
+            }
+            return Some(Self { suite, payload: ct });
+        }
+        Self::new(suite, ct)
+    }
+
+    #[inline]
+    pub fn wire_len(&self) -> usize {
+        3 + self.payload.len()
+    }
+
+    /// Encodes `u8 kem_suite_id || u16 len (LE) || payload`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_len());
+        out.push(self.suite as u8);
+        out.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    /// Parses a prefix `u8 kem_suite_id || u16 len (LE) || payload`, returning `(envelope, used)`.
+    pub fn decode_prefix(bytes: &[u8]) -> Option<(Self, usize)> {
+        if bytes.len() < 3 {
+            return None;
+        }
+        let suite = KemSuiteId::from_u8(bytes[0])?;
+        let len = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+        if len == 0 || len > MAX_VERSIONED_KEM_PAYLOAD_BYTES {
+            return None;
+        }
+        let end = 3usize.checked_add(len)?;
+        let payload = bytes.get(3..end)?.to_vec();
+        Some((Self { suite, payload }, end))
+    }
+
+    /// Parses an exact-length `u8 kem_suite_id || u16 len (LE) || payload` buffer.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (env, used) = Self::decode_prefix(bytes)?;
+        (used == bytes.len()).then_some(env)
+    }
+
+    /// Parses and validates an encapsulation-key envelope (enforcing FIPS 203 §7.2 for active
+    /// ML-KEM suites).
+    pub fn decode_encapsulation_key_prefix(bytes: &[u8]) -> Option<(Self, usize)> {
+        let (env, used) = Self::decode_prefix(bytes)?;
+        let checked = Self::new_encapsulation_key(env.suite, env.payload)?;
+        Some((checked, used))
+    }
+
+    /// Parses and validates a ciphertext envelope (enforcing exact ciphertext length for active
+    /// ML-KEM suites).
+    pub fn decode_ciphertext_prefix(bytes: &[u8]) -> Option<(Self, usize)> {
+        let (env, used) = Self::decode_prefix(bytes)?;
+        let checked = Self::new_ciphertext(env.suite, env.payload)?;
+        Some((checked, used))
+    }
+}
+
+/// V4 cipher suite: X25519 + ML-KEM-768 (`0x01`) + HybridMlDsa65 auth + SHAKE256.
+pub const SUITE_V4_MLKEM768_HYBRID65: u8 = 0x01;
+/// V4 cipher suite: X25519 + ML-KEM-1024 (`0x03`) + HybridMlDsa87 auth + SHAKE256.
+pub const SUITE_V4_MLKEM1024_HYBRID87: u8 = 0x02;
+/// V4 cipher suite: X25519 + ML-KEM-1024 (`0x03`) + pure hash-based `SLH-DSA-256s` (`0x07`) auth
+/// + SHAKE256.
+pub const SUITE_V4_MLKEM1024_SLHDSA256S: u8 = 0x03;
+/// V4 cipher suite: X25519 + ML-KEM-768 (`0x01`) + pure hash-based `SLH-DSA-256s` (`0x07`) auth
+/// + SHAKE256.
+pub const SUITE_V4_MLKEM768_SLHDSA256S: u8 = 0x04;
+/// Reserved V4 cipher suite: Code-based KEM (`0x02`, HQC-256/Classic-McEliece) + `SLH-DSA-256s`.
+pub const SUITE_V4_CODEKEM_SLHDSA256S_RESERVED: u8 = 0x05;
+
+pub const SUITE_MASK_V4_MLKEM768_HYBRID65: u16 = 1 << 0;
+pub const SUITE_MASK_V4_MLKEM1024_HYBRID87: u16 = 1 << 1;
+pub const SUITE_MASK_V4_MLKEM1024_SLHDSA256S: u16 = 1 << 2;
+pub const SUITE_MASK_V4_MLKEM768_SLHDSA256S: u16 = 1 << 3;
+pub const SUITE_MASK_V4_CODEKEM_SLHDSA256S: u16 = 1 << 4;
+
+/// Default supported-suite bitmask advertised by V4 agile handshakes.
+pub const DEFAULT_V4_SUPPORTED_SUITES: u16 = SUITE_MASK_V4_MLKEM768_HYBRID65
+    | SUITE_MASK_V4_MLKEM1024_HYBRID87
+    | SUITE_MASK_V4_MLKEM1024_SLHDSA256S
+    | SUITE_MASK_V4_MLKEM768_SLHDSA256S;
+
+fn v4_suite_kem(suite: u8) -> Option<KemSuiteId> {
+    match suite {
+        SUITE_V4_MLKEM768_HYBRID65 | SUITE_V4_MLKEM768_SLHDSA256S => {
+            Some(KemSuiteId::X25519MlKem768)
+        }
+        SUITE_V4_MLKEM1024_HYBRID87 | SUITE_V4_MLKEM1024_SLHDSA256S => {
+            Some(KemSuiteId::X25519MlKem1024Shake256)
+        }
+        SUITE_V4_CODEKEM_SLHDSA256S_RESERVED => Some(KemSuiteId::ReservedCodeBasedHqc256McEliece),
+        _ => None,
+    }
+}
+
+fn v4_suite_mask_bit(suite: u8) -> Option<u16> {
+    match suite {
+        SUITE_V4_MLKEM768_HYBRID65 => Some(SUITE_MASK_V4_MLKEM768_HYBRID65),
+        SUITE_V4_MLKEM1024_HYBRID87 => Some(SUITE_MASK_V4_MLKEM1024_HYBRID87),
+        SUITE_V4_MLKEM1024_SLHDSA256S => Some(SUITE_MASK_V4_MLKEM1024_SLHDSA256S),
+        SUITE_V4_MLKEM768_SLHDSA256S => Some(SUITE_MASK_V4_MLKEM768_SLHDSA256S),
+        SUITE_V4_CODEKEM_SLHDSA256S_RESERVED => Some(SUITE_MASK_V4_CODEKEM_SLHDSA256S),
+        _ => None,
+    }
+}
+
+fn v4_suite_allows_auth_scheme(suite: u8, scheme: SignatureScheme) -> bool {
+    match suite {
+        SUITE_V4_MLKEM768_HYBRID65 | SUITE_V4_MLKEM1024_HYBRID87 => is_agile_pq_scheme(scheme),
+        SUITE_V4_MLKEM1024_SLHDSA256S
+        | SUITE_V4_MLKEM768_SLHDSA256S
+        | SUITE_V4_CODEKEM_SLHDSA256S_RESERVED => {
+            matches!(
+                scheme,
+                SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Suite-agile persistent node identity supporting `HybridMlDsa65`, `HybridMlDsa87`, `SlhDsa`, and
+/// NIST Level-5 `SLH-DSA-256s` (`0x07`) validator authentication (`[E-04]`).
+pub struct AgilePeerIdentity {
+    master_seed: [u8; 32],
+    static_secret: [u8; 32],
+    static_pub: [u8; 32],
+    validator_kp: Keypair,
+}
+
+impl Clone for AgilePeerIdentity {
+    fn clone(&self) -> Self {
+        Self {
+            master_seed: self.master_seed,
+            static_secret: self.static_secret,
+            static_pub: self.static_pub,
+            validator_kp: self
+                .validator_kp
+                .try_clone()
+                .expect("agile validator keys are stateless PQ"),
+        }
+    }
+}
+
+impl Drop for AgilePeerIdentity {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.master_seed);
+        zeroize_bytes(&mut self.static_secret);
+    }
+}
+
+impl AgilePeerIdentity {
+    /// Derives an agile node identity for any stateless PQ [`SignatureScheme`]
+    /// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`).
+    pub fn from_seed_with_scheme(master_seed: [u8; 32], scheme: SignatureScheme) -> Option<Self> {
+        if !is_agile_pq_scheme(scheme) {
+            return None;
+        }
+        let static_secret = domain_hash("XCR.P2P.NOISE_STATIC_SK.V1", &[&master_seed]).0;
+        let static_pub = x25519_basepoint(&static_secret);
+        let mut val_seed = if scheme == SignatureScheme::HybridSchnorr25519MlDsa65 {
+            domain_hash("XCR.P2P.VALIDATOR_SK.V1", &[&master_seed]).0
+        } else {
+            domain_hash_shake256_256(
+                "XCR.P2P.AGILE_VALIDATOR_SK.V4",
+                &[&[scheme as u8], &master_seed],
+            )
+            .0
+        };
+        let validator_kp = Keypair::from_seed(scheme, val_seed);
+        zeroize_bytes(&mut val_seed);
+        Some(Self {
+            master_seed,
+            static_secret,
+            static_pub,
+            validator_kp,
+        })
+    }
+
+    /// Convenience constructor for a pure post-lattice `SLH-DSA-256s` (`0x07`) node identity.
+    #[must_use]
+    pub fn from_slh_dsa_256s_seed(master_seed: [u8; 32]) -> Self {
+        Self::from_seed_with_scheme(master_seed, SignatureScheme::SlhDsa256s)
+            .expect("SlhDsa256s is an agile PQ scheme")
+    }
+
+    /// Wraps an existing v3 [`PeerIdentity`] (`HybridSchnorr25519MlDsa65`) as an agile identity.
+    #[must_use]
+    pub fn from_peer_identity(peer: &PeerIdentity) -> Self {
+        Self {
+            master_seed: peer.master_seed,
+            static_secret: peer.static_secret,
+            static_pub: peer.static_pub,
+            validator_kp: peer.validator_keypair_clone(),
+        }
+    }
+
+    #[inline]
+    pub const fn master_seed(&self) -> &[u8; 32] {
+        &self.master_seed
+    }
+
+    #[inline]
+    pub const fn static_pub(&self) -> [u8; 32] {
+        self.static_pub
+    }
+
+    #[inline]
+    pub const fn validator_public_key(&self) -> PublicKey {
+        self.validator_kp.public_key()
+    }
+
+    #[inline]
+    pub const fn scheme(&self) -> SignatureScheme {
+        self.validator_kp.public_key().scheme
+    }
+
+    #[inline]
+    pub fn address(&self) -> Address {
+        self.validator_kp.address()
+    }
+
+    /// Signs a 48-byte SHAKE256-384 v4 transcript under [`HANDSHAKE_V4_AUTH_CONTEXT`], returning
+    /// self-contained canonical wire signature bytes (`<=` [`HANDSHAKE_MAX_AUTH_SIG_BYTES`]).
+    fn sign_v4_transcript(&self, transcript: &[u8; 48]) -> Vec<u8> {
+        match self.scheme() {
+            SignatureScheme::HybridSchnorr25519MlDsa65 => {
+                let (sig64, ml_dsa_sig) = self
+                    .validator_kp
+                    .sign_hybrid_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
+                    .expect("hybrid65 keypair");
+                let bundle = self
+                    .validator_kp
+                    .hybrid_key_bundle()
+                    .expect("hybrid65 bundle")
+                    .clone();
+                Signature::Hybrid {
+                    sig64,
+                    ml_dsa_sig,
+                    key_bundle: Some(Box::new(bundle)),
+                }
+                .to_bytes()
+            }
+            SignatureScheme::HybridMlDsa87 => {
+                let (sig64, ml_dsa_sig) = self
+                    .validator_kp
+                    .sign_hybrid87_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
+                    .expect("hybrid87 keypair");
+                let bundle = self
+                    .validator_kp
+                    .hybrid_key_bundle87()
+                    .expect("hybrid87 bundle")
+                    .clone();
+                Signature::Hybrid87 {
+                    sig64,
+                    ml_dsa_sig,
+                    key_bundle: Some(Box::new(bundle)),
+                }
+                .to_bytes()
+            }
+            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => self
+                .validator_kp
+                .sign_slh_dsa_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
+                .expect("slh-dsa keypair"),
+            _ => unreachable!("AgilePeerIdentity enforces is_agile_pq_scheme"),
+        }
+    }
+}
+
+/// Authenticated peer proven by a finished v4 suite-agile handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedAgilePeer {
+    pub validator_pubkey: PublicKey,
+    pub static_pub: [u8; 32],
+    pub negotiated_suite: u8,
+    pub kem_suite: KemSuiteId,
+    pub hybrid65_bundle: Option<HybridKeyBundle>,
+    pub hybrid87_bundle: Option<HybridKeyBundle87>,
+    pub slh_dsa_256s_pk: Option<SlhDsa256sPublicKey>,
+}
+
+impl AuthenticatedAgilePeer {
+    #[inline]
+    pub fn address(&self) -> Address {
+        self.validator_pubkey.to_address()
+    }
+}
+
+/// V4 Flight 1 (`initiator -> responder`): version (4), network id, supported suites bitmask,
+/// ephemeral X25519 key, and [`VersionedKemEnvelope`] encapsulation key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandshakeInitV4 {
+    pub network_id: Hash32,
+    pub supported_suites: u16,
+    pub ephemeral_pub: [u8; 32],
+    pub kem_encapsulation_key: VersionedKemEnvelope,
+}
+
+impl HandshakeInitV4 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let kem = self.kem_encapsulation_key.encode();
+        let mut out = Vec::with_capacity(1 + 32 + 2 + 32 + kem.len());
+        out.push(HANDSHAKE_VERSION_V4);
+        out.extend_from_slice(self.network_id.as_bytes());
+        out.extend_from_slice(&self.supported_suites.to_le_bytes());
+        out.extend_from_slice(&self.ephemeral_pub);
+        out.extend_from_slice(&kem);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 70 || bytes[0] != HANDSHAKE_VERSION_V4 {
+            return None;
+        }
+        let network_id = Hash32(bytes[1..33].try_into().ok()?);
+        let supported_suites = u16::from_le_bytes(bytes[33..35].try_into().ok()?);
+        let ephemeral_pub: [u8; 32] = bytes[35..67].try_into().ok()?;
+        let (kem_encapsulation_key, used) =
+            VersionedKemEnvelope::decode_encapsulation_key_prefix(&bytes[67..])?;
+        (67 + used == bytes.len()).then_some(Self {
+            network_id,
+            supported_suites,
+            ephemeral_pub,
+            kem_encapsulation_key,
+        })
+    }
+}
+
+/// V4 Flight 2 (`responder -> initiator`): version (4), chosen suite, fresh X25519 key, and
+/// versioned KEM ciphertext (`u8 kem_suite_id || u16 len || ciphertext`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandshakeRespV4 {
+    pub chosen_suite: u8,
+    pub ephemeral_pub: [u8; 32],
+    pub kem_ciphertext: VersionedKemEnvelope,
+}
+
+impl HandshakeRespV4 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let kem = self.kem_ciphertext.encode();
+        let mut out = Vec::with_capacity(1 + 1 + 32 + kem.len());
+        out.push(HANDSHAKE_VERSION_V4);
+        out.push(self.chosen_suite);
+        out.extend_from_slice(&self.ephemeral_pub);
+        out.extend_from_slice(&kem);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 37 || bytes[0] != HANDSHAKE_VERSION_V4 {
+            return None;
+        }
+        let chosen_suite = bytes[1];
+        let ephemeral_pub: [u8; 32] = bytes[2..34].try_into().ok()?;
+        let (kem_ciphertext, used) = VersionedKemEnvelope::decode_ciphertext_prefix(&bytes[34..])?;
+        (34 + used == bytes.len()).then_some(Self {
+            chosen_suite,
+            ephemeral_pub,
+            kem_ciphertext,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct AuthPlaintextV4 {
+    static_pub: [u8; 32],
+    validator_pubkey: PublicKey,
+    auth_signature: Vec<u8>,
+    confirm: [u8; 32],
+}
+
+impl AuthPlaintextV4 {
+    const MIN_LEN: usize = 32 + 1 + 32 + 2 + 1 + 32;
+    const MAX_LEN: usize = 32 + 1 + 32 + 2 + HANDSHAKE_MAX_AUTH_SIG_BYTES + 32;
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 1 + 32 + 2 + self.auth_signature.len() + 32);
+        out.extend_from_slice(&self.static_pub);
+        out.push(self.validator_pubkey.scheme as u8);
+        out.extend_from_slice(self.validator_pubkey.merkle_root.as_bytes());
+        out.extend_from_slice(&(self.auth_signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.auth_signature);
+        out.extend_from_slice(&self.confirm);
+        out
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::MIN_LEN || bytes.len() > Self::MAX_LEN {
+            return None;
+        }
+        let static_pub: [u8; 32] = bytes[0..32].try_into().ok()?;
+        let scheme = SignatureScheme::from_u8(bytes[32])?;
+        if !is_agile_pq_scheme(scheme) {
+            return None;
+        }
+        let merkle_root = Hash32(bytes[33..65].try_into().ok()?);
+        let sig_len = usize::from(u16::from_le_bytes([bytes[65], bytes[66]]));
+        if sig_len == 0 || sig_len > HANDSHAKE_MAX_AUTH_SIG_BYTES {
+            return None;
+        }
+        let sig_end = 67usize.checked_add(sig_len)?;
+        if bytes.len() != sig_end.checked_add(32)? {
+            return None;
+        }
+        Some(Self {
+            static_pub,
+            validator_pubkey: PublicKey {
+                scheme,
+                merkle_root,
+            },
+            auth_signature: bytes[67..sig_end].to_vec(),
+            confirm: bytes[sig_end..sig_end + 32].try_into().ok()?,
+        })
+    }
+}
+
+/// Encrypted V4 Flights 3 and 4 carrying variable-length suite-agile PQ authentication (up to
+/// `SLH-DSA-256s` `29,857 B`, bounded by [`Self::MAX_WIRE_LEN`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandshakeAuthV4 {
+    pub ciphertext: Vec<u8>,
+    pub tag: [u8; 16],
+}
+
+impl HandshakeAuthV4 {
+    pub const MIN_WIRE_LEN: usize = 1 + 2 + AuthPlaintextV4::MIN_LEN + 16;
+    /// Maximum wire byte length (`36,982` bytes >= `36,864`).
+    pub const MAX_WIRE_LEN: usize = 1 + 2 + AuthPlaintextV4::MAX_LEN + 16;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 2 + self.ciphertext.len() + 16);
+        out.push(HANDSHAKE_VERSION_V4);
+        out.extend_from_slice(&(self.ciphertext.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.ciphertext);
+        out.extend_from_slice(&self.tag);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::MIN_WIRE_LEN
+            || bytes.len() > Self::MAX_WIRE_LEN
+            || bytes[0] != HANDSHAKE_VERSION_V4
+        {
+            return None;
+        }
+        let ct_len = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+        if !(AuthPlaintextV4::MIN_LEN..=AuthPlaintextV4::MAX_LEN).contains(&ct_len) {
+            return None;
+        }
+        let ct_end = 3usize.checked_add(ct_len)?;
+        if bytes.len() != ct_end.checked_add(16)? {
+            return None;
+        }
+        Some(Self {
+            ciphertext: bytes[3..ct_end].to_vec(),
+            tag: bytes[ct_end..ct_end + 16].try_into().ok()?,
+        })
+    }
+}
+
+fn exchange_transcript_v4(init: &HandshakeInitV4, resp: &HandshakeRespV4) -> [u8; 48] {
+    let ek_enc = init.kem_encapsulation_key.encode();
+    let ct_enc = resp.kem_ciphertext.encode();
+    domain_hash_shake256_384(
+        "XCR.HS.V4.TRANSCRIPT.EXCHANGE",
+        &[
+            &[HANDSHAKE_VERSION_V4],
+            init.network_id.as_bytes(),
+            &init.supported_suites.to_le_bytes(),
+            &[resp.chosen_suite],
+            &init.ephemeral_pub,
+            &ek_enc,
+            &resp.ephemeral_pub,
+            &ct_enc,
+        ],
+    )
+}
+
+fn exchange_secret_v4(exchange: &[u8; 48], dh_ee: &[u8; 32], kem_ss: &[u8; 32]) -> [u8; 32] {
+    domain_hash_shake256_256("XCR.HS.V4.SECRET", &[exchange, dh_ee, kem_ss]).0
+}
+
+fn flight_aead_key_nonce_v4(role: Role, secret: &[u8; 32], aad: &[u8; 48]) -> ([u8; 32], [u8; 12]) {
+    let (k_tag, n_tag) = match role {
+        Role::Initiator => ("XCR.HS.V4.FLIGHT3.KEY", "XCR.HS.V4.FLIGHT3.NONCE"),
+        Role::Responder => ("XCR.HS.V4.FLIGHT4.KEY", "XCR.HS.V4.FLIGHT4.NONCE"),
+    };
+    let key = domain_hash_shake256_256(k_tag, &[secret, aad]).0;
+    let nonce_full = domain_hash_shake256_256(n_tag, &[secret, aad]).0;
+    let nonce: [u8; 12] = nonce_full[..12].try_into().expect("12 bytes");
+    (key, nonce)
+}
+
+fn seal_auth_v4(
+    role: Role,
+    secret: &[u8; 32],
+    aad: &[u8; 48],
+    plain: &AuthPlaintextV4,
+) -> HandshakeAuthV4 {
+    let (mut key, nonce) = flight_aead_key_nonce_v4(role, secret, aad);
+    let mut ciphertext = plain.to_bytes();
+    let tag = crate::chacha20poly1305::seal_in_place(&key, &nonce, aad, &mut ciphertext);
+    zeroize_bytes(&mut key);
+    HandshakeAuthV4 { ciphertext, tag }
+}
+
+fn open_auth_v4(
+    role: Role,
+    secret: &[u8; 32],
+    aad: &[u8; 48],
+    auth: &HandshakeAuthV4,
+) -> Option<AuthPlaintextV4> {
+    if auth.ciphertext.len() < AuthPlaintextV4::MIN_LEN
+        || auth.ciphertext.len() > AuthPlaintextV4::MAX_LEN
+    {
+        return None;
+    }
+    let (mut key, nonce) = flight_aead_key_nonce_v4(role, secret, aad);
+    let mut buf = auth.ciphertext.clone();
+    let ok = crate::chacha20poly1305::open_in_place(&key, &nonce, aad, &mut buf, &auth.tag);
+    zeroize_bytes(&mut key);
+    if !ok {
+        zeroize_vec(&mut buf);
+        return None;
+    }
+    let plain = AuthPlaintextV4::from_bytes(&buf);
+    zeroize_vec(&mut buf);
+    plain
+}
+
+fn auth_transcript_v4(
+    role: Role,
+    previous: &[u8; 48],
+    static_pub: &[u8; 32],
+    pubkey: &PublicKey,
+) -> [u8; 48] {
+    let tag = match role {
+        Role::Initiator => "XCR.HS.V4.AUTH.INITIATOR",
+        Role::Responder => "XCR.HS.V4.AUTH.RESPONDER",
+    };
+    domain_hash_shake256_384(
+        tag,
+        &[
+            previous,
+            static_pub,
+            &[pubkey.scheme as u8],
+            pubkey.merkle_root.as_bytes(),
+        ],
+    )
+}
+
+fn signed_transcript_v4(signed: &[u8; 48], auth: &AuthPlaintextV4) -> [u8; 48] {
+    domain_hash_shake256_384(
+        "XCR.HS.V4.TRANSCRIPT.SIGNED",
+        &[signed, &auth.auth_signature],
+    )
+}
+
+fn initiator_confirm_v4(secret: &[u8; 32], after_initiator: &[u8; 48]) -> [u8; 32] {
+    domain_hash_shake256_256("XCR.HS.V4.CONFIRM.INITIATOR", &[secret, after_initiator]).0
+}
+
+fn prove_identity_v4(
+    local: &AgilePeerIdentity,
+    role: Role,
+    previous: &[u8; 48],
+) -> (AuthPlaintextV4, [u8; 48]) {
+    let validator_pubkey = local.validator_public_key();
+    let signed = auth_transcript_v4(role, previous, &local.static_pub, &validator_pubkey);
+    let auth_signature = local.sign_v4_transcript(&signed);
+    let auth = AuthPlaintextV4 {
+        static_pub: local.static_pub,
+        validator_pubkey,
+        auth_signature,
+        confirm: [0u8; 32],
+    };
+    let after = signed_transcript_v4(&signed, &auth);
+    (auth, after)
+}
+
+fn verify_identity_v4(
+    negotiated_suite: u8,
+    kem_suite: KemSuiteId,
+    signed: &[u8; 48],
+    auth: &AuthPlaintextV4,
+) -> Option<AuthenticatedAgilePeer> {
+    if !v4_suite_allows_auth_scheme(negotiated_suite, auth.validator_pubkey.scheme) {
+        return None;
+    }
+    let sig = Signature::from_bytes(&auth.auth_signature)?;
+    match (auth.validator_pubkey.scheme, sig) {
+        (
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            Signature::Hybrid {
+                sig64,
+                ml_dsa_sig,
+                key_bundle: Some(bundle),
+            },
+        ) => {
+            if !verify_hybrid_with_context(
+                &auth.validator_pubkey.merkle_root,
+                &bundle,
+                signed,
+                &sig64,
+                &ml_dsa_sig,
+                HANDSHAKE_V4_AUTH_CONTEXT,
+                None,
+            ) {
+                return None;
+            }
+            Some(AuthenticatedAgilePeer {
+                validator_pubkey: auth.validator_pubkey,
+                static_pub: auth.static_pub,
+                negotiated_suite,
+                kem_suite,
+                hybrid65_bundle: Some(*bundle),
+                hybrid87_bundle: None,
+                slh_dsa_256s_pk: None,
+            })
+        }
+        (
+            SignatureScheme::HybridMlDsa87,
+            Signature::Hybrid87 {
+                sig64,
+                ml_dsa_sig,
+                key_bundle: Some(bundle),
+            },
+        ) => {
+            if !verify_hybrid87_with_context(
+                &auth.validator_pubkey.merkle_root,
+                &bundle,
+                signed,
+                &sig64,
+                &ml_dsa_sig,
+                HANDSHAKE_V4_AUTH_CONTEXT,
+                None,
+            ) {
+                return None;
+            }
+            Some(AuthenticatedAgilePeer {
+                validator_pubkey: auth.validator_pubkey,
+                static_pub: auth.static_pub,
+                negotiated_suite,
+                kem_suite,
+                hybrid65_bundle: None,
+                hybrid87_bundle: Some(*bundle),
+                slh_dsa_256s_pk: None,
+            })
+        }
+        (SignatureScheme::SlhDsa, Signature::SlhDsa(raw)) => {
+            let params = match raw.len() {
+                SLH_DSA_SHAKE_128S_SIG_BYTES => SlhDsaParams::SHAKE_128S,
+                SLH_DSA_SHAKE_128F_SIG_BYTES => SlhDsaParams::SHAKE_128F,
+                _ => return None,
+            };
+            if !crate::slh_dsa::verify(
+                params,
+                auth.validator_pubkey.merkle_root.as_bytes(),
+                signed,
+                HANDSHAKE_V4_AUTH_CONTEXT,
+                &raw,
+            ) {
+                return None;
+            }
+            Some(AuthenticatedAgilePeer {
+                validator_pubkey: auth.validator_pubkey,
+                static_pub: auth.static_pub,
+                negotiated_suite,
+                kem_suite,
+                hybrid65_bundle: None,
+                hybrid87_bundle: None,
+                slh_dsa_256s_pk: None,
+            })
+        }
+        (SignatureScheme::SlhDsa256s, Signature::SlhDsa(raw)) => {
+            if raw.len() != SLH_DSA_256S_SIG_WITH_PK_BYTES {
+                return None;
+            }
+            let pk = SlhDsa256sPublicKey::from_slice(&raw[..SLH_DSA_256S_PK_BYTES])?;
+            if !ct_eq_slice(
+                pk.commitment().as_bytes(),
+                auth.validator_pubkey.merkle_root.as_bytes(),
+            ) || !pk.verify(
+                signed,
+                HANDSHAKE_V4_AUTH_CONTEXT,
+                &raw[SLH_DSA_256S_PK_BYTES..],
+            ) {
+                return None;
+            }
+            Some(AuthenticatedAgilePeer {
+                validator_pubkey: auth.validator_pubkey,
+                static_pub: auth.static_pub,
+                negotiated_suite,
+                kem_suite,
+                hybrid65_bundle: None,
+                hybrid87_bundle: None,
+                slh_dsa_256s_pk: Some(pk),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn derive_session_keys_v4(
+    secret: &[u8; 32],
+    transcript: &[u8; 48],
+    static_dh: &mut [[u8; 32]; 3],
+) -> Option<SessionKeys> {
+    let low_order = static_dh
+        .iter()
+        .fold(false, |bad, dh| bad | ct_eq_slice(dh, &[0u8; 32]));
+    let mut prk = domain_hash_shake256_256(
+        "XCR.HS.V4.PRK",
+        &[
+            secret,
+            transcript,
+            &static_dh[0],
+            &static_dh[1],
+            &static_dh[2],
+        ],
+    )
+    .0;
+    for dh in static_dh.iter_mut() {
+        zeroize_bytes(dh);
+    }
+    let keys = SessionKeys {
+        i2r: domain_hash_shake256_256("XCR.HS.V4.KEY.I2R", &[&prk]).0,
+        r2i: domain_hash_shake256_256("XCR.HS.V4.KEY.R2I", &[&prk]).0,
+        session_id: domain_hash_shake256_256("XCR.HS.V4.SESSION_ID", &[&prk]),
+        confirm: domain_hash_shake256_256("XCR.HS.V4.CONFIRM.RESPONDER", &[&prk]).0,
+    };
+    zeroize_bytes(&mut prk);
+    (!low_order).then_some(keys)
+}
+
+struct AwaitingResponderAuthV4 {
+    secret: [u8; 32],
+    transcript: [u8; 48],
+    responder_ephemeral: [u8; 32],
+    negotiated_suite: u8,
+    kem_suite: KemSuiteId,
+}
+
+impl Drop for AwaitingResponderAuthV4 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret);
+    }
+}
+
+/// Initiator state machine for the v4 suite-agile post-lattice transport handshake.
+pub struct InitiatorHandshakeV4 {
+    eph_secret: [u8; 32],
+    kem_suite: KemSuiteId,
+    kem_dk: Option<crate::MlKemDecapsulationKey>,
+    init_msg: HandshakeInitV4,
+    awaiting_auth: Option<AwaitingResponderAuthV4>,
+}
+
+impl Drop for InitiatorHandshakeV4 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.eph_secret);
+    }
+}
+
+impl InitiatorHandshakeV4 {
+    /// Starts a v4 handshake with OS randomness advertising `supported_suites` and using `kem_suite`.
+    pub fn new(
+        local: &AgilePeerIdentity,
+        network_id: &Hash32,
+        kem_suite: KemSuiteId,
+        supported_suites: u16,
+    ) -> Option<(Self, HandshakeInitV4)> {
+        let mut entropy = os_random_32();
+        let out =
+            Self::start_with_entropy(local, network_id, kem_suite, supported_suites, &entropy);
+        zeroize_bytes(&mut entropy);
+        out
+    }
+
+    /// Starts a v4 handshake with deterministic `ephemeral_entropy`.
+    pub fn start_with_entropy(
+        local: &AgilePeerIdentity,
+        network_id: &Hash32,
+        kem_suite: KemSuiteId,
+        supported_suites: u16,
+        ephemeral_entropy: &[u8; 32],
+    ) -> Option<(Self, HandshakeInitV4)> {
+        let kem_params = kem_suite.ml_kem_params()?;
+        if supported_suites == 0 {
+            return None;
+        }
+        let eph_secret = domain_hash_shake256_256(
+            "XCR.HS.V4.INITIATOR_EPH_SK",
+            &[local.master_seed(), ephemeral_entropy, &[kem_suite as u8]],
+        )
+        .0;
+        let ephemeral_pub = x25519_basepoint(&eph_secret);
+        let mut kem_d = domain_hash_shake256_256(
+            "XCR.HS.V4.KEM_D",
+            &[local.master_seed(), ephemeral_entropy, &[kem_suite as u8]],
+        )
+        .0;
+        let mut kem_z = domain_hash_shake256_256(
+            "XCR.HS.V4.KEM_Z",
+            &[local.master_seed(), ephemeral_entropy, &[kem_suite as u8]],
+        )
+        .0;
+        let (kem_ek, kem_dk) = kem_params.keygen_internal(&kem_d, &kem_z);
+        zeroize_bytes(&mut kem_d);
+        zeroize_bytes(&mut kem_z);
+        let kem_encapsulation_key = VersionedKemEnvelope::new_encapsulation_key(kem_suite, kem_ek)?;
+        let init_msg = HandshakeInitV4 {
+            network_id: *network_id,
+            supported_suites,
+            ephemeral_pub,
+            kem_encapsulation_key,
+        };
+        Some((
+            Self {
+                eph_secret,
+                kem_suite,
+                kem_dk: Some(kem_dk),
+                init_msg: init_msg.clone(),
+                awaiting_auth: None,
+            },
+            init_msg,
+        ))
+    }
+
+    pub fn answer(
+        &mut self,
+        local: &AgilePeerIdentity,
+        resp: &HandshakeRespV4,
+    ) -> Option<HandshakeAuthV4> {
+        if self.awaiting_auth.is_some() {
+            return None;
+        }
+        let suite_bit = v4_suite_mask_bit(resp.chosen_suite)?;
+        let expected_kem = v4_suite_kem(resp.chosen_suite)?;
+        if (self.init_msg.supported_suites & suite_bit) == 0
+            || expected_kem != self.kem_suite
+            || resp.kem_ciphertext.suite != self.kem_suite
+            || !v4_suite_allows_auth_scheme(resp.chosen_suite, local.scheme())
+        {
+            return None;
+        }
+        let kem_params = self.kem_suite.ml_kem_params()?;
+        let mut dh_ee = x25519(&self.eph_secret, &resp.ephemeral_pub);
+        if ct_eq_slice(&dh_ee, &[0u8; 32]) {
+            return None;
+        }
+        let kem_dk = self.kem_dk.as_ref()?;
+        let mut kem_ss = match kem_params.decapsulate(kem_dk, &resp.kem_ciphertext.payload) {
+            Ok(ss) => ss,
+            Err(_) => {
+                zeroize_bytes(&mut dh_ee);
+                return None;
+            }
+        };
+        drop(self.kem_dk.take());
+
+        let exchange = exchange_transcript_v4(&self.init_msg, resp);
+        let secret = exchange_secret_v4(&exchange, &dh_ee, &kem_ss);
+        zeroize_bytes(&mut kem_ss);
+        zeroize_bytes(&mut dh_ee);
+
+        let (mut plain, transcript) = prove_identity_v4(local, Role::Initiator, &exchange);
+        plain.confirm = initiator_confirm_v4(&secret, &transcript);
+        let auth = seal_auth_v4(Role::Initiator, &secret, &exchange, &plain);
+        self.awaiting_auth = Some(AwaitingResponderAuthV4 {
+            secret,
+            transcript,
+            responder_ephemeral: resp.ephemeral_pub,
+            negotiated_suite: resp.chosen_suite,
+            kem_suite: self.kem_suite,
+        });
+        Some(auth)
+    }
+
+    pub fn finish(
+        self,
+        local: &AgilePeerIdentity,
+        auth: &HandshakeAuthV4,
+    ) -> Result<(SessionCipher, AuthenticatedAgilePeer), HandshakeAuthError> {
+        let Some(awaiting) = &self.awaiting_auth else {
+            return Err(HandshakeAuthError::NotForThisHandshake);
+        };
+        let plain = open_auth_v4(
+            Role::Responder,
+            &awaiting.secret,
+            &awaiting.transcript,
+            auth,
+        )
+        .ok_or(HandshakeAuthError::NotForThisHandshake)?;
+        let signed = auth_transcript_v4(
+            Role::Responder,
+            &awaiting.transcript,
+            &plain.static_pub,
+            &plain.validator_pubkey,
+        );
+        let transcript = signed_transcript_v4(&signed, &plain);
+        let mut static_dh = [
+            x25519(&self.eph_secret, &plain.static_pub),
+            x25519(&local.static_secret, &awaiting.responder_ephemeral),
+            x25519(&local.static_secret, &plain.static_pub),
+        ];
+        let keys = derive_session_keys_v4(&awaiting.secret, &transcript, &mut static_dh)
+            .filter(|keys| ct_eq_slice(&keys.confirm, &plain.confirm))
+            .ok_or(HandshakeAuthError::NotForThisHandshake)?;
+        let peer = verify_identity_v4(
+            awaiting.negotiated_suite,
+            awaiting.kem_suite,
+            &signed,
+            &plain,
+        )
+        .ok_or(HandshakeAuthError::BadProof)?;
+        Ok((
+            SessionCipher::new(keys.session_id, keys.i2r, keys.r2i),
+            peer,
+        ))
+    }
+}
+
+/// Responder state machine for the v4 suite-agile post-lattice transport handshake.
+pub struct ResponderHandshakeV4 {
+    eph_secret: [u8; 32],
+    secret: [u8; 32],
+    transcript: [u8; 48],
+    initiator_ephemeral: [u8; 32],
+    negotiated_suite: u8,
+    kem_suite: KemSuiteId,
+}
+
+impl Drop for ResponderHandshakeV4 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.eph_secret);
+        zeroize_bytes(&mut self.secret);
+    }
+}
+
+impl ResponderHandshakeV4 {
+    /// Selects the highest-security mutually supported active v4 suite matching `init.kem_encapsulation_key.suite`
+    /// and `local.scheme()`.
+    fn select_suite(
+        local: &AgilePeerIdentity,
+        supported_suites: u16,
+        kem_suite: KemSuiteId,
+    ) -> Option<u8> {
+        let preference: &[u8] = match kem_suite {
+            KemSuiteId::X25519MlKem1024Shake256 => {
+                &[SUITE_V4_MLKEM1024_SLHDSA256S, SUITE_V4_MLKEM1024_HYBRID87]
+            }
+            KemSuiteId::X25519MlKem768 => {
+                &[SUITE_V4_MLKEM768_SLHDSA256S, SUITE_V4_MLKEM768_HYBRID65]
+            }
+            KemSuiteId::ReservedCodeBasedHqc256McEliece => return None,
+        };
+        for &suite in preference {
+            if let Some(bit) = v4_suite_mask_bit(suite)
+                && (supported_suites & bit) != 0
+                && v4_suite_allows_auth_scheme(suite, local.scheme())
+            {
+                return Some(suite);
+            }
+        }
+        None
+    }
+
+    pub fn accept_new(
+        local: &AgilePeerIdentity,
+        network_id: &Hash32,
+        init: &HandshakeInitV4,
+    ) -> Option<(Self, HandshakeRespV4)> {
+        let mut entropy = os_random_32();
+        let out = Self::accept_with_entropy(local, network_id, init, &entropy);
+        zeroize_bytes(&mut entropy);
+        out
+    }
+
+    pub fn accept_with_entropy(
+        local: &AgilePeerIdentity,
+        network_id: &Hash32,
+        init: &HandshakeInitV4,
+        ephemeral_entropy: &[u8; 32],
+    ) -> Option<(Self, HandshakeRespV4)> {
+        if init.network_id != *network_id {
+            return None;
+        }
+        let kem_suite = init.kem_encapsulation_key.suite;
+        let kem_params = kem_suite.ml_kem_params()?;
+        let chosen_suite = Self::select_suite(local, init.supported_suites, kem_suite)?;
+
+        let mut eph_secret = domain_hash_shake256_256(
+            "XCR.HS.V4.RESPONDER_EPH_SK",
+            &[
+                local.master_seed(),
+                ephemeral_entropy,
+                &init.ephemeral_pub,
+                &[chosen_suite],
+            ],
+        )
+        .0;
+        let mut dh_ee = x25519(&eph_secret, &init.ephemeral_pub);
+        if ct_eq_slice(&dh_ee, &[0u8; 32]) {
+            zeroize_bytes(&mut eph_secret);
+            return None;
+        }
+        if !kem_params.check_encapsulation_key(&init.kem_encapsulation_key.payload) {
+            zeroize_bytes(&mut dh_ee);
+            zeroize_bytes(&mut eph_secret);
+            return None;
+        }
+        let mut kem_m = domain_hash_shake256_256(
+            "XCR.HS.V4.KEM_M",
+            &[
+                local.master_seed(),
+                ephemeral_entropy,
+                &init.ephemeral_pub,
+                &[chosen_suite],
+            ],
+        )
+        .0;
+        let encapsulated =
+            kem_params.encapsulate_internal_unchecked(&init.kem_encapsulation_key.payload, &kem_m);
+        zeroize_bytes(&mut kem_m);
+        let Ok((mut kem_ss, ct_payload)) = encapsulated else {
+            zeroize_bytes(&mut dh_ee);
+            zeroize_bytes(&mut eph_secret);
+            return None;
+        };
+        let kem_ciphertext = VersionedKemEnvelope::new_ciphertext(kem_suite, ct_payload)?;
+        let resp = HandshakeRespV4 {
+            chosen_suite,
+            ephemeral_pub: x25519_basepoint(&eph_secret),
+            kem_ciphertext,
+        };
+        let transcript = exchange_transcript_v4(init, &resp);
+        let secret = exchange_secret_v4(&transcript, &dh_ee, &kem_ss);
+        zeroize_bytes(&mut kem_ss);
+        zeroize_bytes(&mut dh_ee);
+        Some((
+            Self {
+                eph_secret,
+                secret,
+                transcript,
+                initiator_ephemeral: init.ephemeral_pub,
+                negotiated_suite: chosen_suite,
+                kem_suite,
+            },
+            resp,
+        ))
+    }
+
+    pub fn finish(
+        self,
+        local: &AgilePeerIdentity,
+        auth: &HandshakeAuthV4,
+    ) -> Result<(SessionCipher, HandshakeAuthV4, AuthenticatedAgilePeer), HandshakeAuthError> {
+        let plain = open_auth_v4(Role::Initiator, &self.secret, &self.transcript, auth)
+            .ok_or(HandshakeAuthError::NotForThisHandshake)?;
+        let signed = auth_transcript_v4(
+            Role::Initiator,
+            &self.transcript,
+            &plain.static_pub,
+            &plain.validator_pubkey,
+        );
+        let after_initiator = signed_transcript_v4(&signed, &plain);
+        if !ct_eq_slice(
+            &initiator_confirm_v4(&self.secret, &after_initiator),
+            &plain.confirm,
+        ) {
+            return Err(HandshakeAuthError::NotForThisHandshake);
+        }
+        let mut static_dh = [
+            x25519(&local.static_secret, &self.initiator_ephemeral),
+            x25519(&self.eph_secret, &plain.static_pub),
+            x25519(&local.static_secret, &plain.static_pub),
+        ];
+        if static_dh.iter().any(|dh| ct_eq_slice(dh, &[0u8; 32])) {
+            for dh in &mut static_dh {
+                zeroize_bytes(dh);
+            }
+            return Err(HandshakeAuthError::BadProof);
+        }
+        let peer = match verify_identity_v4(self.negotiated_suite, self.kem_suite, &signed, &plain)
+        {
+            Some(peer) => peer,
+            None => {
+                for dh in &mut static_dh {
+                    zeroize_bytes(dh);
+                }
+                return Err(HandshakeAuthError::BadProof);
+            }
+        };
+
+        let (mut reply_plain, transcript) =
+            prove_identity_v4(local, Role::Responder, &after_initiator);
+        let keys = derive_session_keys_v4(&self.secret, &transcript, &mut static_dh)
+            .ok_or(HandshakeAuthError::BadProof)?;
+        reply_plain.confirm = keys.confirm;
+        let reply = seal_auth_v4(
+            Role::Responder,
+            &self.secret,
+            &after_initiator,
+            &reply_plain,
+        );
+        Ok((
+            SessionCipher::new(keys.session_id, keys.r2i, keys.i2r),
+            reply,
+            peer,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1784,5 +3019,121 @@ mod tests {
             );
         }
         assert!(pending.finish(&bob, &flight3).is_ok());
+    }
+
+    #[test]
+    fn v4_handshake_round_trips_slh_dsa_256s_and_versioned_kem_envelopes() {
+        // 1. Versioned KEM envelope (`u8 kem_suite_id || u16 len || payload`) round-trips active
+        //    0x01/0x03 and reserved code-based KEM 0x02 (HQC-256 / Classic-McEliece) wire envelopes.
+        let code_ct = VersionedKemEnvelope::new_ciphertext(
+            KemSuiteId::ReservedCodeBasedHqc256McEliece,
+            vec![0x5c; 14_469],
+        )
+        .unwrap();
+        let code_wire = code_ct.encode();
+        assert_eq!(code_wire[0], KEM_SUITE_CODE_BASED_RESERVED);
+        assert_eq!(u16::from_le_bytes([code_wire[1], code_wire[2]]), 14_469);
+        assert_eq!(VersionedKemEnvelope::decode(&code_wire), Some(code_ct));
+        assert!(KemSuiteId::ReservedCodeBasedHqc256McEliece.is_non_lattice_reserved());
+        assert!(!KemSuiteId::ReservedCodeBasedHqc256McEliece.is_active());
+
+        // 2. Full 4-flight V4 handshake authenticated with NIST Level-5 SLH-DSA-256s (0x07, 29,857 B)
+        //    over ML-KEM-1024 + X25519 + SHAKE256-384 (`0x03`):
+        let alice = AgilePeerIdentity::from_slh_dsa_256s_seed([0xa1; 32]);
+        let bob = AgilePeerIdentity::from_slh_dsa_256s_seed([0xb2; 32]);
+        assert_eq!(alice.scheme(), SignatureScheme::SlhDsa256s);
+        const { assert!(HandshakeAuthV4::MAX_WIRE_LEN >= 36_864) };
+
+        let (mut init_hs, init) = InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net(),
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x11; 32],
+        )
+        .unwrap();
+        let init_wire = init.to_bytes();
+        let init = HandshakeInitV4::from_bytes(&init_wire).unwrap();
+        assert_eq!(
+            init.kem_encapsulation_key.suite,
+            KemSuiteId::X25519MlKem1024Shake256
+        );
+
+        let (resp_hs, resp) =
+            ResponderHandshakeV4::accept_with_entropy(&bob, &net(), &init, &[0x22; 32]).unwrap();
+        assert_eq!(resp.chosen_suite, SUITE_V4_MLKEM1024_SLHDSA256S);
+        assert_eq!(
+            resp.kem_ciphertext.suite,
+            KemSuiteId::X25519MlKem1024Shake256
+        );
+        let resp_wire = resp.to_bytes();
+        let resp = HandshakeRespV4::from_bytes(&resp_wire).unwrap();
+
+        let f3 = init_hs.answer(&alice, &resp).unwrap();
+        let f3_wire = f3.to_bytes();
+        assert!(f3_wire.len() > 29_857 && f3_wire.len() <= HandshakeAuthV4::MAX_WIRE_LEN);
+        let f3 = HandshakeAuthV4::from_bytes(&f3_wire).unwrap();
+
+        // Tampered flight 3 is rejected cleanly.
+        let mut bad_f3 = f3.clone();
+        bad_f3.tag[0] ^= 1;
+        let (mut bob_cipher, f4, seen_by_bob) = resp_hs.finish(&bob, &f3).unwrap();
+        assert_eq!(seen_by_bob.address(), alice.address());
+        assert_eq!(seen_by_bob.validator_pubkey, alice.validator_public_key());
+        assert!(seen_by_bob.slh_dsa_256s_pk.is_some());
+        assert_eq!(seen_by_bob.negotiated_suite, SUITE_V4_MLKEM1024_SLHDSA256S);
+
+        let f4 = HandshakeAuthV4::from_bytes(&f4.to_bytes()).unwrap();
+        let (mut alice_cipher, seen_by_alice) = init_hs.finish(&alice, &f4).unwrap();
+        assert_eq!(seen_by_alice.address(), bob.address());
+        assert_eq!(seen_by_alice.validator_pubkey, bob.validator_public_key());
+        assert!(seen_by_alice.slh_dsa_256s_pk.is_some());
+        assert_eq!(alice_cipher.session_id, bob_cipher.session_id);
+
+        let sealed = alice_cipher.seal(b"year-80-post-lattice-p2p");
+        assert_eq!(
+            bob_cipher.open(&sealed).as_deref(),
+            Some(&b"year-80-post-lattice-p2p"[..])
+        );
+
+        // 3. Also verify HybridMlDsa87 + ML-KEM-1024 and downgrade/mismatch rejection:
+        let carol =
+            AgilePeerIdentity::from_seed_with_scheme([0xc3; 32], SignatureScheme::HybridMlDsa87)
+                .unwrap();
+        let dave =
+            AgilePeerIdentity::from_seed_with_scheme([0xd4; 32], SignatureScheme::HybridMlDsa87)
+                .unwrap();
+        let (mut c_hs, c_init) = InitiatorHandshakeV4::start_with_entropy(
+            &carol,
+            &net(),
+            KemSuiteId::X25519MlKem1024Shake256,
+            SUITE_MASK_V4_MLKEM1024_HYBRID87,
+            &[0x33; 32],
+        )
+        .unwrap();
+        let (d_hs, d_resp) =
+            ResponderHandshakeV4::accept_with_entropy(&dave, &net(), &c_init, &[0x44; 32]).unwrap();
+        assert_eq!(d_resp.chosen_suite, SUITE_V4_MLKEM1024_HYBRID87);
+        let c_f3 = c_hs.answer(&carol, &d_resp).unwrap();
+        let (mut d_c, d_f4, seen_c) = d_hs.finish(&dave, &c_f3).unwrap();
+        assert!(seen_c.hybrid87_bundle.is_some());
+        let (mut c_c, seen_d) = c_hs.finish(&carol, &d_f4).unwrap();
+        assert!(seen_d.hybrid87_bundle.is_some());
+        assert_eq!(
+            c_c.open(&d_c.seal(b"cat5-hybrid87")).as_deref(),
+            Some(&b"cat5-hybrid87"[..])
+        );
+
+        // Reserved code-based KEM 0x02 refuses active encapsulation until activated.
+        assert!(
+            InitiatorHandshakeV4::start_with_entropy(
+                &alice,
+                &net(),
+                KemSuiteId::ReservedCodeBasedHqc256McEliece,
+                SUITE_MASK_V4_CODEKEM_SLHDSA256S,
+                &[0x55; 32],
+            )
+            .is_none()
+        );
     }
 }

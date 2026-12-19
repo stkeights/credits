@@ -51,6 +51,91 @@ pub struct SpendInput {
     pub nk: [Fp; 4],
 }
 
+impl SpendInput {
+    /// Splits a 64-bit global note position (`> u32::MAX` supported cleanly for Era 1+) into
+    /// `(era, SpendInput)`, returning `None` if `global_position` exceeds [`MAX_NOTE_ERA`].
+    pub fn from_global_position(
+        note: Note,
+        global_position: u64,
+        path: Vec<Digest>,
+        ask: [Fp; 4],
+        nk: [Fp; 4],
+    ) -> Option<(u32, Self)> {
+        let (era, position) = crate::pool::split_global_position(global_position)?;
+        Some((
+            era,
+            Self {
+                note,
+                position,
+                path,
+                ask,
+                nk,
+            },
+        ))
+    }
+
+    /// Reconstructs the 64-bit global note position `(era << 32) | position`.
+    #[inline]
+    pub const fn global_position(&self, era: u32) -> u64 {
+        crate::pool::global_position(era, self.position)
+    }
+}
+
+/// Input note carrying its full 64-bit `global_position` (`u64`, zero `u32` Era-1 ceiling).
+/// Secret fields (`ask`, `nk`) are redacted in `Debug` output and zeroized on `Drop`.
+#[derive(Clone)]
+pub struct GlobalSpendInput {
+    pub note: Note,
+    pub global_position: u64,
+    pub path: Vec<Digest>,
+    pub ask: [Fp; 4],
+    pub nk: [Fp; 4],
+}
+
+impl GlobalSpendInput {
+    #[inline]
+    pub const fn era(&self) -> Option<u32> {
+        match crate::pool::split_global_position(self.global_position) {
+            Some((era, _)) => Some(era),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn local_position(&self) -> u32 {
+        (self.global_position & 0xffff_ffff) as u32
+    }
+
+    pub fn to_era_input(&self) -> Option<(u32, SpendInput)> {
+        SpendInput::from_global_position(
+            self.note.clone(),
+            self.global_position,
+            self.path.clone(),
+            self.ask,
+            self.nk,
+        )
+    }
+}
+
+impl core::fmt::Debug for GlobalSpendInput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GlobalSpendInput")
+            .field("note", &self.note)
+            .field("global_position", &self.global_position)
+            .field("path_len", &self.path.len())
+            .field("ask", &"[REDACTED]")
+            .field("nk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for GlobalSpendInput {
+    fn drop(&mut self) {
+        crate::pool::zeroize_fp4(&mut self.ask);
+        crate::pool::zeroize_fp4(&mut self.nk);
+    }
+}
+
 impl core::fmt::Debug for SpendInput {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SpendInput")
@@ -377,6 +462,72 @@ pub fn prove_spend_pq128_asset_in_era(
     seed: [u8; 32],
 ) -> Result<(SpendStatement, StarkProof384), StarkError> {
     let (air, trace) = spend_trace_in_era_for_asset(era, asset_id, root, inputs, outputs, binding)?;
+    let proof = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
+    Ok((air.statement, proof))
+}
+
+/// Builds the statement and trace for inputs addressed by full 64-bit `global_position`
+/// (`> u32::MAX` supported cleanly for Era 1+; all inputs in one spend must share the same era).
+pub fn spend_trace_global(
+    root: Digest,
+    asset_id: Hash32,
+    inputs: &[GlobalSpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+) -> Result<(SpendAir, Vec<Vec<Fp>>), StarkError> {
+    let mut era: Option<u32> = None;
+    let mut local_inputs = Vec::with_capacity(inputs.len());
+    for inp in inputs {
+        let (e, si) = inp.to_era_input().ok_or(StarkError::InvalidTrace(
+            "global_position exceeds MAX_NOTE_ERA",
+        ))?;
+        if let Some(prev_era) = era {
+            if prev_era != e {
+                return Err(StarkError::InvalidTrace(
+                    "all inputs in a single spend must belong to the same era",
+                ));
+            }
+        } else {
+            era = Some(e);
+        }
+        local_inputs.push(si);
+    }
+    spend_trace_in_era_for_asset(
+        era.unwrap_or(0),
+        asset_id,
+        root,
+        &local_inputs,
+        outputs,
+        binding,
+    )
+}
+
+/// Proves a suite-`0x01` spend for inputs addressed by 64-bit `global_position` (`u64`, supports
+/// Era 1+ note positions `> u32::MAX` natively).
+pub fn prove_spend_global(
+    root: Digest,
+    asset_id: Hash32,
+    inputs: &[GlobalSpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof), StarkError> {
+    let (air, trace) = spend_trace_global(root, asset_id, inputs, outputs, binding)?;
+    let proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
+    Ok((air.statement, proof))
+}
+
+/// Proves a suite-`0x02` (`PQ_128`, SHA3-384) spend for inputs addressed by 64-bit
+/// `global_position` (`u64`, supports Era 1+ note positions `> u32::MAX` natively).
+pub fn prove_spend_pq128_global(
+    root: Digest,
+    asset_id: Hash32,
+    inputs: &[GlobalSpendInput],
+    outputs: &[Note],
+    binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(SpendStatement, StarkProof384), StarkError> {
+    let (air, trace) = spend_trace_global(root, asset_id, inputs, outputs, binding)?;
     let proof = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
     Ok((air.statement, proof))
 }

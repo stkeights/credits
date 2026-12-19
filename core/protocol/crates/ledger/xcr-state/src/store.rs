@@ -32,13 +32,15 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Storage-backend abstraction ([`StateStore`], [`WriteBatch`]), dense account index registry
-//! (`T-01` [`AccountIndexRegistry`]), and bounded LRU eviction tracking for uncommitted witness
-//! key bundles.
+//! Storage-backend abstraction ([`StateStore`], [`WriteBatch`]), retired legacy account index
+//! registry stub ([`AccountIndexRegistry`]), canonical [`resolve_consensus_account_ref`], and
+//! bounded LRU eviction tracking for uncommitted witness key bundles.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: `AccountIndexRegistry` assignment order is consensus-critical
-//!   (resolved by `ConsensusTx` even though omitted from `state_merkle_root()`).
+//! - `[CONSENSUS-FROZEN]`: Consensus account resolution resolves strictly by canonical 32-byte
+//!   [`Address`] ([`AccountRef::Hash32`]). [`AccountIndexRegistry`] and [`AccountRef::Index`] are
+//!   permanently retired from consensus (`[E-03]`) so genesis replay and snapshot-synced nodes
+//!   never diverge and `LedgerState` never accumulates ~120 GB RAM per 1B accounts.
 //! - `[SAFE-LOCAL]`: `StateStore` trait, `WriteBatch`, and `KeyBundleLru` (uncommitted witness cache).
 //!
 //! Keeping the key-value storage trait inside `xcr-state` allows `xcr-core` / `xcr-storage` to
@@ -189,7 +191,27 @@ impl StateStore for InMemoryStateStore {
     }
 }
 
-/// Dense canonical `Address <-> u64` index registry for compact [`AccountRef`] resolution (`T-01`).
+/// Resolves a compact [`AccountRef`] strictly by canonical 32-byte [`Address`].
+///
+/// [`AccountRef::Index`] is permanently retired from consensus (`[E-03]`) because dense local
+/// indices are order-dependent, omitted from snapshots / `state_merkle_root()`, and pin ~120 GB
+/// of unbounded RAM per 1B accounts. Every consensus caller must resolve exclusively through
+/// canonical 32-byte addresses (`AccountRef::Hash32`).
+#[inline]
+pub const fn resolve_consensus_account_ref(account_ref: AccountRef) -> Option<Address> {
+    match account_ref {
+        AccountRef::Hash32(bytes) => Some(Address::from_bytes(bytes)),
+        AccountRef::Index(_) => None,
+    }
+}
+
+/// Permanently retired legacy `Address <-> u64` account index registry (`[E-03]`).
+///
+/// Retained as an always-empty compatibility stub on [`crate::LedgerState`] so downstream crates
+/// compile cleanly during migration while guaranteeing:
+/// - Zero RAM accumulation (assignments are strict no-ops returning `None`).
+/// - Zero consensus dependence on local insertion order ([`Self::resolve`] unconditionally
+///   rejects [`AccountRef::Index`] and resolves only canonical [`AccountRef::Hash32`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountIndexRegistry {
     pub next_index: u64,
@@ -198,7 +220,7 @@ pub struct AccountIndexRegistry {
 }
 
 impl AccountIndexRegistry {
-    /// Creates an empty registry starting at index `0`.
+    /// Creates an empty retired registry.
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -208,47 +230,48 @@ impl AccountIndexRegistry {
         }
     }
 
-    /// Returns the existing dense index for `addr`, or assigns and records `next_index`.
-    ///
-    /// Returns `None` if `next_index` cannot advance without overflowing `u64::MAX` (preventing
-    /// silent wrap/overwrite of existing index entries).
-    pub fn get_or_assign(&mut self, addr: Address) -> Option<u64> {
-        if let Some(&idx) = self.addr_to_index.get(&addr) {
-            return Some(idx);
-        }
-        let idx = self.next_index;
-        let next = idx.checked_add(1)?;
-        if self.index_to_addr.contains_key(&idx) {
-            return None;
-        }
-        self.next_index = next;
-        self.addr_to_index.insert(addr, idx);
-        self.index_to_addr.insert(idx, addr);
-        Some(idx)
-    }
-
-    /// Looks up the dense index of `addr`, if registered.
+    /// Retired no-op (`[E-03]`): never assigns or stores dense indices in consensus state.
     #[inline]
-    pub fn get_index(&self, addr: &Address) -> Option<u64> {
-        self.addr_to_index.get(addr).copied()
+    pub fn get_or_assign(&mut self, _addr: Address) -> Option<u64> {
+        None
     }
 
-    /// Looks up the address assigned to `index`, if registered.
+    /// Retired no-op (`[E-03]`): always returns `None`.
     #[inline]
-    pub fn get_addr(&self, index: u64) -> Option<Address> {
-        self.index_to_addr.get(&index).copied()
+    pub fn get_index(&self, _addr: &Address) -> Option<u64> {
+        None
     }
 
-    /// Resolves a compact [`AccountRef`] (`Index` or `Hash32`) to an [`Address`].
+    /// Retired no-op (`[E-03]`): always returns `None`.
+    #[inline]
+    pub fn get_addr(&self, _index: u64) -> Option<Address> {
+        None
+    }
+
+    /// Resolves a compact [`AccountRef`] using consensus rules (`[E-03]`): accepts canonical
+    /// [`AccountRef::Hash32`] and unconditionally rejects [`AccountRef::Index`].
     #[inline]
     pub fn resolve(&self, account_ref: AccountRef) -> Option<Address> {
-        match account_ref {
-            AccountRef::Index(idx) => self.get_addr(idx),
-            AccountRef::Hash32(bytes) => Some(Address::from_bytes(bytes)),
+        resolve_consensus_account_ref(account_ref)
+    }
+
+    /// Removes any manually populated entry for `addr` (no-op on an empty retired registry).
+    #[inline]
+    pub fn remove(&mut self, addr: &Address) {
+        if let Some(idx) = self.addr_to_index.remove(addr) {
+            self.index_to_addr.remove(&idx);
         }
     }
 
-    /// Number of indexed accounts.
+    /// Clears all entries and resets `next_index` to `0`.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.next_index = 0;
+        self.addr_to_index.clear();
+        self.index_to_addr.clear();
+    }
+
+    /// Number of indexed accounts (always `0` in consensus).
     #[inline]
     pub fn len(&self) -> usize {
         self.addr_to_index.len()
@@ -359,39 +382,29 @@ mod tests {
     }
 
     #[test]
-    fn account_index_registry_assigns_and_resolves() {
+    fn account_index_registry_is_permanently_retired_from_consensus() {
         let mut reg = AccountIndexRegistry::new();
         let a = Address::from_bytes([0x11; 32]);
         let b = Address::from_bytes([0x22; 32]);
-        assert_eq!(reg.get_or_assign(a), Some(0));
-        assert_eq!(reg.get_or_assign(a), Some(0));
-        assert_eq!(reg.get_or_assign(b), Some(1));
-        assert_eq!(reg.resolve(AccountRef::Index(0)), Some(a));
-        assert_eq!(reg.resolve(AccountRef::Index(1)), Some(b));
-        assert_eq!(reg.resolve(AccountRef::Index(2)), None);
+        assert_eq!(reg.get_or_assign(a), None);
+        assert_eq!(reg.get_or_assign(b), None);
+        assert!(reg.is_empty());
+        assert_eq!(reg.len(), 0);
+        assert_eq!(reg.next_index, 0);
+        assert_eq!(reg.get_index(&a), None);
+        assert_eq!(reg.get_addr(0), None);
+        // `AccountRef::Index` is unconditionally rejected; `Hash32` resolves directly.
+        assert_eq!(reg.resolve(AccountRef::Index(0)), None);
+        assert_eq!(reg.resolve(AccountRef::Index(1)), None);
         assert_eq!(
             reg.resolve(AccountRef::Hash32([0x33; 32])),
             Some(Address::from_bytes([0x33; 32]))
         );
-    }
-
-    #[test]
-    fn account_index_registry_guards_against_u64_max_overwrite() {
-        let mut reg = AccountIndexRegistry::new();
-        let a = Address::from_bytes([0xAA; 32]);
-        let b = Address::from_bytes([0xBB; 32]);
-        let c = Address::from_bytes([0xCC; 32]);
-        reg.next_index = u64::MAX - 1;
-
-        assert_eq!(reg.get_or_assign(a), Some(u64::MAX - 1));
-        assert_eq!(reg.next_index, u64::MAX);
-        // At `u64::MAX`, new assignments must refuse instead of saturating/overwriting.
-        assert_eq!(reg.get_or_assign(b), None);
-        assert_eq!(reg.get_or_assign(c), None);
-        assert_eq!(reg.get_index(&b), None);
-        assert_eq!(reg.get_addr(u64::MAX - 1), Some(a));
-        // Previously assigned addresses still return their index.
-        assert_eq!(reg.get_or_assign(a), Some(u64::MAX - 1));
+        assert_eq!(resolve_consensus_account_ref(AccountRef::Index(42)), None);
+        assert_eq!(
+            resolve_consensus_account_ref(AccountRef::Hash32([0x44; 32])),
+            Some(Address::from_bytes([0x44; 32]))
+        );
     }
 
     #[test]

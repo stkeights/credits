@@ -57,8 +57,8 @@ use crate::prepared_cache::PreparedKeyCache;
 use crate::schnorr25519::{schnorr_sign_hedged, schnorr_verify};
 use crate::slh_dsa::{
     SLH_DSA_256S_SEED_BYTES, SLH_DSA_SEED_BYTES, SLH_DSA_SHAKE_128F_SIG_BYTES,
-    SLH_DSA_SHAKE_128S_SIG_BYTES, SlhDsa256sPublicKey, SlhDsa256sSecretKey, SlhDsaParams,
-    SlhDsaPublicKey, SlhDsaSecretKey,
+    SLH_DSA_SHAKE_128S_SIG_BYTES, SLH_DSA_SHAKE_256S_SIG_BYTES, SlhDsa256sPublicKey,
+    SlhDsa256sSecretKey, SlhDsaParams, SlhDsaPublicKey, SlhDsaSecretKey,
 };
 use crate::wots_merkle::{
     MERKLE_HEIGHT, OneTimeLeafStore, OneTimeSignError, WOTS_CHAINS, WOTS_MAX_SIGNATURES,
@@ -66,6 +66,16 @@ use crate::wots_merkle::{
 };
 use crate::zeroize::zeroize_bytes;
 use crate::{hybrid, multisig};
+
+/// Suite-agile single-signer signature ceiling (`36,864` bytes), accommodating `SLH-DSA-SHAKE-256s`
+/// (`29,857 B` = `tag (1) || pk (64) || sig (29,792)`), `HybridMlDsa87` (`7,317 B`),
+/// `SLH-DSA-SHAKE-128f` (`17,089 B`), `SLH-DSA-SHAKE-128s` (`7,857 B`), and `HybridMlDsa65`
+/// (`5,359 B`) across consensus, validator, relay, archival, and release verification (`[E-04]`).
+pub const MAX_AGILE_SIG_BYTES: usize = xcr_primitives::MAX_AGILE_SIG_BYTES;
+
+/// Exact canonical wire byte length of a self-contained `SLH-DSA-SHAKE-256s` (`0x07`) signature
+/// (`tag (1) || pk (64) || sig (29,792) = 29,857` bytes).
+pub const SLH_DSA_256S_WIRE_SIG_BYTES: usize = 1 + SLH_DSA_256S_SIG_WITH_PK_BYTES;
 
 /// Leapfrog `Q-01` signature suite identifiers for cryptographic agility across hybrid,
 /// hash-based, and session-scoped signature families.
@@ -604,6 +614,17 @@ impl Signature {
         }
     }
 
+    /// The embedded ML-DSA-87 hybrid key bundle, if this signature publishes one.
+    pub fn hybrid_key_bundle87(&self) -> Option<&HybridKeyBundle87> {
+        match self {
+            Self::Hybrid87 {
+                key_bundle: Some(bundle),
+                ..
+            } => Some(bundle),
+            _ => None,
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let &first = bytes.first()?;
         let scheme = SignatureScheme::from_u8(first)?;
@@ -996,6 +1017,64 @@ impl Keypair {
         }
     }
 
+    /// Signs `message` with a hybrid ML-DSA-87 key using an explicit FIPS 204 context string.
+    pub(crate) fn sign_hybrid87_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Option<([u8; 64], Box<[u8]>)> {
+        match &self.inner {
+            KeypairInner::Hybrid87(secret) => Some(secret.sign_with_context(message, context)),
+            _ => None,
+        }
+    }
+
+    /// Signs `message` with an SLH-DSA (`128s`/`128f` or `256s`) key under an explicit FIPS 205
+    /// pure-mode context string (`context.len() <= 255`), returning the canonical wire payload
+    /// (`[scheme_tag || raw_sig]` for 128s/128f, `[scheme_tag || pk64 || raw_sig]` for 256s).
+    pub(crate) fn sign_slh_dsa_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Option<Vec<u8>> {
+        match &self.inner {
+            KeypairInner::SlhDsa(secret) => {
+                let mut opt_rand = os_random_16();
+                let sig = secret.sign(message, context, Some(opt_rand)).ok()?;
+                zeroize_bytes(&mut opt_rand);
+                let mut out = Vec::with_capacity(1 + sig.len());
+                out.push(SignatureScheme::SlhDsa as u8);
+                out.extend_from_slice(&sig);
+                Some(out)
+            }
+            KeypairInner::SlhDsa256s(secret) => {
+                let mut opt_rand = os_random_32();
+                let raw_sig = secret.sign(message, context, Some(opt_rand)).ok()?;
+                zeroize_bytes(&mut opt_rand);
+                let mut out = Vec::with_capacity(SLH_DSA_256S_WIRE_SIG_BYTES);
+                out.push(SignatureScheme::SlhDsa256s as u8);
+                out.extend_from_slice(&secret.public_key().to_bytes());
+                out.extend_from_slice(&raw_sig);
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Signs `message` with a self-contained post-quantum signature for any single-signer PQ
+    /// scheme (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`), embedding
+    /// public key material when needed so verifiers need only [`PublicKey`]. Returns `None` for
+    /// classical or stateful schemes.
+    pub fn sign_self_contained(&mut self, message: &[u8]) -> Option<Signature> {
+        match &self.inner {
+            KeypairInner::Hybrid(_) | KeypairInner::Hybrid87(_) => {
+                self.sign_publishing_key_bundle(message)
+            }
+            KeypairInner::SlhDsa(_) | KeypairInner::SlhDsa256s(_) => Some(self.sign(message)),
+            KeypairInner::FastSchnorr { .. } | KeypairInner::PqWots { .. } => None,
+        }
+    }
+
     /// Signs `message` with a hybrid ML-DSA-65 key and embeds its bundle without cloning `self`.
     pub(crate) fn sign_hybrid_publishing(&self, message: &[u8]) -> Option<Signature> {
         let KeypairInner::Hybrid(secret) = &self.inner else {
@@ -1134,4 +1213,241 @@ impl Keypair {
             auth_path,
         })
     }
+}
+
+/// Optional stored key material for suite-agile verification across all single-signer PQ schemes
+/// (`HybridMlDsa65`, `HybridMlDsa87`, `SlhDsa128`, `SlhDsa256s`).
+#[derive(Clone, Copy, Debug)]
+pub enum AgileStoredKey<'a> {
+    Hybrid65(&'a HybridKeyBundle),
+    Hybrid87(&'a HybridKeyBundle87),
+    SlhDsa128(&'a SlhDsaPublicKey),
+    SlhDsa256s(&'a SlhDsa256sPublicKey),
+}
+
+/// Reason [`sign_agile_envelope`] or [`verify_agile_signature_bytes`] rejected a signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgileSigError {
+    /// Signature bytes exceeded the applicable ceiling (e.g. [`MAX_AGILE_SIG_BYTES`]).
+    TooLarge,
+    /// Wire encoding was malformed or did not match the public key's scheme.
+    InvalidEncoding,
+    /// Scheme is not a stateless post-quantum single-signer suite (`0x01`/`0x02`/`0x03`/`0x07`).
+    UnsupportedScheme,
+    /// Hybrid key bundle (or 64-byte SLH-DSA-256s public key for raw signatures) was neither
+    /// embedded nor supplied via [`AgileStoredKey`].
+    KeyMaterialRequired,
+    /// Cryptographic signature verification failed.
+    VerificationFailed,
+}
+
+impl core::fmt::Display for AgileSigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::TooLarge => "agile signature exceeds maximum allowed byte length",
+            Self::InvalidEncoding => "malformed agile signature encoding",
+            Self::UnsupportedScheme => "signature scheme is not an agile post-quantum suite",
+            Self::KeyMaterialRequired => "public key material required for agile verification",
+            Self::VerificationFailed => "agile post-quantum signature verification failed",
+        })
+    }
+}
+
+impl core::error::Error for AgileSigError {}
+
+/// Returns `true` for stateless single-signer PQ schemes accepted by consensus, validator, relay,
+/// archival, and release verifiers: `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, and
+/// `SlhDsa256s` (`0x07`).
+#[inline]
+pub const fn is_agile_pq_scheme(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        SignatureScheme::HybridSchnorr25519MlDsa65
+            | SignatureScheme::HybridMlDsa87
+            | SignatureScheme::SlhDsa
+            | SignatureScheme::SlhDsa256s
+    )
+}
+
+/// Maximum canonical wire signature byte length for `scheme`.
+#[inline]
+pub const fn max_signature_bytes_for_scheme(scheme: SignatureScheme) -> usize {
+    match scheme {
+        SignatureScheme::AccountSchnorr25519 | SignatureScheme::Ed25519 => 65,
+        SignatureScheme::WotsPlusMerkle => WOTS_SIGNATURE_BYTES,
+        SignatureScheme::HybridSchnorr25519MlDsa65 => HYBRID_SIGNATURE_WITH_KEY_BYTES,
+        SignatureScheme::HybridMlDsa87 => HYBRID87_SIGNATURE_WITH_KEY_BYTES,
+        SignatureScheme::SlhDsa => 1 + SLH_DSA_SHAKE_128F_SIG_BYTES,
+        SignatureScheme::SlhDsa256s => SLH_DSA_256S_WIRE_SIG_BYTES,
+        SignatureScheme::HybridMultisig => multisig::MAX_MULTISIG_AGILE_SIGNATURE_BYTES,
+    }
+}
+
+/// Signs `message` into canonical self-contained wire bytes (`<=` [`MAX_AGILE_SIG_BYTES`]) for
+/// any single-signer PQ keypair (`HybridMlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s` `0x07`).
+pub fn sign_agile_envelope(kp: &mut Keypair, message: &[u8]) -> Result<Vec<u8>, AgileSigError> {
+    if !is_agile_pq_scheme(kp.public_key().scheme) {
+        return Err(AgileSigError::UnsupportedScheme);
+    }
+    let sig = kp
+        .sign_self_contained(message)
+        .ok_or(AgileSigError::UnsupportedScheme)?;
+    let bytes = sig.to_bytes();
+    if bytes.len() > MAX_AGILE_SIG_BYTES {
+        return Err(AgileSigError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Canonical suite-agile verifier for consensus, validator, EdgeRelay, Archival, and Release
+/// signatures (`[E-04]`).
+///
+/// Accepts `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa` (`128s`/`128f`), and
+/// `SlhDsa256s` (`0x07`, `29,857 B` self-contained or raw `29,792 B` with `AgileStoredKey::SlhDsa256s`),
+/// bounded by [`MAX_AGILE_SIG_BYTES`] (`36,864 B`). Rejects classical-only and stateful keys.
+pub fn verify_agile_signature_bytes(
+    public_key: &PublicKey,
+    message: &[u8],
+    sig_bytes: &[u8],
+    stored_key: Option<AgileStoredKey<'_>>,
+    cache: Option<&PreparedKeyCache>,
+) -> Result<(), AgileSigError> {
+    if !is_agile_pq_scheme(public_key.scheme) {
+        return Err(AgileSigError::UnsupportedScheme);
+    }
+    if sig_bytes.len() > MAX_AGILE_SIG_BYTES {
+        return Err(AgileSigError::TooLarge);
+    }
+    // Raw 29,792-byte SLH-DSA-256s signature when full 64-byte key is stored out-of-band.
+    if public_key.scheme == SignatureScheme::SlhDsa256s
+        && sig_bytes.len() == SLH_DSA_SHAKE_256S_SIG_BYTES
+    {
+        let Some(AgileStoredKey::SlhDsa256s(pk)) = stored_key else {
+            return Err(AgileSigError::KeyMaterialRequired);
+        };
+        return if public_key.verify_with_slh_dsa_256s_pk(message, sig_bytes, pk) {
+            Ok(())
+        } else {
+            Err(AgileSigError::VerificationFailed)
+        };
+    }
+
+    let sig = Signature::from_bytes(sig_bytes).ok_or(AgileSigError::InvalidEncoding)?;
+    match (public_key.scheme, &sig) {
+        (SignatureScheme::HybridSchnorr25519MlDsa65, Signature::Hybrid { key_bundle, .. }) => {
+            match stored_key {
+                Some(AgileStoredKey::Hybrid65(bundle)) => {
+                    let ok = match cache {
+                        Some(c) => {
+                            public_key.verify_with_key_bundle_cached(message, &sig, bundle, c)
+                        }
+                        None => public_key.verify_with_key_bundle(message, &sig, bundle),
+                    };
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(AgileSigError::VerificationFailed)
+                    }
+                }
+                Some(_) => Err(AgileSigError::VerificationFailed),
+                None => {
+                    if key_bundle.is_none() {
+                        return Err(AgileSigError::KeyMaterialRequired);
+                    }
+                    if public_key.verify(message, &sig) {
+                        Ok(())
+                    } else {
+                        Err(AgileSigError::VerificationFailed)
+                    }
+                }
+            }
+        }
+        (SignatureScheme::HybridMlDsa87, Signature::Hybrid87 { key_bundle, .. }) => {
+            match stored_key {
+                Some(AgileStoredKey::Hybrid87(bundle)) => {
+                    if public_key.verify_with_key_bundle87(message, &sig, bundle, cache) {
+                        Ok(())
+                    } else {
+                        Err(AgileSigError::VerificationFailed)
+                    }
+                }
+                Some(_) => Err(AgileSigError::VerificationFailed),
+                None => {
+                    if key_bundle.is_none() {
+                        return Err(AgileSigError::KeyMaterialRequired);
+                    }
+                    if public_key.verify(message, &sig) {
+                        Ok(())
+                    } else {
+                        Err(AgileSigError::VerificationFailed)
+                    }
+                }
+            }
+        }
+        (SignatureScheme::SlhDsa, Signature::SlhDsa(_)) => {
+            if let Some(sk) = stored_key {
+                let AgileStoredKey::SlhDsa128(pk) = sk else {
+                    return Err(AgileSigError::VerificationFailed);
+                };
+                if !crate::ct_eq_slice(&pk.to_bytes(), public_key.merkle_root.as_bytes()) {
+                    return Err(AgileSigError::VerificationFailed);
+                }
+            }
+            if public_key.verify(message, &sig) {
+                Ok(())
+            } else {
+                Err(AgileSigError::VerificationFailed)
+            }
+        }
+        (SignatureScheme::SlhDsa256s, Signature::SlhDsa(_)) => {
+            if let Some(sk) = stored_key {
+                let AgileStoredKey::SlhDsa256s(pk) = sk else {
+                    return Err(AgileSigError::VerificationFailed);
+                };
+                if !crate::ct_eq_slice(
+                    pk.commitment().as_bytes(),
+                    public_key.merkle_root.as_bytes(),
+                ) {
+                    return Err(AgileSigError::VerificationFailed);
+                }
+            }
+            if public_key.verify(message, &sig) {
+                Ok(())
+            } else {
+                Err(AgileSigError::VerificationFailed)
+            }
+        }
+        _ => Err(AgileSigError::InvalidEncoding),
+    }
+}
+
+/// Stateless boolean convenience wrapper over [`verify_agile_signature_bytes`] for self-contained
+/// BFT, EdgeRelay, Archival, and Release signatures (up to [`MAX_AGILE_SIG_BYTES`]).
+#[inline]
+#[must_use]
+pub fn verify_agile_signature(public_key: &PublicKey, message: &[u8], sig_bytes: &[u8]) -> bool {
+    verify_agile_signature_bytes(public_key, message, sig_bytes, None, None).is_ok()
+}
+
+/// Account-level suite-agile verifier accepting all stateless PQ single-signer schemes AND
+/// `HybridMultisig` (including `SLH-DSA-256s` and `HybridMlDsa87` multisig members).
+pub fn verify_agile_account_signature_bytes(
+    public_key: &PublicKey,
+    message: &[u8],
+    sig_bytes: &[u8],
+    stored_key: Option<AgileStoredKey<'_>>,
+    cache: Option<&PreparedKeyCache>,
+) -> Result<(), AgileSigError> {
+    if public_key.scheme == SignatureScheme::HybridMultisig {
+        if sig_bytes.len() > multisig::MAX_MULTISIG_AGILE_SIGNATURE_BYTES {
+            return Err(AgileSigError::TooLarge);
+        }
+        let sig = Signature::from_bytes(sig_bytes).ok_or(AgileSigError::InvalidEncoding)?;
+        return if public_key.verify(message, &sig) {
+            Ok(())
+        } else {
+            Err(AgileSigError::VerificationFailed)
+        };
+    }
+    verify_agile_signature_bytes(public_key, message, sig_bytes, stored_key, cache)
 }

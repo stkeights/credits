@@ -90,7 +90,7 @@ impl LedgerState {
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         if let Some(id) = tx_id {
             self.insert_nullifier_mem(id, update_acc);
-            self.finalized_txs.insert(id);
+            self.record_finalized_tx(id);
         }
     }
 }

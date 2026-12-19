@@ -48,17 +48,17 @@
 use alloc::vec::Vec;
 use xcr_codec::wire_table;
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Bytes, Epoch, Flag, Hash, Kem, List8, List32, NonEmptyBytes, Pubkey, Raw,
-    U8, U16, U32, U64, Unique32,
+    Addr, Amt, Bundle, Bytes, Epoch, Flag, Hash, Kem, List8, List32, NonEmptyBytes, Opt, Pubkey,
+    Raw, U8, U16, U32, U64, Unique32,
 };
-use xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+use xcr_crypto::MAX_AGILE_SIG_BYTES;
 
 use super::fields::{
     BtcHeaders, DagOrderCertCodec, DagOrderVoteCodec, DagVertexCodec, EncryptedEnvelopeCodec,
     FastTx, GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr, PacketBounded,
-    PacketBoundedBytes, Peer, Proof, Proposal, QuorumCert, RangeU32, RelayReceiptCodec, Reserves,
-    SealCert, SealLinkItem, SealShares, Share, SockAddr, SyncPageItems, SyncRangeItems, Vote,
-    VoteV2,
+    PacketBoundedBytes, Peer, PeerEndpointRecordCodec, Proof, Proposal, QuorumCert, RangeU32,
+    RelayReceiptCodec, Reserves, SealCert, SealLinkItem, SealShares, Share, SockAddr,
+    SwarmBitfieldCodec, SyncPageItems, SyncRangeItems, Vote, VoteV2,
 };
 use super::*;
 use crate::rpc::fields::AtMost;
@@ -79,12 +79,12 @@ wire_table! {
     },
     8 => QuorumVoteReply {
         request_id: U64, tx_id: Hash, validator: Addr, epoch: Epoch, proof: Proof,
-        vote_signature: PacketBoundedBytes(HYBRID_SIGNATURE_WITH_KEY_BYTES),
+        vote_signature: PacketBoundedBytes(MAX_AGILE_SIG_BYTES),
     },
     9 => FinalityCommit { tx: FastTx, fee_worker: Amt, fee_burned: Amt, certificate: QuorumCert },
-    10 => SyncChunkRequest { snapshot_id: U64, page: U32 },
+    10 => SyncChunkRequest { snapshot_id: U64, page: U64 },
     11 => SyncChunkResponse {
-        snapshot_id: U64, page: U32, total_pages: U32,
+        snapshot_id: U64, page: U64, total_pages: U64,
         items: SyncPageItems,
     } if page < total_pages,
     13 => CommitSummary { recent_tx_ids: List32(0..=64, Hash) },
@@ -174,6 +174,28 @@ wire_table! {
     81 => FinalityCommitCompact {
         tx: FastTx, fee_worker: Amt, fee_burned: Amt, batch_id: Hash,
         merkle_proof: List8(0..=MAX_COMPACT_FINALITY_PROOF_DEPTH, Hash),
+    },
+    // Direct Kademlia committee resolution, signed endpoint DHT records, NAT circuit-relay,
+    // and rarest-first release binary swarming (`[S3-02]`, `[S3-08]`, `[S3-09]`, `[S3-10]`).
+    82 => KademliaFindNode {
+        query_id: U64, target: Addr, max_results: AtMost(20),
+    },
+    83 => KademliaFindNodeReply {
+        query_id: U64, target: Addr, closest_peers: PacketBounded(Peer, 20),
+    },
+    84 => PublishPeerEndpoint { record: PeerEndpointRecordCodec },
+    85 => LookupPeerEndpoint { query_id: U64, target: Addr },
+    86 => PeerEndpointRecordReply {
+        query_id: U64, target: Addr, record: Opt(PeerEndpointRecordCodec),
+        closer_peers: PacketBounded(Peer, 20),
+    },
+    87 => HolePunchRelay {
+        session_nonce: U64, initiator: Addr, target: Addr, initiator_addr: SockAddr,
+        is_circuit_data: Flag, payload: Bytes(MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES),
+    },
+    88 => SwarmBitfield { bitfield: SwarmBitfieldCodec },
+    89 => ReleaseChunkNotHeld {
+        build_number: U64, target: NonEmptyStr(32), chunk_index: U32,
     },
     26 | 44 | 62 => [Hello, GenesisSeal, SealPoolSpends] via super::message_special,
 }

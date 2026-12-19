@@ -103,14 +103,15 @@ pub use relay_bundle::{
     build_seal_relay_ref, collect_receipts_for_commitments, compute_seal_relay_bundle_digest,
     judge_seal_relay_commitments, median_confirm_ms, min_distinct_relay_peers, relay_packet_digest,
     seal_vote_relay_digest, seal_vote_relay_digest_parts, select_publishable_bundle,
-    verify_relay_receipt_bundle,
+    verify_relay_receipt_bundle, verify_relay_receipt_bundle_with_keys,
 };
 #[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 pub use seal::{
     GENESIS_TURN_STAGGER_MAX_SLOTS, GENESIS_TURN_STAGGER_SECS, KNOWN_WORK_GRACE_MAX_SECS,
     SealHeaderContext, genesis_turn_delay_secs, judge_seal_with_ops_and_unsettled_fees,
-    known_work_grace_ms, seal_fee_floor_for_ops, seal_header_v2_with_relay_context,
+    known_work_grace_ms, next_trailing_fee_ems_bits_no_stall, seal_fee_floor_for_ops,
+    seal_header_v2_with_relay_context,
 };
 pub use seal_apply_order::{
     DUE_CONTRACT_SWEEP_ORDER, DueContractSweepStep, POST_SEAL_HYGIENE_ORDER, PostSealHygieneStep,
@@ -124,7 +125,16 @@ pub use seal_apply_plan::{
     holder_tally_record, install_persisted_holder_tally, install_persisted_signal_tally,
     issued_before_seal, proven_miners_of, reconstruct_consensus_clock,
     reserved_accounts_from_reserves, reward_upserts, seal_compute_by_author, signal_tally_record,
-    supply_before_seal,
+    supply_before_seal, supply_before_seal_with_dust_dripped,
+};
+pub use seal_chain::{
+    GENESIS_CONVERGENCE_EPOCHS, check_seal_chain_with_genesis_unlock_time,
+    check_seal_link_with_genesis_unlock_time, rival_chain_beats_local_in_convergence,
+    validate_genesis_open_window,
+};
+pub use seal_shares::{
+    MAX_ZK_SEAL_BYTES, MAX_ZK_SEAL_QUOTA_BPS, MAX_ZK_SEAL_SHARES, MIN_CPU_SEAL_RESERVE_BPS,
+    MIN_RESERVED_CPU_SEAL_SHARES,
 };
 pub use snapshot_commitment::{
     MAX_STATE_DIFF_PROOF_DEPTH, MultiWidthSnapshotDigest, SNAPSHOT_ITEMS_V1_DOMAIN,

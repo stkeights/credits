@@ -37,7 +37,7 @@
 
 use xcr_primitives::{ChainDomain, Hash32};
 
-use crate::keccak::{Sha3_384, Sha3_512};
+use crate::keccak::{Sha3_384, Sha3_512, Shake256, ShakeReader};
 use crate::sha256::Sha256;
 
 /// Domain-separated length-prefixed SHA-256 helper preventing cross-protocol hash collisions.
@@ -134,6 +134,90 @@ pub fn chain_domain_hash_512(domain: &str, chain: &ChainDomain, parts: &[&[u8]])
         hasher.update(part);
     }
     hasher.finalize()
+}
+
+/// Domain-separated length-prefixed `SHAKE256` XOF reader matching [`domain_hash`] framing,
+/// resilient against a Year-150 SHA-256 collision break (`[E-06]`).
+#[inline]
+#[must_use]
+pub fn domain_hash_shake256_xof(domain: &str, parts: &[&[u8]]) -> ShakeReader {
+    let mut xof = Shake256::new();
+    xof.update(&(domain.len() as u32).to_le_bytes());
+    xof.update(domain.as_bytes());
+    xof.update(&(parts.len() as u32).to_le_bytes());
+    for part in parts {
+        xof.update(&(part.len() as u64).to_le_bytes());
+        xof.update(part);
+    }
+    xof.finalize_xof()
+}
+
+/// Domain-separated length-prefixed 256-bit (`32`-byte) `SHAKE256` digest matching [`domain_hash`]
+/// framing (`[E-06]`).
+#[inline]
+#[must_use]
+pub fn domain_hash_shake256_256(domain: &str, parts: &[&[u8]]) -> Hash32 {
+    let mut out = [0u8; 32];
+    domain_hash_shake256_xof(domain, parts).squeeze(&mut out);
+    Hash32(out)
+}
+
+/// Domain-separated length-prefixed 384-bit (`48`-byte) `SHAKE256` digest matching [`domain_hash`]
+/// framing (`[E-06]`).
+#[inline]
+#[must_use]
+pub fn domain_hash_shake256_384(domain: &str, parts: &[&[u8]]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    domain_hash_shake256_xof(domain, parts).squeeze(&mut out);
+    out
+}
+
+/// [`domain_hash_shake256_256`] bound to `chain`: `domain_hash_shake256_256(domain, [chain_id,
+/// genesis_hash, parts...])`.
+#[must_use]
+pub fn chain_domain_hash_shake256_256(
+    domain: &str,
+    chain: &ChainDomain,
+    parts: &[&[u8]],
+) -> Hash32 {
+    let mut xof = Shake256::new();
+    xof.update(&(domain.len() as u32).to_le_bytes());
+    xof.update(domain.as_bytes());
+    xof.update(&((parts.len() + 2) as u32).to_le_bytes());
+    for part in [chain.chain_id.as_bytes(), chain.genesis_hash.as_bytes()]
+        .into_iter()
+        .chain(parts.iter().copied())
+    {
+        xof.update(&(part.len() as u64).to_le_bytes());
+        xof.update(part);
+    }
+    let mut out = [0u8; 32];
+    xof.finalize_xof().squeeze(&mut out);
+    Hash32(out)
+}
+
+/// [`domain_hash_shake256_384`] bound to `chain`: `domain_hash_shake256_384(domain, [chain_id,
+/// genesis_hash, parts...])`.
+#[must_use]
+pub fn chain_domain_hash_shake256_384(
+    domain: &str,
+    chain: &ChainDomain,
+    parts: &[&[u8]],
+) -> [u8; 48] {
+    let mut xof = Shake256::new();
+    xof.update(&(domain.len() as u32).to_le_bytes());
+    xof.update(domain.as_bytes());
+    xof.update(&((parts.len() + 2) as u32).to_le_bytes());
+    for part in [chain.chain_id.as_bytes(), chain.genesis_hash.as_bytes()]
+        .into_iter()
+        .chain(parts.iter().copied())
+    {
+        xof.update(&(part.len() as u64).to_le_bytes());
+        xof.update(part);
+    }
+    let mut out = [0u8; 48];
+    xof.finalize_xof().squeeze(&mut out);
+    out
 }
 
 #[cfg(test)]
@@ -251,5 +335,48 @@ mod tests {
 
         // 384-bit and 512-bit chain digests are distinct outputs.
         assert_ne!(&c512[..48], &c384);
+    }
+
+    #[test]
+    fn shake256_domain_hashes_are_injective_and_independent_of_sha256_and_sha3() {
+        let chain_a = ChainDomain::new("xcr-shake-a", Hash32::from_bytes([0x31; 32]));
+        let chain_b = ChainDomain::new("xcr-shake-b", Hash32::from_bytes([0x31; 32]));
+
+        let s256 = domain_hash_shake256_256("XCR.TEST.V1", &[b"ab", b"c"]);
+        let s384 = domain_hash_shake256_384("XCR.TEST.V1", &[b"ab", b"c"]);
+        assert_eq!(&s384[..32], s256.as_bytes());
+        assert_ne!(
+            s256,
+            domain_hash_shake256_256("XCR.TEST.V1", &[b"a", b"bc"])
+        );
+        assert_ne!(s384, domain_hash_shake256_384("XCR.TEST.V1", &[b"abc"]));
+        assert_ne!(
+            s384,
+            domain_hash_shake256_384("XCR.TEST.V2", &[b"ab", b"c"])
+        );
+        // Independent from SHA-256 and SHA3-384.
+        assert_ne!(s256, domain_hash("XCR.TEST.V1", &[b"ab", b"c"]));
+        assert_ne!(s384, domain_hash_384("XCR.TEST.V1", &[b"ab", b"c"]));
+
+        // Chain-bound framing matches explicit `[chain_id, genesis_hash, parts...]`.
+        let cs256 = chain_domain_hash_shake256_256("XCR.SIGN.V1", &chain_a, &[b"p1", b"p2"]);
+        let cs384 = chain_domain_hash_shake256_384("XCR.SIGN.V1", &chain_a, &[b"p1", b"p2"]);
+        assert_eq!(
+            cs256,
+            domain_hash_shake256_256(
+                "XCR.SIGN.V1",
+                &[
+                    chain_a.chain_id.as_bytes(),
+                    chain_a.genesis_hash.as_bytes(),
+                    b"p1",
+                    b"p2"
+                ]
+            )
+        );
+        assert_eq!(&cs384[..32], cs256.as_bytes());
+        assert_ne!(
+            cs384,
+            chain_domain_hash_shake256_384("XCR.SIGN.V1", &chain_b, &[b"p1", b"p2"])
+        );
     }
 }

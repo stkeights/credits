@@ -42,7 +42,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::cheques::{
-    DigitalCheque, check_cancel_digest, check_cash_digest, cheque_cancelled_marker,
+    DigitalCheque, DtnOfflineVoucher, check_cancel_digest, check_cash_digest,
+    cheque_cancelled_marker,
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
@@ -243,4 +244,94 @@ pub fn status(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             check_id,
         ),
     })
+}
+
+/// Settles a signed [`DtnOfflineVoucher`] after offline store-and-forward relay (`[H-06]`, `[E-07]`):
+/// - Verifies epoch validity, `hop_count <= max_hops`, chain-bound `voucher_id`, and suite-agile
+///   PQ issuer signature (including `SLH-DSA-256s` `0x07`) via [`DtnOfflineVoucher::verify_at_in`].
+/// - Rejects any replay whose [`DtnOfflineVoucher::replay_id`] is already in `spent_nullifiers`.
+/// - Debits `voucher.issuer` (`amount + ctx.min_fee`), credits `voucher.recipient` (live or
+///   archived stub), and records `voucher.replay_id()` in `spent_nullifiers` via
+///   [`WalRecord::SettleCheck`].
+pub fn execute_dtn_offline_voucher(
+    chain: &ChainDomain,
+    voucher: &DtnOfflineVoucher,
+    current_epoch: u64,
+    hop_count: u8,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let replay_id = voucher.replay_id();
+    if state.spent_nullifiers.contains(&replay_id) {
+        return Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            contract_id: replay_id,
+            amount: Amount::ZERO,
+            new_state_root: state.state_merkle_root(),
+            message: "DTN offline voucher already settled".to_owned(),
+        });
+    }
+    if !voucher.verify_at_in(state, chain, current_epoch, hop_count) {
+        return reject(
+            state,
+            replay_id,
+            "invalid, expired, hop-exceeded, or tampered DTN offline voucher",
+        );
+    }
+    let fee = ctx.min_fee;
+    let mut updates = Vec::new();
+    let mut extra_records = Vec::new();
+    if voucher.issuer == voucher.recipient {
+        let net = match debit_balance_checked(state, &voucher.issuer, fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, replay_id, err),
+        };
+        updates.push((voucher.issuer, net));
+    } else {
+        if let Err(err) =
+            state.check_deposit_filter_allowed(&voucher.issuer, &voucher.recipient, voucher.amount)
+        {
+            return reject(state, replay_id, err);
+        }
+        let Some(total_debit) = voucher.amount.checked_add(fee) else {
+            return reject(state, replay_id, "DTN voucher amount overflow");
+        };
+        let new_issuer_bal = match debit_balance_checked(state, &voucher.issuer, total_debit) {
+            Ok(b) => b,
+            Err(err) => return reject(state, replay_id, err),
+        };
+        updates.push((voucher.issuer, new_issuer_bal));
+        let mut accs: BTreeMap<Address, Amount> = BTreeMap::new();
+        let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+        if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accs,
+            &mut stubs,
+            &voucher.recipient,
+            voucher.amount,
+        ) {
+            return reject(state, replay_id, err);
+        }
+        updates.extend(accs);
+        extra_records.extend(archive_stub_record(stubs));
+    }
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let mut records = vec![WalRecord::SettleCheck {
+        check_id: replay_id,
+        account_updates: updates,
+        fee_burned: fs.burned,
+        auto_onboard_account: None,
+    }];
+    records.extend(extra_records);
+    Change::receipt(
+        records,
+        Some(fs),
+        replay_id,
+        voucher.amount,
+        format!(
+            "DTN offline voucher settled {} (hops={hop_count}/{})",
+            voucher.amount.format_symbolic(),
+            voucher.max_hops
+        ),
+    )
 }

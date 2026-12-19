@@ -44,6 +44,16 @@ use crate::records::StoredAccount;
 use crate::state_leaves::{account_leaf_hash, utxo_leaf_hash};
 
 impl LedgerState {
+    /// Resolves a compact [`xcr_codec::account_ref::AccountRef`] under consensus rules (`[E-03]`):
+    /// resolves canonical 32-byte addresses (`Hash32`) directly and rejects retired `Index` refs.
+    #[inline]
+    pub fn resolve_account_ref(
+        &self,
+        account_ref: xcr_codec::account_ref::AccountRef,
+    ) -> Option<Address> {
+        crate::store::resolve_consensus_account_ref(account_ref)
+    }
+
     /// Takes `address` out of hot `accounts`, keeping the totals and (with `update_acc`) the
     /// state tree in step. Only archiving removes an account ([`Self::archive_accounts`]).
     pub fn remove_account_mem(
@@ -52,6 +62,11 @@ impl LedgerState {
         update_acc: bool,
     ) -> Option<StoredAccount> {
         let old = self.accounts.remove(address)?;
+        self.update_dormancy_index(
+            *address,
+            Some((old.state.balance, old.state.last_touched_epoch)),
+            None,
+        );
         self.accounts_total_bits = self
             .accounts_total_bits
             .saturating_sub(old.state.balance.bits());
@@ -88,9 +103,16 @@ impl LedgerState {
             stored.state.touch(clock.epoch);
         }
         let new_bal = stored.state.balance;
+        let new_touched = stored.state.last_touched_epoch;
         let new_h =
             update_acc.then(|| account_leaf_hash(&address, &stored.public_key, &stored.state));
         let old = self.accounts.insert(address, stored);
+        self.update_dormancy_index(
+            address,
+            old.as_ref()
+                .map(|o| (o.state.balance, o.state.last_touched_epoch)),
+            Some((new_bal, new_touched)),
+        );
         if let Some(ref old) = old {
             self.accounts_total_bits = self
                 .accounts_total_bits
@@ -98,7 +120,6 @@ impl LedgerState {
                 .saturating_add(new_bal.bits());
         } else {
             self.accounts_total_bits = self.accounts_total_bits.saturating_add(new_bal.bits());
-            let _ = self.account_index.get_or_assign(address);
         }
         if let Some(new_h) = new_h {
             let old_h = old
@@ -186,15 +207,22 @@ impl LedgerState {
         let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
         if let Some(sp) = self.accounts.get_mut(&claimant_account) {
             let old_bal = sp.state.balance;
+            let old_touched = sp.state.last_touched_epoch;
             let old_h = account_leaf_hash(&claimant_account, &sp.public_key, &sp.state);
             sp.state.balance = new_account_balance;
             sp.state.touch(active_epoch);
+            let new_touched = sp.state.last_touched_epoch;
             self.accounts_total_bits =
                 self.accounts_total_bits - old_bal.bits() + new_account_balance.bits();
             if update_acc {
                 let new_h = account_leaf_hash(&claimant_account, &sp.public_key, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
             }
+            self.update_dormancy_index(
+                claimant_account,
+                Some((old_bal, old_touched)),
+                Some((new_account_balance, new_touched)),
+            );
         }
         if !fee_burned.is_zero() {
             let _ = self.apply_burn(active_epoch, fee_burned);

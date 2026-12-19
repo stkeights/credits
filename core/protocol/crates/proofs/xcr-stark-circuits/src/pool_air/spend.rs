@@ -347,9 +347,11 @@ impl Air for SpendAir {
 
 mod prover;
 pub use prover::{
-    SpendInput, prove_spend, prove_spend_asset_in_era, prove_spend_envelope_in_era,
-    prove_spend_in_era, prove_spend_pq128, prove_spend_pq128_asset, prove_spend_pq128_asset_in_era,
-    prove_spend_pq128_in_era, spend_trace, spend_trace_in_era, spend_trace_in_era_for_asset,
+    GlobalSpendInput, SpendInput, prove_spend, prove_spend_asset_in_era,
+    prove_spend_envelope_in_era, prove_spend_global, prove_spend_in_era, prove_spend_pq128,
+    prove_spend_pq128_asset, prove_spend_pq128_asset_in_era, prove_spend_pq128_global,
+    prove_spend_pq128_in_era, spend_trace, spend_trace_global, spend_trace_in_era,
+    spend_trace_in_era_for_asset,
 };
 
 /// Verifies a suite `0x01` (SHA-256, [`StarkParams::DEFAULT`]) spend proof against its public

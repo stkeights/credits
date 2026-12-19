@@ -36,6 +36,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use xcr_contracts::amm_pools::PoolCurve;
 use xcr_crypto::PublicKey;
 use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};
 
@@ -208,13 +209,76 @@ pub struct StoredDepositFilter {
     pub allowlist: Vec<Address>,
 }
 
-/// Materialized constant-product (`x * y = k`) liquidity pool.
+/// Materialized Layer-1 liquidity pool supporting both constant-product (`x * y = k`) and
+/// StableSwap (`PoolCurve::StableSwap { amp }`) curves (`[E-07]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredLiquidityPool {
     pub asset_id: Hash32,
     pub reserve_xcr: Amount,
     pub reserve_asset: u64,
     pub total_lp_shares: u64,
+    /// Pricing curve (`PoolCurve::ConstantProduct` by default; `PoolCurve::StableSwap { amp }` for
+    /// low-slippage pegged pairs).
+    pub curve: PoolCurve,
+}
+
+impl Default for StoredLiquidityPool {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            asset_id: Hash32::ZERO,
+            reserve_xcr: Amount::ZERO,
+            reserve_asset: 0,
+            total_lp_shares: 0,
+            curve: PoolCurve::ConstantProduct,
+        }
+    }
+}
+
+impl StoredLiquidityPool {
+    /// Constructs a constant-product (`x * y = k`) pool.
+    #[inline]
+    pub const fn constant_product(
+        asset_id: Hash32,
+        reserve_xcr: Amount,
+        reserve_asset: u64,
+        total_lp_shares: u64,
+    ) -> Self {
+        Self {
+            asset_id,
+            reserve_xcr,
+            reserve_asset,
+            total_lp_shares,
+            curve: PoolCurve::ConstantProduct,
+        }
+    }
+
+    /// Constructs a StableSwap pool with amplification parameter `amp`.
+    #[inline]
+    pub const fn stable_swap(
+        asset_id: Hash32,
+        reserve_xcr: Amount,
+        reserve_asset: u64,
+        total_lp_shares: u64,
+        amp: u64,
+    ) -> Self {
+        Self {
+            asset_id,
+            reserve_xcr,
+            reserve_asset,
+            total_lp_shares,
+            curve: PoolCurve::StableSwap { amp },
+        }
+    }
+
+    /// Returns the StableSwap amplification parameter `amp`, or `0` for constant-product pools.
+    #[inline]
+    pub const fn amp(&self) -> u64 {
+        match self.curve {
+            PoolCurve::ConstantProduct => 0,
+            PoolCurve::StableSwap { amp } => amp,
+        }
+    }
 }
 
 /// Materialized held payment, waiting for a recipient who may not be registered yet.

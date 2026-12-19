@@ -52,8 +52,9 @@ const ADMIN_TOKEN_TAG: u8 = 193;
 const FAST_PAY_SIG: Bytes = Bytes(MAX_ACCOUNT_SIG_BYTES);
 /// A range proof inside a fast payment (capped at 1,024 bytes).
 const FAST_PAY_PROOF: Bytes = Bytes(1_024);
-/// The request an admin token wraps (128 KiB so `SeedNodeReleaseChunk` fits).
-const ADMIN_INNER: Bytes = Bytes(128 * 1024);
+/// The request an admin token wraps (`1 MiB` so `SeedNodeReleaseChunk` carrying a `768 KiB`
+/// `SLH-DSA-256s` manifest + `32 KiB` chunk fits cleanly, `[E-04]`).
+const ADMIN_INNER: Bytes = Bytes(1024 * 1024);
 
 pub(crate) fn request_size_hint(req: &NodeRpcRequest) -> usize {
     match req {

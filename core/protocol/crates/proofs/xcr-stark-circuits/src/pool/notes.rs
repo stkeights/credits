@@ -142,15 +142,28 @@ pub const fn global_position(era: u32, index: u32) -> u64 {
     ((era as u64) << 32) | index as u64
 }
 
+/// Splits a 64-bit global note position into `(era, local_index)` (`era = global >> 32`,
+/// `local_index = global as u32`), returning `None` if `era > MAX_NOTE_ERA`.
+#[inline]
+pub const fn split_global_position(global: u64) -> Option<(u32, u32)> {
+    let era = (global >> 32) as u32;
+    if era > MAX_NOTE_ERA {
+        return None;
+    }
+    Some((era, (global & 0xffff_ffff) as u32))
+}
+
 /// The nullifier domain of the note at `global` position: `NF_DOMAIN + global`. Distinct for
 /// every position up to era [`MAX_NOTE_ERA`]; `None` beyond it.
 pub fn nullifier_domain(global: u64) -> Option<Fp> {
-    let era = u32::try_from(global >> 32).ok()?;
-    (era <= MAX_NOTE_ERA).then(|| Fp::new(NF_DOMAIN + global))
+    let (era, _) = split_global_position(global)?;
+    let _ = era;
+    Some(Fp::new(NF_DOMAIN + global))
 }
 
 /// `nf = H(cm, nk)` in the domain of the note's tree position (in era 0), so equal commitments
-/// at two positions are two separately spendable notes. See [`nullifier_in_era`].
+/// at two positions are two separately spendable notes. See [`nullifier_in_era`] and
+/// [`nullifier_global`].
 pub fn nullifier(cm: &Digest, nk: &[Fp; 4], position: u32) -> Digest {
     nullifier_in_era(cm, nk, 0, position)
 }
@@ -163,6 +176,14 @@ pub fn nullifier(cm: &Digest, nk: &[Fp; 4], position: u32) -> Digest {
 pub fn nullifier_in_era(cm: &Digest, nk: &[Fp; 4], era: u32, index: u32) -> Digest {
     let domain = nullifier_domain(global_position(era, index)).expect("note era out of range");
     rpo::merge_in_domain(cm, nk, domain)
+}
+
+/// Computes `nf = H(cm, nk; NF_DOMAIN + global_position)` directly from a 64-bit global note
+/// position (`u64`, supporting Era 1+ positions `> u32::MAX` cleanly with zero truncation).
+/// Returns `None` if `global_position` exceeds [`MAX_NOTE_ERA`].
+pub fn nullifier_global(cm: &Digest, nk: &[Fp; 4], global_position: u64) -> Option<Digest> {
+    let domain = nullifier_domain(global_position)?;
+    Some(rpo::merge_in_domain(cm, nk, domain))
 }
 
 /// A note's contents.

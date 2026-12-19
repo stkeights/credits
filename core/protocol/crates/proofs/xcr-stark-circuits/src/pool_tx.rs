@@ -59,10 +59,10 @@ use crate::pool::{
     NOTE_PLAINTEXT_BYTES, Note, compute_legacy_pool_commitment, digest_bytes, digest_from_bytes,
 };
 use crate::pool_air::{
-    LegacySweepInput, LegacySweepStatement, SpendInput, SpendStatement, prove_legacy_sweep_in_era,
-    prove_legacy_sweep_pq128_in_era, prove_spend_in_era, prove_spend_pq128_asset_in_era,
-    verify_legacy_sweep, verify_legacy_sweep_pq128, verify_spend, verify_spend_envelope,
-    verify_spend_pq128,
+    GlobalSpendInput, LegacySweepInput, LegacySweepStatement, SpendInput, SpendStatement,
+    prove_legacy_sweep_in_era, prove_legacy_sweep_pq128_in_era, prove_spend_in_era,
+    prove_spend_pq128_asset_in_era, verify_legacy_sweep, verify_legacy_sweep_pq128, verify_spend,
+    verify_spend_envelope, verify_spend_pq128,
 };
 use xcr_stark::proof::{Opening, StarkProof, StarkProof384};
 use xcr_stark::rpo::Digest;
@@ -987,6 +987,94 @@ pub fn build_pool_tx_pq128_asset_in_era(
         ));
     }
     Ok(tx)
+}
+
+/// Builds and proves a shielded pool transaction from inputs addressed by 64-bit
+/// `global_position` (`u64`, supports Era 1+ note positions `> u32::MAX` with zero `u32` cap).
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_global(
+    chain: &ChainDomain,
+    root: Digest,
+    inputs: &[GlobalSpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    let mut era: Option<u32> = None;
+    let mut local_inputs = Vec::with_capacity(inputs.len());
+    for inp in inputs {
+        let (e, si) = inp.to_era_input().ok_or(StarkError::InvalidTrace(
+            "global_position exceeds MAX_NOTE_ERA",
+        ))?;
+        if let Some(prev) = era {
+            if prev != e {
+                return Err(StarkError::InvalidTrace(
+                    "all inputs in a single pool tx must belong to the same era",
+                ));
+            }
+        } else {
+            era = Some(e);
+        }
+        local_inputs.push(si);
+    }
+    build_pool_tx_in_era(
+        chain,
+        era.unwrap_or(0),
+        root,
+        &local_inputs,
+        outputs,
+        fee,
+        deposit,
+        withdrawal,
+        seed,
+    )
+}
+
+/// Builds and proves a 128-bit PQ-hardened (`0x02`) multi-asset pool transaction from inputs
+/// addressed by 64-bit `global_position` (`u64`, supports Era 1+ positions `> u32::MAX`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_pq128_global(
+    chain: &ChainDomain,
+    asset_id: Hash32,
+    root: Digest,
+    inputs: &[GlobalSpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    let mut era: Option<u32> = None;
+    let mut local_inputs = Vec::with_capacity(inputs.len());
+    for inp in inputs {
+        let (e, si) = inp.to_era_input().ok_or(StarkError::InvalidTrace(
+            "global_position exceeds MAX_NOTE_ERA",
+        ))?;
+        if let Some(prev) = era {
+            if prev != e {
+                return Err(StarkError::InvalidTrace(
+                    "all inputs in a single pool tx must belong to the same era",
+                ));
+            }
+        } else {
+            era = Some(e);
+        }
+        local_inputs.push(si);
+    }
+    build_pool_tx_pq128_asset_in_era(
+        chain,
+        era.unwrap_or(0),
+        asset_id,
+        root,
+        &local_inputs,
+        outputs,
+        fee,
+        deposit,
+        withdrawal,
+        seed,
+    )
 }
 
 /// Builds and proves a **Branch-B Estate / Legacy Sweep** transaction (`legacy_sweep: Some(...)`)

@@ -46,7 +46,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 // `wire_table!` takes one step per message; the request table has over a hundred.
-#![recursion_limit = "512"]
+#![recursion_limit = "1024"]
 
 extern crate alloc;
 
@@ -92,11 +92,12 @@ pub use frame::{
 /// Largest single UDP datagram payload carried without fragmentation (IPv6-safe MTU awareness).
 pub const MAX_SINGLE_UDP_DATAGRAM_BYTES: usize = 1_200;
 
-/// Largest packet that may be sent at all (fragmented when above one datagram). Sized at 2 MiB so
-/// full 128-validator `SealCertificate`s, `DagVertex`es, and `RelayReceiptBundle`s all fit inside
-/// one unified transport limit. Message limits here are checked against it, so it is part of the
-/// wire format; both `WireFrame::decode` and the transport in `xcr-net-link` enforce it.
-pub const MAX_FRAGMENTED_PACKET_BYTES: usize = 2 * 1024 * 1024;
+/// Largest packet that may be sent at all (fragmented when above one datagram). Sized at 4 MiB so
+/// full 64-validator `SLH-DSA-SHAKE-256s` (`29,857 B`) `SealCertificate`s (`2.36 MiB`),
+/// `DagVertex`es, `RelayReceiptBundle`s, and `768 KiB` release manifests all fit inside one
+/// unified transport limit (`[E-04]`). Message limits here are checked against it, so it is part
+/// of the wire format; both `WireFrame::decode` and the transport in `xcr-net-link` enforce it.
+pub const MAX_FRAGMENTED_PACKET_BYTES: usize = 4 * 1024 * 1024;
 
 #[allow(dead_code, deprecated, unused_imports)]
 #[deprecated(since = "0.5.7", note = "split into `rpc_family` and `rpc_guardian`")]

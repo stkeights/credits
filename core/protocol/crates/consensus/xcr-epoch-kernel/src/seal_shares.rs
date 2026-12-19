@@ -61,6 +61,27 @@ pub const MAX_RESERVED_EDGE_RELAY_SEAL_SHARES: usize =
 pub const MAX_RESERVED_EDGE_RELAY_SEAL_BYTES: usize =
     (MAX_SEAL_SHARES_WIRE_BYTES * EDGE_RELAY_SEAL_QUOTA_BPS) / 10_000;
 
+/// Hard basis-point ceiling (`30%`) on the fraction of [`MAX_EPOCH_SEAL_SHARES`] and
+/// [`MAX_SEAL_SHARES_WIRE_BYTES`] that `WorkProof::RecursiveZkState` shares may occupy (`[E-01]`).
+pub const MAX_ZK_SEAL_QUOTA_BPS: usize = 3_000;
+
+/// Minimum basis-point fraction (`70%`) of [`MAX_EPOCH_SEAL_SHARES`] strictly protected for
+/// memory-hard `WorkProof::CpuVm` shares (`[E-01]`).
+pub const MIN_CPU_SEAL_RESERVE_BPS: usize = 7_000;
+
+/// Maximum number of `RecursiveZkState` shares permitted in a single epoch seal
+/// (`<= 30%` = `153` of `512`) (`[E-01]`).
+pub const MAX_ZK_SEAL_SHARES: usize = (MAX_EPOCH_SEAL_SHARES * MAX_ZK_SEAL_QUOTA_BPS) / 10_000;
+
+/// Maximum wire bytes of `RecursiveZkState` shares permitted in a single epoch seal
+/// (`<= 30%` of [`MAX_SEAL_SHARES_WIRE_BYTES`]) (`[E-01]`).
+pub const MAX_ZK_SEAL_BYTES: usize = (MAX_SEAL_SHARES_WIRE_BYTES * MAX_ZK_SEAL_QUOTA_BPS) / 10_000;
+
+/// Minimum number of seal share slots (`>= 70%` = `359` of `512`) strictly protected for
+/// `WorkProof::CpuVm` shares (`[E-01]`).
+pub const MIN_RESERVED_CPU_SEAL_SHARES: usize =
+    (MAX_EPOCH_SEAL_SHARES * MIN_CPU_SEAL_RESERVE_BPS).div_ceil(10_000);
+
 /// One author's shares within a seal or a Share-DAG.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AuthorShares {
@@ -249,20 +270,43 @@ pub(crate) fn select_seal_shares_from_parts(
     }
     let parent_authors = build_parent_authors(&all);
 
-    // Identify authors carrying `EdgeRelay` shares (ranked by max `relayed_packets` DESC) so
-    // weight-0 relay commitments get a dedicated ~15% seal quota and are never starved by CPU work.
+    // Partition authors by work class (`[E-01]`):
+    // - `cpu_authors`: carry at least one `WorkProof::CpuVm` share (strictly protected first,
+    //   >= 70% reserved; can NEVER be displaced by `RecursiveZkState`-only authors).
+    // - `zk_only_authors`: carry `WorkProof::RecursiveZkState` without any `CpuVm` share
+    //   (strictly capped at `<= MAX_ZK_SEAL_SHARES` / `<= MAX_ZK_SEAL_BYTES` = `<= 30%`).
+    // - `relay_authors`: carry `WorkProof::EdgeRelay` shares (dedicated ~15% quota).
+    let mut cpu_authors: BTreeSet<Address> = BTreeSet::new();
+    let mut zk_share_stats: BTreeMap<Address, (usize, usize)> = BTreeMap::new();
     let mut relay_authors: BTreeMap<Address, u32> = BTreeMap::new();
-    for (sh, _, _) in &all {
-        if let WorkProof::EdgeRelay {
-            relayed_packets, ..
-        } = sh.work
-        {
-            let entry = relay_authors.entry(sh.author).or_insert(0);
-            if relayed_packets > *entry {
-                *entry = relayed_packets;
+    for entry in &all {
+        let sh = &entry.0;
+        match sh.work {
+            WorkProof::CpuVm { .. } => {
+                cpu_authors.insert(sh.author);
             }
+            WorkProof::RecursiveZkState { .. } => {
+                let st = zk_share_stats.entry(sh.author).or_insert((0, 0));
+                st.0 = st.0.saturating_add(1);
+                st.1 =
+                    st.1.saturating_add(seal_shares_wire_bytes(core::slice::from_ref(entry)));
+            }
+            WorkProof::EdgeRelay {
+                relayed_packets, ..
+            } => {
+                let rec = relay_authors.entry(sh.author).or_insert(0);
+                if relayed_packets > *rec {
+                    *rec = relayed_packets;
+                }
+            }
+            WorkProof::EarnOnlyCpu { .. } => {}
         }
     }
+    let zk_only_authors: BTreeSet<Address> = zk_share_stats
+        .keys()
+        .copied()
+        .filter(|a| !cpu_authors.contains(a))
+        .collect();
 
     let (mut raw_relay_shares, mut raw_relay_bytes) = (0usize, 0usize);
     for addr in relay_authors.keys() {
@@ -276,14 +320,40 @@ pub(crate) fn select_seal_shares_from_parts(
     let compute_limit_shares = MAX_EPOCH_SEAL_SHARES.saturating_sub(relay_reserve_shares);
     let compute_limit_bytes = MAX_SEAL_SHARES_WIRE_BYTES.saturating_sub(relay_reserve_bytes);
 
-    let mut order: Vec<(&Address, &AuthorShares)> = per_author.iter().collect();
-    order.sort_by(|a, b| b.1.weight.cmp(&a.1.weight).then(a.0.cmp(b.0)));
+    let mut cpu_order: Vec<(&Address, &AuthorShares)> = per_author
+        .iter()
+        .filter(|&(a, _)| !zk_only_authors.contains(a))
+        .collect();
+    cpu_order.sort_by(|a, b| b.1.weight.cmp(&a.1.weight).then(a.0.cmp(b.0)));
+
+    let mut zk_only_order: Vec<(&Address, &AuthorShares)> = per_author
+        .iter()
+        .filter(|&(a, _)| zk_only_authors.contains(a))
+        .collect();
+    zk_only_order.sort_by(|a, b| b.1.weight.cmp(&a.1.weight).then(a.0.cmp(b.0)));
 
     let mut chosen: BTreeSet<Address> = BTreeSet::new();
     let (mut count, mut bytes) = (0usize, 0usize);
+    let (mut zk_used_shares, mut zk_used_bytes) = (0usize, 0usize);
 
-    // Pass 1: highest-weight compute authors within the non-reserved compute headroom.
-    for &(author, per) in &order {
+    let closure_totals = |closure: &BTreeSet<Address>| -> (usize, usize, usize, usize) {
+        let (mut add_c, mut add_b, mut add_zc, mut add_zb) = (0usize, 0usize, 0usize, 0usize);
+        for a in closure {
+            if let Some(p) = per_author.get(a) {
+                add_c = add_c.saturating_add(p.count);
+                add_b = add_b.saturating_add(p.bytes);
+            }
+            if let Some(&(zc, zb)) = zk_share_stats.get(a) {
+                add_zc = add_zc.saturating_add(zc);
+                add_zb = add_zb.saturating_add(zb);
+            }
+        }
+        (add_c, add_b, add_zc, add_zb)
+    };
+
+    // Pass 1: highest-weight `CpuVm` compute authors within the non-reserved compute headroom
+    // (protected >= 70% slots; `RecursiveZkState`-only authors never enter this pass).
+    for &(author, per) in &cpu_order {
         if !relay_authors.is_empty() && per.weight == 0 && relay_authors.contains_key(author) {
             continue;
         }
@@ -295,19 +365,17 @@ pub(crate) fn select_seal_shares_from_parts(
         else {
             continue;
         };
-        let (mut add_count, mut add_bytes) = (0usize, 0usize);
-        for a in &closure {
-            if let Some(p) = per_author.get(a) {
-                add_count = add_count.saturating_add(p.count);
-                add_bytes = add_bytes.saturating_add(p.bytes);
-            }
-        }
+        let (add_count, add_bytes, add_zk_count, add_zk_bytes) = closure_totals(&closure);
         if count.saturating_add(add_count) <= compute_limit_shares
             && bytes.saturating_add(add_bytes) <= compute_limit_bytes
+            && zk_used_shares.saturating_add(add_zk_count) <= MAX_ZK_SEAL_SHARES
+            && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
         {
             chosen.extend(closure);
             count += add_count;
             bytes += add_bytes;
+            zk_used_shares += add_zk_count;
+            zk_used_bytes += add_zk_bytes;
         }
     }
 
@@ -331,29 +399,27 @@ pub(crate) fn select_seal_shares_from_parts(
             else {
                 continue;
             };
-            let (mut add_count, mut add_bytes) = (0usize, 0usize);
-            for a in &closure {
-                if let Some(p) = per_author.get(a) {
-                    add_count = add_count.saturating_add(p.count);
-                    add_bytes = add_bytes.saturating_add(p.bytes);
-                }
-            }
+            let (add_count, add_bytes, add_zk_count, add_zk_bytes) = closure_totals(&closure);
             if count.saturating_add(add_count) <= MAX_EPOCH_SEAL_SHARES
                 && bytes.saturating_add(add_bytes) <= MAX_SEAL_SHARES_WIRE_BYTES
                 && relay_used_shares.saturating_add(add_count)
                     <= MAX_RESERVED_EDGE_RELAY_SEAL_SHARES
                 && relay_used_bytes.saturating_add(add_bytes) <= MAX_RESERVED_EDGE_RELAY_SEAL_BYTES
+                && zk_used_shares.saturating_add(add_zk_count) <= MAX_ZK_SEAL_SHARES
+                && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
             {
                 chosen.extend(closure);
                 count += add_count;
                 bytes += add_bytes;
                 relay_used_shares += add_count;
                 relay_used_bytes += add_bytes;
+                zk_used_shares += add_zk_count;
+                zk_used_bytes += add_zk_bytes;
             }
         }
 
-        // Pass 3: fill any leftover unused capacity with remaining compute authors.
-        for &(author, per) in &order {
+        // Pass 3: fill any leftover unused capacity with remaining `CpuVm` authors.
+        for &(author, per) in &cpu_order {
             if per.weight == 0 || chosen.contains(author) {
                 continue;
             }
@@ -362,20 +428,44 @@ pub(crate) fn select_seal_shares_from_parts(
             else {
                 continue;
             };
-            let (mut add_count, mut add_bytes) = (0usize, 0usize);
-            for a in &closure {
-                if let Some(p) = per_author.get(a) {
-                    add_count = add_count.saturating_add(p.count);
-                    add_bytes = add_bytes.saturating_add(p.bytes);
-                }
-            }
+            let (add_count, add_bytes, add_zk_count, add_zk_bytes) = closure_totals(&closure);
             if count.saturating_add(add_count) <= MAX_EPOCH_SEAL_SHARES
                 && bytes.saturating_add(add_bytes) <= MAX_SEAL_SHARES_WIRE_BYTES
+                && zk_used_shares.saturating_add(add_zk_count) <= MAX_ZK_SEAL_SHARES
+                && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
             {
                 chosen.extend(closure);
                 count += add_count;
                 bytes += add_bytes;
+                zk_used_shares += add_zk_count;
+                zk_used_bytes += add_zk_bytes;
             }
+        }
+    }
+
+    // Pass 4 (`[E-01]`): `RecursiveZkState`-only authors strictly capped at `<= 30%`
+    // (`MAX_ZK_SEAL_SHARES` / `MAX_ZK_SEAL_BYTES`) in whatever capacity remains after `CpuVm` +
+    // `EdgeRelay` so ZK provers can NEVER displace a single honest `CpuVm` author.
+    for &(author, _) in &zk_only_order {
+        if chosen.contains(author) {
+            continue;
+        }
+        let Some(closure) =
+            unselected_ancestor_closure(*author, &chosen, &parent_authors, per_author)
+        else {
+            continue;
+        };
+        let (add_count, add_bytes, add_zk_count, add_zk_bytes) = closure_totals(&closure);
+        if count.saturating_add(add_count) <= MAX_EPOCH_SEAL_SHARES
+            && bytes.saturating_add(add_bytes) <= MAX_SEAL_SHARES_WIRE_BYTES
+            && zk_used_shares.saturating_add(add_zk_count) <= MAX_ZK_SEAL_SHARES
+            && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
+        {
+            chosen.extend(closure);
+            count += add_count;
+            bytes += add_bytes;
+            zk_used_shares += add_zk_count;
+            zk_used_bytes += add_zk_bytes;
         }
     }
 
@@ -439,10 +529,39 @@ pub fn omission_is_justified_with_closure(
     omitted: AuthorShares,
 ) -> bool {
     let parent_authors = build_parent_authors(all_shares);
+
+    // Partition `CpuVm` vs `RecursiveZkState`-only authors to match `select_seal_shares_from_parts`
+    // (`[E-01]`): `CpuVm` authors are always prioritized before `RecursiveZkState`-only authors,
+    // and ZK shares are strictly bounded by `MAX_ZK_SEAL_SHARES` / `MAX_ZK_SEAL_BYTES`.
+    let mut cpu_authors: BTreeSet<Address> = BTreeSet::new();
+    let mut zk_share_stats: BTreeMap<Address, (usize, usize)> = BTreeMap::new();
+    for entry in all_shares {
+        let sh = &entry.0;
+        match sh.work {
+            WorkProof::CpuVm { .. } => {
+                cpu_authors.insert(sh.author);
+            }
+            WorkProof::RecursiveZkState { .. } => {
+                let st = zk_share_stats.entry(sh.author).or_insert((0, 0));
+                st.0 = st.0.saturating_add(1);
+                st.1 =
+                    st.1.saturating_add(seal_shares_wire_bytes(core::slice::from_ref(entry)));
+            }
+            _ => {}
+        }
+    }
+    let omitted_is_zk_only = zk_share_stats.contains_key(author) && !cpu_authors.contains(author);
+
     let mut prior_chosen: BTreeSet<Address> = BTreeSet::new();
     let mut stack: Vec<Address> = Vec::new();
     for (other, per) in included {
-        if considered_before((per.weight, other), (omitted.weight, author)) {
+        let other_is_zk_only = zk_share_stats.contains_key(other) && !cpu_authors.contains(other);
+        let other_precedes = if omitted_is_zk_only {
+            !other_is_zk_only || considered_before((per.weight, other), (omitted.weight, author))
+        } else {
+            !other_is_zk_only && considered_before((per.weight, other), (omitted.weight, author))
+        };
+        if other_precedes {
             stack.push(*other);
         }
     }
@@ -458,11 +577,15 @@ pub fn omission_is_justified_with_closure(
             }
         }
     }
-    let (mut count, mut bytes) = (0usize, 0usize);
+    let (mut count, mut bytes, mut zk_count, mut zk_bytes) = (0usize, 0usize, 0usize, 0usize);
     for a in &prior_chosen {
         if let Some(per) = included.get(a) {
             count = count.saturating_add(per.count);
             bytes = bytes.saturating_add(per.bytes);
+        }
+        if let Some(&(zc, zb)) = zk_share_stats.get(a) {
+            zk_count = zk_count.saturating_add(zc);
+            zk_bytes = zk_bytes.saturating_add(zb);
         }
     }
 
@@ -492,7 +615,8 @@ pub fn omission_is_justified_with_closure(
     else {
         return true;
     };
-    let (mut add_count, mut add_bytes) = (0usize, 0usize);
+    let (mut add_count, mut add_bytes, mut add_zk_count, mut add_zk_bytes) =
+        (0usize, 0usize, 0usize, 0usize);
     for a in &closure {
         if a == author {
             add_count = add_count.saturating_add(omitted.count);
@@ -501,9 +625,15 @@ pub fn omission_is_justified_with_closure(
             add_count = add_count.saturating_add(per.count);
             add_bytes = add_bytes.saturating_add(per.bytes);
         }
+        if let Some(&(zc, zb)) = zk_share_stats.get(a) {
+            add_zk_count = add_zk_count.saturating_add(zc);
+            add_zk_bytes = add_zk_bytes.saturating_add(zb);
+        }
     }
     count.saturating_add(add_count) > MAX_EPOCH_SEAL_SHARES
         || bytes.saturating_add(add_bytes) > MAX_SEAL_SHARES_WIRE_BYTES
+        || zk_count.saturating_add(add_zk_count) > MAX_ZK_SEAL_SHARES
+        || zk_bytes.saturating_add(add_zk_bytes) > MAX_ZK_SEAL_BYTES
 }
 
 #[cfg(test)]
@@ -783,5 +913,102 @@ mod tests {
             &omitted_cpu,
             per_author[&omitted_cpu],
         ));
+    }
+
+    #[test]
+    fn e01_zk_seal_quota_protects_honest_cpu_authors_and_caps_zk_at_30_percent() {
+        assert_eq!(MAX_ZK_SEAL_QUOTA_BPS, 3_000);
+        assert_eq!(MAX_ZK_SEAL_SHARES, 153);
+        const { assert!(MIN_RESERVED_CPU_SEAL_SHARES * 10 >= MAX_EPOCH_SEAL_SHARES * 7) };
+
+        let mut all = Vec::new();
+        let mut per_author = BTreeMap::new();
+        let mut cpu_addrs = Vec::new();
+
+        // 400 honest low-weight CPU miners (weight = 50) vs 300 ultra-high-weight ZK provers (weight = 10_000_000).
+        for i in 0..400u16 {
+            let mut raw = [0x10u8; 32];
+            raw[0..2].copy_from_slice(&i.to_le_bytes());
+            let addr = Address::from_bytes(raw);
+            cpu_addrs.push(addr);
+            let sh = mk_share(addr, (i & 0xff) as u8, vec![], 50);
+            let entry = (sh, pk(1), pk(1));
+            let bytes = seal_shares_wire_bytes(core::slice::from_ref(&entry));
+            all.push(entry);
+            per_author.insert(
+                addr,
+                AuthorShares {
+                    weight: 50,
+                    count: 1,
+                    bytes,
+                },
+            );
+        }
+        for i in 0..300u16 {
+            let mut raw = [0x90u8; 32];
+            raw[0..2].copy_from_slice(&i.to_le_bytes());
+            let addr = Address::from_bytes(raw);
+            let sh = ComputeShare {
+                id: Hash32([((i + 1) & 0xff) as u8; 32]),
+                epoch: EpochId(1),
+                author: addr,
+                parents: vec![],
+                work: WorkProof::RecursiveZkState {
+                    verified_tx_count: 10_000,
+                    zk_nonce: i as u64,
+                    state_root: Hash32([0xab; 32]),
+                    proof_digest: Hash32([0x00; 32]),
+                },
+                verified_weight: 10_000_000,
+                signal_bits: 0,
+                reward: None,
+                vrf_anchor: [0u8; 32],
+                shard_id: 0,
+            };
+            let entry = (sh, pk(2), pk(2));
+            let bytes = seal_shares_wire_bytes(core::slice::from_ref(&entry));
+            all.push(entry);
+            per_author.insert(
+                addr,
+                AuthorShares {
+                    weight: 10_000_000,
+                    count: 1,
+                    bytes,
+                },
+            );
+        }
+
+        let selected = select_seal_shares_from_parts(all.clone(), &per_author);
+        let selected_cpu = selected
+            .iter()
+            .filter(|(sh, _, _)| matches!(sh.work, WorkProof::CpuVm { .. }))
+            .count();
+        let selected_zk = selected
+            .iter()
+            .filter(|(sh, _, _)| matches!(sh.work, WorkProof::RecursiveZkState { .. }))
+            .count();
+
+        // ALL 400 honest low-weight CPU miners are preserved; ZK gets at most 112 (<= 153 <= 30%)!
+        assert_eq!(selected_cpu, 400);
+        assert!(selected_zk <= MAX_ZK_SEAL_SHARES);
+        assert_eq!(selected.len(), MAX_EPOCH_SEAL_SHARES);
+
+        // Even with only 100 CPU miners and 300 ZK provers, ZK is strictly capped at MAX_ZK_SEAL_SHARES (153)!
+        let small_cpu_all: SealShares = all
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, (sh, _, _))| !matches!(sh.work, WorkProof::CpuVm { .. }) || *idx < 100)
+            .map(|(_, e)| e)
+            .collect();
+        let small_per_author: BTreeMap<Address, AuthorShares> = small_cpu_all
+            .iter()
+            .map(|(sh, _, _)| (sh.author, per_author[&sh.author]))
+            .collect();
+        let selected_capped = select_seal_shares_from_parts(small_cpu_all, &small_per_author);
+        let zk_capped = selected_capped
+            .iter()
+            .filter(|(sh, _, _)| matches!(sh.work, WorkProof::RecursiveZkState { .. }))
+            .count();
+        assert_eq!(zk_capped, MAX_ZK_SEAL_SHARES);
     }
 }

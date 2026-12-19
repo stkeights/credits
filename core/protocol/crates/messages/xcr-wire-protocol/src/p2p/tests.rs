@@ -453,7 +453,7 @@ fn sync_pages_respect_the_budget_and_reassemble_exactly() {
     }
 
     let starts = paginate_sync_items(&items);
-    let total_pages = (starts.len() - 1) as u32;
+    let total_pages = (starts.len() - 1) as u64;
     assert!(total_pages >= 5, "3,000 accounts span several pages");
     let mut reassembled = Vec::new();
     for page in 0..total_pages {
@@ -695,11 +695,11 @@ fn genesis_proof_carries_a_bounded_header_chain_and_no_header_pair() {
 
 #[test]
 fn forged_length_headers_on_tiny_packets_never_overallocate_or_panic() {
-    // Forged `SyncChunkResponse` claiming 2,048 items in 21 bytes (~4.1 MB if uncapped):
+    // Forged `SyncChunkResponse` claiming 2,048 items in 29 bytes (~4.1 MB if uncapped):
     let mut forged_sync = vec![11u8];
     forged_sync.extend_from_slice(&7u64.to_le_bytes());
-    forged_sync.extend_from_slice(&0u32.to_le_bytes());
-    forged_sync.extend_from_slice(&1u32.to_le_bytes());
+    forged_sync.extend_from_slice(&0u64.to_le_bytes());
+    forged_sync.extend_from_slice(&1u64.to_le_bytes());
     forged_sync.extend_from_slice(&(MAX_SYNC_PAGE_ITEMS as u32).to_le_bytes());
     assert!(P2pMessage::decode(&forged_sync).is_none());
 
@@ -1304,8 +1304,8 @@ fn wave4b_hardening_bounds_and_new_messages() {
         Some(lo4)
     );
 
-    // 2. WireFrame enforces MAX_FRAGMENTED_PACKET_BYTES (2 MiB) on decode and try_encode.
-    assert_eq!(crate::MAX_FRAGMENTED_PACKET_BYTES, 2 * 1024 * 1024);
+    // 2. WireFrame enforces MAX_FRAGMENTED_PACKET_BYTES (4 MiB) on decode and try_encode.
+    assert_eq!(crate::MAX_FRAGMENTED_PACKET_BYTES, 4 * 1024 * 1024);
     let oversized_payload = vec![0u8; crate::MAX_FRAGMENTED_PACKET_BYTES + 1];
     assert!(
         WireFrame::try_encode_raw_into(

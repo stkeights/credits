@@ -37,12 +37,15 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use xcr_contracts::wire::{Addr, Bytes, Bytes16, Codec, SampleMode, Sampler, U8, U16};
-
-use super::NodeRpcRequest;
-use super::wire::{
-    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_POOL_TX_BYTES, PQ_POOL_NOTES_PER_PAGE, PQ_POOL_PAGE_BYTES,
+use xcr_contracts::wire::{
+    Addr, Bytes, Bytes16, Codec, Raw, SampleMode, Sampler, U8, U16, U32, U64,
 };
+
+use super::wire::{
+    COMPACT_STEALTH_HEADER_BYTES, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_POOL_TX_BYTES,
+    PQ_POOL_NOTES_PER_PAGE, PQ_POOL_PAGE_BYTES,
+};
+use super::{CompactStealthHeaderWire, NodeRpcRequest};
 use crate::rpc_inheritance::{
     FinalizedEntry, FinalizedLegacyEntryWire, MAX_FINALIZED_LEGACY_PAGE,
     MAX_FINALIZED_LEGACY_PAGE_BYTES,
@@ -73,8 +76,9 @@ const WITH_ADMIN_TOKEN_TAG: u8 = 193;
 const UNLOCK_MAINNET_GENESIS_TAG: u8 = 7;
 /// Tag of [`NodeRpcRequest::UnlockGenesisWithHeaders`].
 const UNLOCK_GENESIS_WITH_HEADERS_TAG: u8 = 190;
-/// Largest request a cookie wraps.
-const MAX_COOKIE_INNER_BYTES: usize = 112 * 1024;
+/// Largest request a cookie wraps (`512 KiB`, accommodating `SLH-DSA-256s` multisig vault/key
+/// rotation RPCs and `160 KiB` shielded pool transactions, `[E-04]`).
+const MAX_COOKIE_INNER_BYTES: usize = 512 * 1024;
 
 /// The request a cookie wraps: its encoded bytes with a `u32` length. It may not wrap another
 /// `WithCookie`, `WithAdminToken`, or loopback-only genesis unlock requests (`7` / `190`).
@@ -219,5 +223,46 @@ impl Codec<Vec<FinalizedLegacyEntryWire>> for FinalizedLegacyList {
             entries.push(entry);
         }
         entries
+    }
+}
+
+/// Fixed 16-byte codec for [`CompactStealthHeaderWire`] (`[S5-E3]`).
+pub(crate) struct CompactStealthHeader;
+impl Codec<CompactStealthHeaderWire> for CompactStealthHeader {
+    fn put(&self, value: &CompactStealthHeaderWire, out: &mut Vec<u8>) {
+        U64.put(&value.seq, out);
+        U8.put(&value.view_tag, out);
+        U8.put(&value.pq_view_tag, out);
+        U32.put(&value.epoch_hint, out);
+        Raw.put(&value.short_digest, out);
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<CompactStealthHeaderWire> {
+        let seq = U64.take(bytes, pos)?;
+        let view_tag = U8.take(bytes, pos)?;
+        let pq_view_tag = U8.take(bytes, pos)?;
+        let epoch_hint = U32.take(bytes, pos)?;
+        let short_digest = Raw.take(bytes, pos)?;
+        Some(CompactStealthHeaderWire {
+            seq,
+            view_tag,
+            pq_view_tag,
+            epoch_hint,
+            short_digest,
+        })
+    }
+    fn len(&self, _: &CompactStealthHeaderWire) -> usize {
+        COMPACT_STEALTH_HEADER_BYTES
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        COMPACT_STEALTH_HEADER_BYTES
+    }
+    fn sample(&self, s: &mut Sampler) -> CompactStealthHeaderWire {
+        CompactStealthHeaderWire {
+            seq: U64.sample(s),
+            view_tag: U8.sample(s),
+            pq_view_tag: U8.sample(s),
+            epoch_hint: U32.sample(s),
+            short_digest: Raw.sample(s),
+        }
     }
 }

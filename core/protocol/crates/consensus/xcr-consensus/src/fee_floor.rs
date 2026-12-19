@@ -1,8 +1,10 @@
 //! Planned fee floor (`CLAIM-SAFE-05`). Not used by genesis.
 //!
-//! Genesis keeps [`xcr_primitives::MIN_BASE_FEE_BITS`] at 10 bits. This function is the later
-//! step that walks a quoted base fee down toward 1 bit when the network is quiet. It never
-//! raises the fee it was given.
+//! Genesis keeps [`xcr_primitives::MIN_BASE_FEE_BITS`] at 10^7 bits (12-decimal `0.00001 XCR`).
+//! This function is the later step that walks a quoted base fee down toward 1 bit when the
+//! network is quiet. It never raises the fee it was given.
+
+use xcr_primitives::{BITS_PER_CREDIT, ELASTIC_FEE_FLOOR_BITS, MIN_BASE_FEE_BITS};
 
 /// Utilisation strictly below this, in parts-per-thousand, is low (25%).
 pub const LOW_UTILISATION_PPT: u64 = 250;
@@ -51,6 +53,9 @@ impl FeeVector4D {
     }
 
     /// Steps one fee dimension using pure integer EIP-1559 (`±12.5%` max step), floored at `floor`.
+    ///
+    /// Excess utilization above `2 * target` is strictly clamped to `target` (`[C-01]`) so a single
+    /// saturated epoch can never explode fees beyond `+12.5%`.
     pub const fn step_dimension(fee: u128, used: u64, target: u64, floor: u128) -> u128 {
         if target == 0 {
             return if fee < floor { floor } else { fee };
@@ -62,7 +67,12 @@ impl FeeVector4D {
         }
         let denom = target_u * Self::ELASTICITY_DENOMINATOR;
         if used_u > target_u {
-            let excess = used_u - target_u;
+            let raw_excess = used_u - target_u;
+            let excess = if raw_excess > target_u {
+                target_u
+            } else {
+                raw_excess
+            };
             let delta = (fee / denom).saturating_mul(excess)
                 + ((fee % denom).saturating_mul(excess)) / denom;
             let delta = if delta == 0 { 1 } else { delta };
@@ -132,13 +142,19 @@ pub struct TxResourceUsage {
     /// Verification and execution compute units (non-refundable).
     pub compute_units: u64,
     /// Signed net persistent state entries added (`> 0` locks refundable bond; `< 0` refunds
-    /// 100% of the state bond per deleted entry).
+    /// ONLY the exact originally locked [`Self::locked_bond_bits`]).
     pub net_state_entries_added: i64,
+    /// Exact originally locked state bond (in bits) recorded when the deleted state entries were
+    /// created (`[C-01]`). State deletions refund strictly `<= locked_bond_bits` and NEVER read
+    /// the floating `state_bond_bits_per_entry`, preventing infinite XCR minting across fee spikes.
+    pub locked_bond_bits: u128,
 }
 
 impl TxResourceUsage {
     /// Constructs a resource footprint from a signature/proof [`VerifyComputeClass`], optional
     /// additional compute units (e.g. CredScript ops), wire byte size, and signed state delta.
+    /// Sets `locked_bond_bits = 0`; for state deletions (`net_state_entries_added < 0`), chain
+    /// [`Self::with_locked_bond_bits`] or use [`Self::for_state_deletion`].
     #[inline]
     pub const fn for_verify_class(
         wire_bytes: u64,
@@ -150,6 +166,39 @@ impl TxResourceUsage {
             wire_bytes,
             compute_units: class.compute_units().saturating_add(extra_cu),
             net_state_entries_added,
+            locked_bond_bits: 0,
+        }
+    }
+
+    /// Attaches the exact originally locked state-bond amount (in bits) recorded on the entries
+    /// being deleted (`[C-01]`).
+    #[inline]
+    pub const fn with_locked_bond_bits(mut self, locked_bond_bits: u128) -> Self {
+        self.locked_bond_bits = locked_bond_bits;
+        self
+    }
+
+    /// Constructs a state-deletion resource footprint explicitly carrying the exact
+    /// `locked_bond_bits` originally posted when those `entries_deleted` entries were created
+    /// (`[C-01]`).
+    #[inline]
+    pub const fn for_state_deletion(
+        wire_bytes: u64,
+        class: VerifyComputeClass,
+        extra_cu: u64,
+        entries_deleted: u64,
+        locked_bond_bits: u128,
+    ) -> Self {
+        let clamped_neg = if entries_deleted > i64::MAX as u64 {
+            i64::MIN
+        } else {
+            -(entries_deleted as i64)
+        };
+        Self {
+            wire_bytes,
+            compute_units: class.compute_units().saturating_add(extra_cu),
+            net_state_entries_added: clamped_neg,
+            locked_bond_bits,
         }
     }
 }
@@ -175,13 +224,17 @@ pub struct MultidimensionalFeeMarket {
 
 impl Default for MultidimensionalFeeMarket {
     fn default() -> Self {
+        // True 12-decimal (`BITS_PER_CREDIT = 10^12`) defaults (`[C-01]`):
+        // - wire / CU initial prices: `MIN_BASE_FEE_BITS` (`10^7` bits = `0.00001 XCR`)
+        // - wire / CU floors: `ELASTIC_FEE_FLOOR_BITS` (`10^6` bits = `0.000001 XCR`)
+        // - state bond initial price: `1 XCR` (`10^12` bits), floor `0.001 XCR` (`10^9` bits)
         Self {
-            wire_byte_price_bits: 10,
-            compute_unit_price_bits: 10,
-            state_bond_bits_per_entry: 1_000_000,
-            min_wire_byte_price_bits: FEE_FLOOR_MIN_BITS as u128,
-            min_compute_unit_price_bits: FEE_FLOOR_MIN_BITS as u128,
-            min_state_bond_bits_per_entry: 1_000,
+            wire_byte_price_bits: MIN_BASE_FEE_BITS,
+            compute_unit_price_bits: MIN_BASE_FEE_BITS,
+            state_bond_bits_per_entry: BITS_PER_CREDIT,
+            min_wire_byte_price_bits: ELASTIC_FEE_FLOOR_BITS,
+            min_compute_unit_price_bits: ELASTIC_FEE_FLOOR_BITS,
+            min_state_bond_bits_per_entry: BITS_PER_CREDIT / 1_000,
             target_bytes_per_epoch: 16 * 1024 * 1024,
             target_cu_per_epoch: 10_000_000,
             target_net_state_per_epoch: 10_000,
@@ -338,9 +391,10 @@ impl MultidimensionalFeeMarket {
 
     /// Quotes `(non_refundable_fee_bits, signed_state_bond_bits)` for `usage`:
     /// - `non_refundable_fee_bits = wire_bytes * wire_byte_price_bits + compute_units * compute_unit_price_bits`
-    /// - `signed_state_bond_bits`: positive when `net_state_entries_added > 0` (refundable bond
-    ///   locked), zero when `0`, and negative when `net_state_entries_added < 0` (**100% bond
-    ///   refund** on state deletion).
+    /// - `signed_state_bond_bits`: positive when `net_state_entries_added > 0` (locks
+    ///   `net_state_entries_added * state_bond_bits_per_entry`), zero when `0`, and negative when
+    ///   `net_state_entries_added < 0` (**strictly refunds ONLY `usage.locked_bond_bits`**, NEVER
+    ///   the current floating `state_bond_bits_per_entry`, eliminating the `[C-01]` money pump).
     pub const fn quote_fee_and_bond(&self, usage: TxResourceUsage) -> (u128, i128) {
         let wire_fee = (usage.wire_bytes as u128).saturating_mul(self.wire_byte_price_bits);
         let compute_fee =
@@ -355,8 +409,7 @@ impl MultidimensionalFeeMarket {
                 locked as i128
             }
         } else if usage.net_state_entries_added < 0 {
-            let deleted = usage.net_state_entries_added.unsigned_abs() as u128;
-            let refunded = deleted.saturating_mul(self.state_bond_bits_per_entry);
+            let refunded = usage.locked_bond_bits;
             if refunded > i128::MAX as u128 {
                 i128::MIN
             } else {
@@ -366,6 +419,26 @@ impl MultidimensionalFeeMarket {
             0
         };
         (fee, bond)
+    }
+
+    /// Quotes `(non_refundable_fee_bits, signed_state_bond_bits)` using an explicit state-store
+    /// `recorded_locked_bond_bits` ceiling (`[C-01]`): deletion refunds are strictly clamped at
+    /// `<= recorded_locked_bond_bits` and never exceed the bits originally escrowed on creation.
+    pub const fn quote_fee_and_locked_bond(
+        &self,
+        mut usage: TxResourceUsage,
+        recorded_locked_bond_bits: u128,
+    ) -> (u128, i128) {
+        if usage.net_state_entries_added < 0 {
+            usage.locked_bond_bits = if usage.locked_bond_bits > 0
+                && usage.locked_bond_bits < recorded_locked_bond_bits
+            {
+                usage.locked_bond_bits
+            } else {
+                recorded_locked_bond_bits
+            };
+        }
+        self.quote_fee_and_bond(usage)
     }
 }
 
@@ -481,9 +554,14 @@ mod tests {
         assert_eq!(slh_bond, 10_000_000);
         assert!(slh_fee > hybrid_fee);
 
-        // Deleting those same 2 state entries refunds 100% of the state bond (-10_000_000).
-        let cleanup_tx =
-            TxResourceUsage::for_verify_class(400, VerifyComputeClass::HybridMlDsa65, 0, -2);
+        // Deleting those same 2 state entries refunds ONLY the originally locked bond (-10_000_000).
+        let cleanup_tx = TxResourceUsage::for_state_deletion(
+            400,
+            VerifyComputeClass::HybridMlDsa65,
+            0,
+            2,
+            hybrid_bond as u128,
+        );
         let (cleanup_fee, cleanup_bond) = market.quote_fee_and_bond(cleanup_tx);
         assert_eq!(cleanup_fee, 400 * 10 + 100 * 100);
         assert_eq!(cleanup_bond, -10_000_000);
@@ -494,7 +572,79 @@ mod tests {
             wire_bytes: 512,
             compute_units: VerifyComputeClass::StarkSha384.compute_units(),
             net_state_entries_added: 0,
+            locked_bond_bits: 0,
         });
         assert_eq!(zero_bond, 0);
+    }
+
+    #[test]
+    fn c01_state_deletion_after_1000x_fee_spike_refunds_only_locked_bond_and_12_decimal_defaults_and_2x_clamp()
+     {
+        // 1. MultidimensionalFeeMarket::default() uses true 12-decimal BITS_PER_CREDIT = 10^12 defaults.
+        let mut market = MultidimensionalFeeMarket::default();
+        assert_eq!(market.wire_byte_price_bits, MIN_BASE_FEE_BITS);
+        assert_eq!(market.compute_unit_price_bits, MIN_BASE_FEE_BITS);
+        assert_eq!(market.state_bond_bits_per_entry, BITS_PER_CREDIT);
+        assert_eq!(market.min_wire_byte_price_bits, ELASTIC_FEE_FLOOR_BITS);
+        assert_eq!(market.min_compute_unit_price_bits, ELASTIC_FEE_FLOOR_BITS);
+        assert_eq!(
+            market.min_state_bond_bits_per_entry,
+            BITS_PER_CREDIT / 1_000
+        );
+
+        // 2. State-bond money pump attack: lock 5 entries at 1 XCR each (5 XCR locked), spike
+        //    floating `state_bond_bits_per_entry` by 1,000x to 1,000 XCR/entry, then delete all 5.
+        let create_tx =
+            TxResourceUsage::for_verify_class(1_000, VerifyComputeClass::HybridMlDsa65, 0, 5);
+        let (_, locked_bond) = market.quote_fee_and_bond(create_tx);
+        assert_eq!(locked_bond, (5 * BITS_PER_CREDIT) as i128);
+
+        // Spike state_bond_bits_per_entry by 1,000x (e.g. 60 epochs of max +12.5% saturation).
+        for _ in 0..60 {
+            market.step_epoch(0, 0, (market.target_net_state_per_epoch * 10) as i64);
+        }
+        assert!(
+            market.state_bond_bits_per_entry >= 1_000 * BITS_PER_CREDIT,
+            "state bond must spike >= 1,000x under sustained saturation, got {}",
+            market.state_bond_bits_per_entry
+        );
+
+        // Deleting those 5 entries refunds ONLY the originally locked 5 XCR — ZERO net XCR minted!
+        let delete_tx = TxResourceUsage::for_state_deletion(
+            500,
+            VerifyComputeClass::HybridMlDsa65,
+            0,
+            5,
+            locked_bond as u128,
+        );
+        let (_, refund_bond) = market.quote_fee_and_bond(delete_tx);
+        assert_eq!(refund_bond, -locked_bond);
+        assert_eq!(locked_bond + refund_bond, 0);
+
+        // Unspecified locked_bond_bits fails closed (refunds 0 instead of floating bond).
+        let unrecorded_delete =
+            TxResourceUsage::for_verify_class(500, VerifyComputeClass::HybridMlDsa65, 0, -5);
+        assert_eq!(market.quote_fee_and_bond(unrecorded_delete).1, 0);
+
+        // quote_fee_and_locked_bond enforces `<= recorded_locked_bond_bits` even if caller claims more.
+        let inflated_claim = TxResourceUsage::for_state_deletion(
+            500,
+            VerifyComputeClass::HybridMlDsa65,
+            0,
+            5,
+            999_999 * BITS_PER_CREDIT,
+        );
+        let (_, clamped_refund) =
+            market.quote_fee_and_locked_bond(inflated_claim, locked_bond as u128);
+        assert_eq!(clamped_refund, -locked_bond);
+
+        // 3. FeeVector4D::step_dimension clamps excess utilization at 2x target (+12.5% max step).
+        let fee_at_2x = FeeVector4D::step_dimension(1_000_000, 2_000, 1_000, 1);
+        let fee_at_100x = FeeVector4D::step_dimension(1_000_000, 100_000, 1_000, 1);
+        assert_eq!(fee_at_2x, 1_125_000);
+        assert_eq!(
+            fee_at_100x, 1_125_000,
+            "100x saturated epoch must clamp at +12.5% (2x excess cap)"
+        );
     }
 }

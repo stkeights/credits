@@ -46,8 +46,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::amm_pools::{
-    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, mul_u128_wide, pool_key_for_tier,
-    pool_swap_out_with_fee_bps_u128, verify_pool_sig_in,
+    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, PoolCurve, mul_u128_wide,
+    pool_key_for_tier, stableswap_invariant_d, verify_pool_sig_in,
 };
 use xcr_contracts::smart_order_router::best_price_swap_digest;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -87,12 +87,36 @@ fn eval_pool_leg(
     is_buy_asset: bool,
     dx: u128,
 ) -> Option<(u128, StoredLiquidityPool)> {
-    if dx == 0 {
+    if dx == 0 || !pool.curve.is_valid() {
         return None;
     }
-    let k_before = mul_u128_wide(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
+    let invariant_ok = |new_rxcr: Amount, new_rast: u64| -> bool {
+        match pool.curve {
+            PoolCurve::ConstantProduct => {
+                let k_before =
+                    mul_u128_wide(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
+                let k_after = mul_u128_wide(new_rxcr.bits(), u128::from(new_rast));
+                wide_ge(k_after, k_before)
+            }
+            PoolCurve::StableSwap { amp } => {
+                let Some(d_before) = stableswap_invariant_d(
+                    pool.reserve_xcr.bits(),
+                    u128::from(pool.reserve_asset),
+                    amp,
+                ) else {
+                    return false;
+                };
+                let Some(d_after) =
+                    stableswap_invariant_d(new_rxcr.bits(), u128::from(new_rast), amp)
+                else {
+                    return false;
+                };
+                d_after >= d_before
+            }
+        }
+    };
     if is_buy_asset {
-        let dy = pool_swap_out_with_fee_bps_u128(
+        let dy = pool.curve.swap_out(
             pool.reserve_xcr.bits(),
             u128::from(pool.reserve_asset),
             dx,
@@ -101,8 +125,7 @@ fn eval_pool_leg(
         let dy_u64 = u64::try_from(dy).ok()?;
         let reserve_xcr = pool.reserve_xcr.checked_add(Amount::from_bits(dx))?;
         let reserve_asset = pool.reserve_asset.checked_sub(dy_u64)?;
-        let k_after = mul_u128_wide(reserve_xcr.bits(), u128::from(reserve_asset));
-        if dy == 0 || reserve_asset == 0 || !wide_ge(k_after, k_before) {
+        if dy == 0 || reserve_asset == 0 || !invariant_ok(reserve_xcr, reserve_asset) {
             return None;
         }
         Some((
@@ -112,11 +135,12 @@ fn eval_pool_leg(
                 reserve_xcr,
                 reserve_asset,
                 total_lp_shares: pool.total_lp_shares,
+                curve: pool.curve,
             },
         ))
     } else {
         let dx_u64 = u64::try_from(dx).ok()?;
-        let dy = pool_swap_out_with_fee_bps_u128(
+        let dy = pool.curve.swap_out(
             u128::from(pool.reserve_asset),
             pool.reserve_xcr.bits(),
             dx,
@@ -124,8 +148,7 @@ fn eval_pool_leg(
         )?;
         let reserve_asset = pool.reserve_asset.checked_add(dx_u64)?;
         let reserve_xcr = pool.reserve_xcr.checked_sub(Amount::from_bits(dy))?;
-        let k_after = mul_u128_wide(reserve_xcr.bits(), u128::from(reserve_asset));
-        if dy == 0 || reserve_xcr.is_zero() || !wide_ge(k_after, k_before) {
+        if dy == 0 || reserve_xcr.is_zero() || !invariant_ok(reserve_xcr, reserve_asset) {
             return None;
         }
         Some((
@@ -135,6 +158,7 @@ fn eval_pool_leg(
                 reserve_xcr,
                 reserve_asset,
                 total_lp_shares: pool.total_lp_shares,
+                curve: pool.curve,
             },
         ))
     }
@@ -444,19 +468,32 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         return reject(state, *tx_id, "trader token balance overflow");
                     };
                     running_units = next_units;
-                    records.push(WalRecord::UpsertLiquidityPool {
-                        tx_id: rec_tx_id,
-                        pool: Some(leg.updated_pool.clone()),
-                        lp_updates: Vec::new(),
-                        order_updates: Vec::new(),
-                        asset_updates: vec![(*trader, *asset_id, running_units)],
-                        account_updates: vec![(*trader, running_xcr)],
-                        fee_burned: if leg_idx == 0 {
-                            fs.burned
-                        } else {
-                            Amount::ZERO
-                        },
-                    });
+                    let fee_burned = if leg_idx == 0 {
+                        fs.burned
+                    } else {
+                        Amount::ZERO
+                    };
+                    if leg.updated_pool.curve != PoolCurve::ConstantProduct {
+                        records.push(WalRecord::UpsertLiquidityPoolV2 {
+                            tx_id: rec_tx_id,
+                            pool: Some(leg.updated_pool.clone()),
+                            lp_updates: Vec::new(),
+                            order_updates: Vec::new(),
+                            asset_updates: vec![(*trader, *asset_id, running_units)],
+                            account_updates: vec![(*trader, running_xcr)],
+                            fee_burned,
+                        });
+                    } else {
+                        records.push(WalRecord::UpsertLiquidityPool {
+                            tx_id: rec_tx_id,
+                            pool: Some(leg.updated_pool.clone()),
+                            lp_updates: Vec::new(),
+                            order_updates: Vec::new(),
+                            asset_updates: vec![(*trader, *asset_id, running_units)],
+                            account_updates: vec![(*trader, running_xcr)],
+                            fee_burned,
+                        });
+                    }
                 }
                 let route_label = format_pool_route_label(&amm_legs);
                 Change::receipt(
@@ -582,19 +619,32 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         return reject(state, *tx_id, "token leg overflow");
                     };
                     running_units -= dx_u64;
-                    records.push(WalRecord::UpsertLiquidityPool {
-                        tx_id: rec_tx_id,
-                        pool: Some(leg.updated_pool.clone()),
-                        lp_updates: Vec::new(),
-                        order_updates: Vec::new(),
-                        asset_updates: vec![(*trader, *asset_id, running_units)],
-                        account_updates: vec![(*trader, running_xcr)],
-                        fee_burned: if leg_idx == 0 {
-                            fs.burned
-                        } else {
-                            Amount::ZERO
-                        },
-                    });
+                    let fee_burned = if leg_idx == 0 {
+                        fs.burned
+                    } else {
+                        Amount::ZERO
+                    };
+                    if leg.updated_pool.curve != PoolCurve::ConstantProduct {
+                        records.push(WalRecord::UpsertLiquidityPoolV2 {
+                            tx_id: rec_tx_id,
+                            pool: Some(leg.updated_pool.clone()),
+                            lp_updates: Vec::new(),
+                            order_updates: Vec::new(),
+                            asset_updates: vec![(*trader, *asset_id, running_units)],
+                            account_updates: vec![(*trader, running_xcr)],
+                            fee_burned,
+                        });
+                    } else {
+                        records.push(WalRecord::UpsertLiquidityPool {
+                            tx_id: rec_tx_id,
+                            pool: Some(leg.updated_pool.clone()),
+                            lp_updates: Vec::new(),
+                            order_updates: Vec::new(),
+                            asset_updates: vec![(*trader, *asset_id, running_units)],
+                            account_updates: vec![(*trader, running_xcr)],
+                            fee_burned,
+                        });
+                    }
                 }
                 let route_label = format_pool_route_label(&amm_legs);
                 Change::receipt(

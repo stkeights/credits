@@ -206,6 +206,27 @@ impl SwarmChunkAssembler {
         if !manifest.verify_signatures(authority) {
             return Err(ChunkAssemblyError::InvalidManifestSignature);
         }
+        Self::from_verified_manifest_inner(manifest, target)
+    }
+
+    /// Initializes an assembler from a [`NodeReleaseManifest`] that passed
+    /// [`verify_release_installable`] (including keyholder-free Phase 2 manifests verified via
+    /// `>= 85%` sealed PoNC compute consensus, `[S3-03]`).
+    pub fn from_installable_node_manifest(
+        manifest: &NodeReleaseManifest,
+        ctx: &ReleaseInstallContext<'_>,
+        target: PlatformTarget,
+    ) -> Result<Self, ChunkAssemblyError> {
+        if verify_release_installable(manifest, ctx).is_err() {
+            return Err(ChunkAssemblyError::InvalidManifestSignature);
+        }
+        Self::from_verified_manifest_inner(manifest, target)
+    }
+
+    fn from_verified_manifest_inner(
+        manifest: &NodeReleaseManifest,
+        target: PlatformTarget,
+    ) -> Result<Self, ChunkAssemblyError> {
         let art = manifest
             .artifacts
             .get(&target)
@@ -1206,6 +1227,8 @@ mod tests {
                 current_rules: &self.rules,
                 candidate_rules: None,
                 candidate_rule_entries: None,
+                last_authority_activity_epoch: None,
+                compact_compute_window: None,
             }
         }
 

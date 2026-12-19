@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 
 use xcr_consensus::{ProtocolRules, QuorumCertificate};
 use xcr_crypto::chain_domain_hash;
-use xcr_primitives::{ChainDomain, EpochId, FeeSplit, Hash32};
+use xcr_primitives::{ChainDomain, EpochId, FeeSplit, Hash32, ShardId};
 use xcr_stark_circuits::pool::{NoteFrontier, anchor_key, digest_bytes};
 use xcr_stark_circuits::pool_tx::PoolTx;
 use xcr_state::{
@@ -128,22 +128,21 @@ impl PoolSpend {
     }
 }
 
-/// The current era-scoped note-tree anchor key as `state` holds it now.
+/// The current era-scoped note-tree anchor key as `state` holds it now (`[E-05]`: uses
+/// authoritative `state.pq_pool_active_era`, never `pq_pool_notes.len()`).
 pub fn current_note_root(state: &LedgerState) -> Option<Hash32> {
     let frontier = if state.pq_pool_frontier.is_empty() {
         NoteFrontier::default()
     } else {
         NoteFrontier::from_bytes(&state.pq_pool_frontier)?
     };
-    // Eras roll over only when full (2^32 notes each), so notes before the active frontier are a
-    // whole number of eras.
-    let era = (state.pq_pool_notes.len() as u64).saturating_sub(frontier.len()) >> 32;
-    Some(anchor_key(u32::try_from(era).ok()?, &frontier.root()))
+    Some(anchor_key(state.pq_pool_active_era, &frontier.root()))
 }
 
 /// Zero-clone internal core of [`check_spend`] reading through `view`.
 fn check_spend_in(
     chain: &ChainDomain,
+    expected_shard_id: ShardId,
     spend: &PoolSpend,
     view: &PqPoolOverlay<'_>,
     min_fee_bits: u128,
@@ -152,6 +151,15 @@ fn check_spend_in(
 ) -> Result<(), &'static str> {
     if view.has_nullifier(&spend.id) {
         return Err("pool spend already recorded");
+    }
+    if spend.tx.asset_id != Hash32::ZERO {
+        return Err("non-native shielded asset_id is rejected by the native XCR turnstile");
+    }
+    if spend.tx.pool_shard_id != expected_shard_id {
+        return Err("pool_shard_id mismatch for this shard");
+    }
+    if view.base.is_era_compacted(spend.tx.era) {
+        return Err("cannot spend directly from a compacted era; use SubmitEraMigrationRevival");
     }
     if !is_fast_spend(&spend.tx) {
         return Err("not a pool spend: deposits and legacy sweeps are contract operations");
@@ -197,8 +205,30 @@ pub fn check_spend(
     anchors: &[Hash32],
     verify_proof: bool,
 ) -> Result<(), &'static str> {
+    check_spend_on_shard(chain, 0, spend, state, min_fee_bits, anchors, verify_proof)
+}
+
+/// Like [`check_spend`], validating `spend.tx.pool_shard_id == expected_shard_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_spend_on_shard(
+    chain: &ChainDomain,
+    expected_shard_id: ShardId,
+    spend: &PoolSpend,
+    state: &LedgerState,
+    min_fee_bits: u128,
+    anchors: &[Hash32],
+    verify_proof: bool,
+) -> Result<(), &'static str> {
     let view = PqPoolOverlay::new(state);
-    check_spend_in(chain, spend, &view, min_fee_bits, anchors, verify_proof)
+    check_spend_in(
+        chain,
+        expected_shard_id,
+        spend,
+        &view,
+        min_fee_bits,
+        anchors,
+        verify_proof,
+    )
 }
 
 /// Whether `cert` releases the frozen `spend`: every one of its nullifiers is frozen with
@@ -458,6 +488,19 @@ pub fn apply_sealed_pool_spends(
     state: &LedgerState,
     rules: &ProtocolRules,
 ) -> Result<AppliedSealPoolSpends, CorruptFrontier> {
+    apply_sealed_pool_spends_on_shard(chain, 0, epoch, list, lookup, state, rules)
+}
+
+/// Like [`apply_sealed_pool_spends`], enforcing explicit shard routing (`expected_shard_id`).
+pub fn apply_sealed_pool_spends_on_shard(
+    chain: &ChainDomain,
+    expected_shard_id: ShardId,
+    epoch: EpochId,
+    list: &SealPoolSpendList,
+    lookup: &dyn Fn(&Hash32) -> Option<PoolSpend>,
+    state: &LedgerState,
+    rules: &ProtocolRules,
+) -> Result<AppliedSealPoolSpends, CorruptFrontier> {
     let ctx = Ctx::for_sealed_execution(rules, 0);
     let min_fee_bits = ctx.min_fee.bits();
     let mut overlay = PqPoolOverlay::new(state);
@@ -487,8 +530,15 @@ pub fn apply_sealed_pool_spends(
         overlay.apply_record(&fast_rec);
         records.push(fast_rec);
 
-        let transacted =
-            transact_decoded_in(chain, &spend.tx, &overlay, &ctx, RootCheck::AnyKnown, true)?;
+        let transacted = transact_decoded_in(
+            chain,
+            expected_shard_id,
+            &spend.tx,
+            &overlay,
+            &ctx,
+            RootCheck::AnyKnown,
+            true,
+        )?;
         match transacted.outcome {
             Outcome::Write(change) => {
                 fees.extend(change.fees);
@@ -509,8 +559,16 @@ pub fn apply_sealed_pool_spends(
     for id in &list.spends {
         match lookup(id) {
             Some(spend)
-                if check_spend_in(chain, &spend, &overlay, min_fee_bits, &anchors, true)
-                    .is_ok() =>
+                if check_spend_in(
+                    chain,
+                    expected_shard_id,
+                    &spend,
+                    &overlay,
+                    min_fee_bits,
+                    &anchors,
+                    true,
+                )
+                .is_ok() =>
             {
                 valid.push(spend);
             }
@@ -540,6 +598,7 @@ pub fn apply_sealed_pool_spends(
         }
         let transacted = transact_decoded_in(
             chain,
+            expected_shard_id,
             &spend.tx,
             &overlay,
             &ctx,

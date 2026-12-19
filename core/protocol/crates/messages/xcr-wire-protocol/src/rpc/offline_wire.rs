@@ -328,8 +328,16 @@ mod tests {
     fn offline_payment_wire_limit_matches_contract() {
         assert_eq!(
             MAX_OFFLINE_PAYMENT_WIRE_BYTES,
-            199 + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES
+            xcr_contracts::offline_allowance::MAX_OFFLINE_PAYMENT_BYTES
         );
-        assert_eq!(MAX_OFFLINE_PAYMENT_WIRE_BYTES, 5_558);
+        assert_eq!(
+            MAX_OFFLINE_PAYMENT_WIRE_BYTES,
+            199 + xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES
+        );
+        const {
+            assert!(
+                MAX_OFFLINE_PAYMENT_WIRE_BYTES >= 199 + xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+            );
+        }
     }
 }

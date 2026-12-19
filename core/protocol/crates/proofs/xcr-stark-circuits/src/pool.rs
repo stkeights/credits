@@ -99,10 +99,22 @@ pub(super) fn fp4_from(tag: &str, seed: &[u8; 32]) -> [Fp; 4] {
     out
 }
 
+mod emergency_exit;
 mod keys;
 mod note_tree;
 mod notes;
 mod viewing_keys;
+
+pub use emergency_exit::{
+    BackupNoteTree384, EMERGENCY_EXIT_M31_AIR_ID, EmergencyExitM31Air, EmergencyExitOpening,
+    EmergencyExitProof, EmergencyExitStatement, EmergencyExitWitness, M31_DIGEST_ELEMS,
+    M31_DOMAIN_BIND, M31_DOMAIN_EXIT_NF, M31_DOMAIN_OWNER, M31_HASH_WIDTH, M31_PERM_ROUNDS,
+    M31Digest, SunsetTrigger, TurnstileSunsetCondition, backup_note_commitment,
+    backup_root_from_path_u64, derive_emergency_m31_keys, encode_exit_context_m31, m31_apply_round,
+    m31_compress, m31_digest_from_bytes, m31_digest_to_bytes, m31_exit_nullifier, m31_linear_layer,
+    m31_owner_commitment, m31_permute, m31_round_constants, prove_emergency_exit,
+    prove_emergency_exit_with_params, verify_emergency_exit, verify_emergency_exit_with_params,
+};
 
 pub use keys::{
     AK_DOMAIN, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_DOMAIN, LEGACY_SWEEP_KEY_PREFIX, LK_DOMAIN,
@@ -125,7 +137,7 @@ pub use notes::{
     create_note, create_note_v3, create_note_v3_with_asset, create_note_with_asset,
     derive_note_shared_secret_v3, digest_bytes, digest_from_bytes, global_position,
     note_commitment, note_commitment_with_asset, note_view_tag, nullifier, nullifier_domain,
-    nullifier_in_era, pq_view_tag_v3,
+    nullifier_global, nullifier_in_era, pq_view_tag_v3, split_global_position,
 };
 #[cfg(test)]
 #[allow(deprecated)]

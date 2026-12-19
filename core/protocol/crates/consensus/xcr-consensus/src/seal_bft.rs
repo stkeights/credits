@@ -86,8 +86,10 @@ const VOTE_TAG: &str = "XCR.CONSENSUS.SEAL_VOTE.V2";
 pub const VOTE_TAG_V3: &str = "XCR.CONSENSUS.SEAL_VOTE.V3";
 const PROPOSER_ORDER_TAG: &str = "XCR.CONSENSUS.SEAL_PROPOSER_ORDER.V1";
 
-/// Longest accepted signature on a seal message (a hybrid validator signature).
-pub const MAX_SEAL_SIGNATURE_BYTES: usize = xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+/// Longest accepted signature on a seal/BFT/handover message (`36,864 B` = `36 KiB`) (`[E-04]`).
+/// Comfortably carries post-lattice `SLH-DSA-256s` (`0x07`, `29,857 B`) validator signatures
+/// alongside `HybridSchnorr25519MlDsa65` (`<= 5,359 B`), `HybridMlDsa87`, and `SLH-DSA-128s`.
+pub const MAX_SEAL_SIGNATURE_BYTES: usize = 36_864;
 
 /// How many rounds ahead of its own round an engine keeps one validator's votes. A validator
 /// only ever moves forward, so its latest rounds are the ones that matter; older future-round
@@ -274,24 +276,37 @@ pub(crate) fn verify_member_signature_bytes_cached(
     cache: Option<&xcr_crypto::PreparedKeyCache>,
 ) -> Option<u64> {
     let member = committee.get_member(validator)?;
-    if signature.len() > MAX_SEAL_SIGNATURE_BYTES {
+    if signature.is_empty() || signature.len() > MAX_SEAL_SIGNATURE_BYTES {
         return None;
     }
     let sig = Signature::from_bytes(signature)?;
-    let valid = if member.public_key.scheme == SignatureScheme::HybridSchnorr25519MlDsa65 {
-        committee.key_bundle(validator).is_some_and(|bundle| {
-            if let Some(c) = cache {
+    let valid = match member.public_key.scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => {
+            committee.key_bundle(validator).is_some_and(|bundle| {
+                if let Some(c) = cache {
+                    member
+                        .public_key
+                        .verify_with_key_bundle_cached(message, &sig, bundle, c)
+                } else {
+                    member
+                        .public_key
+                        .verify_with_key_bundle(message, &sig, bundle)
+                }
+            })
+        }
+        SignatureScheme::HybridMlDsa87 => {
+            if let Some(bundle87) = committee.key_bundle87(validator) {
                 member
                     .public_key
-                    .verify_with_key_bundle_cached(message, &sig, bundle, c)
+                    .verify_with_key_bundle87(message, &sig, bundle87, cache)
             } else {
-                member
-                    .public_key
-                    .verify_with_key_bundle(message, &sig, bundle)
+                member.public_key.verify(message, &sig)
             }
-        })
-    } else {
-        member.public_key.verify(message, &sig)
+        }
+        SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
+            member.public_key.verify(message, &sig)
+        }
+        _ => member.public_key.verify(message, &sig),
     };
     valid.then_some(member.weight)
 }

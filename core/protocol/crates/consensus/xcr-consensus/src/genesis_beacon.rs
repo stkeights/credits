@@ -53,6 +53,23 @@ pub const MAINNET_GENESIS_UNIX: u64 = 1_798_761_600;
 /// Human-readable ISO-8601 UTC for [`MAINNET_GENESIS_UNIX`].
 pub const MAINNET_GENESIS_ISO8601: &str = "2027-01-01T00:00:00Z";
 
+/// Minimum open mining window (`1,800` s = 30 minutes) after the Bitcoin 6th-confirmation unlock
+/// before `Epoch 0` may be sealed on Mainnet (`[LB-2]`). Prevents 3 Sybils with a local Bitcoin
+/// node from snap-sealing Epoch 0+1 before honest nodes discover peers and mine.
+pub const MAINNET_MIN_GENESIS_OPEN_SECS: u64 = 1_800;
+
+/// Minimum open mining window (`120` s = 2 minutes) before `Epoch 0` may be sealed on TestnetBeta
+/// (`[LB-2]`).
+pub const TESTNET_MIN_GENESIS_OPEN_SECS: u64 = 120;
+
+/// Deterministic Genesis Convergence Window on Mainnet (`60` epochs = 1 hour) during which
+/// zero-seed isolated islands converge onto the strictly heavier physical-PoNC-work chain rooted
+/// at the same `ChainDomain` + Bitcoin genesis checkpoint (`[LB-1]`).
+pub const MAINNET_GENESIS_CONVERGENCE_EPOCHS: u64 = 60;
+
+/// Deterministic Genesis Convergence Window on TestnetBeta (`10` epochs = 10 minutes) (`[LB-1]`).
+pub const TESTNET_GENESIS_CONVERGENCE_EPOCHS: u64 = 10;
+
 /// Domain-separated network profiles isolating Testnet/Devnet test coins from Mainnet `XCR`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkProfile {
@@ -134,6 +151,30 @@ impl NetworkProfile {
         match self {
             Self::Mainnet | Self::TestnetBeta => 3,
             Self::LocalDevnet => 1,
+        }
+    }
+
+    /// Minimum open mining duration (seconds) after the Bitcoin genesis unlock (`btc_6th_conf_time`
+    /// or [`MAINNET_GENESIS_UNIX`]) before `Epoch 0` may be legally sealed (`[LB-2]`):
+    /// `1,800` s (30 min) on Mainnet, `120` s on TestnetBeta, `0` s on LocalDevnet.
+    pub const fn min_genesis_open_secs(self) -> u64 {
+        match self {
+            Self::Mainnet => MAINNET_MIN_GENESIS_OPEN_SECS,
+            Self::TestnetBeta => TESTNET_MIN_GENESIS_OPEN_SECS,
+            Self::LocalDevnet => 0,
+        }
+    }
+
+    /// Number of initial epochs (`epoch <= genesis_convergence_epochs()`) during which disjoint
+    /// zero-seed islands anchored to the same `ChainDomain` + Bitcoin checkpoint converge
+    /// deterministically onto the strictly heavier cumulative physical-PoNC-work chain (`[LB-1]`):
+    /// `60` epochs on Mainnet, `10` on TestnetBeta, `0` on LocalDevnet (configurable via
+    /// `SealChain::with_genesis_convergence_epochs`).
+    pub const fn genesis_convergence_epochs(self) -> u64 {
+        match self {
+            Self::Mainnet => MAINNET_GENESIS_CONVERGENCE_EPOCHS,
+            Self::TestnetBeta => TESTNET_GENESIS_CONVERGENCE_EPOCHS,
+            Self::LocalDevnet => 0,
         }
     }
 

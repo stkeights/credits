@@ -763,9 +763,9 @@ pub enum NodeRpcRequest {
     /// node does both at the epoch seal.)
     CancelLegacyClaim(crate::rpc_inheritance::LegacyCancelClaimWire),
     /// A page of **strictly finalized** legacy distributions from `start_index`, so wallets
-    /// never scan living plans (`tag 209`).
+    /// never scan living plans (`tag 209`, widened to `u64` `[H-01]`).
     GetFinalizedLegacies {
-        start_index: u32,
+        start_index: u64,
     },
     /// The status of the sender's own Legacy Split plan, signed by the owner over
     /// `(network, epoch, owner)` (`tag 210`). It replaces tag 189, which answered anyone who
@@ -1042,6 +1042,84 @@ pub enum NodeRpcRequest {
         view_tag_filter: Option<u8>,
         max_items: u16,
     },
+    /// Requests O(log N) Merkle authentication paths for up to [`MAX_POOL_WITNESS_POSITIONS`]
+    /// (`64`) global shielded note positions (`tag 247`, `[S5-E2]`), answered with
+    /// [`NodeRpcResponse::PoolWitnesses`]. Eliminates the 173.3 TB first-spend recovery cliff.
+    GetPoolWitnesses {
+        positions: Vec<u64>,
+        era: Option<u32>,
+    },
+    /// Lists up to `limit` compact **16-byte** stealth scan headers starting at `since_seq` with
+    /// optional wallet `birthday_epoch` skip hint (`tag 248`, `[S5-E3]`), answered with
+    /// [`NodeRpcResponse::StealthHeadersSince`]. Eliminates the 125–200 TB stealth recovery cliff.
+    GetStealthHeadersSince {
+        since_seq: u64,
+        limit: u32,
+        birthday_epoch: Option<u64>,
+    },
+    /// Fetches full [`StealthOutputWire`] announcements ONLY for up to
+    /// [`MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ`] (`64`) matching sequence numbers (`tag 249`, `[S5-E3]`),
+    /// answered with [`NodeRpcResponse::StealthAnnouncementsBySeq`].
+    GetStealthAnnouncementsBySeq {
+        seqs: Vec<u64>,
+    },
+    /// Queries finalized legacy estates indexed directly by `owner` with `u64` pagination
+    /// (`tag 250`, `[S5-E4]`), answered with [`NodeRpcResponse::FinalizedLegacyByOwner`].
+    /// Eliminates the global 4,096 finalized-estate scan brick.
+    GetFinalizedLegacyByOwner {
+        owner: Address,
+        cursor: u64,
+        limit: u32,
+    },
+    /// Registers an Oblivious Message Retrieval (OMR) detection clue key for encrypted shielded
+    /// note detection (`tag 251`, `[S5-E2]`, `[E-07]`), answered with [`NodeRpcResponse::OmrHintAck`].
+    SubmitOmrHint {
+        hint_id: Hash32,
+        clue_key_bytes: Vec<u8>,
+        from_epoch: u64,
+        max_matches: u16,
+        fee: Amount,
+    },
+    /// Fetches the server-compressed Oblivious Message Retrieval digest for `hint_id` over
+    /// `[from_epoch, to_epoch]` (`tag 252`, `[S5-E2]`, `[E-07]`), answered with
+    /// [`NodeRpcResponse::OmrDigestResponse`].
+    FetchOmrDigest {
+        hint_id: Hash32,
+        from_epoch: u64,
+        to_epoch: u64,
+    },
+    /// Requests a verified Suite `0x04` recursive `VerifiedEpochCheckpoint` chain proof bridging
+    /// `from_epoch` to `to_epoch` (or latest tip when `None`, `tag 253`, `[S5-E6]`), answered with
+    /// [`NodeRpcResponse::RecursiveCheckpoint`]. Eliminates the 26–105 TB 1,000-year mobile sync cliff.
+    GetRecursiveCheckpoint {
+        from_epoch: u64,
+        to_epoch: Option<u64>,
+    },
+    /// Revives an unspent shielded note from a retired archival era into the active shielded pool
+    /// (`tag 254`, `[E-05]`), answered with [`NodeRpcResponse::ContractReceipt`] or `ContractPending`.
+    SubmitEraMigrationRevival {
+        tx_id: Hash32,
+        source_era: u32,
+        note_position: u64,
+        nullifier: Hash32,
+        archive_root: Hash32,
+        revival_proof_bytes: Vec<u8>,
+        new_encrypted_note: Vec<u8>,
+        fee: Amount,
+    },
+    /// Submits a Year-200 Suite `0x03` emergency shielded-pool exit proof (`tag 228`, `[E-06]`),
+    /// answered with [`NodeRpcResponse::ContractReceipt`] or `ContractPending`.
+    SubmitEmergencyPoolExit {
+        tx_id: Hash32,
+        proof_suite_id: u8,
+        era: u32,
+        note_position: u64,
+        nullifier: Hash32,
+        recipient: Address,
+        amount: Amount,
+        fee: Amount,
+        exit_proof_bytes: Vec<u8>,
+    },
 }
 
 /// `(mandate_id, payer, payee, max_amount_per_period, period_secs, expires_unix, undo_window_secs, deposit_bond, last_pulled_period, escrowed_pull: (pull_id, amount, pulled_at_unix), closed)`.
@@ -1142,6 +1220,26 @@ pub type StealthOutputRecordV3 = (
 /// Canonical stealth output wire item used by chronological sequence-indexed pagination
 /// ([`NodeRpcResponse::StealthOutputsSince`]): identical to [`StealthOutputRecordV3`].
 pub type StealthOutputWire = StealthOutputRecordV3;
+
+/// One O(log N) Merkle authentication path `(position, leaf_commitment, siblings)` returned in
+/// [`NodeRpcResponse::PoolWitnesses`] (`[S5-E2]`).
+pub type PoolWitnessWire = (u64, Hash32, Vec<Hash32>);
+
+/// Compact **16-byte** stealth scan header (`seq || view_tag || pq_view_tag || epoch_hint ||
+/// short_digest`) returned in [`NodeRpcResponse::StealthHeadersSince`] (`[S5-E3]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactStealthHeaderWire {
+    pub seq: u64,
+    pub view_tag: u8,
+    pub pq_view_tag: u8,
+    pub epoch_hint: u32,
+    pub short_digest: [u8; 2],
+}
+
+impl CompactStealthHeaderWire {
+    /// Exact canonical wire byte length (`16` bytes).
+    pub const ENCODED_LEN: usize = COMPACT_STEALTH_HEADER_BYTES;
+}
 
 /// Responses returned by `xcr-headless-node daemon` in 1 UDP round-trip.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1298,7 +1396,7 @@ pub enum NodeRpcResponse {
         circulating_supply: Amount,
         total_burned: Amount,
         delta_conserved: bool,
-        open_script_vaults: u32,
+        open_script_vaults: u64,
         group_pledges: Vec<GroupPledgeWireRecord>,
     },
     OrderBookSnapshot {
@@ -1318,7 +1416,7 @@ pub enum NodeRpcResponse {
     },
     PollSnapshot {
         polls: Vec<PollWireRecord>,
-        total_delegates: u32,
+        total_delegates: u64,
     },
     PoolsAndPricesSnapshot {
         pools: Vec<LiquidityPoolWireRecord>,
@@ -1377,10 +1475,10 @@ pub enum NodeRpcResponse {
     VaultInfo(crate::rpc_vault::VaultInfoWire),
     /// Metadata-only Heartbeat Legacy Split status for the account owner (`tag 111`).
     LegacyOwnerStatus(crate::rpc_inheritance::LegacyOwnerStatusWire),
-    /// Page of **strictly finalized** legacy distributions (`tag 112`).
+    /// Page of **strictly finalized** legacy distributions (`tag 112`, widened to `u64` `[H-01]`).
     FinalizedLegacyPage {
-        total_finalized: u32,
-        start_index: u32,
+        total_finalized: u64,
+        start_index: u64,
         entries: Vec<crate::rpc_inheritance::FinalizedLegacyEntryWire>,
     },
     /// Live P2P self-update, canary wave, and Phase B signalling status (`tag 113`).
@@ -1494,12 +1592,13 @@ pub enum NodeRpcResponse {
     TransportLocators {
         records: Vec<Vec<u8>>,
     },
-    /// Locality bridge commitment submission / delivery status (`CLAIM-SAFE-07b`, `tag 146`).
+    /// Locality bridge commitment submission / delivery status (`CLAIM-SAFE-07b`, `tag 146`,
+    /// widened to `u64` `[H-01]`).
     LocalityBridgeStatus {
         accepted: bool,
         nullifier: Hash32,
-        pending_outbox: u32,
-        delivered_count: u32,
+        pending_outbox: u64,
+        delivered_count: u64,
         message: String,
     },
     /// Page of unclaimed V3 stealth outputs carrying `janus_tag` and optional `out_ciphertext`
@@ -1524,5 +1623,63 @@ pub enum NodeRpcResponse {
         next_seq: u64,
         total_seq: u64,
         has_more: bool,
+    },
+    /// O(log N) Merkle authentication paths + current commitment root for requested shielded note
+    /// positions (`tag 150`, `[S5-E2]`), answering [`NodeRpcRequest::GetPoolWitnesses`].
+    PoolWitnesses {
+        era: u32,
+        root: [u8; 32],
+        total_notes: u64,
+        witnesses: Vec<PoolWitnessWire>,
+    },
+    /// Page of compact 16-byte stealth scan headers bounded by [`MAX_STEALTH_HEADERS_PER_PAGE`]
+    /// (`tag 151`, `[S5-E3]`), answering [`NodeRpcRequest::GetStealthHeadersSince`].
+    StealthHeadersSince {
+        headers: Vec<CompactStealthHeaderWire>,
+        next_seq: u64,
+        total_seq: u64,
+        has_more: bool,
+    },
+    /// Full [`StealthOutputWire`] announcements for requested matching sequence numbers (`tag 152`,
+    /// `[S5-E3]`), answering [`NodeRpcRequest::GetStealthAnnouncementsBySeq`].
+    StealthAnnouncementsBySeq {
+        records: Vec<(u64, StealthOutputWire)>,
+    },
+    /// O(1) owner-indexed finalized legacy estates (`tag 153`, `[S5-E4]`), answering
+    /// [`NodeRpcRequest::GetFinalizedLegacyByOwner`].
+    FinalizedLegacyByOwner {
+        owner: Address,
+        total_matching: u64,
+        next_cursor: u64,
+        has_more: bool,
+        entries: Vec<crate::rpc_inheritance::FinalizedLegacyEntryWire>,
+    },
+    /// Acknowledgement for an OMR detection hint submission (`tag 154`, `[S5-E2]`, `[E-07]`),
+    /// answering [`NodeRpcRequest::SubmitOmrHint`].
+    OmrHintAck {
+        accepted: bool,
+        hint_id: Hash32,
+        ready_at_epoch: u64,
+        message: String,
+    },
+    /// Server-compressed OMR digest response (`tag 155`, `[S5-E2]`, `[E-07]`), answering
+    /// [`NodeRpcRequest::FetchOmrDigest`].
+    OmrDigestResponse {
+        found: bool,
+        hint_id: Hash32,
+        covered_from_epoch: u64,
+        covered_to_epoch: u64,
+        digest_bytes: Vec<u8>,
+    },
+    /// Verified Suite `0x04` recursive `VerifiedEpochCheckpoint` chain bytes (`tag 156`,
+    /// `[S5-E6]`), answering [`NodeRpcRequest::GetRecursiveCheckpoint`].
+    RecursiveCheckpoint {
+        found: bool,
+        proof_suite_id: u8,
+        from_epoch: u64,
+        to_epoch: u64,
+        state_root: Hash32,
+        committee_root: Hash32,
+        checkpoint_bytes: Vec<u8>,
     },
 }

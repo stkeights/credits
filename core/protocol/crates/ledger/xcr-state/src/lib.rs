@@ -94,22 +94,31 @@ pub use archival::{
     ArchiveInclusionProof, ArchiveMode, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub,
     ArchivedBatch, ArchivedBatchRoot, DEFAULT_DORMANT_THRESHOLD_EPOCHS,
     DUST_ACCOUNT_ARCHIVAL_EPOCHS, DUST_ACCOUNT_THRESHOLD_BITS, DormantArchiveTree,
-    EpochNullifierArchive, MAX_ARCHIVE_BATCH, MAX_ARCHIVE_PROOF_DEPTH, MAX_RECENT_FAST_TX_IDS,
-    RetiredEraRecord, RevivalError, TAG_ARCHIVE,
+    EpochNullifierArchive, MAX_ARCHIVAL_REVIVAL_SIG_BYTES, MAX_ARCHIVE_BATCH,
+    MAX_ARCHIVE_PROOF_DEPTH, MAX_DAILY_ARCHIVAL_SWEEP, MAX_RECENT_FAST_TX_IDS,
+    MIN_DAILY_ARCHIVAL_SWEEP, PROPORTIONAL_ARCHIVAL_SWEEP_BPS, RetiredEraRecord, RevivalError,
+    TAG_ARCHIVE, archival_revival_signing_digest, proportional_archival_sweep_limit,
+    verify_revival_authorization,
 };
 pub use cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
 };
 pub use cosigner_cancel::StoredCopilot;
-pub use disk_formats::{SEAL_SNAPSHOT_MAGIC_V3, SNAPSHOT_MAGIC_V3};
+pub use disk_formats::{
+    EPOCH_STATE_MAGIC_V1, EPOCH_STATE_MAGIC_V2, SEAL_SNAPSHOT_MAGIC_V3, SNAPSHOT_MAGIC_V3,
+};
 pub use family::{MAX_SPENDS_KEPT_PER_KEY, StoredLimitedKeyLimits, StoredLimitedKeySpend};
 pub use guardian::StoredGuardianKey;
 pub use inheritance::{
     CascadingEstateEscrow, DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS, StoredLegacyState,
-    TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, legacy_leaf_hash,
+    TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash,
+    finalized_legacy_id, legacy_leaf_hash,
 };
 pub use key_records::TAG_SET_KEY_RECORD;
-pub use ledger_apply::MAX_RECENT_PQ_POOL_ROOTS;
+pub use ledger_apply::{
+    MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA, MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY,
+    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH, compute_retired_era_nullifier_gap_root,
+};
 pub use ledger_state::LedgerState;
 pub use light_client::*;
 pub use milestone_pledges::{
@@ -123,9 +132,10 @@ pub use offline_allowances::{
     merge_partitioned_allowances,
 };
 pub use radix_merkle::{
-    NamespacedMerkleTree, NmtNamespaceProof, NmtNode, RadixArenaOverflow, RadixInclusionProof,
-    RadixMerkleSet, RadixMerkleSet384, RadixNonMembershipProof, RadixProofStep, StateProof,
-    smt_branch_hash, smt_leaf_hash,
+    Digest384, NamespacedMerkleTree, NmtNamespaceProof, NmtNode, RadixArenaOverflow,
+    RadixInclusionProof, RadixInclusionProof384, RadixMerkleSet, RadixMerkleSet384,
+    RadixNonMembershipProof, RadixProofStep, RadixProofStep384, StateProof, ZERO_DIGEST_384,
+    smt_branch_hash, smt_leaf_hash, smt384_branch_hash, smt384_leaf_hash,
 };
 pub use records::*;
 pub use recurring_mandates::{PendingMandatePull, StoredRecurringMandate};
@@ -138,6 +148,7 @@ pub use state_leaves::*;
 pub use state_root::{
     MAX_STATE_DIFF_PROOF_DEPTH, compute_true_wide_state_commitment_384, verify_state_diff_inclusion,
 };
+pub use store::resolve_consensus_account_ref;
 pub use trade_keys::StoredTradeKey;
 pub use undo::{LedgerStage, LedgerUndoLog};
 pub use wal_engine::{
@@ -166,6 +177,8 @@ pub mod wal_codec {
     pub use super::wal_header::*;
 }
 
+#[cfg(test)]
+mod pw4_hardening_tests;
 #[cfg(test)]
 pub(crate) mod torsion_vectors;
 #[cfg(test)]

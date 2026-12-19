@@ -102,6 +102,13 @@ pub fn clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Digest {
     )
 }
 
+/// The clean-set leaf of the pool note `cm` at 64-bit `global_position` (`> u32::MAX` supported
+/// cleanly for Era 1+), returning `None` if `global_position` exceeds [`MAX_NOTE_ERA`].
+pub fn clean_leaf_global(cm: &Digest, global_position: u64) -> Option<Digest> {
+    let (era, idx) = crate::pool::split_global_position(global_position)?;
+    Some(clean_leaf_in_era(cm, era, idx))
+}
+
 /// Maximum supported RPO Merkle tree depth for a clean association set (`2^48` leaves).
 pub const MAX_CLEAN_ASSOC_DEPTH: usize = CLEAN_SET_DEPTH;
 
@@ -314,6 +321,29 @@ impl CleanOriginWitness {
             position,
             merkle_siblings,
         }
+    }
+
+    /// Constructs a [`CleanOriginWitness`] directly from a 64-bit `pool_global_position`
+    /// (`> u32::MAX` supported cleanly for Era 1+), returning `None` if out of range.
+    pub fn from_note_global(
+        note: &Note,
+        ask: [Fp; 4],
+        nk: [Fp; 4],
+        pool_global_position: u64,
+        position: u64,
+        merkle_siblings: Vec<Digest>,
+    ) -> Option<Self> {
+        let (pool_era, pool_position) = crate::pool::split_global_position(pool_global_position)?;
+        Some(Self {
+            ask,
+            nk,
+            value: note.value,
+            rcv: note.r,
+            pool_position,
+            pool_era,
+            position,
+            merkle_siblings,
+        })
     }
 
     /// The same witness for a note in note-tree era `era`.

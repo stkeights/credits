@@ -43,19 +43,31 @@
 use super::{KeyRecord, authorised_spend_key};
 use alloc::vec::Vec;
 use xcr_crypto::{
-    FORS_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature,
-    PublicKey, Signature, chain_domain_hash, domain_hash,
+    FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey,
+    ForsFewTimeSignature, ForsHashSuite, PublicKey, Signature, chain_domain_hash, domain_hash,
+    domain_hash_shake256_256,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Domain tag for a wallet's escape key.
 pub const ESCAPE_KEY_TAG: &str = "XCR.WALLET.ESCAPE_KEY.V1";
 
+/// Domain tag for a wallet's century-hardened SHAKE256 (`ForsHashSuite::Shake256V2`) escape key.
+pub const ESCAPE_KEY_SHAKE256_TAG: &str = "XCR.WALLET.ESCAPE_KEY.V2";
+
 /// The wallet's hash-only escape keypair. It comes from the same seed as the account key, so
 /// it protects against the account's signature algorithms being broken, not against the seed
 /// being stolen. Building it hashes 8,192 leaves.
 pub fn escape_keypair(master_seed: &[u8; 32]) -> ForsFewTimeKeypair {
     ForsFewTimeKeypair::from_seed(domain_hash(ESCAPE_KEY_TAG, &[master_seed]).0)
+}
+
+/// Century-hardened `FORS-SHAKE256-32x8` (`ForsHashSuite::Shake256V2`) escape keypair resilient
+/// against a Year-150 SHA-256 collision break (`[C-05]`, `[E-06]`).
+pub fn escape_keypair_shake256(master_seed: &[u8; 32]) -> ForsFewTimeKeypair {
+    ForsFewTimeKeypair::from_seed_shake256(
+        domain_hash_shake256_256(ESCAPE_KEY_SHAKE256_TAG, &[master_seed]).0,
+    )
 }
 
 /// Proof-of-possession digest signed by the FORS escape key when registering `escape_root` for
@@ -312,9 +324,19 @@ pub fn check_escape_root_replacement(
     if escape_sig_slot >= MAX_ESCAPE_SIGNATURES {
         return Err(EscapeRootError::EscapeSignaturesExhausted);
     }
-    if escape_sig.len() != FORS_SIGNATURE_BYTES {
+    let (suite, sig) = if escape_sig.len() == FORS_SIGNATURE_BYTES {
+        let Some(sig) = ForsFewTimeSignature::from_bytes(escape_sig) else {
+            return Err(EscapeRootError::BadEscapeSignature);
+        };
+        (ForsHashSuite::Sha256V1, sig)
+    } else if escape_sig.len() == FORS_VERSIONED_SIGNATURE_BYTES {
+        let Some((suite, sig)) = ForsFewTimeSignature::from_versioned_bytes(escape_sig) else {
+            return Err(EscapeRootError::BadEscapeSignature);
+        };
+        (suite, sig)
+    } else {
         return Err(EscapeRootError::BadEscapeSignature);
-    }
+    };
     let digest = escape_root_replace_digest(
         chain,
         account,
@@ -323,10 +345,7 @@ pub fn check_escape_root_replacement(
         fee,
         escape_sig_slot,
     );
-    let Some(sig) = ForsFewTimeSignature::from_bytes(escape_sig) else {
-        return Err(EscapeRootError::BadEscapeSignature);
-    };
-    if !current_escape_pubkey.verify(digest.as_bytes(), &sig) {
+    if !current_escape_pubkey.verify_with_suite(suite, digest.as_bytes(), &sig) {
         return Err(EscapeRootError::BadEscapeSignature);
     }
     Ok(KeyRecord {

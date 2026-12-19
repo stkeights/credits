@@ -113,7 +113,7 @@ impl LedgerState {
                         .replace(old_leaf.as_ref(), Some(limits_leaf_hash(&limits)));
                 }
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.finalized_txs.insert(tx_id);
+                self.record_finalized_tx(tx_id);
             }
             WalRecord::LimitedKeySpendNote(s) => {
                 let notes = self.limited_key_spends.entry(s.session_id).or_default();

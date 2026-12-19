@@ -602,3 +602,36 @@ pub(super) fn archive_state_snapshot(m: &mut Maker) -> WalRecord {
             .collect(),
     })
 }
+
+pub(super) fn set_pq_pool_meta(m: &mut Maker) -> WalRecord {
+    let n_note = m.pick(0, 2, 16);
+    let n_nf = m.pick(0, 2, 16);
+    let n_rev = m.pick(0, 2, 16);
+    WalRecord::SetPqPoolMeta {
+        total_notes: m.u64(),
+        active_era: m.u64() as u32,
+        note_acc: m.hash(),
+        backup_root_384: m.arr::<48>(),
+        retired_era_note_roots: (0..n_note)
+            .map(|i| ((m.u64() as u32) ^ (i as u32), m.hash()))
+            .collect(),
+        retired_era_nullifier_roots: (0..n_nf)
+            .map(|i| ((m.u64() as u32) ^ (i as u32), m.hash()))
+            .collect(),
+        revival_nullifiers: m.hashes(n_rev),
+    }
+}
+
+pub(super) fn set_state_bond_lock(m: &mut Maker) -> WalRecord {
+    WalRecord::SetStateBondLock {
+        object_id: m.hash(),
+        locked_bond_bits: m.u128(),
+    }
+}
+
+pub(super) fn set_compacted_legacies(m: &mut Maker) -> WalRecord {
+    WalRecord::SetCompactedLegacies {
+        compacted_root: m.hash(),
+        compacted_count: m.u64(),
+    }
+}

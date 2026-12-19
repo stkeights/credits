@@ -102,8 +102,9 @@ const _: () = assert!(PQ_RES_NODE_DOMAIN < NF_DOMAIN);
 const _: () = assert!(PQ_SOLVENCY_DOMAIN < NF_DOMAIN);
 const _: () = assert!(PQ_RES_SUM_DOMAIN < NF_DOMAIN);
 
-/// Maximum Merkle-sum tree height (`2^32` leaves, matching `leaf_index: u32`).
-pub const MAX_CUSTOMER_TREE_DEPTH: usize = 32;
+/// Maximum Merkle-sum tree height (`2^60` leaves, matching `leaf_index: u64` — eliminates the
+/// `2^32` 4.29B-account cliff `[H-01]`).
+pub const MAX_CUSTOMER_TREE_DEPTH: usize = 60;
 
 const TRACE_ROWS: usize = 64;
 const COL_ACC_LEFT: usize = 12;
@@ -212,7 +213,7 @@ pub struct PqCustomerSumSibling {
 /// Individual customer Merkle-sum opening inside a post-quantum [`PqCustomerTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqCustomerReserveEntry {
-    pub leaf_index: u32,
+    pub leaf_index: u64,
     pub customer_tag: Digest,
     pub balance_bits: u64,
     pub salt: [Fp; 3],
@@ -229,7 +230,8 @@ impl PqCustomerReserveEntry {
             || self.balance_bits > MAX_NOTE_VALUE
             || !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&self.siblings.len())
             || self.siblings.len() > 64
-            || (self.leaf_index as u64)
+            || self
+                .leaf_index
                 .checked_shr(self.siblings.len() as u32)
                 .unwrap_or(0)
                 != 0
@@ -239,7 +241,7 @@ impl PqCustomerReserveEntry {
         let mut cur_hash =
             customer_leaf_commitment(&self.customer_tag, self.balance_bits, &self.salt);
         let mut cur_sum = self.balance_bits;
-        let mut idx = self.leaf_index as u64;
+        let mut idx = self.leaf_index;
         for sib in &self.siblings {
             let merged = if (idx & 1) == 0 {
                 rpo_merge_sum(&cur_hash, cur_sum, &sib.hash, sib.sum_bits)
@@ -384,7 +386,7 @@ impl PqCustomerTree {
             idx >>= 1;
         }
         Some(PqCustomerReserveEntry {
-            leaf_index: u32::try_from(index).ok()?,
+            leaf_index: u64::try_from(index).ok()?,
             customer_tag,
             balance_bits,
             salt,
@@ -974,7 +976,7 @@ pub const MAX_SOLVENCY_VALUE: u128 = (1u128 << 120) - 1;
 /// Encoded byte length of [`PqCustomerSumSiblingV3`]: `hash (32) || sum_bits (16, u128 LE)`.
 pub const PQ_CUSTOMER_SUM_SIBLING_V3_BYTES: usize = 32 + 16;
 
-const CUSTOMER_ENTRY_V3_HEADER_BYTES: usize = 4 + 32 + 16 + 24 + 4;
+const CUSTOMER_ENTRY_V3_HEADER_BYTES: usize = 8 + 32 + 16 + 24 + 4;
 
 const LIMB_MASK: u128 = (1u128 << 60) - 1;
 const TWO_POW_60: u64 = 1u64 << 60;
@@ -1191,7 +1193,7 @@ impl PqCustomerSumSiblingV3 {
 /// Individual customer Merkle-sum opening inside a V3 [`PqCustomerTreeV3`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqCustomerReserveEntryV3 {
-    pub leaf_index: u32,
+    pub leaf_index: u64,
     pub customer_tag: Digest,
     pub balance_bits: u128,
     pub salt: [Fp; 3],
@@ -1200,7 +1202,7 @@ pub struct PqCustomerReserveEntryV3 {
 
 impl PqCustomerReserveEntryV3 {
     /// Canonical deterministic encoding:
-    /// `leaf_index (4) || customer_tag (32) || balance_bits (16) || salt (24) || depth (4) || siblings`.
+    /// `leaf_index (8) || customer_tag (32) || balance_bits (16) || salt (24) || depth (4) || siblings`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             CUSTOMER_ENTRY_V3_HEADER_BYTES + self.siblings.len() * PQ_CUSTOMER_SUM_SIBLING_V3_BYTES,
@@ -1225,29 +1227,29 @@ impl PqCustomerReserveEntryV3 {
         if bytes.len() < CUSTOMER_ENTRY_V3_HEADER_BYTES {
             return None;
         }
-        let leaf_index = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-        let customer_tag = digest_from_bytes(&bytes[4..36])?;
+        let leaf_index = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let customer_tag = digest_from_bytes(&bytes[8..40])?;
         if customer_tag == [Fp::ZERO; 4] {
             return None;
         }
-        let balance_bits = u128::from_le_bytes(bytes[36..52].try_into().ok()?);
+        let balance_bits = u128::from_le_bytes(bytes[40..56].try_into().ok()?);
         if balance_bits > MAX_SOLVENCY_VALUE {
             return None;
         }
         let mut salt = [Fp::ZERO; 3];
         for (i, slot) in salt.iter_mut().enumerate() {
-            let start = 52 + i * 8;
+            let start = 56 + i * 8;
             let raw = u64::from_le_bytes(bytes[start..start + 8].try_into().ok()?);
             if raw >= P {
                 return None;
             }
             *slot = Fp::new(raw);
         }
-        let depth = u32::from_le_bytes(bytes[76..80].try_into().ok()?) as usize;
+        let depth = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
         if !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&depth) {
             return None;
         }
-        if (leaf_index as u64).checked_shr(depth as u32).unwrap_or(0) != 0 {
+        if leaf_index.checked_shr(depth as u32).unwrap_or(0) != 0 {
             return None;
         }
         let expected_len = CUSTOMER_ENTRY_V3_HEADER_BYTES
@@ -1278,7 +1280,8 @@ impl PqCustomerReserveEntryV3 {
         if self.customer_tag == [Fp::ZERO; 4]
             || self.balance_bits > MAX_SOLVENCY_VALUE
             || !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&self.siblings.len())
-            || (self.leaf_index as u64)
+            || self
+                .leaf_index
                 .checked_shr(self.siblings.len() as u32)
                 .unwrap_or(0)
                 != 0
@@ -1291,7 +1294,7 @@ impl PqCustomerReserveEntryV3 {
             return false;
         };
         let mut cur_sum = self.balance_bits;
-        let mut idx = self.leaf_index as u64;
+        let mut idx = self.leaf_index;
         for sib in &self.siblings {
             let merged = if (idx & 1) == 0 {
                 rpo_merge_sum_v3(&cur_hash, cur_sum, &sib.hash, sib.sum_bits)
@@ -1440,7 +1443,7 @@ impl PqCustomerTreeV3 {
             idx >>= 1;
         }
         Some(PqCustomerReserveEntryV3 {
-            leaf_index: u32::try_from(index).ok()?,
+            leaf_index: u64::try_from(index).ok()?,
             customer_tag,
             balance_bits,
             salt,
@@ -2511,20 +2514,56 @@ mod tests {
         // Non-canonical salt (`P`), zero depth, over-max depth, and trailing bytes rejected.
         let valid_bytes = carry_entries[0].to_bytes();
         let mut bad_salt = valid_bytes.clone();
-        bad_salt[52..60].copy_from_slice(&P.to_le_bytes());
+        bad_salt[56..64].copy_from_slice(&P.to_le_bytes());
         assert!(PqCustomerReserveEntryV3::from_bytes(&bad_salt).is_none());
 
         let mut bad_depth = valid_bytes.clone();
-        bad_depth[76..80].copy_from_slice(&0u32.to_le_bytes());
+        bad_depth[80..84].copy_from_slice(&0u32.to_le_bytes());
         assert!(PqCustomerReserveEntryV3::from_bytes(&bad_depth).is_none());
 
         let mut over_depth = valid_bytes.clone();
-        over_depth[76..80].copy_from_slice(&((MAX_CUSTOMER_TREE_DEPTH as u32) + 1).to_le_bytes());
+        over_depth[80..84].copy_from_slice(&((MAX_CUSTOMER_TREE_DEPTH as u32) + 1).to_le_bytes());
         assert!(PqCustomerReserveEntryV3::from_bytes(&over_depth).is_none());
 
         let mut trailing = valid_bytes;
         trailing.push(0);
         assert!(PqCustomerReserveEntryV3::from_bytes(&trailing).is_none());
+
+        // [H-01] 64-bit `leaf_index > u32::MAX` (`5_000_000_000`) at depth 34 verifies & roundtrips cleanly!
+        let large_idx: u64 = 5_000_000_000;
+        let depth = 34usize;
+        let sibs: Vec<PqCustomerSumSiblingV3> = (0..depth)
+            .map(|d| PqCustomerSumSiblingV3 {
+                hash: [Fp::new((d as u64) + 77); 4],
+                sum_bits: 100,
+            })
+            .collect();
+        let mut root_h = customer_leaf_commitment_v3(&tag_a, 500, &salt).unwrap();
+        let mut root_s = 500u128;
+        let mut idx = large_idx;
+        for sib in &sibs {
+            let (ph, ps) = if idx & 1 == 0 {
+                rpo_merge_sum_v3(&root_h, root_s, &sib.hash, sib.sum_bits).unwrap()
+            } else {
+                rpo_merge_sum_v3(&sib.hash, sib.sum_bits, &root_h, root_s).unwrap()
+            };
+            root_h = ph;
+            root_s = ps;
+            idx >>= 1;
+        }
+        let big_entry = PqCustomerReserveEntryV3 {
+            leaf_index: large_idx,
+            customer_tag: tag_a,
+            balance_bits: 500,
+            salt,
+            siblings: sibs,
+        };
+        assert!(verify_customer_inclusion_v3(&big_entry, &root_h));
+        let encoded_big = big_entry.to_bytes();
+        assert_eq!(
+            PqCustomerReserveEntryV3::from_bytes(&encoded_big),
+            Some(big_entry)
+        );
 
         // Domain separation between V2 and V3 for identical small balances.
         let v2_tree = PqCustomerTree::build(&[(tag_a, 100, salt)]).unwrap();

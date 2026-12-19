@@ -43,12 +43,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::credscript::{
-    CredScript, MAX_CREDSCRIPT_COST, MAX_CREDSCRIPT_SIGOPS, analyze_script, decode_witness_stack,
-    script_vault_lock_digest, script_vault_spend_digest,
+    CovenantEvalCtx, CredScript, CredScriptOutput, CredScriptTxContext, MAX_CREDSCRIPT_COST,
+    MAX_CREDSCRIPT_SIGOPS, analyze_script, decode_witness_stack, script_vault_lock_digest,
+    script_vault_spend_digest,
 };
 use xcr_contracts::key_rotation::may_act;
+use xcr_contracts::oracle_feeds::{ORACLE_REPORTER_BOND_BITS, compute_trimmed_median_micros};
 use xcr_crypto::Signature;
-use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_state::ledger_apply::MAX_ORACLE_AGE_SECS;
 use xcr_state::{ArchivedAccountStub, LedgerState, StoredScriptVault, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
@@ -60,6 +63,50 @@ use crate::{
 
 /// Maximum number of payout outputs permitted in a single [`NodeRpcRequest::SpendScriptVault`].
 pub const MAX_SCRIPT_VAULT_PAYOUTS: usize = 16;
+
+/// Canonical default oracle feed ID used to populate [`CovenantEvalCtx::oracle_price_bits`]
+/// during `SpendScriptVault` evaluation (`[S2-CRIT-3]`).
+pub const DEFAULT_COVENANT_ORACLE_FEED: &str = "XCR/USD";
+
+/// Resolves the deterministic on-chain median oracle price (in price micros) for
+/// [`CovenantEvalCtx::oracle_price_bits`] from `state.price_feeds` (`[S2-CRIT-3]`).
+///
+/// Prefers [`DEFAULT_COVENANT_ORACLE_FEED`] (`"XCR/USD"`) and falls back to the lexicographically
+/// first active feed that satisfies `ctx.min_oracle_quorum` funded reporters within
+/// [`MAX_ORACLE_AGE_SECS`]. Returns `None` when `ctx.now_unix == 0` or no feed meets quorum.
+pub fn covenant_oracle_price_bits(state: &LedgerState, ctx: &Ctx) -> Option<u128> {
+    if ctx.now_unix == 0 {
+        return None;
+    }
+    let eval_feed = |reps: &BTreeMap<Address, (u64, u64)>| -> Option<u128> {
+        let active: Vec<u64> = reps
+            .iter()
+            .filter(|&(rep, &(_, ts))| {
+                state
+                    .accounts
+                    .get(rep)
+                    .is_some_and(|a| a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS)
+                    && ctx.now_unix.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
+            })
+            .map(|(_, &(p, _))| p)
+            .collect();
+        if active.len() < ctx.min_oracle_quorum {
+            return None;
+        }
+        compute_trimmed_median_micros(&active).map(u128::from)
+    };
+    if let Some(reps) = state.price_feeds.get(DEFAULT_COVENANT_ORACLE_FEED)
+        && let Some(med) = eval_feed(reps)
+    {
+        return Some(med);
+    }
+    for reps in state.price_feeds.values() {
+        if let Some(med) = eval_feed(reps) {
+            return Some(med);
+        }
+    }
+    None
+}
 
 /// `LockScriptVault`: moves `amount` from the depositor's Account into a vault that only a
 /// witness for the script with `script_hash` can spend, and records that the vault was opened.
@@ -131,8 +178,21 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 }
 
 /// `SpendScriptVault`: pays an unspent vault out in full to registered Accounts, when the
-/// witness satisfies the vault's script at the seal's time.
+/// witness satisfies the vault's script (including Stage-2 covenants and v2 introspection opcodes)
+/// at the seal's time and epoch (`[S2-CRIT-3]`).
 pub fn spend(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
+    spend_with_oracle_price(chain, req, state, ctx, None)
+}
+
+/// Like [`spend`], allowing an explicit attested `oracle_price_bits` override (when `None`,
+/// resolves deterministically from `state.price_feeds` via [`covenant_oracle_price_bits`]).
+pub fn spend_with_oracle_price(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    ctx: &Ctx,
+    oracle_price_override: Option<u128>,
+) -> Outcome {
     let NodeRpcRequest::SpendScriptVault {
         vault_id,
         script_bytes,
@@ -227,8 +287,28 @@ pub fn spend(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
             "CredScript spend must leave at least min_fee in the vault",
         );
     }
+    let current_epoch = state
+        .seal_clock()
+        .map_or(state.latest_epoch.0, |c| c.epoch.0);
+    let outputs = CredScriptOutput::vec_from_payouts(payouts, Hash32::ZERO);
+    let tx_ctx = CredScriptTxContext {
+        epoch: current_epoch,
+        in_amount: existing.amount,
+        in_asset: Hash32::ZERO,
+        outputs: &outputs,
+    };
+    let oracle_price_bits =
+        oracle_price_override.or_else(|| covenant_oracle_price_bits(state, ctx));
+    let cov_ctx = CovenantEvalCtx::from_payouts(payouts, current_epoch, oracle_price_bits);
     let spend_digest = script_vault_spend_digest(chain, vault_id, payouts);
-    if !script.evaluate_payouts(&witness, &spend_digest, ctx.now_unix, payouts) {
+    if !script.evaluate_payouts_with_context(
+        &witness,
+        &spend_digest,
+        ctx.now_unix,
+        payouts,
+        Some(&tx_ctx),
+        cov_ctx.as_ref(),
+    ) {
         return reject(state, *vault_id, "CredScript predicate evaluated to false");
     }
     let mut bal_map: BTreeMap<Address, Amount> = BTreeMap::new();

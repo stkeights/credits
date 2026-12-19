@@ -613,9 +613,11 @@ pub fn own_status(
 
 /// A page of finalized plans from `start_index`. Strict "Never Inform While Alive" rule: only
 /// plans with `finalized_epoch.is_some()` are ever listed.
-pub fn finalized_legacies(start_index: u32, state: &LedgerState) -> NodeRpcResponse {
-    let total_finalized = state.finalized_legacy_owners.len().min(u32::MAX as usize) as u32;
-    let start = (start_index as usize).min(state.finalized_legacy_owners.len());
+pub fn finalized_legacies(start_index: u64, state: &LedgerState) -> NodeRpcResponse {
+    let total_finalized = state.finalized_legacy_owners.len() as u64;
+    let start = usize::try_from(start_index)
+        .unwrap_or(usize::MAX)
+        .min(state.finalized_legacy_owners.len());
     let entries =
         finalized_legacy_page(state.finalized_legacy_owners.iter().skip(start).filter_map(
             |owner| {
@@ -633,7 +635,7 @@ pub fn finalized_legacies(start_index: u32, state: &LedgerState) -> NodeRpcRespo
         ));
     NodeRpcResponse::FinalizedLegacyPage {
         total_finalized,
-        start_index: start as u32,
+        start_index: start as u64,
         entries,
     }
 }

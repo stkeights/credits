@@ -124,10 +124,14 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::Archive(ArchiveRecord::Revive { .. }) => "Archive.Revive",
         WalRecord::Archive(ArchiveRecord::Snapshot { .. }) => "Archive.Snapshot",
         WalRecord::Archive(ArchiveRecord::StateSnapshot { .. }) => "Archive.StateSnapshot",
+        WalRecord::SetPqPoolMeta { .. } => "SetPqPoolMeta",
+        WalRecord::UpsertLiquidityPoolV2 { .. } => "UpsertLiquidityPoolV2",
+        WalRecord::SetStateBondLock { .. } => "SetStateBondLock",
+        WalRecord::SetCompactedLegacies { .. } => "SetCompactedLegacies",
     }
 }
 
-const KIND_COUNT: usize = 60;
+const KIND_COUNT: usize = 64;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.

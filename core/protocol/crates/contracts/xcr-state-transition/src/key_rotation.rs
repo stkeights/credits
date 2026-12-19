@@ -59,12 +59,14 @@ use alloc::format;
 use alloc::string::ToString;
 use alloc::vec;
 use xcr_contracts::key_rotation::{
-    RotationLimits, check_escape_root_registration, check_escape_root_replacement,
-    check_key_rotation, escape_root_pop_digest, escape_sig_use_nullifier,
-    next_escape_sig_nullifier,
+    MultisigEscapePolicy, MultisigEscapeShare, RotationLimits, check_escape_root_registration,
+    check_escape_root_replacement, check_key_rotation, check_multisig_escape_registration,
+    check_multisig_escape_rotation_with_nullifiers, escape_root_pop_digest,
+    escape_root_register_digest_for, escape_sig_use_nullifier, next_escape_sig_nullifier,
 };
 use xcr_crypto::{
-    ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, RotationAuth, SignatureScheme,
+    ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, PublicKey, RotationAuth,
+    Signature, SignatureScheme,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, WalRecord};
@@ -108,6 +110,17 @@ const ALLOWED_NEW_SCHEMES: &[SignatureScheme] = &[
     SignatureScheme::SlhDsa,
     SignatureScheme::SlhDsa256s,
     SignatureScheme::HybridMlDsa87,
+];
+
+/// Post-quantum-safe destination schemes for a `HybridMultisig` account rotating via its
+/// [`MultisigEscapePolicy`] (`[C-05]`): any post-quantum single-signer fallback (`SLH-DSA-256s`,
+/// `SLH-DSA-128s/f`, `HybridMlDsa87`, `HybridSchnorr25519MlDsa65`) or a fresh `HybridMultisig`.
+const ALLOWED_MULTISIG_ESCAPE_NEW_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::HybridSchnorr25519MlDsa65,
+    SignatureScheme::SlhDsa,
+    SignatureScheme::SlhDsa256s,
+    SignatureScheme::HybridMlDsa87,
+    SignatureScheme::HybridMultisig,
 ];
 
 /// A key rotation request run in the seal of `epoch`, or `None` for any other request.
@@ -456,6 +469,190 @@ pub fn replace_escape_key(
         r.tx_id,
         r.fee,
         "escape key replaced (escape-signed)",
+    )
+}
+
+/// Registers a [`MultisigEscapePolicy`] commitment for a `HybridMultisig` account (`[C-05]`).
+#[allow(clippy::too_many_arguments)]
+pub fn register_multisig_escape_policy(
+    chain: &ChainDomain,
+    account: &Address,
+    presented_pubkey: &PublicKey,
+    policy: &MultisigEscapePolicy,
+    fee: Amount,
+    multisig_sig_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
+    let commitment = policy.commitment();
+    let tx_id = escape_root_register_digest_for(
+        chain,
+        account,
+        presented_pubkey,
+        &commitment,
+        fee,
+        policy.escape_signed_only,
+    );
+    if !ctx.key_rotation.enabled {
+        return reject(state, tx_id, NOT_ACTIVE);
+    }
+    if state.spent_nullifiers.contains(&tx_id) {
+        return unchanged(
+            state,
+            tx_id,
+            Amount::ZERO,
+            "multisig escape policy already registered",
+        );
+    }
+    if !state.accounts.contains_key(account) {
+        return reject(state, tx_id, "account not found");
+    }
+    if fee < ctx.min_fee {
+        return reject(state, tx_id, "fee below the base fee");
+    }
+    let new_bal = match debit_balance_checked(state, account, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, tx_id, err),
+    };
+    let record = match check_multisig_escape_registration(
+        chain,
+        account,
+        state.key_records.get(account),
+        presented_pubkey,
+        policy,
+        fee,
+        multisig_sig_bytes,
+    ) {
+        Ok(record) => record,
+        Err(e) => return reject(state, tx_id, &e.to_string()),
+    };
+    if state
+        .key_records
+        .iter()
+        .any(|(addr, rec)| addr != account && rec.escape_root == Some(commitment))
+    {
+        return reject(
+            state,
+            tx_id,
+            "multisig escape policy commitment is already registered to another account",
+        );
+    }
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let mut records = vec![WalRecord::SetKeyRecord {
+        tx_id: Some(tx_id),
+        address: *account,
+        record,
+        fee_burned: fs.burned,
+        account_updates: vec![(*account, new_bal)],
+    }];
+    records.extend(touch_owner_liveness(state, account, epoch));
+    Change::receipt(
+        records,
+        Some(fs),
+        tx_id,
+        fee,
+        "multisig escape policy registered",
+    )
+}
+
+/// Rotates a `HybridMultisig` account authorized by its registered [`MultisigEscapePolicy`]
+/// using [`check_multisig_escape_rotation_with_nullifiers`], persisting EVERY returned FORS
+/// escape-use, revealed-leaf, and member-slot nullifier in `WalRecord::RecordSpentNullifiers`
+/// so replaying any FORS escape share fails deterministically on-chain (`[C-05]`).
+#[allow(clippy::too_many_arguments)]
+pub fn rotate_multisig_with_escape(
+    chain: &ChainDomain,
+    account: &Address,
+    previous_pubkey: &PublicKey,
+    new_pubkey: &PublicKey,
+    generation: u32,
+    effective_epoch: EpochId,
+    policy: &MultisigEscapePolicy,
+    escape_shares: &[MultisigEscapeShare],
+    new_key_pop_sig: &Signature,
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
+    let id = KeyRotationCert::signing_digest(
+        chain,
+        account,
+        generation,
+        previous_pubkey,
+        new_pubkey,
+        effective_epoch,
+    );
+    if !ctx.key_rotation.enabled {
+        return reject(state, id, NOT_ACTIVE);
+    }
+    if !state.accounts.contains_key(account) {
+        return reject(
+            state,
+            id,
+            "the account has no Pocket here: revive an archived Pocket before changing its key",
+        );
+    }
+    if ctx.hybrid_accounts_only && !new_pubkey.scheme.is_pq_safe() {
+        return reject(
+            state,
+            id,
+            "the new key's signature scheme must be post-quantum safe on this network",
+        );
+    }
+    let limits = RotationLimits {
+        max_future_epochs: ctx.key_rotation.max_future_epochs,
+        max_age_epochs: ctx.key_rotation.max_age_epochs,
+        allowed_new_schemes: ALLOWED_MULTISIG_ESCAPE_NEW_SCHEMES,
+        escape_signed_only: ctx.key_rotation.escape_signed_only,
+    };
+    let (record, fors_nullifiers) = match check_multisig_escape_rotation_with_nullifiers(
+        chain,
+        account,
+        state.key_records.get(account),
+        previous_pubkey,
+        new_pubkey,
+        generation,
+        effective_epoch,
+        epoch,
+        &limits,
+        policy,
+        escape_shares,
+        new_key_pop_sig,
+        |nf| state.spent_nullifiers.contains(nf),
+    ) {
+        Ok(res) => res,
+        Err(e) => return reject(state, id, &e.to_string()),
+    };
+    let fee = ctx.min_fee;
+    let new_bal = match debit_balance_checked(state, account, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, id, err),
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    let mut records = vec![WalRecord::SetKeyRecord {
+        tx_id: Some(id),
+        address: *account,
+        record,
+        fee_burned: fs.burned,
+        account_updates: vec![(*account, new_bal)],
+    }];
+    if !fors_nullifiers.is_empty() {
+        records.push(WalRecord::RecordSpentNullifiers {
+            nullifiers: fors_nullifiers,
+        });
+    }
+    records.extend(touch_owner_liveness(state, account, epoch));
+    Change::receipt(
+        records,
+        Some(fs),
+        id,
+        fee,
+        format!(
+            "multisig key rotated via escape policy (change {}) for {}",
+            record.generation,
+            account.short_hex()
+        ),
     )
 }
 

@@ -42,13 +42,16 @@ use alloc::vec::Vec;
 use xcr_crypto::{MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES};
 
 use super::NodeRpcResponse;
-use super::fields::{FinalizedLegacyList, PqPoolNotesList};
+use super::fields::{CompactStealthHeader, FinalizedLegacyList, PqPoolNotesList};
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
     MAX_CANCELLABLE_SENDS_REPLY, MAX_COMPACT_HEADERS_PER_REPLY, MAX_LIMITED_KEY_QUERY,
-    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_PQ_NOTE_WIRE_BYTES,
-    MAX_PQ_NULLIFIER_QUERY, MAX_STATE_COMMITMENT_WIRE_BYTES, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE,
-    MAX_TRANSPORT_LOCATOR_RECORD_BYTES, MAX_TRANSPORT_LOCATORS_REPLY,
+    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_OMR_DIGEST_BYTES,
+    MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES,
+    MAX_PQ_NULLIFIER_QUERY, MAX_RECURSIVE_CHECKPOINT_BYTES, MAX_STATE_COMMITMENT_WIRE_BYTES,
+    MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
+    MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
+    MAX_TRANSPORT_LOCATORS_REPLY,
 };
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
@@ -112,7 +115,7 @@ wire_table! {
     18 => AssetPortfolio { assets: List32(0..=64, (Hash, Str(256), U64, U8, U64)) },
     19 => SupplyAndContractsSummary {
         accounts_total: Amt, stealth_utxos_total: Amt, locked_contracts_total: Amt,
-        circulating_supply: Amt, total_burned: Amt, delta_conserved: Flag, open_script_vaults: U32,
+        circulating_supply: Amt, total_burned: Amt, delta_conserved: Flag, open_script_vaults: U64,
         group_pledges: List32(0..=64, (Hash, Str(256), Amt, Amt, U64, U8)),
     },
     20 => OrderBookSnapshot { orders: List32(0..=64, (Hash, Addr, Hash, Flag, U64, U128, Amt)) },
@@ -127,7 +130,7 @@ wire_table! {
         endorsements: List32(0..=64, (Hash, Addr, Addr, Str(256), Hash, U64, Flag)),
     },
     23 => PollSnapshot {
-        total_delegates: U32,
+        total_delegates: U64,
         polls: List32(0..=64, (Hash, Str(256), Str(256), U64, U128, U128, U128, U64)),
     },
     25 => PoolsAndPricesSnapshot {
@@ -167,7 +170,7 @@ wire_table! {
     110 => VaultInfo(vault: Vault),
     111 => LegacyOwnerStatus(status: OwnerStatus),
     112 => FinalizedLegacyPage {
-        total_finalized: U32, start_index: U32,
+        total_finalized: U64, start_index: U64,
         entries: FinalizedLegacyList,
     },
     // Node releases and self-update (records in `rpc_node_update.rs`).
@@ -218,7 +221,7 @@ wire_table! {
         ),
     },
     146 => LocalityBridgeStatus {
-        accepted: Flag, nullifier: Hash, pending_outbox: U32, delivered_count: U32,
+        accepted: Flag, nullifier: Hash, pending_outbox: U64, delivered_count: U64,
         message: Str(MAX_LOCALITY_STATUS_MESSAGE_BYTES),
     },
     147 => StealthOutputsV3 {
@@ -249,6 +252,70 @@ wire_table! {
         next_seq: U64,
         total_seq: U64,
         has_more: Flag,
+    },
+    // 1B-user / 1,000-year wallet, OMR, and recursive checkpoint responses
+    // (`[S5-E2]`, `[S5-E3]`, `[S5-E4]`, `[S5-E6]`, `[E-07]`).
+    150 => PoolWitnesses {
+        era: U32,
+        root: Raw,
+        total_notes: U64,
+        witnesses: List8(
+            0..=MAX_POOL_WITNESS_POSITIONS,
+            (U64, Hash, List8(0..=MAX_POOL_WITNESS_DEPTH, Hash)),
+        ),
+    },
+    151 => StealthHeadersSince {
+        headers: List16(0..=MAX_STEALTH_HEADERS_PER_PAGE, CompactStealthHeader),
+        next_seq: U64,
+        total_seq: U64,
+        has_more: Flag,
+    },
+    152 => StealthAnnouncementsBySeq {
+        records: List8(
+            0..=MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ,
+            (
+                U64,
+                (
+                    Addr,
+                    Amt,
+                    Raw,
+                    U8,
+                    Bytes(92),
+                    Kem,
+                    Raw,
+                    Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
+                ),
+            ),
+        ),
+    },
+    153 => FinalizedLegacyByOwner {
+        owner: Addr,
+        total_matching: U64,
+        next_cursor: U64,
+        has_more: Flag,
+        entries: FinalizedLegacyList,
+    },
+    154 => OmrHintAck {
+        accepted: Flag,
+        hint_id: Hash,
+        ready_at_epoch: U64,
+        message: Str(256),
+    },
+    155 => OmrDigestResponse {
+        found: Flag,
+        hint_id: Hash,
+        covered_from_epoch: U64,
+        covered_to_epoch: U64,
+        digest_bytes: Bytes(MAX_OMR_DIGEST_BYTES),
+    },
+    156 => RecursiveCheckpoint {
+        found: Flag,
+        proof_suite_id: U8,
+        from_epoch: U64,
+        to_epoch: U64,
+        state_root: Hash,
+        committee_root: Hash,
+        checkpoint_bytes: Bytes(MAX_RECURSIVE_CHECKPOINT_BYTES),
     },
 }
 

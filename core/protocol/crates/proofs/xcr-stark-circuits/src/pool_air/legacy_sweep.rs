@@ -86,6 +86,37 @@ pub struct LegacySweepInput {
     pub lsk: [Fp; 4],
 }
 
+impl LegacySweepInput {
+    /// Splits a 64-bit global note position (`> u32::MAX` supported cleanly for Era 1+) into
+    /// `(era, LegacySweepInput)`, returning `None` if `global_position` exceeds [`MAX_NOTE_ERA`].
+    pub fn from_global_position(
+        note: Note,
+        global_position: u64,
+        path: Vec<Digest>,
+        ak: Digest,
+        nk: [Fp; 4],
+        lsk: [Fp; 4],
+    ) -> Option<(u32, Self)> {
+        let (era, position) = crate::pool::split_global_position(global_position)?;
+        Some((
+            era,
+            Self {
+                note,
+                position,
+                path,
+                ak,
+                nk,
+                lsk,
+            },
+        ))
+    }
+
+    #[inline]
+    pub const fn global_position(&self, era: u32) -> u64 {
+        crate::pool::global_position(era, self.position)
+    }
+}
+
 impl core::fmt::Debug for LegacySweepInput {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LegacySweepInput")

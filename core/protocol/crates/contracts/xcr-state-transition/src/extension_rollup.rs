@@ -45,8 +45,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::extension_rollup::{
-    ExtensionBatchSubmission, ExtensionRegistryEntry, MAX_WITHDRAWALS,
-    check_turnstile_conservation, extension_batch_digest,
+    ExtensionBatchSubmission, ExtensionDaCommitment, ExtensionRegistryEntry, MAX_WITHDRAWALS,
+    check_turnstile_conservation, extension_batch_digest, extension_batch_digest_with_da,
 };
 pub use xcr_contracts::extension_rollup::{
     PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_RECURSIVE_STARK,
@@ -59,6 +59,7 @@ use xcr_stark::recursive::{
 };
 use xcr_stark::{Fp, StarkParams, StarkProof384, verify_384};
 use xcr_state::{ArchivedAccountStub, LedgerState, WalRecord};
+use xcr_wire_protocol::shred::{Da2DCellSample, MAX_DA_2D_K};
 
 use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
 use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject};
@@ -265,6 +266,194 @@ pub fn submit_extension_batch(
     )
 }
 
+/// Verifies a slice of 2D Cauchy Reed-Solomon [`Da2DCellSample`] proofs against an
+/// [`ExtensionDaCommitment`] (`[E-07]`):
+/// - `da` must be valid and non-empty.
+/// - `1 <= matrix_k <= MAX_DA_2D_K` and `usize::from(da.shred_count) == 4 * matrix_k * matrix_k`.
+/// - Every provided sample must pass `O(log k)` verification against `da.blob_commitment`.
+pub fn verify_extension_da_samples(
+    da: &ExtensionDaCommitment,
+    matrix_k: usize,
+    samples: &[Da2DCellSample],
+) -> bool {
+    if !da.is_valid()
+        || da.is_empty()
+        || matrix_k == 0
+        || matrix_k > MAX_DA_2D_K
+        || samples.is_empty()
+    {
+        return false;
+    }
+    let expected_shreds = 4usize.saturating_mul(matrix_k).saturating_mul(matrix_k);
+    if usize::from(da.shred_count) != expected_shreds {
+        return false;
+    }
+    samples
+        .iter()
+        .all(|s| s.verify(&da.blob_commitment.0, matrix_k))
+}
+
+/// Canonical wire encoder for a `ConsensusTx` (`OP_VERIFY_EXTENSION_BATCH`) payload carrying an
+/// [`ExtensionBatchSubmission`] and an optional [`ExtensionDaCommitment`].
+pub fn encode_extension_batch_payload(
+    submission: &ExtensionBatchSubmission,
+    da: Option<&ExtensionDaCommitment>,
+) -> Result<Vec<u8>, &'static str> {
+    if submission.withdrawals.len() > MAX_EXTENSION_BATCH_WITHDRAWALS.min(MAX_WITHDRAWALS) {
+        return Err("too many withdrawals in extension batch");
+    }
+    let mut out = Vec::with_capacity(submission.encoded_len_hint() + 40);
+    out.extend_from_slice(submission.extension_id.as_bytes());
+    out.extend_from_slice(&submission.batch_nonce.to_le_bytes());
+    out.extend_from_slice(submission.prev_state_root.as_bytes());
+    out.extend_from_slice(submission.new_state_root.as_bytes());
+    out.push(submission.proof_suite_id);
+    out.extend_from_slice(&(submission.withdrawals.len() as u32).to_le_bytes());
+    for (recipient, asset_id, amount) in &submission.withdrawals {
+        out.extend_from_slice(recipient.as_bytes());
+        out.extend_from_slice(asset_id.as_bytes());
+        out.extend_from_slice(&amount.bits().to_le_bytes());
+    }
+    let proof_len =
+        u32::try_from(submission.proof.len()).map_err(|_| "extension proof exceeds u32")?;
+    out.extend_from_slice(&proof_len.to_le_bytes());
+    out.extend_from_slice(&submission.proof);
+    match da {
+        None => out.push(0),
+        Some(c) => {
+            out.push(1);
+            out.extend_from_slice(&c.encode());
+        }
+    }
+    Ok(out)
+}
+
+/// Canonical wire decoder for [`encode_extension_batch_payload`].
+pub fn decode_extension_batch_payload(
+    bytes: &[u8],
+) -> Option<(ExtensionBatchSubmission, Option<ExtensionDaCommitment>)> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let extension_id = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
+    let batch_nonce = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+    let prev_state_root = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
+    let new_state_root = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
+    let proof_suite_id = take(&mut pos, 1)?[0];
+    let w_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+    if w_count > MAX_EXTENSION_BATCH_WITHDRAWALS.min(MAX_WITHDRAWALS) {
+        return None;
+    }
+    let mut withdrawals = Vec::with_capacity(w_count);
+    for _ in 0..w_count {
+        let recipient = Address::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
+        let asset_id = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
+        let amount = Amount::from_bits(u128::from_le_bytes(take(&mut pos, 16)?.try_into().ok()?));
+        withdrawals.push((recipient, asset_id, amount));
+    }
+    let proof_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+    if proof_len > xcr_contracts::consensus_tx::MAX_CONSENSUS_PAYLOAD_BYTES {
+        return None;
+    }
+    let proof = take(&mut pos, proof_len)?.to_vec();
+    let has_da = take(&mut pos, 1)?[0];
+    let da = match has_da {
+        0 => None,
+        1 => Some(ExtensionDaCommitment::decode(take(
+            &mut pos,
+            ExtensionDaCommitment::ENCODED_LEN,
+        )?)?),
+        _ => return None,
+    };
+    if pos != bytes.len() {
+        return None;
+    }
+    Some((
+        ExtensionBatchSubmission {
+            extension_id,
+            batch_nonce,
+            prev_state_root,
+            new_state_root,
+            withdrawals,
+            proof_suite_id,
+            proof,
+        },
+        da,
+    ))
+}
+
+/// Validates and settles an extension-rollup batch bound to a 2D Cauchy RS
+/// [`ExtensionDaCommitment`] (`[E-07]`) using the protocol's active STARK verifier.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_extension_batch_with_da(
+    chain: &ChainDomain,
+    submission: &ExtensionBatchSubmission,
+    da: &ExtensionDaCommitment,
+    matrix_k: Option<usize>,
+    da_samples: &[Da2DCellSample],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    submit_extension_batch_with_da_and_verifier(
+        chain,
+        submission,
+        da,
+        matrix_k,
+        da_samples,
+        state,
+        ctx,
+        |suite_id, batch_digest, proof| {
+            verify_extension_stark_proof(suite_id, &submission.prev_state_root, batch_digest, proof)
+        },
+    )
+}
+
+/// Like [`submit_extension_batch_with_da`], taking an explicit proof verification closure.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_extension_batch_with_da_and_verifier<F>(
+    chain: &ChainDomain,
+    submission: &ExtensionBatchSubmission,
+    da: &ExtensionDaCommitment,
+    matrix_k: Option<usize>,
+    da_samples: &[Da2DCellSample],
+    state: &LedgerState,
+    ctx: &Ctx,
+    verify_proof: F,
+) -> Outcome
+where
+    F: FnOnce(u8, &Hash32, &[u8]) -> bool,
+{
+    if !da.is_valid() {
+        return reject(
+            state,
+            submission.extension_id,
+            "invalid ExtensionDaCommitment",
+        );
+    }
+    if !da.is_empty() {
+        let Some(k) = matrix_k else {
+            return reject(
+                state,
+                submission.extension_id,
+                "2D DA matrix dimension k required for non-empty ExtensionDaCommitment",
+            );
+        };
+        if !verify_extension_da_samples(da, k, da_samples) {
+            return reject(
+                state,
+                submission.extension_id,
+                "2D Cauchy RS DA cell sample verification failed",
+            );
+        }
+    }
+    let batch_digest = extension_batch_digest_with_da(chain, submission, da);
+    submit_extension_batch_inner(chain, submission, batch_digest, state, ctx, verify_proof)
+}
+
 /// Validates and applies an extension-rollup batch submission using `verify_proof` for the
 /// registered proof suite, strictly enforcing monotonic `batch_nonce`, `spent_nullifiers` replay
 /// protection, weight-scaled fee payment, [`check_turnstile_conservation`], and atomic turnstile
@@ -272,6 +461,21 @@ pub fn submit_extension_batch(
 pub fn submit_extension_batch_with_verifier<F>(
     chain: &ChainDomain,
     submission: &ExtensionBatchSubmission,
+    state: &LedgerState,
+    ctx: &Ctx,
+    verify_proof: F,
+) -> Outcome
+where
+    F: FnOnce(u8, &Hash32, &[u8]) -> bool,
+{
+    let batch_digest = extension_batch_digest(chain, submission);
+    submit_extension_batch_inner(chain, submission, batch_digest, state, ctx, verify_proof)
+}
+
+fn submit_extension_batch_inner<F>(
+    _chain: &ChainDomain,
+    submission: &ExtensionBatchSubmission,
+    batch_digest: Hash32,
     state: &LedgerState,
     ctx: &Ctx,
     verify_proof: F,
@@ -314,7 +518,6 @@ where
             "too many withdrawals in extension batch",
         );
     }
-    let batch_digest = extension_batch_digest(chain, submission);
     if state.spent_nullifiers.contains(&batch_digest) {
         return reject(
             state,

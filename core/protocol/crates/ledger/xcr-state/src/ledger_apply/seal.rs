@@ -43,6 +43,14 @@ use crate::state_leaves::{account_leaf_hash, miner_balance_leaf_hash};
 
 impl LedgerState {
     pub(super) fn apply_open_seal(&mut self, epoch: EpochId, time_unix: u64) {
+        // `[C-06]`: deterministically consume and clear `epoch_mutated_keys` whenever a seal
+        // advances to a new epoch so per-epoch mutation tracking never leaks across epochs.
+        if let Some(prev) = self.seal_clock
+            && epoch > prev.epoch
+            && !self.epoch_mutated_keys.is_empty()
+        {
+            let _ = self.take_epoch_state_diff_root();
+        }
         self.seal_clock = Some(crate::account_spending::SealClock::at(epoch, time_unix));
     }
 
@@ -88,18 +96,25 @@ impl LedgerState {
         }
         if let Some(sp) = self.accounts.get_mut(&sender) {
             let old_bal = sp.state.balance;
+            let old_touched = sp.state.last_touched_epoch;
             let old_h = account_leaf_hash(&sender, &sp.public_key, &sp.state);
             sp.state.nonce = new_nonce;
             sp.state.balance = new_balance;
             sp.state.daily_spent = new_daily_spent;
             sp.state.current_day = day_index;
             sp.state.touch(epoch);
+            let new_touched = sp.state.last_touched_epoch;
             self.accounts_total_bits =
                 self.accounts_total_bits - old_bal.bits() + new_balance.bits();
             if update_acc {
                 let new_h = account_leaf_hash(&sender, &sp.public_key, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
             }
+            self.update_dormancy_index(
+                sender,
+                Some((old_bal, old_touched)),
+                Some((new_balance, new_touched)),
+            );
         }
         if !stealth_amount.is_zero() {
             self.add_stealth_utxo_mem(recipient_stealth, stealth_amount, update_acc);
@@ -219,10 +234,13 @@ impl LedgerState {
         self.circulating_supply = next_circulating;
         self.total_burned = next_burned;
         for (addr, new_amt) in next_miner_balances {
-            let old_amt = self
-                .miner_balances
-                .insert(addr, new_amt)
-                .unwrap_or(Amount::ZERO);
+            let old_amt = if new_amt.is_zero() {
+                self.miner_balances.remove(&addr).unwrap_or(Amount::ZERO)
+            } else {
+                self.miner_balances
+                    .insert(addr, new_amt)
+                    .unwrap_or(Amount::ZERO)
+            };
             self.miner_balances_total_bits =
                 self.miner_balances_total_bits - old_amt.bits() + new_amt.bits();
             if update_acc && new_amt != old_amt {

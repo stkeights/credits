@@ -68,13 +68,31 @@ pub use association_set_air::{
     prove_clean_origin, verify_clean_origin,
 };
 pub use pool::{
-    ASSET_CM_DOMAIN, ASSET_ID_DOMAIN, COMPACT_NOTE_HEADER_BYTES, CompactNoteHeader,
-    DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EraCompactionPolicy, MAX_ASSET_MEMO_BYTES,
+    ASSET_CM_DOMAIN, ASSET_ID_DOMAIN, BackupNoteTree384, COMPACT_NOTE_HEADER_BYTES,
+    CompactNoteHeader, DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EMERGENCY_EXIT_M31_AIR_ID,
+    EmergencyExitM31Air, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
+    EmergencyExitWitness, EraCompactionPolicy, M31Digest, MAX_ASSET_MEMO_BYTES,
     RETIRED_ERA_ARCHIVE_DOMAIN, RETIRED_ERA_ARCHIVE_ROOT_BYTES, RetiredEraArchiveRoot,
-    asset_digest, compact_view_tag, create_note_v3_with_asset, create_note_with_asset,
-    note_commitment_with_asset,
+    SunsetTrigger, TurnstileSunsetCondition, asset_digest, backup_note_commitment,
+    backup_root_from_path_u64, compact_view_tag, create_note_v3_with_asset, create_note_with_asset,
+    derive_emergency_m31_keys, m31_exit_nullifier, m31_owner_commitment,
+    note_commitment_with_asset, nullifier_global, prove_emergency_exit,
+    prove_emergency_exit_with_params, split_global_position, verify_emergency_exit,
+    verify_emergency_exit_with_params,
 };
-pub use pool_tx::{build_pool_tx_pq128_asset, build_pool_tx_pq128_asset_in_era};
+pub use pool_air::{
+    ERA_MIGRATION_REVIVAL_AIR_ID, ERA_MIGRATION_REVIVAL_STATEMENT_BYTES, EraMigrationRevivalAir,
+    EraMigrationRevivalProof, EraMigrationRevivalStatement, EraMigrationRevivalWitness,
+    GlobalSpendInput, MAX_REVIVAL_GAP_DEPTH, NullifierGapWitness, REVIVAL_GAP_LEAF_DOMAIN,
+    REVIVAL_NF_DOMAIN, RetiredEraNullifierSet, compute_revival_nullifier,
+    prove_era_migration_revival, prove_era_migration_revival_pq128,
+    prove_era_migration_revival_with_suite, prove_spend_global, prove_spend_pq128_global,
+    revival_gap_leaf, revival_nullifier_key, spend_trace_global, verify_era_migration_revival,
+};
+pub use pool_tx::{
+    build_pool_tx_global, build_pool_tx_pq128_asset, build_pool_tx_pq128_asset_in_era,
+    build_pool_tx_pq128_global,
+};
 pub use pq_reserves::{
     MAX_SOLVENCY_VALUE, PQ_CUSTOMER_SUM_SIBLING_V3_BYTES, PQ_RES_LEAF_DOMAIN_V3,
     PQ_RES_NODE_DOMAIN_V3, PQ_RES_SUM_DOMAIN_V3, PQ_SOLVENCY_DOMAIN_V3,

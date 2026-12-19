@@ -316,6 +316,6 @@ pub fn summary(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome 
         .collect();
     Outcome::Answer(NodeRpcResponse::PollSnapshot {
         polls,
-        total_delegates: distinct_delegates.len() as u32,
+        total_delegates: distinct_delegates.len() as u64,
     })
 }

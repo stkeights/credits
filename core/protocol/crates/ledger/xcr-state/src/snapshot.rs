@@ -416,19 +416,38 @@ impl LedgerState {
                 });
             }
         }
+        // Emit decoupled shielded-pool metadata (`total_notes`, `active_era`, `note_acc`,
+        // `backup_root_384`, retired era roots, revival nullifiers) AFTER `SnapshotPqPool` so
+        // replay sets exact `pq_pool_total_notes` even when old notes were pruned from hot RAM.
+        self.push_pq_pool_meta_snapshot(&mut out);
         if let Some(anchor_tx) = anchor {
             for pool in self.liquidity_pools.values() {
                 if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0
                 {
-                    out.push(WalRecord::UpsertLiquidityPool {
-                        tx_id: anchor_tx,
-                        pool: Some(pool.clone()),
-                        lp_updates: Vec::new(),
-                        order_updates: Vec::new(),
-                        asset_updates: Vec::new(),
-                        account_updates: Vec::new(),
-                        fee_burned: Amount::ZERO,
-                    });
+                    match pool.curve {
+                        xcr_contracts::amm_pools::PoolCurve::ConstantProduct => {
+                            out.push(WalRecord::UpsertLiquidityPool {
+                                tx_id: anchor_tx,
+                                pool: Some(pool.clone()),
+                                lp_updates: Vec::new(),
+                                order_updates: Vec::new(),
+                                asset_updates: Vec::new(),
+                                account_updates: Vec::new(),
+                                fee_burned: Amount::ZERO,
+                            });
+                        }
+                        xcr_contracts::amm_pools::PoolCurve::StableSwap { .. } => {
+                            out.push(WalRecord::UpsertLiquidityPoolV2 {
+                                tx_id: anchor_tx,
+                                pool: Some(pool.clone()),
+                                lp_updates: Vec::new(),
+                                order_updates: Vec::new(),
+                                asset_updates: Vec::new(),
+                                account_updates: Vec::new(),
+                                fee_burned: Amount::ZERO,
+                            });
+                        }
+                    }
                 }
             }
             let live_lp: Vec<(Address, Hash32, u64)> = self
@@ -525,6 +544,8 @@ impl LedgerState {
         self.push_extensions_snapshot(&mut out);
         self.push_extension_locked_snapshot(&mut out);
         self.push_swap_offers_snapshot(&mut out);
+        self.push_state_bond_locks_snapshot(&mut out);
+        self.push_compacted_legacies_snapshot(&mut out);
 
         out
     }
@@ -793,6 +814,13 @@ impl<'a> DebitOverlay<'a> {
                 asset_updates,
                 account_updates,
                 ..
+            }
+            | WalRecord::UpsertLiquidityPoolV2 {
+                lp_updates,
+                order_updates,
+                asset_updates,
+                account_updates,
+                ..
             } => {
                 for &(owner, asset_id, shares) in lp_updates {
                     self.amm_lp_shares.insert((owner, asset_id), shares);
@@ -947,7 +975,10 @@ impl<'a> DebitOverlay<'a> {
             | WalRecord::SnapshotPqPool { .. }
             | WalRecord::RecordPayoutRoot { .. }
             | WalRecord::RecordArchivedBatchRoot { .. }
-            | WalRecord::RecordHolderTallyRoot { .. } => {}
+            | WalRecord::RecordHolderTallyRoot { .. }
+            | WalRecord::SetPqPoolMeta { .. }
+            | WalRecord::SetStateBondLock { .. }
+            | WalRecord::SetCompactedLegacies { .. } => {}
         }
     }
 }
@@ -1121,6 +1152,12 @@ fn collect_debited_accounts<S: DebitStateLookup>(
             order_updates,
             asset_updates,
             ..
+        }
+        | WalRecord::UpsertLiquidityPoolV2 {
+            lp_updates,
+            order_updates,
+            asset_updates,
+            ..
         } => {
             for (owner, asset_id, new_lp) in lp_updates {
                 if *new_lp < state.lp_shares(owner, asset_id) && state.has_account(owner) {
@@ -1276,7 +1313,10 @@ fn collect_debited_accounts<S: DebitStateLookup>(
         | WalRecord::SnapshotPqPool { .. }
         | WalRecord::RecordPayoutRoot { .. }
         | WalRecord::RecordArchivedBatchRoot { .. }
-        | WalRecord::RecordHolderTallyRoot { .. } => {}
+        | WalRecord::RecordHolderTallyRoot { .. }
+        | WalRecord::SetPqPoolMeta { .. }
+        | WalRecord::SetStateBondLock { .. }
+        | WalRecord::SetCompactedLegacies { .. } => {}
     }
 }
 
@@ -1805,6 +1845,7 @@ mod tests {
                     reserve_xcr: Amount::from_bits(50_000),
                     reserve_asset: 500,
                     total_lp_shares: 1_000,
+                    curve: xcr_contracts::amm_pools::PoolCurve::ConstantProduct,
                 }),
                 lp_updates: vec![(alice.address(), asset, 1_000)],
                 order_updates: Vec::new(),

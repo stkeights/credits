@@ -65,8 +65,6 @@ use xcr_codec::hex::{hex_decode_array, hex_encode};
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
-use crate::keys::ACCOUNT_SCHEME;
-
 /// What a registration asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopilotChange {
@@ -256,7 +254,7 @@ impl core::fmt::Display for CopilotRegisterError {
 
 fn check_copilot_key(owner: &Address, change: &CopilotChange) -> Result<(), CopilotRegisterError> {
     if let CopilotChange::Set(pk) = change {
-        if pk.scheme != ACCOUNT_SCHEME {
+        if !pk.scheme.is_quantum_safe_account() {
             return Err(CopilotRegisterError::UnsupportedKey);
         }
         if pk.to_address() == *owner {
@@ -473,11 +471,11 @@ pub fn copilot_key_code(copilot_pubkey: &PublicKey) -> String {
     format!("{COPILOT_KEY_PREFIX}{}", hex_encode(&raw))
 }
 
-/// Reads a [`copilot_key_code`]. `None` if it is malformed or not a hybrid account key.
+/// Reads a [`copilot_key_code`]. `None` if it is malformed or not a stateless PQ account key.
 pub fn parse_copilot_key_code(code: &str) -> Option<PublicKey> {
     let raw = hex_decode_array::<33>(code.trim().strip_prefix(COPILOT_KEY_PREFIX)?)?;
     let scheme = SignatureScheme::from_u8(raw[0])?;
-    (scheme == ACCOUNT_SCHEME).then_some(PublicKey {
+    scheme.is_quantum_safe_account().then_some(PublicKey {
         scheme,
         merkle_root: Hash32::from_bytes(raw[1..].try_into().ok()?),
     })

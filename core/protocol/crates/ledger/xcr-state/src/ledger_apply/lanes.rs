@@ -54,16 +54,20 @@ impl LedgerState {
         update_acc: bool,
     ) {
         if let Some((owner, lane_id, new_seq)) = lane_update {
-            let old_seq = self.lane_nonces.insert((owner, lane_id), new_seq);
+            let old_seq = if new_seq == 0 {
+                self.lane_nonces.remove(&(owner, lane_id))
+            } else {
+                self.lane_nonces.insert((owner, lane_id), new_seq)
+            };
             if update_acc {
                 let old_h = old_seq.map(|os| lane_leaf_hash(&owner, lane_id, os));
-                let new_h = lane_leaf_hash(&owner, lane_id, new_seq);
-                self.state_tree.replace(old_h.as_ref(), Some(new_h));
+                let new_h = (new_seq > 0).then(|| lane_leaf_hash(&owner, lane_id, new_seq));
+                self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }
         self.apply_dex_and_asset_updates(order_updates, asset_updates, update_acc);
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.finalized_txs.insert(tx_id);
+        self.record_finalized_tx(tx_id);
     }
 }

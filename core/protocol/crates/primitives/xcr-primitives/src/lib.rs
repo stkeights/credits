@@ -102,6 +102,14 @@ pub const FEE_ENDURANCE_SHARE_BPS: u64 = 1_500;
 /// Exponential per-epoch drip divisor for `SecurityEndurancePool` (`525,600` 1-min epochs = 1 year).
 pub const ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS: u64 = 525_600;
 
+/// Suite-agile single-signer post-quantum signature ceiling (`36,864` bytes = 36 KiB).
+///
+/// Sized above NIST Level-5 `SLH-DSA-SHAKE-256s` (`29,857 B` = `tag (1) || pk (64) || sig (29,792)`),
+/// `SLH-DSA-SHAKE-128f` (`17,089 B`), `SLH-DSA-SHAKE-128s` (`7,857 B`), `HybridMlDsa87` (`7,317 B`),
+/// `HybridMlDsa65` (`5,359 B`), and post-lattice stealth claim envelopes so BFT, EdgeRelay, Archival,
+/// Release, Handshake, and Stealth paths never wire-reject hash-based migration suites (`[E-04]`).
+pub const MAX_AGILE_SIG_BYTES: usize = 36_864;
+
 pub mod account_state;
 mod amount;
 mod chain_domain;

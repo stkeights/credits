@@ -260,24 +260,42 @@ pub fn derive_epoch_difficulty_q8(
     }
     cpu_q8s.sort_unstable_by(|a, b| b.cmp(a));
     if cpu_q8s.len() >= DEFAULT_TARGET_EPOCH_SHARES {
-        // Target `DEFAULT_TARGET_EPOCH_SHARES` (`192`) directly (`-0.25 bits` margin so mean stays ~192
-        // instead of blending halfway back to `floor_q8`, which admitted ~427 shares at 10k nodes).
+        // Target `DEFAULT_TARGET_EPOCH_SHARES` (`192`) directly (`-0.25 bits` margin so mean stays ~192).
+        // [H-03] When recovering from a post-blackout epoch whose 192nd share is still below
+        // `floor_q8`, ramp smoothly upward by `+0.25 bits/epoch` toward `floor_q8` instead of
+        // snapping `+3..+10 bits` in one step and re-triggering a Dead-Man stall.
         let cutoff_q8 = cpu_q8s[DEFAULT_TARGET_EPOCH_SHARES - 1];
-        return cutoff_q8
-            .saturating_sub(DIFFICULTY_Q8_ONE_BIT / 4)
-            .max(floor_q8);
+        let target_q8 = cutoff_q8.saturating_sub(DIFFICULTY_Q8_ONE_BIT / 4);
+        if target_q8 < floor_q8 {
+            return cutoff_q8
+                .saturating_add(DIFFICULTY_Q8_ONE_BIT / 4)
+                .min(floor_q8)
+                .max(EMERGENCY_DIFFICULTY_FLOOR_Q8);
+        }
+        return target_q8;
     }
     let weakest_sealed = *cpu_q8s.last().unwrap_or(&floor_q8);
-    if cpu_q8s.len() < LOW_MINER_SHARE_BAND && weakest_sealed < floor_q8 {
-        // Post-blackout / tiny-bootstrap mesh: if the previous seal already needed silence decay
-        // below `floor_q8`, preserve that emergency level (`-0.25 bits`, floored at `3 bits`) so
-        // surviving laptops continue sealing every minute without repeated stalls.
+    if weakest_sealed < floor_q8 {
+        // [H-03] Post-blackout / small-mesh continuity across ALL `1..191` surviving laptops
+        // (eliminating the `16..191`-laptop sawtooth snap back to `floor_q8`!):
+        // - `< LOW_MINER_SHARE_BAND` (`< 16`): gentle `-0.25 bits/epoch` ease down to emergency floor.
+        // - `16..191`: damped proportional ease (`0` at 191 shares down to `-0.25 bits` at 16 shares)
+        //   floored at `EMERGENCY_DIFFICULTY_FLOOR_Q8` so 16..191 laptops keep steady 60-second
+        //   liveness without oscillating between emergency decay and `floor_q8`.
+        let max_damped_drop = u64::from(DIFFICULTY_Q8_ONE_BIT / 4);
+        let damped_drop_q8 = if cpu_q8s.len() < LOW_MINER_SHARE_BAND {
+            max_damped_drop as u32
+        } else {
+            let span = (DEFAULT_TARGET_EPOCH_SHARES - LOW_MINER_SHARE_BAND) as u64;
+            let deficit = (DEFAULT_TARGET_EPOCH_SHARES - cpu_q8s.len()) as u64;
+            ((max_damped_drop * deficit) / span.max(1)) as u32
+        };
         return weakest_sealed
-            .saturating_sub(DIFFICULTY_Q8_ONE_BIT / 4)
+            .saturating_sub(damped_drop_q8)
             .max(EMERGENCY_DIFFICULTY_FLOOR_Q8);
     }
     // CONS-10: Sparse window (`1 <= cpu_q8s.len() < DEFAULT_TARGET_EPOCH_SHARES` with parent
-    // shares above `floor_q8`): linearly interpolate the downward drop from `-0.25` bits at
+    // shares at or above `floor_q8`): linearly interpolate the downward drop from `-0.25` bits at
     // `DEFAULT_TARGET_EPOCH_SHARES` down to `-1.00` bit ([`MAX_SPARSE_EPOCH_DROP_Q8`]) at 1 share,
     // eliminating the 0.75-bit cliff discontinuity between 191 and 192 shares.
     let target = DEFAULT_TARGET_EPOCH_SHARES as u64;
@@ -291,9 +309,9 @@ pub fn derive_epoch_difficulty_q8(
 }
 
 /// Derives the epoch's `Q8.8` PoNC admission difficulty with an upward difficulty step cap
-/// ([`MAX_UPWARD_EPOCH_STEP_Q8`]) relative to `prev_difficulty_q8` (`SR-16`), and ensures a
-/// sparse epoch (`< DEFAULT_TARGET_EPOCH_SHARES` CPU shares) can never *raise* difficulty above
-/// `prev_difficulty_q8`.
+/// ([`MAX_UPWARD_EPOCH_STEP_Q8`]) relative to `prev_difficulty_q8` (`SR-16`, `[H-03]`), and
+/// ensures a sparse epoch (`< DEFAULT_TARGET_EPOCH_SHARES` CPU shares) can never *raise*
+/// difficulty above `prev_difficulty_q8`.
 pub fn derive_epoch_difficulty_bounded_q8(
     rules: &ProtocolRules,
     prev_difficulty_q8: Option<u32>,
@@ -314,12 +332,9 @@ pub fn derive_epoch_difficulty_bounded_q8(
         // A sparse epoch must never raise difficulty above the prior epoch's target.
         return raw.min(prev_q8);
     }
-    let floor_q8 = rules
-        .min_cpu_zero_bits
-        .saturating_mul(DIFFICULTY_Q8_ONE_BIT);
-    let ceiling_q8 = prev_q8
-        .max(floor_q8)
-        .saturating_add(MAX_UPWARD_EPOCH_STEP_Q8);
+    // [H-03] Always bound upward recovery to `+MAX_UPWARD_EPOCH_STEP_Q8` (`+1.00 bit/epoch`)
+    // directly from `prev_q8` without snapping up via `.max(floor_q8)`.
+    let ceiling_q8 = prev_q8.saturating_add(MAX_UPWARD_EPOCH_STEP_Q8);
     raw.min(ceiling_q8)
 }
 
@@ -818,5 +833,95 @@ mod tests {
         let devnet = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let mut dag_dev = new_share_dag_with_history(&devnet, EpochId(1), Hash32([0x01; 32]), &[]);
         assert!(dag_dev.submit_share(relay_share).is_err());
+    }
+
+    #[test]
+    fn h03_post_blackout_16_to_191_laptops_recover_smoothly_without_sawtooth_stalls() {
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let rules = *schedule.rules_at(EpochId(0));
+        let floor_q8 = rules.min_cpu_zero_bits * DIFFICULTY_Q8_ONE_BIT; // 13 * 256 = 3328
+        let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x7c; 32]);
+        let pk = kp.public_key();
+
+        let make_at_bits =
+            |n: usize, zero_bits: u32| -> Vec<(ComputeShare, PublicKey, PublicKey)> {
+                let mut digest = [0xffu8; 32];
+                let full_bytes = (zero_bits / 8) as usize;
+                let rem_bits = zero_bits % 8;
+                for b in digest.iter_mut().take(full_bytes) {
+                    *b = 0;
+                }
+                if rem_bits > 0 && full_bytes < 32 {
+                    digest[full_bytes] = 0xffu8 >> rem_bits;
+                }
+                (0..n)
+                    .map(|i| {
+                        (
+                            ComputeShare {
+                                id: Hash32([(i & 0xff) as u8; 32]),
+                                epoch: EpochId(10),
+                                author: kp.address(),
+                                parents: vec![],
+                                work: WorkProof::CpuVm {
+                                    nonce: i as u64,
+                                    digest: Hash32(digest),
+                                },
+                                verified_weight: 50,
+                                signal_bits: 0,
+                                reward: None,
+                                vrf_anchor: [0u8; 32],
+                                shard_id: 0,
+                            },
+                            pk,
+                            pk,
+                        )
+                    })
+                    .collect()
+            };
+
+        // 1. For every surviving-laptop count in 16..=191 after blackout decay to 9 bits (< 13 bits),
+        //    difficulty MUST stay smoothly below floor_q8 (NO +4-bit snap back to 13 bits!).
+        let nine_bits_q8 = 9 * DIFFICULTY_Q8_ONE_BIT;
+        for laptops in [16usize, 32, 50, 100, 150, 191] {
+            let shares = make_at_bits(laptops, 9);
+            let next_raw = derive_epoch_difficulty_q8(&rules, &shares);
+            assert!(
+                next_raw <= nine_bits_q8 + DIFFICULTY_Q8_ONE_BIT / 4 && next_raw < floor_q8,
+                "{laptops} surviving laptops at 9 bits snapped upward to {next_raw} (floor={floor_q8})"
+            );
+            assert!(
+                next_raw >= EMERGENCY_DIFFICULTY_FLOOR_Q8,
+                "must stay above emergency floor"
+            );
+            let next_bounded =
+                derive_epoch_difficulty_bounded_q8(&rules, Some(nine_bits_q8), &shares);
+            assert!(
+                next_bounded <= nine_bits_q8,
+                "bounded sparse epoch for {laptops} laptops must never jump above prev_q8"
+            );
+        }
+
+        // 2. When 192+ shares return while still below floor_q8 (9 bits), recovery ramps smoothly
+        //    by +0.25 bits/epoch (<= +1.00 bit/epoch), NEVER snapping +4 bits straight to 13 bits!
+        let mut cur_q8 = 9 * DIFFICULTY_Q8_ONE_BIT;
+        for step in 0..16 {
+            let cur_bits = cur_q8 / DIFFICULTY_Q8_ONE_BIT;
+            let recovery_shares = make_at_bits(DEFAULT_TARGET_EPOCH_SHARES, cur_bits);
+            let next_q8 =
+                derive_epoch_difficulty_bounded_q8(&rules, Some(cur_q8), &recovery_shares);
+            assert!(
+                next_q8 >= cur_q8,
+                "recovery with >= 192 shares must not drop at step {step}"
+            );
+            assert!(
+                next_q8 - cur_q8 <= MAX_UPWARD_EPOCH_STEP_Q8,
+                "recovery step {step} exceeded +1 bit/epoch cap: {cur_q8} -> {next_q8}"
+            );
+            assert!(
+                next_q8 <= floor_q8,
+                "recovery below floor must not overshoot floor_q8"
+            );
+            cur_q8 = next_q8;
+        }
     }
 }

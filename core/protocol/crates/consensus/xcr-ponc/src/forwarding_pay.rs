@@ -48,8 +48,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_crypto::{
-    HybridKeyBundle, Keypair, PreparedKeyCache, PublicKey, Signature, SignatureScheme,
-    chain_domain_hash, domain_hash, verify_hybrid_with_cache,
+    HybridKeyBundle, HybridKeyBundle87, Keypair, PreparedKeyCache, PublicKey, Signature,
+    SignatureScheme, chain_domain_hash, domain_hash, verify_hybrid_with_cache,
 };
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 
@@ -90,6 +90,24 @@ pub const MIN_DISTINCT_RELAY_PEERS_MAINNET: usize = 3;
 pub const MIN_DISTINCT_RELAY_PEERS_DEVNET: usize = 2;
 /// Maximum number of signed relay receipts permitted in a single receipt bundle.
 pub const MAX_RELAY_RECEIPTS_PER_BUNDLE: usize = 256;
+/// Maximum encoded wire size (bytes) of a single [`SignedRelayReceipt::signature`], sized at
+/// `36_864 B` (`36 KiB`) so post-lattice `SLH-DSA-256s` (`29,857 B`) receipts deserialize and
+/// verify cleanly alongside `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, and `SLH-DSA-128s`
+/// (`[E-04]`).
+pub const MAX_RELAY_RECEIPT_SIGNATURE_BYTES: usize = 36_864;
+
+/// Returns `true` iff `scheme` is a post-quantum signature scheme permitted to authenticate
+/// [`SignedRelayReceipt`] forwarding receipts (`[E-04]`).
+#[inline]
+pub const fn is_supported_relay_receipt_scheme(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        SignatureScheme::HybridSchnorr25519MlDsa65
+            | SignatureScheme::HybridMlDsa87
+            | SignatureScheme::SlhDsa
+            | SignatureScheme::SlhDsa256s
+    )
+}
 /// Chain-bound signing domain for individual verified forwarding receipts.
 pub const RELAY_RECEIPT_DOMAIN: &str = "XCR.RELAY.RECEIPT.V1";
 /// Domain-separated digest tag over all fields of a [`SignedRelayReceipt`].
@@ -182,10 +200,11 @@ impl SignedRelayReceipt {
         )
     }
 
-    /// Constructs and signs a forwarding receipt with the receiver's hybrid
-    /// (`Schnorr25519 + ML-DSA-65`) keypair. Returns `None` if `receiver_keypair` is not a hybrid
-    /// keypair or if `relay_node == receiver_keypair.address()`.
-    pub fn sign_with_hybrid(
+    /// Constructs and signs a forwarding receipt with any supported post-quantum keypair
+    /// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SLH-DSA-128s`, or `SLH-DSA-256s`) (`[E-04]`).
+    /// Returns `None` if `receiver_keypair` uses an unsupported scheme or if
+    /// `relay_node == receiver_keypair.address()`.
+    pub fn sign_with_keypair(
         chain: ChainDomain,
         epoch: EpochId,
         relay_node: Address,
@@ -193,7 +212,7 @@ impl SignedRelayReceipt {
         packet_digest: Hash32,
         receiver_keypair: &mut Keypair,
     ) -> Option<Self> {
-        if receiver_keypair.public_key().scheme() != SignatureScheme::HybridSchnorr25519MlDsa65 {
+        if !is_supported_relay_receipt_scheme(receiver_keypair.public_key().scheme()) {
             return None;
         }
         let receiver_node = receiver_keypair.address();
@@ -210,8 +229,36 @@ impl SignedRelayReceipt {
             signature: Vec::new(),
         };
         let msg = receipt.signing_message();
-        receipt.signature = receiver_keypair.sign(msg.as_bytes()).to_bytes();
+        let sig_bytes = receiver_keypair.sign(msg.as_bytes()).to_bytes();
+        if sig_bytes.is_empty() || sig_bytes.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES {
+            return None;
+        }
+        receipt.signature = sig_bytes;
         Some(receipt)
+    }
+
+    /// Constructs and signs a forwarding receipt with the receiver's hybrid
+    /// (`Schnorr25519 + ML-DSA-65`) keypair. Returns `None` if `receiver_keypair` is not a hybrid
+    /// keypair or if `relay_node == receiver_keypair.address()`.
+    pub fn sign_with_hybrid(
+        chain: ChainDomain,
+        epoch: EpochId,
+        relay_node: Address,
+        traffic_kind: RelayTrafficKind,
+        packet_digest: Hash32,
+        receiver_keypair: &mut Keypair,
+    ) -> Option<Self> {
+        if receiver_keypair.public_key().scheme() != SignatureScheme::HybridSchnorr25519MlDsa65 {
+            return None;
+        }
+        Self::sign_with_keypair(
+            chain,
+            epoch,
+            relay_node,
+            traffic_kind,
+            packet_digest,
+            receiver_keypair,
+        )
     }
 
     /// Deterministic hybrid receipt signing using caller-supplied hedge inputs for golden vector
@@ -288,6 +335,62 @@ impl SignedRelayReceipt {
         verify_hybrid_with_cache(receiver_bundle, msg.as_bytes(), &sig, cache)
     }
 
+    /// Verifies that this receipt is bound to `(expected_chain, expected_epoch)`, is not a
+    /// self-receipt, fits within [`MAX_RELAY_RECEIPT_SIGNATURE_BYTES`], matches `receiver_pk`'s
+    /// canonical address, and carries a valid post-quantum signature (`HybridSchnorr25519MlDsa65`,
+    /// `HybridMlDsa87`, `SLH-DSA-128s`, or `SLH-DSA-256s` `0x07`) over [`Self::signing_message`]
+    /// (`[E-04]`).
+    pub fn verify_with_public_key(
+        &self,
+        expected_chain: &ChainDomain,
+        expected_epoch: EpochId,
+        receiver_pk: &PublicKey,
+        receiver_bundle: Option<&HybridKeyBundle>,
+        receiver_bundle87: Option<&HybridKeyBundle87>,
+        cache: Option<&PreparedKeyCache>,
+    ) -> bool {
+        if &self.chain != expected_chain
+            || self.epoch != expected_epoch
+            || self.relay_node == self.receiver_node
+            || self.signature.is_empty()
+            || self.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
+            || !is_supported_relay_receipt_scheme(receiver_pk.scheme)
+            || receiver_pk.to_address() != self.receiver_node
+        {
+            return false;
+        }
+        let Some(sig) = Signature::from_bytes(&self.signature) else {
+            return false;
+        };
+        let msg = self.signing_message();
+        match (receiver_pk.scheme, &sig) {
+            (SignatureScheme::HybridSchnorr25519MlDsa65, Signature::Hybrid { .. }) => {
+                if let Some(bundle) = receiver_bundle {
+                    if bundle.commitment() != receiver_pk.merkle_root {
+                        return false;
+                    }
+                    match cache {
+                        Some(c) => verify_hybrid_with_cache(bundle, msg.as_bytes(), &sig, c),
+                        None => receiver_pk.verify_with_key_bundle(msg.as_bytes(), &sig, bundle),
+                    }
+                } else {
+                    receiver_pk.verify(msg.as_bytes(), &sig)
+                }
+            }
+            (SignatureScheme::HybridMlDsa87, Signature::Hybrid87 { .. }) => {
+                if let Some(b87) = receiver_bundle87 {
+                    receiver_pk.verify_with_key_bundle87(msg.as_bytes(), &sig, b87, cache)
+                } else {
+                    receiver_pk.verify(msg.as_bytes(), &sig)
+                }
+            }
+            (SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s, Signature::SlhDsa(_)) => {
+                receiver_pk.verify(msg.as_bytes(), &sig)
+            }
+            _ => false,
+        }
+    }
+
     fn prepare_verification(
         &self,
         expected_chain: &ChainDomain,
@@ -297,7 +400,10 @@ impl SignedRelayReceipt {
         if &self.chain != expected_chain || self.epoch != expected_epoch {
             return None;
         }
-        if self.relay_node == self.receiver_node {
+        if self.relay_node == self.receiver_node
+            || self.signature.is_empty()
+            || self.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
+        {
             return None;
         }
         let pk = PublicKey {
@@ -528,7 +634,40 @@ pub fn score_relay_receipts_with_options(
     min_distinct_peers: usize,
     options: &RelayScoringOptions<'_>,
 ) -> BTreeMap<Address, u128> {
-    if pair_cap == 0 || receipts.is_empty() || eligible_cpu_receivers.is_empty() {
+    let empty_pks = BTreeMap::new();
+    let empty_b87 = BTreeMap::new();
+    score_relay_receipts_with_keys(
+        chain,
+        epoch,
+        receipts,
+        eligible_cpu_receivers,
+        &empty_pks,
+        &empty_b87,
+        pair_cap,
+        min_distinct_peers,
+        options,
+    )
+}
+
+/// Suite-agile version of [`score_relay_receipts_with_options`] supporting
+/// `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SLH-DSA-128s`, and post-lattice `SLH-DSA-256s`
+/// (`0x07`, `29,857 B`) receiver keys (`[E-04]`).
+#[allow(clippy::too_many_arguments)]
+pub fn score_relay_receipts_with_keys(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    receipts: &[SignedRelayReceipt],
+    eligible_cpu_receivers: &BTreeMap<Address, HybridKeyBundle>,
+    eligible_receiver_pks: &BTreeMap<Address, PublicKey>,
+    eligible_receiver_bundles87: &BTreeMap<Address, HybridKeyBundle87>,
+    pair_cap: u64,
+    min_distinct_peers: usize,
+    options: &RelayScoringOptions<'_>,
+) -> BTreeMap<Address, u128> {
+    if pair_cap == 0
+        || receipts.is_empty()
+        || (eligible_cpu_receivers.is_empty() && eligible_receiver_pks.is_empty())
+    {
         return BTreeMap::new();
     }
 
@@ -544,8 +683,12 @@ pub fn score_relay_receipts_with_options(
             .then_with(|| a.cmp(&b))
     });
 
+    let cache_cap = eligible_cpu_receivers
+        .len()
+        .saturating_add(eligible_receiver_pks.len())
+        .max(16);
     let owned_cache = (!options.preverified && options.key_cache.is_none())
-        .then(|| PreparedKeyCache::with_capacity(eligible_cpu_receivers.len().max(16)));
+        .then(|| PreparedKeyCache::with_capacity(cache_cap));
     let active_cache = options.key_cache.or(owned_cache.as_ref());
 
     let mut seen_packets: BTreeSet<Hash32> = BTreeSet::new();
@@ -556,6 +699,7 @@ pub fn score_relay_receipts_with_options(
         if &receipt.chain != chain
             || receipt.epoch != epoch
             || receipt.relay_node == receipt.receiver_node
+            || receipt.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
         {
             continue;
         }
@@ -563,14 +707,19 @@ pub fn score_relay_receipts_with_options(
         // (eliminates zero-PoW Sybil relay addresses and non-mining receipt signers).
         let relay_eligible = match options.eligible_relays {
             Some(set) => set.contains(&receipt.relay_node),
-            None => eligible_cpu_receivers.contains_key(&receipt.relay_node),
+            None => {
+                eligible_cpu_receivers.contains_key(&receipt.relay_node)
+                    || eligible_receiver_pks.contains_key(&receipt.relay_node)
+            }
         };
         if !relay_eligible {
             continue;
         }
-        let Some(receiver_bundle) = eligible_cpu_receivers.get(&receipt.receiver_node) else {
+        let receiver_bundle = eligible_cpu_receivers.get(&receipt.receiver_node);
+        let receiver_pk = eligible_receiver_pks.get(&receipt.receiver_node);
+        if receiver_bundle.is_none() && receiver_pk.is_none() {
             continue;
-        };
+        }
         let pair_key = (receipt.relay_node, receipt.receiver_node);
         let current_pair_count = pair_counts.get(&pair_key).copied().unwrap_or(0);
         if current_pair_count >= pair_cap {
@@ -584,9 +733,16 @@ pub fn score_relay_receipts_with_options(
             continue;
         }
         if !options.preverified {
-            let valid = match active_cache {
-                Some(cache) => receipt.verify_with_cache(chain, epoch, receiver_bundle, cache),
-                None => receipt.verify_with_bundle(chain, epoch, receiver_bundle),
+            let valid = if let Some(pk) = receiver_pk {
+                let b87 = eligible_receiver_bundles87.get(&receipt.receiver_node);
+                receipt.verify_with_public_key(chain, epoch, pk, receiver_bundle, b87, active_cache)
+            } else if let Some(bundle) = receiver_bundle {
+                match active_cache {
+                    Some(cache) => receipt.verify_with_cache(chain, epoch, bundle, cache),
+                    None => receipt.verify_with_bundle(chain, epoch, bundle),
+                }
+            } else {
+                false
             };
             if !valid {
                 continue;
@@ -1931,5 +2087,74 @@ mod tests {
             }
             assert_eq!(by_day, by_epoch, "drift at sample {ms}");
         }
+    }
+
+    #[test]
+    fn e04_slh_dsa_256s_edge_relay_receipts_sign_verify_and_score() {
+        const { assert!(MAX_RELAY_RECEIPT_SIGNATURE_BYTES >= 36_864) };
+        assert!(is_supported_relay_receipt_scheme(
+            SignatureScheme::SlhDsa256s
+        ));
+
+        let chain = ChainDomain::new("xcr-mainnet-2027", Hash32([0x11; 32]));
+        let epoch = EpochId(7);
+        let relay = Address::from_bytes([0xaa; 32]);
+
+        let mut rx1 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x21; 32]);
+        let mut rx2 = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x22; 32]);
+        let pkt1 = domain_hash("TEST.E04.PKT", &[b"1"]);
+        let pkt2 = domain_hash("TEST.E04.PKT", &[b"2"]);
+
+        let r1 = SignedRelayReceipt::sign_with_keypair(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::FastPayment,
+            pkt1,
+            &mut rx1,
+        )
+        .expect("SLH-DSA-256s receipt must sign");
+        let r2 = SignedRelayReceipt::sign_with_keypair(
+            chain,
+            epoch,
+            relay,
+            RelayTrafficKind::SealConsensus,
+            pkt2,
+            &mut rx2,
+        )
+        .expect("SLH-DSA-256s receipt must sign");
+
+        // SLH-DSA-256s wire signature is 29,857 B (1 tag + 64 pk + 29,792 sig), inside 36,864 B cap.
+        assert_eq!(r1.signature.len(), 29_857);
+        assert!(r1.signature.len() <= MAX_RELAY_RECEIPT_SIGNATURE_BYTES);
+        assert!(r1.verify_with_public_key(&chain, epoch, &rx1.public_key(), None, None, None));
+        assert!(r2.verify_with_public_key(&chain, epoch, &rx2.public_key(), None, None, None));
+
+        // Tampered signature byte is rejected.
+        let mut forged = r1.clone();
+        forged.signature[100] ^= 0x01;
+        assert!(!forged.verify_with_public_key(&chain, epoch, &rx1.public_key(), None, None, None));
+
+        let mut eligible_pks = BTreeMap::new();
+        eligible_pks.insert(rx1.address(), rx1.public_key());
+        eligible_pks.insert(rx2.address(), rx2.public_key());
+        let mut eligible_relays = BTreeSet::new();
+        eligible_relays.insert(relay);
+        let opts = RelayScoringOptions {
+            eligible_relays: Some(&eligible_relays),
+            ..Default::default()
+        };
+        let scores = score_relay_receipts_with_keys(
+            &chain,
+            epoch,
+            &[r1, r2, forged],
+            &BTreeMap::new(),
+            &eligible_pks,
+            &BTreeMap::new(),
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            2,
+            &opts,
+        );
+        assert_eq!(scores.get(&relay), Some(&2));
     }
 }
