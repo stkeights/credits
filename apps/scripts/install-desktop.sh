@@ -33,6 +33,11 @@
 ##                            :::::::::::                                                         ##
 ## ============================================================================================== ##
 
+# POST-LAUNCH CHANGE IMPACT [UPGRADE-ABI-FROZEN]
+# Pinned release authority keys and xcr-release-verify tag/SHA-256 hash form the bootstrap trust
+# anchor for published installers; keep in lockstep with signed release manifests and key rotation
+# rules. See xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
+
 # Credits Desktop installer for Linux (x86_64). Windows uses install-desktop.ps1. Credits for
 # macOS is coming soon: until its updated versions are published, this installer says so on a Mac. The
 # macOS install steps below are kept for then.

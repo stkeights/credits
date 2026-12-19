@@ -48,6 +48,13 @@
 //!   new one; Linux writes the new executable beside the old one and renames it over it; macOS
 //!   unpacks the signed `.app` bundle beside the running one, checks its code signature, and
 //!   swaps the bundle directories, so the bundle's code-signing seal stays intact (XCR-26).
+//!
+//! # Post-Launch Change Impact: `[UPGRADE-ABI-FROZEN]`
+//!
+//! `UPDATE_MANIFEST_URLS`, pinned `ReleaseAuthority`, manifest verification, and the matching
+//! reproducible-builder trust list (`contrib/repro/builders/allowed_signers`) form the deployed
+//! upgrade trust anchor; breaking them strands installed desktop clients on old versions.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::env;
 use std::fs;

@@ -32,6 +32,11 @@
 ##                            :::::::::::                                                         ##
 ## ============================================================================================== ##
 
+# POST-LAUNCH CHANGE IMPACT [UPGRADE-ABI-FROZEN]
+# Pinned release authority keys and xcr-release-verify tag/SHA-256 hash form the bootstrap trust
+# anchor for published installers; keep in lockstep with signed release manifests and key rotation
+# rules. See xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
+
 # 1-Click Installer for Credits Desktop (Wallet & Automatic Background Earner)
 # Puts `xcr-desktop.exe` into `%LOCALAPPDATA%\Programs\Credits` and creates Desktop & Start Menu
 # shortcuts (with optional Start-on-Login).
