@@ -12,9 +12,12 @@ mod painter;
 mod palette;
 
 pub use backdrop::{BackdropCache, RainField};
-pub use canvas::{Canvas, Cell, Rect, Span};
+pub use canvas::{
+    Canvas, Cell, Rect, Span, WIDE_CONTINUATION, char_display_width, str_display_width,
+};
 pub use format::{
-    Tile, address_span_rows, amount, draw_tile_row, ellipsize, group, sparkline, wrap_words,
+    Tile, address_span_rows, amount, draw_tile_row, ellipsize, group, group_u128, sparkline,
+    whole_credits, wrap_words,
 };
 pub use painter::ScreenPainter;
 pub use palette::{

@@ -19,8 +19,7 @@ impl BackdropCache {
     }
 
     pub(crate) fn slice(&mut self, cols: usize, rows: usize) -> &[Cell] {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        let (cols, rows) = xcr_console_sys::clamp_canvas_size(cols, rows);
         if self.cols != cols || self.rows != rows || self.cells.len() != cols * rows {
             self.cols = cols;
             self.rows = rows;
@@ -108,6 +107,7 @@ impl RainField {
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = xcr_console_sys::clamp_canvas_size(cols, rows);
         if self.cols == cols && self.rows == rows {
             return;
         }

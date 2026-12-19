@@ -5,21 +5,29 @@
 use xcr_console_node::{Net, START_NODE, Via};
 use xcr_console_render::{
     BLUE, BORDER, BORDER_STRONG, Canvas, MUTED, PRIMARY, PRIMARY_SOFT, Rect, Rgb, SURFACE,
-    SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount, group, wrap_words,
+    SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount, group,
+    str_display_width, whole_credits, wrap_words,
 };
 
 use crate::model::{AppTab, action_cols_per_row};
+use crate::sanitize::sanitize_display_text;
 
 pub(crate) fn count(v: Option<u64>) -> String {
     v.map_or_else(|| "—".to_owned(), group)
 }
 
 pub(crate) fn kv_spans(label: &str, value: &str, val_fg: Rgb) -> [Span; 2] {
-    let mut padded = label.to_owned();
-    while padded.chars().count() < 11 {
+    let mut padded = sanitize_display_text(label);
+    let clean_val = sanitize_display_text(value);
+    let width = str_display_width(&padded);
+    if width < 11 {
+        for _ in width..11 {
+            padded.push(' ');
+        }
+    } else if !padded.is_empty() {
         padded.push(' ');
     }
-    [Span::plain(padded, MUTED), Span::plain(value, val_fg)]
+    [Span::plain(padded, MUTED), Span::plain(clean_val, val_fg)]
 }
 
 /// Draws the website-inspired top header bar (`0..cols`, row `0`) with the segmented tab switcher.
@@ -38,9 +46,10 @@ pub(crate) fn draw_top_bar(
         Some(Via::Seed) => Span::chip(Tone::Success, "Public seed"),
         None => Span::chip(Tone::Warning, "Offline"),
     };
-    let net_pill = Span::pill(format!(" {network_name} "), PRIMARY, PRIMARY_SOFT, true);
+    let clean_net = sanitize_display_text(network_name);
+    let net_pill = Span::pill(format!(" {clean_net} "), PRIMARY, PRIMARY_SOFT, true);
     let right = [conn, Span::plain(" ", MUTED), net_pill];
-    let right_w: usize = right.iter().map(|s| s.text.chars().count()).sum();
+    let right_w: usize = right.iter().map(|s| str_display_width(&s.text)).sum();
     canvas.put_spans_right(cx + cw, 0, &right);
 
     let (wallet_seg, node_seg) = match tab {
@@ -78,15 +87,16 @@ pub(crate) fn draw_bottom_status_bar(
     let y = canvas.rows.saturating_sub(1);
     canvas.fill_surface(Rect::new(0, y, canvas.cols, 1), SURFACE_SUNKEN, 0.96);
 
+    let clean_net = sanitize_display_text(network_name);
     let right_text = if cw >= 72 {
         format!(
             " {}×{} · {} samples · {} ",
-            canvas.cols, canvas.rows, readings, network_name
+            canvas.cols, canvas.rows, readings, clean_net
         )
     } else {
-        format!(" {}×{} · {} ", canvas.cols, canvas.rows, network_name)
+        format!(" {}×{} · {} ", canvas.cols, canvas.rows, clean_net)
     };
-    let right_w = right_text.chars().count();
+    let right_w = str_display_width(&right_text);
     canvas.put_spans_right(cx + cw, y, &[Span::plain(right_text, MUTED)]);
 
     let left = [
@@ -138,7 +148,7 @@ pub(crate) fn network_tiles(net: Option<Net>) -> [Tile; 6] {
         ),
         Tile::new(
             "Circulating",
-            count(net.map(|n| n.supply_bits / 1_000_000)),
+            net.map_or_else(|| "—".to_owned(), |n| whole_credits(n.supply_bits)),
             "XCR",
             Tone::Neutral,
         ),
@@ -243,11 +253,12 @@ pub(crate) fn draw_network_card(
     cy += 1;
 
     if cy < y_limit {
+        let clean_net = sanitize_display_text(network_name);
         canvas.put_spans(
             rect.x + 2,
             cy,
             inner_w,
-            &kv_spans("Network", network_name, PRIMARY),
+            &kv_spans("Network", &clean_net, PRIMARY),
         );
         cy += 1;
     }
@@ -268,7 +279,7 @@ pub(crate) fn draw_network_card(
                 inner_w,
                 &kv_spans(
                     "Supply",
-                    &format!("{} XCR", group(n.supply_bits / 1_000_000)),
+                    &format!("{} XCR", whole_credits(n.supply_bits)),
                     TEXT,
                 ),
             );

@@ -18,6 +18,77 @@ use crate::layout::{self, Layout};
 pub const START_NODE: &str =
     "Miner/node is not running. Switch to Miner / Node [Tab] and press [1] Start.";
 
+/// Canonical exclusive OS lockfile name inside each node data directory (`<node_dir>/node.lock`).
+pub const NODE_LOCK_FILE: &str = "node.lock";
+
+/// Maximum active `node.log` size (`10 MiB`) before rotating to `node.log.1` (`2 × 10 MiB` cap).
+pub const MAX_NODE_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Maximum wait after `AckShutdown` for a graceful WAL flush before falling back to OS termination.
+pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Persistent exclusive OS kernel lock on `<node_dir>/node.lock`.
+///
+/// Held for the entire lifetime of any running node (`run_at`, `peer`, `daemon`) or exclusive
+/// WAL maintenance command (`compact-wal`, `repair-wal`) so duplicate processes can never corrupt
+/// `credit.wal`. Automatically released by the OS kernel on exit or crash.
+#[derive(Debug)]
+pub struct NodeLockGuard {
+    file: fs::File,
+}
+
+impl Drop for NodeLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Attempts a non-blocking exclusive OS kernel lock on `<data_dir>/node.lock`.
+pub fn try_acquire_node_lock(data_dir: &Path) -> Result<NodeLockGuard, String> {
+    let lock_path = data_dir.join(NODE_LOCK_FILE);
+    let file = xcr_secrets::open_or_create_lock_file(&lock_path)
+        .map_err(|e| format!("could not open node lock {}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(NodeLockGuard { file }),
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "another Credits node or WAL tool is already holding {} (refusing duplicate startup)",
+            lock_path.display()
+        )),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(format!("could not lock {}: {e}", lock_path.display()))
+        }
+    }
+}
+
+/// Returns `true` if another handle/process currently holds the exclusive OS lock on
+/// `<data_dir>/node.lock`. Never creates `node.lock` if it does not already exist.
+pub fn is_node_lock_held(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join(NODE_LOCK_FILE);
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = xcr_secrets::open_or_create_lock_file(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
+}
+
+pub(crate) fn clear_own_pid_in_dir(data_dir: &Path) {
+    let pid_path = data_dir.join("node.pid");
+    if let Ok(text) = fs::read_to_string(&pid_path)
+        && text.trim().parse::<u32>().ok() == Some(std::process::id())
+    {
+        let _ = fs::remove_file(&pid_path);
+    }
+}
+
 /// Snapshot of local node state. `rpc` is the local wallet port while the process is alive.
 #[derive(Clone, Debug)]
 pub struct NodeStatus {
@@ -46,21 +117,28 @@ pub(crate) const fn to_node_network(network: NetworkProfile) -> xcr_node::Networ
 
 pub fn run_at(layout: &Layout) -> Result<(), String> {
     let mut prepared = prepare(layout)?;
-    if headless::configure_runtime_and_watchdog(
-        &prepared.cfg.mesh.data_dir,
+    let data_dir = prepared.cfg.mesh.data_dir.clone();
+    let _node_lock = match headless::configure_runtime_and_watchdog_with_lock(
+        &data_dir,
         &mut prepared.cfg.mesh.seed_peers,
         prepared.cfg.mesh.bind_addr,
         layout.network_profile(),
         None,
-    )
-    .is_err()
-    {
-        return Err("node startup aborted by runtime configuration or boot watchdog".to_owned());
-    }
+    ) {
+        Ok(lock) => lock,
+        Err((code, msg)) => {
+            if code == std::process::ExitCode::SUCCESS {
+                return Ok(());
+            }
+            return Err(msg);
+        }
+    };
     println!("xcr-console is running on {}.", prepared.cfg.network_name);
     println!("{}", prepared.reward_line);
     let _ = io::stdout().flush();
-    xcr_node::run_mesh_peer(prepared.cfg.mesh).map_err(|e| e.to_string())
+    let res = xcr_node::run_mesh_peer(prepared.cfg.mesh).map_err(|e| e.to_string());
+    clear_own_pid_in_dir(&data_dir);
+    res
 }
 
 struct Prepared {
@@ -76,7 +154,6 @@ struct PreparedConfig {
 fn prepare(layout: &Layout) -> Result<Prepared, String> {
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let network = layout.network_profile();
-    let devnet = network == NetworkProfile::LocalDevnet;
     let reward_line = reward_target_line(layout);
     Ok(Prepared {
         cfg: PreparedConfig {
@@ -84,9 +161,10 @@ fn prepare(layout: &Layout) -> Result<Prepared, String> {
                 network: to_node_network(network),
                 bind_addr: select_bind_addr(9501),
                 data_dir: layout.node_dir(),
-                seed_peers: seed_peers(network),
-                min_quorum_peers: if devnet { 1 } else { 3 },
-                epoch_interval: Duration::from_secs(if devnet { 1 } else { 60 }),
+                // Bootstrap/seed discovery runs once inside `configure_runtime_and_watchdog` (Audit M2).
+                seed_peers: Vec::new(),
+                min_quorum_peers: network.min_genesis_quorum_peers(),
+                epoch_interval: Duration::from_millis(network.epoch_interval_ms()),
                 rules: None,
             },
             network_name: layout.network_name(),
@@ -210,6 +288,16 @@ pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
     if let Some(pid) = live_pid(layout) {
         return Ok(pid);
     }
+    // Probe exclusive OS `node.lock` before spawning so duplicate nodes can never corrupt `credit.wal`.
+    match try_acquire_node_lock(&layout.node_dir()) {
+        Ok(probe_lock) => drop(probe_lock),
+        Err(err) => {
+            if let Some(pid) = live_pid(layout) {
+                return Ok(pid);
+            }
+            return Err(err);
+        }
+    }
     let resolved = resolve_node_exe(exe);
     let child = spawn_detached(&resolved, layout)?;
     let pid = child.id();
@@ -279,39 +367,232 @@ fn spawn_detached(exe: &Path, layout: &Layout) -> Result<Child, String> {
     }
 }
 
-fn open_owner_only_log(path: &Path) -> io::Result<fs::File> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} is not a regular file", path.display()),
-                ));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match xcr_secrets::create_new_owner_only_file(path) {
-                Ok(_created) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if !fs::symlink_metadata(path)?.file_type().is_file() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("{} is not a regular file", path.display()),
-                        ));
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(e) => return Err(e),
+#[cfg(unix)]
+const fn unix_o_nofollow() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
     }
-    let file = fs::OpenOptions::new().append(true).open(path)?;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0x8000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+const fn unix_o_nonblock() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0004)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        Some(0x0080)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        Some(0x4000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        Some(0x0800)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let (reader, _writer) = io::pipe()?;
+    Ok(fs::File::from(std::os::fd::OwnedFd::from(reader))
+        .metadata()?
+        .uid())
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+/// Opens `path` for append without following symbolic links and enforces owner-only permissions
+/// directly on the opened handle (eliminating close-then-reopen TOCTOU races).
+fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.append(true).create(true).mode(0o600);
+        let flags = match (unix_o_nofollow(), unix_o_nonblock()) {
+            (Some(nf), Some(nb)) => Some(nf | nb),
+            (Some(nf), None) => Some(nf),
+            (None, Some(nb)) => Some(nb),
+            (None, None) => None,
+        };
+        if let Some(f) = flags {
+            opts.custom_flags(f);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        if meta.uid() != current_uid()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} belongs to another user", path.display()),
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+fn open_owner_only_log_with_cap(path: &Path, max_bytes: u64) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        xcr_secrets::create_owner_only_dir(parent)?;
+    }
+    let file = open_log_handle_nofollow(path)?;
+    if file.metadata()?.len() > max_bytes {
+        drop(file);
+        let rotated = rotated_log_path(path);
+        match fs::symlink_metadata(&rotated) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is a directory", rotated.display()),
+                ));
+            }
+            Ok(_) => {
+                fs::remove_file(&rotated)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::rename(path, &rotated)?;
+        return open_log_handle_nofollow(path);
     }
     Ok(file)
+}
+
+fn open_owner_only_log(path: &Path) -> io::Result<fs::File> {
+    open_owner_only_log_with_cap(path, MAX_NODE_LOG_BYTES)
 }
 
 fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child> {
@@ -322,7 +603,11 @@ fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
-        .current_dir(&layout.root);
+        .current_dir(&layout.root)
+        .env("CREDITS_HOME", &layout.root);
+    if let Some(override_dir) = layout.node_dir_override() {
+        cmd.env("CREDITS_NODE_DIR", override_dir);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -348,21 +633,21 @@ fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child
     cmd.spawn()
 }
 
-/// Stops the recorded node process gracefully via `ShutdownDaemon` RPC (with native OS termination fallback).
+/// Stops the recorded node process gracefully via `ShutdownDaemon` RPC (waiting up to 5s for
+/// WAL flush before verified native OS termination fallback).
 pub fn stop() -> Result<String, String> {
-    stop_at(&Layout::from_env())
+    stop_at(&Layout::from_env().with_live_server_node_dir())
 }
 
 pub fn stop_at(layout: &Layout) -> Result<String, String> {
-    let data_pid_file = layout.node_dir().join("node.pid");
+    let node_dir = layout.node_dir();
     let pid_opt = live_pid(layout);
 
     if pid_opt.is_none() {
         let _ = layout.clear_pid();
-        let _ = fs::remove_file(&data_pid_file);
         // Even if no PID file is present (e.g. external node), attempt clean `ShutdownDaemon` RPC.
         if let Some(addr) = live_external_rpc(layout)
-            && let Some(token) = xcr_secrets::read_admin_token(&layout.node_dir())
+            && let Some(token) = xcr_secrets::read_admin_token(&node_dir)
         {
             let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
                 token,
@@ -372,8 +657,15 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
                 xcr_p2p::rpc_call(addr, &req, Duration::from_millis(600)),
                 Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
             ) {
+                let _ = wait_for_lock_release(&node_dir, GRACEFUL_SHUTDOWN_TIMEOUT);
                 return Ok("Stopped xcr-console node via ShutdownDaemon RPC.".to_owned());
             }
+        }
+        if is_node_lock_held(&node_dir) {
+            return Err(format!(
+                "a node is holding {} but has no verifiable PID or responsive admin RPC",
+                layout.lock_file().display()
+            ));
         }
         return Ok("The node is stopped.".to_owned());
     }
@@ -381,7 +673,7 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
     let pid = pid_opt.expect("checked Some above");
     let mut rpc_acked = false;
     if let Some(addr) = rpc_addr(layout)
-        && let Some(token) = xcr_secrets::read_admin_token(&layout.node_dir())
+        && let Some(token) = xcr_secrets::read_admin_token(&node_dir)
     {
         let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
             token,
@@ -392,19 +684,37 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
             Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
         ) {
             rpc_acked = true;
-            if wait_for_exit(pid, Duration::from_millis(900)) {
+            if wait_for_exit(pid, GRACEFUL_SHUTDOWN_TIMEOUT) {
                 let _ = layout.clear_pid();
-                let _ = fs::remove_file(&data_pid_file);
                 return Ok(format!("Stopped xcr-console node (pid {pid})."));
             }
         }
+    }
+
+    // Never send a hard OS termination signal unless we verified both image name + target data_dir
+    // / headless subcommand (Linux `/proc/<pid>/cmdline`) AND that `node.lock` is actively held.
+    if !verify_pid_for_termination(pid, &node_dir) {
+        if rpc_acked {
+            let _ = wait_for_lock_release(&node_dir, Duration::from_millis(500));
+            let _ = layout.clear_pid();
+            return Ok(format!(
+                "Stop sent to xcr-console node via ShutdownDaemon RPC (did not hard-signal unverified pid {pid})."
+            ));
+        }
+        if !is_node_lock_held(&node_dir) {
+            let _ = layout.clear_pid();
+            return Ok("The node is stopped.".to_owned());
+        }
+        return Err(format!(
+            "refusing to terminate pid {pid}: process does not match target node in {}",
+            node_dir.display()
+        ));
     }
 
     let terminated = xcr_console_sys::terminate_process(pid);
     if terminated || rpc_acked || !node_process_alive(pid) {
         if wait_for_exit(pid, Duration::from_millis(1500)) {
             let _ = layout.clear_pid();
-            let _ = fs::remove_file(&data_pid_file);
             Ok(format!("Stopped xcr-console node (pid {pid})."))
         } else {
             Ok(format!(
@@ -427,21 +737,34 @@ fn wait_for_exit(pid: u32, max_wait: Duration) -> bool {
     true
 }
 
+fn wait_for_lock_release(node_dir: &Path, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while is_node_lock_held(node_dir) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    true
+}
+
 pub fn status() -> NodeStatus {
-    status_at(&Layout::from_env())
+    status_at(&Layout::from_env().with_live_server_node_dir())
 }
 
 pub fn status_at(layout: &Layout) -> NodeStatus {
-    status_at_with(layout, node_process_alive)
+    let node_dir = layout.node_dir();
+    status_at_with(layout, |pid| is_live_node_pid_for_dir(pid, &node_dir))
 }
 
 fn status_at_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> NodeStatus {
+    let lock_held = is_node_lock_held(&layout.node_dir());
     let pid = live_pid_with(layout, check_alive);
     let rpc = match pid {
         Some(_) => rpc_addr(layout),
         None => live_external_rpc(layout),
     };
-    let running = pid.is_some() || rpc.is_some();
+    let running = pid.is_some() || rpc.is_some() || lock_held;
     NodeStatus {
         running,
         pid,
@@ -453,7 +776,7 @@ fn status_at_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> NodeSta
 
 /// The wallet RPC address when a node process is alive and has written its port.
 pub fn local_rpc(layout: &Layout) -> Result<SocketAddr, String> {
-    if live_pid(layout).is_some() {
+    if live_pid(layout).is_some() || is_node_lock_held(&layout.node_dir()) {
         return rpc_addr(layout).ok_or_else(|| START_NODE.to_owned());
     }
     live_external_rpc(layout).ok_or_else(|| START_NODE.to_owned())
@@ -478,20 +801,21 @@ pub(crate) fn probe_live_rpc_in_dir(node_dir: &Path) -> Option<SocketAddr> {
 }
 
 /// Returns `Some(Some(pid))` if a live Credits node PID is recorded for `data_dir`,
-/// `Some(None)` if a live node answers RPC on `data_dir`'s bound port, or `None` if stopped.
+/// `Some(None)` if `node.lock` is held or a live node answers RPC on `data_dir`'s bound port,
+/// or `None` if stopped.
+#[cfg(test)]
 pub(crate) fn live_node_in_data_dir(data_dir: &Path) -> Option<Option<u32>> {
     let data_pid_file = data_dir.join("node.pid");
-    if let Ok(text) = fs::read_to_string(&data_pid_file)
-        && let Ok(pid) = text.trim().parse::<u32>()
-        && node_process_alive(pid)
-    {
-        return Some(Some(pid));
+    let parsed_pid = fs::read_to_string(&data_pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    if is_node_lock_held(data_dir) {
+        let verified = parsed_pid.filter(|&pid| is_live_node_pid_for_dir(pid, data_dir));
+        return Some(verified);
     }
-    let env_layout = Layout::from_env();
-    let matches_env_dir = env_layout.node_dir() == data_dir
-        || (fs::canonicalize(env_layout.node_dir()).ok() == fs::canonicalize(data_dir).ok()
-            && fs::canonicalize(data_dir).is_ok());
-    if matches_env_dir && let Some(pid) = live_pid(&env_layout) {
+    if let Some(pid) = parsed_pid
+        && is_live_node_pid_for_dir(pid, data_dir)
+    {
         return Some(Some(pid));
     }
     if probe_live_rpc_in_dir(data_dir).is_some() {
@@ -511,7 +835,8 @@ fn rpc_addr_in_dir(node_dir: &Path) -> Option<SocketAddr> {
 }
 
 fn live_pid(layout: &Layout) -> Option<u32> {
-    live_pid_with(layout, node_process_alive)
+    let node_dir = layout.node_dir();
+    live_pid_with(layout, |pid| is_live_node_pid_for_dir(pid, &node_dir))
 }
 
 fn live_pid_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> Option<u32> {
@@ -522,15 +847,6 @@ fn live_pid_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> Option<u
                 let _ = layout.clear_pid();
             }
         }
-    }
-    let data_pid_file = layout.node_dir().join("node.pid");
-    if let Ok(text) = fs::read_to_string(&data_pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>()
-            && check_alive(pid)
-        {
-            return Some(pid);
-        }
-        let _ = fs::remove_file(&data_pid_file);
     }
     None
 }
@@ -559,6 +875,165 @@ fn is_expected_node_image(name: &str) -> bool {
 
 fn node_process_alive(pid: u32) -> bool {
     xcr_console_sys::process_image_name(pid).is_some_and(|name| is_expected_node_image(&name))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Verifies a parsed `/proc/<pid>/cmdline` belongs to a headless node subcommand (`run`, `peer`,
+/// `daemon`) rather than an interactive TUI (`xcr-console`, `--wallet`, `--miner`) or a different
+/// `--data-dir` profile.
+#[cfg(any(target_os = "linux", test))]
+fn cmdline_matches_node_for_dir(args: &[String], data_dir: &Path) -> bool {
+    let Some(exe) = args.first() else {
+        return false;
+    };
+    if !is_expected_node_image(exe) {
+        return false;
+    }
+    let Some(subcmd) = args.get(1).map(String::as_str) else {
+        return false;
+    };
+    match subcmd {
+        "run" => true,
+        "peer" | "daemon" => {
+            let mut explicit_dir: Option<&str> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                if args[i] == "--data-dir" && i + 1 < args.len() {
+                    explicit_dir = Some(args[i + 1].as_str());
+                    i += 2;
+                } else if let Some(val) = args[i].strip_prefix("--data-dir=") {
+                    explicit_dir = Some(val);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            match explicit_dir {
+                Some(dir) => paths_equivalent(Path::new(dir), data_dir),
+                None => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn env_matches_data_dir(environ_raw: &[u8], data_dir: &Path) -> bool {
+    let mut credits_node_dir: Option<String> = None;
+    let mut credits_home: Option<String> = None;
+    for entry in environ_raw.split(|&b| b == 0) {
+        if let Some(rest) = entry.strip_prefix(b"CREDITS_NODE_DIR=")
+            && !rest.is_empty()
+        {
+            credits_node_dir = Some(String::from_utf8_lossy(rest).into_owned());
+        } else if let Some(rest) = entry.strip_prefix(b"CREDITS_HOME=")
+            && !rest.is_empty()
+        {
+            credits_home = Some(String::from_utf8_lossy(rest).into_owned());
+        }
+    }
+    if let Some(node_dir) = credits_node_dir {
+        return paths_equivalent(Path::new(&node_dir), data_dir);
+    }
+    if let Some(home) = credits_home {
+        let home_path = Path::new(&home);
+        if data_dir.starts_with(home_path) {
+            return true;
+        }
+        if let (Ok(c_data), Ok(c_home)) = (fs::canonicalize(data_dir), fs::canonicalize(home_path))
+        {
+            return c_data.starts_with(c_home);
+        }
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_capped(path: &str, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cmdline_matches_node_for_dir(pid: u32, data_dir: &Path) -> bool {
+    let Some(raw) = read_proc_capped(&format!("/proc/{pid}/cmdline"), 16_384) else {
+        return false;
+    };
+    let args = parse_proc_cmdline(&raw);
+    if !cmdline_matches_node_for_dir(&args, data_dir) {
+        return false;
+    }
+    if args.get(1).map(String::as_str) == Some("run")
+        && let Some(env_raw) = read_proc_capped(&format!("/proc/{pid}/environ"), 65_536)
+        && !env_raw.is_empty()
+        && !env_matches_data_dir(&env_raw, data_dir)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_cmdline_matches_node_for_dir(_pid: u32, _data_dir: &Path) -> bool {
+    true
+}
+
+/// Checks if `pid` appears to be the live Credits node for `data_dir` (used by `status_at` and
+/// `live_pid`). Rejects wrong image names, Linux interactive TUIs or foreign `--data-dir`s, and
+/// stale PIDs left behind after a crash once `node.lock` is released.
+fn is_live_node_pid_for_dir(pid: u32, data_dir: &Path) -> bool {
+    if !node_process_alive(pid) || !proc_cmdline_matches_node_for_dir(pid, data_dir) {
+        return false;
+    }
+    if is_node_lock_held(data_dir) {
+        return true;
+    }
+    // If `node.lock` already exists on disk and is NOT held, allow only a brief startup window
+    // right after `start_detached_at` wrote `node.pid` before the child enters `run_at`.
+    if data_dir.join(NODE_LOCK_FILE).exists() {
+        let freshly_spawned = fs::metadata(data_dir.join("node.pid"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(2));
+        return freshly_spawned;
+    }
+    true
+}
+
+/// Strict pre-termination guard before ever calling `xcr_console_sys::terminate_process(pid)`:
+/// requires non-self PID, expected node image, active exclusive `node.lock` in `data_dir`, and
+/// matching Linux `/proc/<pid>/cmdline` + environment so we NEVER kill an interactive TUI or a
+/// different profile's node.
+fn verify_pid_for_termination(pid: u32, data_dir: &Path) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    node_process_alive(pid)
+        && is_node_lock_held(data_dir)
+        && proc_cmdline_matches_node_for_dir(pid, data_dir)
 }
 
 #[cfg(test)]
@@ -731,5 +1206,184 @@ mod tests {
             status_at(&tmp.layout).reward_line,
             "Rewards split across @alice.xcr (50%), @bob.xcr (50%)."
         );
+    }
+
+    #[test]
+    fn node_lock_prevents_duplicate_node_startup_and_releases_on_drop() {
+        let tmp = TempLayout::new("node-lock-dup");
+        tmp.layout.ensure_dirs().unwrap();
+        let node_dir = tmp.layout.node_dir();
+
+        assert!(!is_node_lock_held(&node_dir));
+
+        let guard = try_acquire_node_lock(&node_dir).expect("acquire initial node.lock");
+        assert!(is_node_lock_held(&node_dir));
+        assert!(status_at(&tmp.layout).running);
+
+        // Second lock attempt fails immediately:
+        let dup_lock = try_acquire_node_lock(&node_dir).unwrap_err();
+        assert!(
+            dup_lock.contains("already holding"),
+            "unexpected lock error: {dup_lock}"
+        );
+
+        // `run_at` refuses duplicate node startup while lock is held:
+        let run_err = run_at(&tmp.layout).unwrap_err();
+        assert!(
+            run_err.contains("already holding"),
+            "unexpected run_at error: {run_err}"
+        );
+
+        // `start_detached_at` refuses spawning a second node while lock is held:
+        let spawn_err =
+            start_detached_at(&tmp.layout, Path::new("xcr-console-never-spawned")).unwrap_err();
+        assert!(
+            spawn_err.contains("already holding"),
+            "unexpected start_detached_at error: {spawn_err}"
+        );
+
+        drop(guard);
+        assert!(!is_node_lock_held(&node_dir));
+        let reacquired = try_acquire_node_lock(&node_dir).expect("reacquire after drop");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn node_log_rotates_at_10_mib_and_caps_to_two_files() {
+        let tmp = TempLayout::new("log-rotate-10mib");
+        tmp.layout.ensure_dirs().unwrap();
+        let log_path = tmp.layout.log_file();
+        let rotated_path = rotated_log_path(&log_path);
+
+        // Under 10 MiB: appends without rotating:
+        {
+            let mut f = open_owner_only_log(&log_path).expect("open fresh log");
+            f.write_all(b"initial line\n").unwrap();
+        }
+        assert!(!rotated_path.exists());
+
+        // Exceed 10 MiB (`MAX_NODE_LOG_BYTES + 1`): next open rotates `node.log` -> `node.log.1`:
+        let oversized_len = MAX_NODE_LOG_BYTES + 1;
+        {
+            let f = fs::OpenOptions::new().write(true).open(&log_path).unwrap();
+            f.set_len(oversized_len).unwrap();
+        }
+        {
+            let mut fresh = open_owner_only_log(&log_path).expect("rotate and open fresh log");
+            assert_eq!(fresh.metadata().unwrap().len(), 0);
+            fresh.write_all(b"post-rotation line\n").unwrap();
+        }
+        assert!(rotated_path.is_file());
+        assert_eq!(fs::metadata(&rotated_path).unwrap().len(), oversized_len);
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "post-rotation line\n"
+        );
+
+        // Second rotation overwrites `node.log.1` (strict 2 x 10 MiB cap, no `.2` file):
+        {
+            let f = fs::OpenOptions::new().write(true).open(&log_path).unwrap();
+            f.set_len(MAX_NODE_LOG_BYTES + 64).unwrap();
+        }
+        {
+            let mut fresh2 = open_owner_only_log(&log_path).expect("second rotation");
+            fresh2.write_all(b"third generation\n").unwrap();
+        }
+        assert_eq!(
+            fs::metadata(&rotated_path).unwrap().len(),
+            MAX_NODE_LOG_BYTES + 64
+        );
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "third generation\n");
+
+        // Directory at log path is refused:
+        let dir_as_log = tmp.layout.root.join("dir-log");
+        fs::create_dir_all(&dir_as_log).unwrap();
+        assert!(open_owner_only_log(&dir_as_log).is_err());
+    }
+
+    #[test]
+    fn stop_pid_verification_never_matches_tui_or_other_profile() {
+        assert_eq!(GRACEFUL_SHUTDOWN_TIMEOUT, Duration::from_secs(5));
+
+        let target_dir = Path::new("/var/lib/credits/node-mainnet");
+        let other_dir = Path::new("/var/lib/credits/node-testnet");
+
+        // Interactive TUI and short CLI commands must NEVER match:
+        assert!(!cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(b"/usr/local/bin/xcr-console\0"),
+            target_dir
+        ));
+        assert!(!cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(b"/usr/local/bin/xcr-console\0--wallet\0"),
+            target_dir
+        ));
+        assert!(!cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(b"/usr/local/bin/xcr-console\0--miner\0"),
+            target_dir
+        ));
+        assert!(!cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(b"/usr/local/bin/xcr-console\0status\0"),
+            target_dir
+        ));
+
+        // Different profile's `--data-dir` must NEVER match:
+        assert!(!cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(
+                b"/usr/local/bin/xcr-console\0peer\0--mainnet\0--data-dir\0/var/lib/credits/node-testnet\0"
+            ),
+            target_dir
+        ));
+        assert!(!cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(
+                b"/usr/local/bin/xcr-console\0daemon\0--data-dir=/var/lib/credits/node-testnet\0"
+            ),
+            target_dir
+        ));
+
+        // Matching headless subcommands (`run`, `peer`, `daemon`) match:
+        assert!(cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(b"/usr/local/bin/xcr-console\0run\0"),
+            target_dir
+        ));
+        assert!(cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(
+                b"/usr/local/bin/xcr-console\0peer\0--mainnet\0--data-dir\0/var/lib/credits/node-mainnet\0"
+            ),
+            target_dir
+        ));
+        assert!(cmdline_matches_node_for_dir(
+            &parse_proc_cmdline(
+                b"/usr/local/bin/xcr-console\0daemon\0--data-dir=/var/lib/credits/node-mainnet\0"
+            ),
+            target_dir
+        ));
+
+        // Environment scoping rejects mismatched `CREDITS_HOME` / `CREDITS_NODE_DIR`:
+        assert!(env_matches_data_dir(
+            b"PATH=/usr/bin\0CREDITS_HOME=/var/lib/credits\0",
+            target_dir
+        ));
+        assert!(!env_matches_data_dir(
+            b"CREDITS_HOME=/home/other\0",
+            target_dir
+        ));
+        assert!(env_matches_data_dir(
+            b"CREDITS_NODE_DIR=/var/lib/credits/node-mainnet\0",
+            target_dir
+        ));
+        assert!(!env_matches_data_dir(
+            b"CREDITS_NODE_DIR=/var/lib/credits/node-testnet\0",
+            target_dir
+        ));
+        let _ = other_dir;
+
+        // `verify_pid_for_termination` refuses self PID and unlocked directories:
+        let tmp = TempLayout::new("verify-term");
+        tmp.layout.ensure_dirs().unwrap();
+        assert!(!verify_pid_for_termination(
+            std::process::id(),
+            &tmp.layout.node_dir()
+        ));
+        assert!(!verify_pid_for_termination(0, &tmp.layout.node_dir()));
     }
 }

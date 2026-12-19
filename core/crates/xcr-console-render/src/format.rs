@@ -1,25 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Currency, sparkline, address safety grouping, stat tile, and text-wrapping helpers.
 
-use crate::canvas::{Canvas, Rect, Span};
+use xcr_types::{Amount, BITS_PER_CREDIT, group_thousands};
+
+use crate::canvas::{Canvas, Rect, Span, char_display_width, str_display_width};
 use crate::palette::{BORDER, MUTED, PRIMARY, SURFACE, TEXT, Tone};
 
-/// Plain text cut to `max` columns, ending in `…` when it was longer.
+/// Plain text cut to `max` display columns, ending in `…` when it was longer.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if s.chars().count() <= max {
+    if str_display_width(s) <= max {
         return s.to_owned();
     }
     if max == 1 {
         return "…".to_owned();
     }
-    let keep: String = s.chars().take(max - 1).collect();
-    format!("{keep}…")
+    let budget = max - 1;
+    let mut keep = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if used + w > budget {
+            break;
+        }
+        keep.push(ch);
+        used += w;
+    }
+    keep.push('…');
+    keep
 }
 
-/// Word-wraps `text` into lines of at most `width` characters.
+/// Word-wraps `text` into lines of at most `width` display columns.
 pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out = Vec::new();
@@ -31,15 +44,25 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
         let mut cur = String::new();
         let mut cur_len = 0usize;
         for word in raw_line.split_whitespace() {
-            let wlen = word.chars().count();
+            let wlen = str_display_width(word);
             if wlen > width {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                     cur_len = 0;
                 }
-                let chars: Vec<char> = word.chars().collect();
-                for chunk in chars.chunks(width) {
-                    out.push(chunk.iter().collect());
+                let mut chunk = String::new();
+                let mut chunk_w = 0usize;
+                for ch in word.chars() {
+                    let cw = char_display_width(ch);
+                    if chunk_w + cw > width && !chunk.is_empty() {
+                        out.push(std::mem::take(&mut chunk));
+                        chunk_w = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_w += cw;
+                }
+                if !chunk.is_empty() {
+                    out.push(chunk);
                 }
                 continue;
             }
@@ -68,24 +91,27 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
 
 /// `1234567` as `1,234,567`.
 pub fn group(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    group_thousands(u128::from(n))
 }
 
-/// An amount in bits as XCR with two decimals (a Chip is the smallest step shown).
-pub fn amount(bits: u64) -> String {
-    format!(
-        "{}.{:02}",
-        group(bits / 1_000_000),
-        (bits % 1_000_000) / 10_000
-    )
+/// Formats a `u128` integer with thousands separators (`1234567` -> `1,234,567`).
+pub fn group_u128(n: u128) -> String {
+    group_thousands(n)
+}
+
+/// Formats the whole-XCR portion of `bits` (`bits / BITS_PER_CREDIT`) with thousands separators.
+pub fn whole_credits(bits: u128) -> String {
+    group_thousands(bits / BITS_PER_CREDIT)
+}
+
+/// Formats a Credits amount in base `bits` (`1 XCR = BITS_PER_CREDIT = 10^12 bits`) as
+/// human-readable XCR without a ticker suffix (e.g. `"1.00"`, `"0.00001"`, `"1,234,567.89"`).
+///
+/// Uses [`Amount::display_parts`] so at least two fractional digits are always shown while
+/// preserving every significant non-zero decimal place up to 12 decimals.
+pub fn amount(bits: u128) -> String {
+    let (whole, frac) = Amount::from_bits(bits).display_parts();
+    format!("{whole}{frac}")
 }
 
 /// A row of block characters for a series of readings.
@@ -255,12 +281,24 @@ mod tests {
     fn addresses_sparklines_and_formatting_helpers_behave() {
         assert_eq!(group(0), "0");
         assert_eq!(group(1_234_567), "1,234,567");
-        assert_eq!(amount(20_000_000), "20.00");
-        assert_eq!(amount(1_234_567_890_000), "1,234,567.89");
+        assert_eq!(amount(20 * BITS_PER_CREDIT), "20.00");
+        assert_eq!(
+            amount(1_234_567 * BITS_PER_CREDIT + 890_000_000_000),
+            "1,234,567.89"
+        );
         assert_eq!(ellipsize("abcdef", 4), "abc…");
         assert_eq!(ellipsize("abc", 4), "abc");
+        assert_eq!(ellipsize("你好世界", 5), "你好…");
+        assert_eq!(ellipsize("你好世界", 4), "你…");
+        assert_eq!(ellipsize("你好", 1), "…");
         assert_eq!(index256(Rgb(0, 0, 0)), 16);
         assert_eq!(index256(Rgb(255, 255, 255)), 231);
+
+        let wrapped = wrap_words("你好世界你好世界", 8);
+        assert_eq!(wrapped, vec!["你好世界", "你好世界"]);
+        for line in &wrapped {
+            assert!(str_display_width(line) <= 8);
+        }
 
         let body = "0123456789abcdef".repeat(8);
         let rows = address_span_rows(&format!("address:{body}"), 40);
@@ -288,6 +326,31 @@ mod tests {
             .chars()
             .count(),
             5
+        );
+    }
+
+    #[test]
+    fn amount_formats_twelve_decimal_u128_bits_without_overflow() {
+        assert_eq!(BITS_PER_CREDIT, 1_000_000_000_000);
+        assert_eq!(amount(0), "0.00");
+        assert_eq!(amount(BITS_PER_CREDIT), "1.00");
+        assert_eq!(amount(xcr_types::MIN_BASE_FEE_BITS), "0.00001");
+        assert_eq!(amount(1_000_000), "0.000001");
+        assert_eq!(amount(1), "0.000000000001");
+
+        let over_u64_bits = u128::from(u64::MAX) + 1;
+        assert_eq!(amount(over_u64_bits), "18,446,744.073709551616");
+
+        let over_u64_xcr_bits = over_u64_bits * BITS_PER_CREDIT;
+        assert_eq!(amount(over_u64_xcr_bits), "18,446,744,073,709,551,616.00");
+        assert_eq!(
+            whole_credits(over_u64_xcr_bits),
+            "18,446,744,073,709,551,616"
+        );
+        assert_eq!(group_u128(over_u64_bits), "18,446,744,073,709,551,616");
+        assert_eq!(
+            amount(u128::MAX),
+            "340,282,366,920,938,463,463,374,607.431768211455"
         );
     }
 }

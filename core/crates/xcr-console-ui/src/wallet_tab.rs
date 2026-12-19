@@ -6,11 +6,12 @@ use xcr_console_node::LiveSnapshot;
 use xcr_console_render::{
     BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, PRIMARY_SOFT, Rect, SURFACE,
     SURFACE_SUNKEN, Span, TEAL, Tile, Tone, WHITE, address_span_rows, amount, draw_tile_row, group,
-    sparkline, wrap_words,
+    sparkline, str_display_width, wrap_words,
 };
 
 use crate::chrome::{draw_actions_bar, draw_network_card, network_tiles};
 use crate::model::{Identity, WALLET_ACTIONS, action_rows_needed};
+use crate::sanitize::{sanitize_display_multiline, sanitize_display_text};
 
 pub(crate) fn draw_wallet_body(
     canvas: &mut Canvas,
@@ -85,12 +86,7 @@ pub(crate) fn draw_wallet_body(
 
     let hero_inner = cw.saturating_sub(6);
     if hero_h >= 4 {
-        let right_reserve = if cw >= 72 { 30 } else { 0 };
-        let left_max = hero_inner.saturating_sub(right_reserve);
-        canvas.put_str(cx + 3, y, left_max, "TOTAL BALANCE", HERO_MUTED, false);
-        canvas.put_str(cx + 3, y + 1, left_max, &hero_headline, WHITE, true);
-        canvas.put_str(cx + 3, y + 2, left_max, &hero_sub, HERO_MUTED, false);
-        if cw >= 72 {
+        let right_pair = (cw >= 72).then(|| {
             let epoch_txt = match snap.net {
                 Some(n) => format!("Epoch {} ", group(n.epoch)),
                 None => "Network offline ".to_owned(),
@@ -103,6 +99,16 @@ pub(crate) fn draw_wallet_body(
                 ),
                 None => "Switch to [Tab] Node to start ".to_owned(),
             };
+            (epoch_txt, peer_txt)
+        });
+        let right_reserve = right_pair.as_ref().map_or(0, |(epoch_txt, peer_txt)| {
+            str_display_width(epoch_txt).max(str_display_width(peer_txt)) + 1
+        });
+        let left_max = hero_inner.saturating_sub(right_reserve);
+        canvas.put_str(cx + 3, y, left_max, "TOTAL BALANCE", HERO_MUTED, false);
+        canvas.put_str(cx + 3, y + 1, left_max, &hero_headline, WHITE, true);
+        canvas.put_str(cx + 3, y + 2, left_max, &hero_sub, HERO_MUTED, false);
+        if let Some((epoch_txt, peer_txt)) = right_pair {
             canvas.put_spans_right(cx + cw - 2, y + 1, &[Span::bold(epoch_txt, WHITE)]);
             canvas.put_spans_right(cx + cw - 2, y + 2, &[Span::plain(peer_txt, HERO_MUTED)]);
         }
@@ -229,11 +235,22 @@ fn draw_wallet_sparkline(canvas: &mut Canvas, rect: Rect, who: &Identity, snap: 
         let bars = sparkline(&snap.balance_history, inner);
         canvas.put_str(rect.x + 2, rect.y + 1, inner, &bars, PRIMARY, true);
         if rect.h >= 4
-            && let (Some(first), Some(last)) =
+            && let (Some(&first), Some(&last)) =
                 (snap.balance_history.first(), snap.balance_history.last())
         {
-            let delta = last - first;
-            let sign = if delta >= 0.0 { "+" } else { "" };
+            let latest_txt = match snap.account {
+                Some(acc) => amount(acc.bits),
+                None if last.is_finite() => format!("{last:.2}"),
+                None => "—".to_owned(),
+            };
+            let window_txt = if first.is_finite() && last.is_finite() {
+                let raw_delta = last - first;
+                let delta = if raw_delta == 0.0 { 0.0 } else { raw_delta };
+                let sign = if delta >= 0.0 { "+" } else { "" };
+                format!("({sign}{delta:.2} XCR window)")
+            } else {
+                "(— XCR window)".to_owned()
+            };
             let net_suffix = match snap.net {
                 Some(n) => format!(" · {} peers · epoch {}", group(n.peers), group(n.epoch)),
                 None => " · offline".to_owned(),
@@ -242,7 +259,7 @@ fn draw_wallet_sparkline(canvas: &mut Canvas, rect: Rect, who: &Identity, snap: 
                 rect.x + 2,
                 rect.y + 2,
                 inner,
-                &format!("Latest {last:.2} XCR  ({sign}{delta:.2} XCR window){net_suffix}"),
+                &format!("Latest {latest_txt} XCR  {window_txt}{net_suffix}"),
                 MUTED,
                 false,
             );
@@ -289,9 +306,17 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
     let y_limit = rect.y + 1 + max_rows;
     match who {
         Identity::Open { text } => {
-            let (header_opt, addr_text) = match text.split_once('\n') {
-                Some((hdr, rest)) if !hdr.trim().is_empty() => (Some(hdr.trim()), rest.trim()),
-                _ => (None, text.as_str()),
+            let clean_text = sanitize_display_multiline(text);
+            let (header_opt, addr_text) = match clean_text.split_once('\n') {
+                Some((hdr, rest)) => {
+                    let clean_hdr = sanitize_display_text(hdr);
+                    if !clean_hdr.is_empty() {
+                        (Some(clean_hdr), sanitize_display_text(rest))
+                    } else {
+                        (None, sanitize_display_text(&clean_text))
+                    }
+                }
+                None => (None, sanitize_display_text(&clean_text)),
             };
             if let Some(hdr) = header_opt
                 && row_y < y_limit
@@ -300,7 +325,7 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
                     rect.x + 2,
                     row_y,
                     inner_w,
-                    &[Span::chip(Tone::Primary, hdr)],
+                    &[Span::chip(Tone::Primary, &hdr)],
                 );
                 row_y += 1;
             } else if max_rows >= 4 {
@@ -314,7 +339,7 @@ fn draw_wallet_card(canvas: &mut Canvas, rect: Rect, who: &Identity) {
                 );
                 row_y += 1;
             }
-            let addr_rows = address_span_rows(addr_text, inner_w.saturating_sub(2));
+            let addr_rows = address_span_rows(&addr_text, inner_w.saturating_sub(2));
             let box_rows = addr_rows.len().min(y_limit.saturating_sub(row_y));
             if box_rows > 0 {
                 canvas.fill_surface(

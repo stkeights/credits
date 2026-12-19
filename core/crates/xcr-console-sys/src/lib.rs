@@ -26,9 +26,45 @@ use xcr_sdk::ZeroizingPassphrase;
 /// Minimum usable layout dimensions even if a terminal reports tiny numbers.
 pub const MIN_COLS: usize = 60;
 pub const MIN_ROWS: usize = 20;
+/// Maximum terminal viewport dimensions to bound `Canvas` and backdrop allocations against
+/// hostile environment variables (`CREDITS_TUI_SIZE=65535x65535`) or corrupt TTY ioctls.
+pub const MAX_TUI_COLS: u16 = 512;
+pub const MAX_TUI_ROWS: u16 = 256;
 /// Fallback dimensions when stdout is not a live terminal (tests or pipes).
 pub const DEFAULT_COLS: usize = 104;
 pub const DEFAULT_ROWS: usize = 32;
+
+/// Clamps raw surface dimensions to `[1..=MAX_TUI_COLS] × [1..=MAX_TUI_ROWS]`.
+#[inline]
+pub const fn clamp_canvas_size(cols: usize, rows: usize) -> (usize, usize) {
+    let max_c = MAX_TUI_COLS as usize;
+    let max_r = MAX_TUI_ROWS as usize;
+    let c = if cols < 1 {
+        1
+    } else if cols > max_c {
+        max_c
+    } else {
+        cols
+    };
+    let r = if rows < 1 {
+        1
+    } else if rows > max_r {
+        max_r
+    } else {
+        rows
+    };
+    (c, r)
+}
+
+/// Clamps reported terminal dimensions to `[MIN_COLS..=MAX_TUI_COLS] × [MIN_ROWS..=MAX_TUI_ROWS]`
+/// (always at least `1×1` and never larger than `MAX_TUI_COLS × MAX_TUI_ROWS`).
+#[inline]
+pub const fn clamp_terminal_size(cols: usize, rows: usize) -> (usize, usize) {
+    let (c, r) = clamp_canvas_size(cols, rows);
+    let c = if c < MIN_COLS { MIN_COLS } else { c };
+    let r = if r < MIN_ROWS { MIN_ROWS } else { r };
+    (c, r)
+}
 
 /// Normalized keyboard input keys delivered to the 60-FPS TUI event loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,32 +91,49 @@ pub enum Event {
 /// Current terminal `(cols, rows)`.
 ///
 /// Checks `CREDITS_TUI_SIZE` (`"COLSxROWS"` or `"COLS,ROWS"`), then native OS console window
-/// dimensions, then `COLUMNS`/`LINES`, else `(104, 32)`, clamped to `(MIN_COLS, MIN_ROWS)`.
+/// dimensions, then `COLUMNS`/`LINES`, else `(104, 32)`, clamped to
+/// `(MIN_COLS..=MAX_TUI_COLS, MIN_ROWS..=MAX_TUI_ROWS)`.
 pub fn size() -> (usize, usize) {
-    if let Some((c, r)) = env_override() {
-        return (c.max(MIN_COLS), r.max(MIN_ROWS));
+    let tui_size = std::env::var("CREDITS_TUI_SIZE").ok();
+    let cols_env = std::env::var("COLUMNS").ok();
+    let rows_env = std::env::var("LINES").ok();
+    resolve_size(
+        tui_size.as_deref(),
+        os_size(),
+        cols_env.as_deref(),
+        rows_env.as_deref(),
+    )
+}
+
+fn resolve_size(
+    tui_size_env: Option<&str>,
+    os: Option<(usize, usize)>,
+    columns_env: Option<&str>,
+    lines_env: Option<&str>,
+) -> (usize, usize) {
+    if let Some((c, r)) = tui_size_env.and_then(parse_size_spec) {
+        return (c, r);
     }
-    if let Some((c, r)) = os_size()
+    if let Some((c, r)) = os
         && c > 0
         && r > 0
     {
-        return (c.max(MIN_COLS), r.max(MIN_ROWS));
+        return clamp_terminal_size(c, r);
     }
-    let cols = std::env::var("COLUMNS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    let cols = columns_env
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_COLS);
-    let rows = std::env::var("LINES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    let rows = lines_env
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_ROWS);
-    (cols.max(MIN_COLS), rows.max(MIN_ROWS))
+    clamp_terminal_size(cols, rows)
 }
 
-fn env_override() -> Option<(usize, usize)> {
-    let raw = std::env::var("CREDITS_TUI_SIZE").ok()?;
+fn parse_size_spec(raw: &str) -> Option<(usize, usize)> {
     let (w, h) = raw.split_once(['x', 'X', ','])?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    let cols = w.trim().parse::<usize>().ok()?;
+    let rows = h.trim().parse::<usize>().ok()?;
+    Some(clamp_terminal_size(cols, rows))
 }
 
 /// Switches on UTF-8 code pages and ANSI virtual-terminal output once per process.
@@ -162,9 +215,20 @@ impl RawSession {
         }
     }
 
+    /// Wipes all pending and spare key-event slots and intermediate input buffers in memory
+    /// using volatile overwrites so typed passphrases or recovery words cannot linger after
+    /// closing a sensitive prompt.
+    pub fn wipe_input_buffers(&mut self) {
+        wipe_event_queue(&mut self.queue);
+        #[cfg(windows)]
+        wipe_option_u16(&mut self.high_surrogate);
+        #[cfg(unix)]
+        self.unix_decoder.wipe();
+    }
+
     /// Polls for the next keyboard or window-resize event up to `timeout`.
     pub fn poll_event(&mut self, timeout: Duration) -> Option<Event> {
-        if let Some(ev) = self.queue.pop_front() {
+        if let Some(ev) = pop_event_wiping(&mut self.queue) {
             return Some(ev);
         }
         if !self.active {
@@ -186,7 +250,7 @@ impl RawSession {
             } else if !timeout.is_zero() {
                 std::thread::sleep(timeout.min(Duration::from_millis(50)));
             }
-            self.queue.pop_front()
+            pop_event_wiping(&mut self.queue)
         }
 
         #[cfg(unix)]
@@ -195,7 +259,7 @@ impl RawSession {
             if cur_size != self.last_size {
                 self.last_size = cur_size;
                 push_coalesced_resize(&mut self.queue, cur_size.0, cur_size.1);
-                if let Some(ev) = self.queue.pop_front() {
+                if let Some(ev) = pop_event_wiping(&mut self.queue) {
                     return Some(ev);
                 }
             }
@@ -209,7 +273,7 @@ impl RawSession {
                 self.last_size = after_size;
                 push_coalesced_resize(&mut self.queue, after_size.0, after_size.1);
             }
-            self.queue.pop_front()
+            pop_event_wiping(&mut self.queue)
         }
 
         #[cfg(not(any(windows, unix)))]
@@ -224,6 +288,7 @@ impl RawSession {
 
 impl Drop for RawSession {
     fn drop(&mut self) {
+        self.wipe_input_buffers();
         if self.active {
             // Emit alternate-screen & cursor restore BEFORE restoring console output mode so
             // VT escape processing is still enabled on Windows.
@@ -241,7 +306,56 @@ impl Drop for RawSession {
     }
 }
 
+/// Overwrites an `Event` slot in place with a neutral zero-payload variant using `write_volatile`
+/// plus a `SeqCst` compiler fence so `Key::Char(_)` characters cannot linger in `VecDeque` rings.
+#[inline]
+pub(crate) fn wipe_event_slot(slot: &mut Event) {
+    // SAFETY: `slot` is an exclusively borrowed `&mut Event` (`Copy`, no destructor).
+    // `Event::Resize(0, 0)` writes all-zero payload words across the largest enum variant.
+    unsafe {
+        core::ptr::write_volatile(slot, Event::Resize(0, 0));
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Pops the front event and immediately overwrites its vacated ring-buffer slot in place.
+pub(crate) fn pop_event_wiping(queue: &mut VecDeque<Event>) -> Option<Event> {
+    let front = queue.front_mut()?;
+    let ev = *front;
+    wipe_event_slot(front);
+    let _ = queue.pop_front();
+    Some(ev)
+}
+
+/// Wipes every live AND spare slot in `queue`'s ring allocation without reallocating, then clears it.
+pub(crate) fn wipe_event_queue(queue: &mut VecDeque<Event>) {
+    for slot in queue.iter_mut() {
+        wipe_event_slot(slot);
+    }
+    let cap = queue.capacity();
+    while queue.len() < cap {
+        queue.push_back(Event::Resize(0, 0));
+    }
+    for slot in queue.iter_mut() {
+        wipe_event_slot(slot);
+    }
+    queue.clear();
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn wipe_option_u16(slot: &mut Option<u16>) {
+    if let Some(v) = slot.as_mut() {
+        xcr_secrets::zeroize_slice(core::slice::from_mut(v));
+    }
+    // SAFETY: `slot` is an exclusively borrowed `&mut Option<u16>` (`Copy`, no destructor).
+    unsafe {
+        core::ptr::write_volatile(slot, None);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn push_coalesced_resize(queue: &mut VecDeque<Event>, cols: usize, rows: usize) {
+    let (cols, rows) = clamp_canvas_size(cols, rows);
     if let Some(Event::Resize(c, r)) = queue.back_mut() {
         *c = cols;
         *r = rows;
@@ -335,6 +449,73 @@ pub fn process_image_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Returns the command line for a live process `pid` when safely queryable on the current OS
+/// (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on other Unix without `/proc`, or the current
+/// process's own arguments on Windows). Returns `None` if `pid` is not alive or cannot be safely
+/// inspected on the current platform.
+pub fn process_cmdline(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        win::process_cmdline(pid)
+    }
+    #[cfg(unix)]
+    {
+        unix::process_cmdline(pid)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Checks whether a live process `pid`'s command line contains `needle` (for example, a target
+/// `data_dir` path before sending a termination signal).
+///
+/// Returns:
+/// - `Some(true)` when the command line was queried and contains `needle`.
+/// - `Some(false)` when the command line was queried and does **not** contain `needle` (or
+///   `needle` is empty).
+/// - `None` when `pid` is not alive or command-line inspection is unavailable on this platform.
+pub fn process_cmdline_contains(pid: u32, needle: &str) -> Option<bool> {
+    let cmdline = process_cmdline(pid)?;
+    if needle.is_empty() {
+        return Some(false);
+    }
+    #[cfg(windows)]
+    {
+        Some(
+            cmdline.contains(needle)
+                || cmdline
+                    .to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase()),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Some(cmdline.contains(needle))
+    }
+}
+
+/// Parses NUL-delimited `/proc/<pid>/cmdline` bytes into a space-joined command line string.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn parse_proc_cmdline(raw: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    for part in raw.split(|&b| b == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&String::from_utf8_lossy(part));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Signals/terminates `pid` directly via native OS APIs without spawning `taskkill.exe` or `/bin/kill`.
 pub fn terminate_process(pid: u32) -> bool {
     if pid == 0 {
@@ -377,13 +558,113 @@ mod tests {
     #[test]
     fn size_clamps_to_minimums_and_self_process_image_resolves() {
         let (c, r) = size();
-        assert!(c >= MIN_COLS);
-        assert!(r >= MIN_ROWS);
+        assert!(c >= MIN_COLS && c <= usize::from(MAX_TUI_COLS));
+        assert!(r >= MIN_ROWS && r <= usize::from(MAX_TUI_ROWS));
 
         let me = process_image_name(std::process::id());
         assert!(me.is_some_and(|s| !s.is_empty()));
         assert_eq!(process_image_name(0), None);
         assert_eq!(process_image_name(u32::MAX), None);
+    }
+
+    #[test]
+    fn terminal_dimensions_clamp_hostile_sizes_and_zero_floors() {
+        assert_eq!(clamp_canvas_size(65535, 65535), (512, 256));
+        assert_eq!(clamp_canvas_size(usize::MAX, usize::MAX), (512, 256));
+        assert_eq!(clamp_canvas_size(0, 0), (1, 1));
+        assert_eq!(clamp_canvas_size(80, 24), (80, 24));
+
+        assert_eq!(clamp_terminal_size(65535, 65535), (512, 256));
+        assert_eq!(clamp_terminal_size(0, 0), (MIN_COLS, MIN_ROWS));
+        assert_eq!(clamp_terminal_size(120, 40), (120, 40));
+
+        assert_eq!(parse_size_spec("65535x65535"), Some((512, 256)));
+        assert_eq!(parse_size_spec("65535X65535"), Some((512, 256)));
+        assert_eq!(parse_size_spec("65535,65535"), Some((512, 256)));
+        assert_eq!(parse_size_spec("10x5"), Some((MIN_COLS, MIN_ROWS)));
+        assert_eq!(parse_size_spec("120x40"), Some((120, 40)));
+        assert_eq!(parse_size_spec("not-a-size"), None);
+
+        assert_eq!(
+            resolve_size(Some("65535x65535"), None, None, None),
+            (512, 256)
+        );
+        assert_eq!(
+            resolve_size(None, Some((65535, 65535)), None, None),
+            (512, 256)
+        );
+        assert_eq!(
+            resolve_size(None, None, Some("65535"), Some("65535")),
+            (512, 256)
+        );
+        assert_eq!(
+            resolve_size(None, None, Some("0"), Some("0")),
+            (MIN_COLS, MIN_ROWS)
+        );
+
+        let mut q = VecDeque::new();
+        push_coalesced_resize(&mut q, 65535, 65535);
+        assert_eq!(pop_event_wiping(&mut q), Some(Event::Resize(512, 256)));
+    }
+
+    #[test]
+    fn input_event_queue_and_raw_session_wipe_sensitive_chars_on_consume_and_drop() {
+        let mut q = VecDeque::with_capacity(16);
+        for ch in "secret-seed".chars() {
+            q.push_back(Event::Key(Key::Char(ch)));
+        }
+        assert_eq!(pop_event_wiping(&mut q), Some(Event::Key(Key::Char('s'))));
+        assert_eq!(pop_event_wiping(&mut q), Some(Event::Key(Key::Char('e'))));
+
+        let cap = q.capacity();
+        wipe_event_queue(&mut q);
+        assert!(q.is_empty());
+        assert_eq!(q.capacity(), cap);
+
+        let mut hi = Some(0xD83Du16);
+        wipe_option_u16(&mut hi);
+        assert_eq!(hi, None);
+
+        // Verify RawSession wipes queued events both explicitly and via Drop.
+        let mut session = RawSession::enter(false);
+        session.queue.push_back(Event::Key(Key::Char('p')));
+        session.queue.push_back(Event::Key(Key::Char('w')));
+        #[cfg(windows)]
+        {
+            session.high_surrogate = Some(0xD83D);
+        }
+        session.wipe_input_buffers();
+        assert!(session.queue.is_empty());
+        #[cfg(windows)]
+        assert_eq!(session.high_surrogate, None);
+
+        session.queue.push_back(Event::Key(Key::Char('z')));
+        drop(session);
+    }
+
+    #[test]
+    fn process_cmdline_parsing_and_self_lookup() {
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/xcr-console\0node\0--data-dir\0/var/lib/my node\0"),
+            Some("/usr/bin/xcr-console node --data-dir /var/lib/my node".to_owned())
+        );
+        assert_eq!(parse_proc_cmdline(b""), None);
+        assert_eq!(parse_proc_cmdline(b"\0\0"), None);
+
+        assert_eq!(process_cmdline(0), None);
+        assert_eq!(process_cmdline(u32::MAX), None);
+        assert_eq!(process_cmdline_contains(0, "xcr"), None);
+
+        let self_pid = std::process::id();
+        let cmd = process_cmdline(self_pid).expect("self process cmdline must resolve");
+        assert!(!cmd.is_empty());
+        assert_eq!(process_cmdline_contains(self_pid, ""), Some(false));
+        let token = cmd.split_whitespace().next().expect("argv[0]");
+        assert_eq!(process_cmdline_contains(self_pid, token), Some(true));
+        assert_eq!(
+            process_cmdline_contains(self_pid, "__absent_xcr_cmdline_needle_98765__"),
+            Some(false)
+        );
     }
 
     #[test]

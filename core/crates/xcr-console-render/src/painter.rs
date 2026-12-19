@@ -4,8 +4,19 @@
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-use crate::canvas::{Canvas, Cell};
+use crate::canvas::{
+    Canvas, Cell, WIDE_CONTINUATION, char_display_width, safe_cell_char, wipe_cell_vec,
+};
 use crate::palette::{Mode, Rgb, write_bg, write_fg};
+
+/// Wipes every byte of `s` (including spare capacity) with volatile writes via `xcr_secrets`.
+fn wipe_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    xcr_secrets::zeroize_vec(&mut bytes);
+    if let Ok(empty) = String::from_utf8(bytes) {
+        *s = empty;
+    }
+}
 
 /// Double-buffered differential ANSI painter for flicker-free 60-FPS terminal updates.
 #[derive(Default)]
@@ -22,9 +33,20 @@ impl ScreenPainter {
         Self::default()
     }
 
-    /// Forces the next `diff_into` / `present` call to repaint every cell.
+    /// Wipes both `prev_cells` and `scratch` (including spare capacity) with volatile writes so
+    /// sensitive UI frames (24-word recovery phrases, passphrases) never linger in memory, and
+    /// forces the next `diff_into` / `present` call to repaint every cell.
+    pub fn wipe_sensitive(&mut self) {
+        wipe_cell_vec(&mut self.prev_cells, true);
+        wipe_string(&mut self.scratch);
+        self.prev_cols = 0;
+        self.prev_rows = 0;
+        self.prev_cursor = None;
+    }
+
+    /// Forces the next `diff_into` / `present` call to repaint every cell, wiping cached frame state.
     pub fn invalidate(&mut self) {
-        self.prev_cells.clear();
+        self.wipe_sensitive();
     }
 
     /// Computes the minimal synchronized ANSI update from the previous presented frame to `canvas`.
@@ -36,6 +58,7 @@ impl ScreenPainter {
         cursor: Option<(usize, usize)>,
     ) -> &str {
         if mode == Mode::Plain {
+            wipe_string(&mut self.scratch);
             self.scratch = canvas.render_full(Mode::Plain, cursor);
             return &self.scratch;
         }
@@ -43,6 +66,7 @@ impl ScreenPainter {
         if (canvas.cols, canvas.rows) != (self.prev_cols, self.prev_rows)
             || self.prev_cells.len() != canvas.cells.len()
         {
+            wipe_string(&mut self.scratch);
             self.scratch = canvas.render_full(mode, cursor);
             self.prev_cols = canvas.cols;
             self.prev_rows = canvas.rows;
@@ -77,9 +101,28 @@ impl ScreenPainter {
             for x in 0..x_limit {
                 let idx = row_base + x;
                 let cell = canvas.cells[idx];
+                let is_valid_cont = cell.ch == WIDE_CONTINUATION
+                    && x > 0
+                    && char_display_width(safe_cell_char(canvas.cells[idx - 1].ch)) == 2;
+                if is_valid_cont {
+                    self.prev_cells[idx] = cell;
+                    continue;
+                }
                 if cell == self.prev_cells[idx] {
                     continue;
                 }
+                let raw_ch = safe_cell_char(cell.ch);
+                let width = char_display_width(raw_ch);
+                let (emit_ch, advance) = if width == 2
+                    && x + 1 < x_limit
+                    && canvas.cells[idx + 1].ch == WIDE_CONTINUATION
+                {
+                    (raw_ch, 2)
+                } else if width == 2 || width == 0 {
+                    (' ', 1)
+                } else {
+                    (raw_ch, 1)
+                };
                 if cur_pos != Some((x, y)) {
                     let _ = write!(self.scratch, "\x1b[{};{}H", y + 1, x + 1);
                 }
@@ -99,8 +142,8 @@ impl ScreenPainter {
                     write_bg(&mut self.scratch, cell.bg, mode);
                     cur_bg = Some(cell.bg);
                 }
-                self.scratch.push(crate::canvas::safe_cell_char(cell.ch));
-                cur_pos = Some((x + 1, y));
+                self.scratch.push(emit_ch);
+                cur_pos = Some((x + advance, y));
                 self.prev_cells[idx] = cell;
             }
         }
@@ -152,6 +195,12 @@ impl ScreenPainter {
             let _ = out.write_all(payload.as_bytes());
             let _ = out.flush();
         }
+    }
+}
+
+impl Drop for ScreenPainter {
+    fn drop(&mut self) {
+        self.wipe_sensitive();
     }
 }
 
@@ -217,5 +266,58 @@ mod tests {
                 .len()
                 > 2_000
         );
+    }
+
+    #[test]
+    fn screen_painter_wipe_sensitive_clears_prev_cells_and_scratch() {
+        let mut cache = BackdropCache::new();
+        let mut painter = ScreenPainter::new();
+        let mut canvas = Canvas::with_backdrop(60, 8, 56, &mut cache, None);
+        canvas.fill_surface(Rect::new(0, 0, 60, 8), SURFACE, 1.0);
+        canvas.put_str(2, 2, 56, "zoo zebra young youth zero zone", WHITE, true);
+
+        let frame = painter.diff_into(&canvas, Mode::True, Some((10, 2)));
+        assert!(frame.contains("zebra"));
+        assert!(!painter.prev_cells.is_empty());
+        assert!(!painter.scratch.is_empty());
+
+        painter.wipe_sensitive();
+        assert!(painter.prev_cells.is_empty());
+        assert!(painter.scratch.is_empty());
+        assert_eq!((painter.prev_cols, painter.prev_rows), (0, 0));
+        assert_eq!(painter.prev_cursor, None);
+
+        // Next diff must perform a full repaint rather than returning empty:
+        assert!(!painter.diff_into(&canvas, Mode::True, None).is_empty());
+    }
+
+    #[test]
+    fn screen_painter_diff_handles_wide_glyph_transitions_without_cursor_drift() {
+        let mut cache = BackdropCache::new();
+        let mut painter = ScreenPainter::new();
+        let mut canvas = Canvas::with_backdrop(20, 4, 20, &mut cache, None);
+        canvas.fill_surface(Rect::new(0, 0, 20, 4), SURFACE, 1.0);
+        canvas.put_str(2, 1, 10, "ABCDEF", WHITE, false);
+        let initial = painter.diff_into(&canvas, Mode::True, None);
+        assert!(!initial.contains('\0'));
+        assert_eq!(painter.diff_into(&canvas, Mode::True, None), "");
+
+        // On a uniform background, contiguous "你好世界" proves cur_pos advanced by +2 per wide glyph.
+        canvas.put_str(2, 1, 10, "你好世界", WHITE, false);
+        let wide_delta = painter.diff_into(&canvas, Mode::True, None);
+        assert!(!wide_delta.is_empty());
+        assert!(!wide_delta.contains('\0'));
+        assert!(wide_delta.contains("你好世界"), "wide_delta={wide_delta:?}");
+        assert_eq!(painter.diff_into(&canvas, Mode::True, None), "");
+
+        canvas.put_str(2, 1, 10, "12345678", WHITE, false);
+        let narrow_delta = painter.diff_into(&canvas, Mode::True, None);
+        assert!(!narrow_delta.is_empty());
+        assert!(!narrow_delta.contains('\0'));
+        assert!(
+            narrow_delta.contains("12345678"),
+            "narrow_delta={narrow_delta:?}"
+        );
+        assert_eq!(painter.diff_into(&canvas, Mode::True, None), "");
     }
 }

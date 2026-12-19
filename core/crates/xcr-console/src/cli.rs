@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Top-level CLI argument routing (`--wallet`, `--miner`, `start`, `stop`, `status`, `run`,
-//! `address`, `balance`, `history`, `verify-backup`, `mine-to`, `sweep-node-wallet`, `profiles`,
-//! `profile`, and all `xcr-headless-node`-compatible server/self-update hooks).
+//! Top-level CLI argument routing (`--wallet`, `--miner`, `--no-rain`, `start`, `stop`, `status`,
+//! `run`, `address`, `balance`, `history`, `verify-backup`, `mine-to`, `sweep-node-wallet`,
+//! `profiles`, `profile`, and all `xcr-headless-node`-compatible server/self-update hooks).
 
 use std::process::ExitCode;
 
@@ -9,7 +9,9 @@ use xcr_console_node::{Layout, MAINNET_GENESIS_ISO8601};
 use xcr_console_ui::AppTab;
 use xcr_console_wallet::{self as wallet_ops, ReceiveInfo};
 
-use crate::state::run_tui;
+use crate::state::{
+    TuiOptions, run_tui_with_options, sanitize_untrusted_multiline, sanitize_untrusted_text,
+};
 
 fn usage_text() -> String {
     format!(
@@ -19,6 +21,7 @@ Usage: xcr-console [command | flag]
 Interactive TUI (always-live, [Tab] switches Wallet <-> Miner & Node):
   (none), --wallet    Open on the Wallet tab
   --miner, --node     Open on the Miner & Node tab
+  --no-rain           Disable ambient rain animation (also auto-enabled over SSH)
 
 Desktop & CLI commands:
   start               Start the background miner/node and return
@@ -57,6 +60,34 @@ Headless server, P2P Canary self-update & maintenance commands:
     )
 }
 
+/// Parses interactive TUI launch flags (`--wallet`, `--miner` / `--node`, `--no-rain`),
+/// returning `Some((tab, no_rain))` or `None` if arguments belong to another command or conflict.
+pub(crate) fn parse_tui_launch_args(args: &[&str]) -> Option<(AppTab, bool)> {
+    let mut tab: Option<AppTab> = None;
+    let mut no_rain = false;
+    for &arg in args {
+        match arg {
+            "--wallet" => {
+                if tab.is_some_and(|t| t != AppTab::Wallet) {
+                    return None;
+                }
+                tab = Some(AppTab::Wallet);
+            }
+            "--miner" | "--node" => {
+                if tab.is_some_and(|t| t != AppTab::Node) {
+                    return None;
+                }
+                tab = Some(AppTab::Node);
+            }
+            "--no-rain" => {
+                no_rain = true;
+            }
+            _ => return None,
+        }
+    }
+    Some((tab.unwrap_or(AppTab::Wallet), no_rain))
+}
+
 /// Unified entrypoint for `xcr-console`.
 pub fn console_main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,20 +97,13 @@ pub fn console_main() -> ExitCode {
         return code;
     }
 
-    let mut args = raw_args.iter().map(String::as_str);
+    let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    if let Some((tab, no_rain)) = parse_tui_launch_args(&arg_refs) {
+        return run_tui_with_options(tab, TuiOptions::from_env(no_rain));
+    }
+
+    let mut args = arg_refs.into_iter();
     match args.next() {
-        None | Some("--wallet") => {
-            if args.next().is_some() {
-                return print_usage();
-            }
-            run_tui(AppTab::Wallet)
-        }
-        Some("--miner" | "--node") => {
-            if args.next().is_some() {
-                return print_usage();
-            }
-            run_tui(AppTab::Node)
-        }
         Some("run") => {
             if args.next().is_some() {
                 return print_usage();
@@ -87,7 +111,7 @@ pub fn console_main() -> ExitCode {
             match xcr_console_node::run_blocking() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("{err}");
+                    eprintln!("{}", sanitize_untrusted_text(&err));
                     ExitCode::from(1)
                 }
             }
@@ -99,7 +123,10 @@ pub fn console_main() -> ExitCode {
             let exe = match std::env::current_exe() {
                 Ok(exe) => exe,
                 Err(err) => {
-                    eprintln!("could not start xcr-console: {err}");
+                    eprintln!(
+                        "could not start xcr-console: {}",
+                        sanitize_untrusted_text(&err.to_string())
+                    );
                     return ExitCode::from(1);
                 }
             };
@@ -109,7 +136,7 @@ pub fn console_main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("{err}");
+                    eprintln!("{}", sanitize_untrusted_text(&err));
                     ExitCode::from(1)
                 }
             }
@@ -120,11 +147,11 @@ pub fn console_main() -> ExitCode {
             }
             match xcr_console_node::stop() {
                 Ok(msg) => {
-                    println!("{msg}");
+                    println!("{}", sanitize_untrusted_text(&msg));
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("{err}");
+                    eprintln!("{}", sanitize_untrusted_text(&err));
                     ExitCode::from(1)
                 }
             }
@@ -133,7 +160,8 @@ pub fn console_main() -> ExitCode {
             if args.next().is_some() {
                 return print_usage();
             }
-            let st = xcr_console_node::status();
+            let layout = Layout::from_env().with_live_server_node_dir();
+            let st = xcr_console_node::status_at(&layout);
             if st.running {
                 match st.pid {
                     Some(pid) => println!("running pid={pid}"),
@@ -309,7 +337,7 @@ pub fn console_main() -> ExitCode {
             println!("{}", usage_text());
             ExitCode::SUCCESS
         }
-        Some(_) => print_usage(),
+        _ => print_usage(),
     }
 }
 
@@ -321,17 +349,14 @@ fn print_usage() -> ExitCode {
 pub(crate) fn format_cli_address_lines(info: &ReceiveInfo) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(handle) = &info.handle {
-        out.push(format!(
-            "Handle: {}",
-            wallet_ops::sanitize_terminal_text(handle)
-        ));
+        out.push(format!("Handle: {}", sanitize_untrusted_text(handle)));
     }
     if let Some(short_code) = &info.short_code {
-        out.push(wallet_ops::sanitize_terminal_text(short_code));
+        out.push(sanitize_untrusted_text(short_code));
     }
-    out.push(wallet_ops::sanitize_terminal_text(&info.address));
+    out.push(sanitize_untrusted_text(&info.address));
     if let Some(stealth) = &info.stealth {
-        out.push(wallet_ops::sanitize_terminal_text(stealth));
+        out.push(sanitize_untrusted_text(stealth));
     }
     out
 }
@@ -345,14 +370,14 @@ fn prompt_unlock_active(layout: &Layout) -> Result<xcr_sdk::ZeroizingPassphrase,
         return Err(ExitCode::from(1));
     };
     if let Err(err) = wallet_ops::parse_unlock_secret(secret.as_str()) {
-        eprintln!("{err}");
+        eprintln!("{}", sanitize_untrusted_text(&err));
         return Err(ExitCode::from(1));
     }
     Ok(secret)
 }
 
 fn cli_print_address() -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = if wallet_ops::is_active_profile_watch_only(&layout) {
         xcr_sdk::ZeroizingPassphrase::new(String::new())
     } else {
@@ -369,14 +394,14 @@ fn cli_print_address() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_print_balance() -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = if wallet_ops::is_active_profile_watch_only(&layout) {
         xcr_sdk::ZeroizingPassphrase::new(String::new())
     } else {
@@ -387,18 +412,18 @@ fn cli_print_balance() -> ExitCode {
     };
     match wallet_ops::balance_line(&layout, &secret) {
         Ok(line) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&line));
+            println!("{}", sanitize_untrusted_text(&line));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_print_history(limit: usize) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     if wallet_ops::is_active_profile_watch_only(&layout) {
         return cli_watch_audit(None);
     }
@@ -412,13 +437,13 @@ fn cli_print_history(limit: usize) -> ExitCode {
                 println!("No recent activity recorded for this wallet.");
             } else {
                 for line in lines {
-                    println!("{}", wallet_ops::sanitize_terminal_text(&line));
+                    println!("{}", sanitize_untrusted_text(&line));
                 }
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
@@ -453,14 +478,14 @@ fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
 
     match wallet_ops::verify_backup_dry_run(&layout, secret_opt.as_ref(), backup_phrase.as_str()) {
         Ok(report) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&report.summary));
+            println!("{}", sanitize_untrusted_text(&report.summary));
             println!(
                 "Short code: {}",
-                wallet_ops::sanitize_terminal_text(&report.short_code)
+                sanitize_untrusted_text(&report.short_code)
             );
             println!(
                 "Address:    {}",
-                wallet_ops::sanitize_terminal_text(&report.derived_address)
+                sanitize_untrusted_text(&report.derived_address)
             );
             if report.matches_active == Some(false) {
                 ExitCode::from(1)
@@ -469,46 +494,46 @@ fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_mine_to(handle: &str) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     match wallet_ops::watch_and_mine_handle(&layout, handle) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_reward_split(spec_csv: &str) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
     match wallet_ops::set_reward_split_policy(&layout, &secret, spec_csv) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_readiness() -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let report = xcr_console_node::check_readiness(&layout);
     print!("{}", report.format_plain());
     if report.all_ready {
@@ -522,9 +547,12 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
     let layout = Layout::from_env();
     let receiver = xcr_sdk::DevicePairingReceiver::new();
     println!("1. Confirm these 6 verification words on your existing wallet device:");
-    println!("   {}", receiver.verification_words());
+    println!(
+        "   {}",
+        sanitize_untrusted_text(receiver.verification_words())
+    );
     println!("2. Run `xcr-console pair-approve <request>` on your existing device with:");
-    println!("   {}", receiver.request_uri());
+    println!("   {}", sanitize_untrusted_text(&receiver.request_uri()));
     let Some(bundle) = xcr_console_sys::read_secret_line_plain("3. Paste xcrpaired1:... bundle: ")
     else {
         return ExitCode::from(1);
@@ -535,7 +563,7 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
         return ExitCode::from(1);
     };
     if let Err(err) = wallet_ops::parse_pin(first.as_str()) {
-        eprintln!("{err}");
+        eprintln!("{}", sanitize_untrusted_text(&err));
         return ExitCode::from(1);
     }
     let Some(second) = xcr_console_sys::read_secret_line_plain("5. Confirm local passphrase: ")
@@ -555,11 +583,11 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
         false,
     ) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
@@ -591,83 +619,83 @@ fn cli_pair_approve(req_uri: &str, trailing_words: &[&str]) -> ExitCode {
         six_words.as_str(),
     ) {
         Ok(bundle) => {
-            println!("{bundle}");
+            println!("{}", sanitize_untrusted_text(&bundle));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_batch_pay(csv: &str, memo: &str) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
     match wallet_ops::send_batch_payment_csv(&layout, &secret, csv, memo) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_stealth_pay(to: &str, amt: &str, memo: &str) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
     match wallet_ops::send_direct_stealth_payment(&layout, &secret, to, amt, memo) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_cancel_nonce() -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
     match wallet_ops::cancel_stuck_nonce(&layout, &secret) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_sweep_node_wallet() -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
     match wallet_ops::sweep_node_wallet(&layout, &secret) {
         Ok(msg) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&msg));
+            println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
@@ -681,7 +709,7 @@ fn cli_list_profiles() -> ExitCode {
         println!("No wallet profiles yet.");
     } else {
         for p in profiles {
-            let clean = wallet_ops::sanitize_terminal_text(&p);
+            let clean = sanitize_untrusted_text(&p);
             let watch_tag = if wallet_ops::is_profile_watch_only(&layout, &p) {
                 " [watch-only]"
             } else {
@@ -701,26 +729,23 @@ fn cli_switch_profile(name: &str) -> ExitCode {
     let layout = Layout::from_env();
     match wallet_ops::switch_wallet_profile(&layout, name) {
         Ok(slug) => {
-            println!(
-                "Active wallet profile: {}",
-                wallet_ops::sanitize_terminal_text(&slug)
-            );
+            println!("Active wallet profile: {}", sanitize_untrusted_text(&slug));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_create_profile(desired_handle: Option<&str>) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let Some(first) = xcr_console_sys::read_secret_line_plain("New passphrase (8+ chars): ") else {
         return ExitCode::from(1);
     };
     if let Err(err) = wallet_ops::parse_pin(first.as_str()) {
-        eprintln!("{err}");
+        eprintln!("{}", sanitize_untrusted_text(&err));
         return ExitCode::from(1);
     }
     let Some(second) = xcr_console_sys::read_secret_line_plain("Confirm passphrase: ") else {
@@ -738,25 +763,19 @@ fn cli_create_profile(desired_handle: Option<&str>) -> ExitCode {
     match res {
         Ok(created) => {
             println!("Write down all 24 recovery words in order:");
-            print!("{}", created.card);
+            println!("{}", sanitize_untrusted_multiline(&created.card));
             if let Some(handle) = &created.handle {
-                println!("Handle: {}", wallet_ops::sanitize_terminal_text(handle));
+                println!("Handle: {}", sanitize_untrusted_text(handle));
             }
             if let Some(short_code) = &created.short_code {
-                println!(
-                    "Short code: {}",
-                    wallet_ops::sanitize_terminal_text(short_code)
-                );
+                println!("Short code: {}", sanitize_untrusted_text(short_code));
             }
-            println!(
-                "Address: {}",
-                wallet_ops::sanitize_terminal_text(&created.address)
-            );
-            println!("{}", wallet_ops::sanitize_terminal_text(&created.note));
+            println!("Address: {}", sanitize_untrusted_text(&created.address));
+            println!("{}", sanitize_untrusted_text(&created.note));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
@@ -786,11 +805,11 @@ fn cli_export_watch_key() -> ExitCode {
     };
     match wallet_ops::export_active_watch_descriptor(&layout, secret.as_str()) {
         Ok(uri) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&uri));
+            println!("{}", sanitize_untrusted_text(&uri));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
@@ -816,33 +835,33 @@ fn cli_import_watch_key(profile_name: &str, uri_arg: Option<&str>) -> ExitCode {
     };
     match wallet_ops::import_watch_only_profile(&layout, profile_name, uri.as_str()) {
         Ok(summary) => {
-            println!("{}", wallet_ops::sanitize_terminal_text(&summary));
+            println!("{}", sanitize_untrusted_text(&summary));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
         }
     }
 }
 
 fn cli_watch_audit(csv_path: Option<&str>) -> ExitCode {
-    let layout = Layout::from_env();
+    let layout = Layout::from_env().with_live_server_node_dir();
     let node_addr = match xcr_console_node::local_rpc(&layout) {
         Ok(addr) => addr,
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             return ExitCode::from(1);
         }
     };
     match wallet_ops::watch_only_audit_lines(&layout, node_addr) {
         Ok(lines) => {
             for line in lines {
-                println!("{}", wallet_ops::sanitize_terminal_text(&line));
+                println!("{}", sanitize_untrusted_text(&line));
             }
         }
         Err(err) => {
-            eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+            eprintln!("{}", sanitize_untrusted_text(&err));
             return ExitCode::from(1);
         }
     }
@@ -855,11 +874,11 @@ fn cli_watch_audit(csv_path: Option<&str>) -> ExitCode {
             Ok(rows) => {
                 println!(
                     "Exported {rows} audit row(s) to {}",
-                    wallet_ops::sanitize_terminal_text(out_path)
+                    sanitize_untrusted_text(out_path)
                 );
             }
             Err(err) => {
-                eprintln!("{}", wallet_ops::sanitize_terminal_text(&err));
+                eprintln!("{}", sanitize_untrusted_text(&err));
                 return ExitCode::from(1);
             }
         }
@@ -884,6 +903,34 @@ mod tests {
         assert_eq!(lines[1], "xcrsid1_compact_ssh_code");
         assert_eq!(lines[2], "address:abcd1234");
         assert_eq!(lines[3], "address/private:long_ml_kem_768_uri");
+    }
+
+    #[test]
+    fn tui_launch_flag_parser_supports_no_rain_and_rejects_conflicts() {
+        assert_eq!(parse_tui_launch_args(&[]), Some((AppTab::Wallet, false)));
+        assert_eq!(
+            parse_tui_launch_args(&["--wallet"]),
+            Some((AppTab::Wallet, false))
+        );
+        assert_eq!(
+            parse_tui_launch_args(&["--miner"]),
+            Some((AppTab::Node, false))
+        );
+        assert_eq!(
+            parse_tui_launch_args(&["--node", "--no-rain"]),
+            Some((AppTab::Node, true))
+        );
+        assert_eq!(
+            parse_tui_launch_args(&["--no-rain"]),
+            Some((AppTab::Wallet, true))
+        );
+        assert_eq!(
+            parse_tui_launch_args(&["--no-rain", "--wallet"]),
+            Some((AppTab::Wallet, true))
+        );
+        assert_eq!(parse_tui_launch_args(&["--wallet", "--miner"]), None);
+        assert_eq!(parse_tui_launch_args(&["balance"]), None);
+        assert_eq!(parse_tui_launch_args(&["--unknown"]), None);
     }
 
     #[test]

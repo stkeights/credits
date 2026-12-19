@@ -9,6 +9,7 @@ mod chrome;
 mod modal;
 mod model;
 mod node_tab;
+mod sanitize;
 mod wallet_tab;
 
 pub use modal::overlay_modal;
@@ -63,10 +64,16 @@ pub fn build_dashboard_canvas(
 mod tests {
     use super::*;
     use xcr_console_node::{Account, LiveData, Net, NodeStatus, Via};
-    use xcr_console_render::{Mode, Tone};
+    use xcr_console_render::{Mode, Tone, str_display_width};
+
+    /// Canonical 12-decimal protocol base units (`1 XCR = 10^12 bits`).
+    const BITS_PER_CREDIT: u128 = 1_000_000_000_000;
 
     fn sample_snapshot() -> LiveSnapshot {
         let mut snap = LiveSnapshot::empty("testnet".to_owned());
+        // 29,400,000 XCR in 12-decimal bits = 29.4 * 10^18 > u64::MAX (~18.446 * 10^18).
+        let supply_bits = 29_400_000u128 * BITS_PER_CREDIT;
+        assert!(supply_bits > u128::from(u64::MAX));
         snap.apply(LiveData {
             network_name: "testnet".to_owned(),
             node_status: NodeStatus {
@@ -78,8 +85,8 @@ mod tests {
             },
             net: Some(Net {
                 epoch: 1_234,
-                supply_bits: 29_400_000_000_000,
-                burned_bits: 12_345_000_000,
+                supply_bits,
+                burned_bits: 12_345u128 * BITS_PER_CREDIT,
                 payments: 98_765,
                 peers: 12,
                 miners: 7,
@@ -87,7 +94,7 @@ mod tests {
             via: Some(Via::Local),
             account: Some(Account {
                 found: true,
-                bits: 1_234_560_000,
+                bits: 1_234u128 * BITS_PER_CREDIT + 560_000_000_000u128,
             }),
             log_lines: vec![
                 "epoch 1233 finalised in 840ms".to_owned(),
@@ -149,9 +156,16 @@ mod tests {
                     }
                 }
 
+                if cols >= 72 {
+                    assert!(
+                        plain.contains("29,400,000"),
+                        "circulating supply missing on {tab:?} {cols}x{rows}\n{plain}"
+                    );
+                }
+
                 for line in plain.lines() {
                     assert!(
-                        line.chars().count() <= cols,
+                        str_display_width(line) <= cols,
                         "overflow on {tab:?} {cols}x{rows}: {line:?}"
                     );
                 }
@@ -325,5 +339,275 @@ mod tests {
             plain.contains("24. xray"),
             "word 24 clipped on 80x24:\n{plain}"
         );
+    }
+
+    #[test]
+    fn u128_twelve_decimal_supply_burned_balance_and_earned_render_without_u64_truncation() {
+        // Every monetary value here exceeds u64::MAX (~18,446,744.073709551615 XCR in 10^12 bits).
+        let supply_bits = 42_500_000u128 * BITS_PER_CREDIT + 999_999_999_999u128;
+        let burned_bits = 19_000_000u128 * BITS_PER_CREDIT + 123_450_000_000u128;
+        let start_bits = 25_000_000u128 * BITS_PER_CREDIT;
+        let earned_delta = 10_000_000u128; // 0.00001 XCR (exact 12-decimal fee scale)
+        let current_bits = start_bits + earned_delta;
+
+        assert!(supply_bits > u128::from(u64::MAX));
+        assert!(burned_bits > u128::from(u64::MAX));
+        assert!(current_bits > u128::from(u64::MAX));
+
+        let mut snap = LiveSnapshot::empty("mainnet".to_owned());
+        let mk_data = |bits: u128| LiveData {
+            network_name: "mainnet".to_owned(),
+            node_status: NodeStatus {
+                running: true,
+                pid: Some(777),
+                network: "mainnet".to_owned(),
+                reward_line: "Rewards go to the wallet address:abcd1234.".to_owned(),
+                rpc: Some("127.0.0.1:9502".parse().expect("socket addr")),
+            },
+            net: Some(Net {
+                epoch: 5_000,
+                supply_bits,
+                burned_bits,
+                payments: 1_000_000,
+                peers: 24,
+                miners: 11,
+            }),
+            via: Some(Via::Local),
+            account: Some(Account { found: true, bits }),
+            log_lines: Vec::new(),
+        };
+        snap.apply(mk_data(start_bits));
+        snap.apply(mk_data(current_bits));
+
+        let id = Identity::Open {
+            text: format!("address:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+        let wallet_plain = build_dashboard_canvas(
+            AppTab::Wallet,
+            "mainnet",
+            &id,
+            &snap,
+            0,
+            132,
+            38,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+
+        assert!(
+            wallet_plain.contains("25,000,000.00001 XCR"),
+            "hero balance must preserve exact 12-decimal u128 precision:\n{wallet_plain}"
+        );
+        assert!(
+            wallet_plain.contains("+0.00001 XCR earned this session"),
+            "session earnings must preserve sub-cent 12-decimal u128 bits:\n{wallet_plain}"
+        );
+        assert!(
+            wallet_plain.contains("42,500,000 XCR"),
+            "network card Supply must divide by 10^12 (BITS_PER_CREDIT):\n{wallet_plain}"
+        );
+        assert!(
+            wallet_plain.contains("19,000,000.12345"),
+            "Burned tile must format u128 bits above u64::MAX:\n{wallet_plain}"
+        );
+        assert!(
+            wallet_plain.contains("Latest 25,000,000.00001 XCR"),
+            "sparkline Latest caption must render exact u128 amount:\n{wallet_plain}"
+        );
+        // Ensure old 10^6 mis-scaling never appears anywhere:
+        assert!(!wallet_plain.contains("42,500,000,000,000"));
+        assert!(!wallet_plain.contains("25,000,000,000,000"));
+
+        let node_plain = build_dashboard_canvas(
+            AppTab::Node,
+            "mainnet",
+            &id,
+            &snap,
+            0,
+            132,
+            38,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+        assert!(node_plain.contains("42,500,000 XCR"), "{node_plain}");
+        assert!(node_plain.contains("19,000,000.12345"), "{node_plain}");
+    }
+
+    #[test]
+    fn untrusted_display_strings_are_sanitized_across_dashboard_and_modals() {
+        let mut snap = sample_snapshot();
+        snap.node_status.reward_line =
+            "\x1b]52;c;cHdu\x07\u{202e}Rewards to \x1b[31mwallet\x1b[0m\u{e0041}".to_owned();
+        snap.log_lines = vec![
+            "\x1bP1;2|dcs-secret\x1b\\\u{2066}peer-connected\u{200b}\u{feff}".to_owned(),
+            "\u{009b}31m\u{009d}0;spoofed-title\u{009c}quorum=12\rspoof".to_owned(),
+        ];
+        let hostile_net = "\x1b[31mtestnet\x1b[0m\u{202e}\u{e0001}";
+        let hostile_id = Identity::Open {
+            text: format!(
+                "\x1b]52;c;evil\x07@alice.xcr\u{202e}\n\x1b[32maddress:{}\x1b[0m\u{e007f}",
+                "ab12".repeat(16)
+            ),
+        };
+        let mut cache = BackdropCache::new();
+
+        for tab in [AppTab::Wallet, AppTab::Node] {
+            let mut canvas = build_dashboard_canvas(
+                tab,
+                hostile_net,
+                &hostile_id,
+                &snap,
+                0,
+                110,
+                36,
+                &mut cache,
+                None,
+            );
+            let lines = vec![
+                DialogLine::Text(
+                    "\x1b]52;c;osc-line1\nosc-line2-must-not-leak\x07safe-body-text".to_owned(),
+                ),
+                DialogLine::Muted(
+                    "\x1bPdcs-line1\ndcs-line2-must-not-leak\x1b\\safe-muted-note".to_owned(),
+                ),
+                DialogLine::Chip(Tone::Primary, "\x1b[31m\u{202e}chip-clean".to_owned()),
+                DialogLine::KeyVal(
+                    "\x1b[33mMemo\x1b[0m".to_owned(),
+                    "\x1b]52;c;pwn\x07\u{202e}\u{061c}invoice-42\u{e0041}".to_owned(),
+                ),
+                DialogLine::Address("\x1b[31maddress:deadbeefcafebabe\x1b[0m".to_owned()),
+                DialogLine::Code("\x1b[32m2026-01-01\t+1.00 XCR\tmemo-ok\x1b[0m".to_owned()),
+            ];
+            let cursor = overlay_modal(
+                &mut canvas,
+                &ModalView {
+                    title: "\x1b[31mReview\x1b[0m Payment\u{202e}",
+                    tone: Tone::Warning,
+                    lines: &lines,
+                    input: Some(ModalInput {
+                        label: "\x1b[36mConfirm\x1b[0m",
+                        value: "\x1b]52;c;pwn\x07typed-ok\u{202e}",
+                        secret: false,
+                        placeholder: "\x1b[31mplaceholder",
+                    }),
+                    footer_hint: "\x1b[32m[Enter] Send\u{2066}",
+                },
+            );
+            assert!(cursor.is_some());
+            let plain = canvas.render_full(Mode::Plain, cursor);
+
+            for forbidden in [
+                '\x1b',
+                '\u{009b}',
+                '\u{009c}',
+                '\u{009d}',
+                '\u{202e}',
+                '\u{2066}',
+                '\u{061c}',
+                '\u{200b}',
+                '\u{feff}',
+                '\u{e0001}',
+                '\u{e0041}',
+                '\u{e007f}',
+            ] {
+                assert!(
+                    !plain.contains(forbidden),
+                    "forbidden char {forbidden:?} leaked on {tab:?}:\n{plain}"
+                );
+            }
+            assert!(!plain.contains("osc-line2-must-not-leak"), "{plain}");
+            assert!(!plain.contains("dcs-line2-must-not-leak"), "{plain}");
+            assert!(!plain.contains("dcs-secret"), "{plain}");
+            assert!(!plain.contains("spoofed-title"), "{plain}");
+
+            assert!(plain.contains("Review Payment"), "{plain}");
+            assert!(plain.contains("safe-body-text"), "{plain}");
+            assert!(plain.contains("safe-muted-note"), "{plain}");
+            assert!(plain.contains("chip-clean"), "{plain}");
+            assert!(plain.contains("invoice-42"), "{plain}");
+            assert!(plain.contains("dead beef cafe babe"), "{plain}");
+            assert!(plain.contains("memo-ok"), "{plain}");
+            assert!(plain.contains("typed-ok"), "{plain}");
+            assert!(plain.contains("[Enter] Send"), "{plain}");
+
+            for line in plain.lines() {
+                assert!(
+                    str_display_width(line) <= 110,
+                    "sanitized {tab:?} overflowed 110 cols: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_glyphs_and_combining_marks_respect_viewport_columns_and_input_tail_scrolling() {
+        let mut snap = sample_snapshot();
+        snap.log_lines = vec!["peer=東京ノード🚀 finalized epoch 1234 世界".to_owned()];
+        let wide_id = Identity::Open {
+            text: format!("@太郎.xcr · 钱包🚀\naddress:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+
+        for cols in [64usize, 80, 104] {
+            let rows = 30;
+            for tab in [AppTab::Wallet, AppTab::Node] {
+                let mut canvas = build_dashboard_canvas(
+                    tab,
+                    "テスト网🚀",
+                    &wide_id,
+                    &snap,
+                    0,
+                    cols,
+                    rows,
+                    &mut cache,
+                    None,
+                );
+                let wide_tail_value = "前缀很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长末尾🚀世界";
+                let lines = vec![
+                    DialogLine::KeyVal(
+                        "备注名前".to_owned(),
+                        "支付给朋友🎉你好世界123456".to_owned(),
+                    ),
+                    DialogLine::Text(
+                        "Cafe\u{0301} 你好世界🚀 wide glyph wrap verification".to_owned(),
+                    ),
+                    DialogLine::Code("记录：你好世界🚀ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰ".to_owned()),
+                ];
+                let cursor = overlay_modal(
+                    &mut canvas,
+                    &ModalView {
+                        title: "支付确认 🚀",
+                        tone: Tone::Primary,
+                        lines: &lines,
+                        input: Some(ModalInput {
+                            label: "备注输入",
+                            value: wide_tail_value,
+                            secret: false,
+                            placeholder: "输入备注",
+                        }),
+                        footer_hint: "[Enter] 确认",
+                    },
+                );
+                let (cx, cy) = cursor.expect("cursor must be active for modal input");
+                assert!(cx < cols, "cursor x={cx} out of bounds for cols={cols}");
+                assert!(cy < rows, "cursor y={cy} out of bounds for rows={rows}");
+
+                let plain = canvas.render_full(Mode::Plain, cursor);
+                assert!(
+                    plain.contains("末尾🚀世界"),
+                    "wide-glyph non-secret input must show tail on cols={cols}:\n{plain}"
+                );
+                for line in plain.lines() {
+                    let w = str_display_width(line);
+                    assert!(
+                        w <= cols,
+                        "wide-glyph overflow on {tab:?} {cols}x{rows} (width {w} > {cols}): {line:?}"
+                    );
+                }
+            }
+        }
     }
 }

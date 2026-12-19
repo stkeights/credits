@@ -73,7 +73,7 @@ fn level() -> Mode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 /// Backdrop vertical sky stops (`theme.js` dark gradient).

@@ -34,7 +34,7 @@ pub fn verify_backup_dry_run(
 ) -> Result<BackupVerification, String> {
     let backup_seed = decode_backup_seed_in_memory(backup_input)?;
     let network = layout.network_profile();
-    let keys = ZeroizingSeed::new(xcr_sdk::network_seed(backup_seed.as_bytes(), network));
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(backup_seed.as_bytes(), network);
     let derived_address =
         xcr_crypto::format_payable_address(&xcr_sdk::account_keypair(keys.as_bytes()).address());
     let short_code = xcr_sdk::stealth_keypair(keys.as_bytes())
@@ -62,7 +62,7 @@ pub fn verify_backup_dry_run(
     let active_seed =
         xcr_wallet::load_wallet_seed_with_password(&path, pin.map(ZeroizingPassphrase::as_str))
             .map_err(|_| PIN_REFUSED.to_owned())?;
-    let active_keys = ZeroizingSeed::new(xcr_sdk::network_seed(active_seed.as_bytes(), network));
+    let active_keys = xcr_sdk::wallet_keys::network_seed_zeroizing(active_seed.as_bytes(), network);
     let active_address = xcr_crypto::format_payable_address(
         &xcr_sdk::account_keypair(active_keys.as_bytes()).address(),
     );
@@ -96,17 +96,17 @@ fn decode_backup_seed_in_memory(raw: &str) -> Result<ZeroizingSeed, String> {
 
     if let Ok(mut seed) = xcr_sdk::decode_mnemonic_24(trimmed) {
         let out = ZeroizingSeed::new(seed);
-        xcr_sdk::wipe_bytes(&mut seed);
+        xcr_secrets::zeroize_bytes(&mut seed);
         return Ok(out);
     }
 
     if let Some(mut extracted_words) = extract_numbered_recovery_card_words(trimmed) {
         let decoded = xcr_sdk::decode_mnemonic_24(&extracted_words);
         let mut word_bytes = std::mem::take(&mut extracted_words).into_bytes();
-        xcr_sdk::wipe_vec(&mut word_bytes);
+        xcr_secrets::zeroize_vec(&mut word_bytes);
         if let Ok(mut seed) = decoded {
             let out = ZeroizingSeed::new(seed);
-            xcr_sdk::wipe_bytes(&mut seed);
+            xcr_secrets::zeroize_bytes(&mut seed);
             return Ok(out);
         }
     }

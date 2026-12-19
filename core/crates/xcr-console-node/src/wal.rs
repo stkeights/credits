@@ -8,12 +8,14 @@ use std::process::ExitCode;
 use xcr_wal_store::PersistentLedger;
 
 use crate::layout::Layout;
+use crate::lifecycle::NodeLockGuard;
 
+#[cfg(test)]
 fn check_wal_not_in_use(cmd_name: &str, data_dir: &Path) -> Result<(), String> {
     if let Some(pid_opt) = crate::lifecycle::live_node_in_data_dir(data_dir) {
         let who = match pid_opt {
             Some(pid) => format!(" (pid {pid})"),
-            None => " (live local RPC active)".to_owned(),
+            None => " (live node or local RPC active)".to_owned(),
         };
         return Err(format!(
             "Refusing to run {cmd_name} while a Credits node is running in {}{who}. Stop the node first (`xcr-console stop`).",
@@ -21,6 +23,37 @@ fn check_wal_not_in_use(cmd_name: &str, data_dir: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Atomically acquires the exclusive OS lockfile (`<data_dir>/node.lock`) BEFORE opening
+/// `PersistentLedger`, eliminating the TOCTOU window between liveness probing and WAL mutation,
+/// and also rejects legacy nodes without `node.lock` that still answer live RPC on `data_dir`.
+fn acquire_wal_exclusive_lock(cmd_name: &str, data_dir: &Path) -> Result<NodeLockGuard, String> {
+    if !data_dir.is_dir() {
+        return Err(format!(
+            "data directory {} does not exist",
+            data_dir.display()
+        ));
+    }
+    let lock = crate::lifecycle::try_acquire_node_lock(data_dir).map_err(|_| {
+        let who = fs::read_to_string(data_dir.join("node.pid"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .map(|pid| format!(" (pid {pid})"))
+            .unwrap_or_else(|| " (node.lock held)".to_owned());
+        format!(
+            "Refusing to run {cmd_name} while a Credits node is running in {}{who}. Stop the node first (`xcr-console stop`).",
+            data_dir.display()
+        )
+    })?;
+    if crate::lifecycle::probe_live_rpc_in_dir(data_dir).is_some() {
+        drop(lock);
+        return Err(format!(
+            "Refusing to run {cmd_name} while a Credits node is running in {} (live local RPC active). Stop the node first (`xcr-console stop`).",
+            data_dir.display()
+        ));
+    }
+    Ok(lock)
 }
 
 fn default_wal_data_dir() -> PathBuf {
@@ -57,10 +90,13 @@ pub fn run_compact_wal_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(msg) = check_wal_not_in_use("compact-wal", &data_dir) {
-        eprintln!("{msg}");
-        return ExitCode::from(1);
-    }
+    let _wal_lock = match acquire_wal_exclusive_lock("compact-wal", &data_dir) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(1);
+        }
+    };
     let wal_path = data_dir.join("credit.wal");
     let before_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     let mut ledger = match PersistentLedger::open(&wal_path) {
@@ -74,6 +110,7 @@ pub fn run_compact_wal_cmd(args: &[String]) -> ExitCode {
     let epochs = ledger.latest_epoch.0;
     let accounts = ledger.accounts.len();
     let txs = ledger.finalized_txs.len();
+    // Relies on `xcr-wal-store`'s streaming `compact_checkpoint()` (Audit M1 / WAL C-4).
     if let Err(e) = ledger.compact_checkpoint() {
         eprintln!("compact_checkpoint failed: {e}");
         return ExitCode::from(1);
@@ -108,10 +145,13 @@ pub fn run_repair_wal_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(msg) = check_wal_not_in_use("repair-wal", &data_dir) {
-        eprintln!("{msg}");
-        return ExitCode::from(1);
-    }
+    let _wal_lock = match acquire_wal_exclusive_lock("repair-wal", &data_dir) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(1);
+        }
+    };
     let wal_path = data_dir.join("credit.wal");
     match xcr_wal_store::cut_wal_at_damage(&wal_path) {
         Ok(None) => {
@@ -214,5 +254,43 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn wal_commands_acquire_exclusive_node_lock_and_refuse_when_held() {
+        let tmp = TempLayout::new("wal-lock-guard");
+        tmp.layout.ensure_dirs().unwrap();
+        let data_dir = tmp.layout.node_dir();
+        let wal_path = data_dir.join("credit.wal");
+
+        // Create a real WAL with 2 epoch records so `compact-wal` has real data to compact:
+        {
+            let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+            ledger
+                .append(xcr_wal_store::WalRecord::RecordEpochSettlement {
+                    epoch: EpochId(0),
+                    minted_emission: Amount::from_credits(10).unwrap(),
+                    worker_fees: Amount::ZERO,
+                    burned_fees: Amount::ZERO,
+                    payouts: Vec::new(),
+                })
+                .unwrap();
+        }
+
+        let args = vec![
+            "--data-dir".to_owned(),
+            data_dir.to_string_lossy().into_owned(),
+        ];
+
+        // While a node holds `node.lock`, both `compact-wal` and `repair-wal` MUST refuse:
+        let node_lock = crate::lifecycle::try_acquire_node_lock(&data_dir).unwrap();
+        assert_eq!(run_compact_wal_cmd(&args), ExitCode::from(1));
+        assert_eq!(run_repair_wal_cmd(&args), ExitCode::from(1));
+        drop(node_lock);
+
+        // Once `node.lock` is released, both commands acquire exclusive lock and succeed:
+        assert_eq!(run_compact_wal_cmd(&args), ExitCode::SUCCESS);
+        assert_eq!(run_repair_wal_cmd(&args), ExitCode::SUCCESS);
+        assert!(!crate::lifecycle::is_node_lock_held(&data_dir));
     }
 }

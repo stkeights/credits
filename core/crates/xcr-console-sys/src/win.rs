@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Event, Key, push_coalesced_resize, size};
+use crate::{Event, Key, push_coalesced_resize, size, wipe_option_u16};
 
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -427,10 +427,17 @@ pub(crate) fn poll_console_events(
     high_surrogate: &mut Option<u16>,
     queue: &mut VecDeque<Event>,
 ) {
+    struct WipeInputRecords([InputRecord; 32]);
+    impl Drop for WipeInputRecords {
+        fn drop(&mut self) {
+            xcr_secrets::zeroize_slice(&mut self.0);
+        }
+    }
+
     let capped = timeout.min(Duration::from_millis(1000));
     let deadline = Instant::now() + capped;
     let mut first_pass = true;
-    let mut buf = [InputRecord::default(); 32];
+    let mut buf = WipeInputRecords([InputRecord::default(); 32]);
 
     loop {
         let mut avail: u32 = 0;
@@ -469,19 +476,26 @@ pub(crate) fn poll_console_events(
         first_pass = false;
 
         while avail > 0 {
-            let to_read = avail.min(buf.len() as u32);
+            let to_read = avail.min(buf.0.len() as u32);
             let mut read_count: u32 = 0;
-            // SAFETY: `buf` has capacity `buf.len() >= to_read` and `InputRecord` matches Win32 ABI.
+            // SAFETY: `buf.0` has capacity `buf.0.len() >= to_read` and `InputRecord` matches Win32 ABI.
             let ok_read = unsafe {
-                ReadConsoleInputW(stdin_handle, buf.as_mut_ptr(), to_read, &raw mut read_count) != 0
+                ReadConsoleInputW(
+                    stdin_handle,
+                    buf.0.as_mut_ptr(),
+                    to_read,
+                    &raw mut read_count,
+                ) != 0
             };
             if !ok_read || read_count == 0 {
                 return;
             }
             avail = avail.saturating_sub(read_count);
-            for rec in &buf[..read_count as usize] {
+            let count = (read_count as usize).min(buf.0.len());
+            for rec in &buf.0[..count] {
                 decode_record(rec, high_surrogate, queue);
             }
+            xcr_secrets::zeroize_slice(&mut buf.0[..count]);
         }
 
         if !queue.is_empty() || capped.is_zero() || Instant::now() >= deadline {
@@ -505,57 +519,57 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
             let alt_held = (ctrl & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
 
             if u_char == 3 || (vk == 0x43 && ctrl_held && !alt_held) {
-                *high_surrogate = None;
+                wipe_option_u16(high_surrogate);
                 queue.push_back(Event::Key(Key::CtrlC));
                 return;
             }
 
             match vk {
                 0x0D => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     queue.push_back(Event::Key(Key::Enter));
                     return;
                 }
                 0x1B => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     queue.push_back(Event::Key(Key::Esc));
                     return;
                 }
                 0x08 => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     for _ in 0..repeat {
                         queue.push_back(Event::Key(Key::Backspace));
                     }
                     return;
                 }
                 0x09 => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     queue.push_back(Event::Key(Key::Tab));
                     return;
                 }
                 0x25 => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     for _ in 0..repeat {
                         queue.push_back(Event::Key(Key::Left));
                     }
                     return;
                 }
                 0x26 => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     for _ in 0..repeat {
                         queue.push_back(Event::Key(Key::Up));
                     }
                     return;
                 }
                 0x27 => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     for _ in 0..repeat {
                         queue.push_back(Event::Key(Key::Right));
                     }
                     return;
                 }
                 0x28 => {
-                    *high_surrogate = None;
+                    wipe_option_u16(high_surrogate);
                     for _ in 0..repeat {
                         queue.push_back(Event::Key(Key::Down));
                     }
@@ -567,7 +581,9 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
             if (0xD800..=0xDBFF).contains(&u_char) {
                 *high_surrogate = Some(u_char);
             } else if (0xDC00..=0xDFFF).contains(&u_char) {
-                if let Some(hi) = high_surrogate.take()
+                let hi = *high_surrogate;
+                wipe_option_u16(high_surrogate);
+                if let Some(hi) = hi
                     && let Some(Ok(ch)) = char::decode_utf16([hi, u_char]).next()
                     && ch >= ' '
                     && !ch.is_control()
@@ -577,7 +593,7 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
                     }
                 }
             } else {
-                *high_surrogate = None;
+                wipe_option_u16(high_surrogate);
                 if u_char >= 0x20
                     && u_char != 0x7F
                     && let Some(ch) = char::from_u32(u32::from(u_char))
@@ -615,32 +631,24 @@ pub(crate) fn read_stdin_line() -> Option<Vec<u8>> {
             ) != 0
         };
         if !ok {
+            xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             xcr_secrets::wipe_vec(&mut raw);
             return None;
         }
         if read_bytes == 0 {
+            xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             if raw.is_empty() {
                 return None;
             }
             return Some(raw);
         }
         let b = byte;
-        byte = 0;
+        xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
         raw.push(b);
         if b == b'\n' || raw.len() >= 16 * 1024 {
             return Some(raw);
         }
     }
-}
-
-fn wipe_u16_slice(buf: &mut [u16]) {
-    for slot in buf.iter_mut() {
-        // SAFETY: Valid mutable reference to stack `u16` buffer; volatile write prevents elision.
-        unsafe {
-            core::ptr::write_volatile(slot, 0);
-        }
-    }
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
@@ -714,7 +722,9 @@ pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
             ) != 0
         };
         if !ok || chars_read == 0 {
-            wipe_u16_slice(&mut wbuf);
+            xcr_secrets::zeroize_slice(&mut wbuf);
+            xcr_secrets::zeroize_bytes(&mut utf8_tmp);
+            wipe_option_u16(&mut pending_hi);
             if raw.is_empty() {
                 return None;
             }
@@ -731,23 +741,26 @@ pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
             if (0xD800..=0xDBFF).contains(&unit) {
                 pending_hi = Some(unit);
             } else if (0xDC00..=0xDFFF).contains(&unit) {
-                if let Some(hi) = pending_hi.take()
+                let hi = pending_hi;
+                wipe_option_u16(&mut pending_hi);
+                if let Some(hi) = hi
                     && let Some(Ok(ch)) = char::decode_utf16([hi, unit]).next()
                 {
                     let encoded = ch.encode_utf8(&mut utf8_tmp);
                     raw.extend_from_slice(encoded.as_bytes());
                 }
             } else {
-                pending_hi = None;
+                wipe_option_u16(&mut pending_hi);
                 if let Some(ch) = char::from_u32(u32::from(unit)) {
                     let encoded = ch.encode_utf8(&mut utf8_tmp);
                     raw.extend_from_slice(encoded.as_bytes());
                 }
             }
         }
-        xcr_secrets::wipe_bytes(&mut utf8_tmp);
-        wipe_u16_slice(&mut wbuf[..n]);
+        xcr_secrets::zeroize_bytes(&mut utf8_tmp);
+        xcr_secrets::zeroize_slice(&mut wbuf[..n]);
         if saw_newline || raw.len() >= 16 * 1024 {
+            wipe_option_u16(&mut pending_hi);
             return Some(raw);
         }
     }
@@ -775,6 +788,22 @@ pub(crate) fn process_image_name(pid: u32) -> Option<String> {
         let base = full.rsplit(['/', '\\']).next().unwrap_or(&full).trim();
         (!base.is_empty()).then(|| base.to_owned())
     }
+}
+
+pub(crate) fn process_cmdline(pid: u32) -> Option<String> {
+    // Only the current process's own command line can be queried safely without spawning
+    // WMI/PowerShell or reading undocumented PEB structures in another process's address space.
+    if pid == std::process::id() {
+        let mut out = String::new();
+        for arg in std::env::args_os() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&arg.to_string_lossy());
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
 }
 
 pub(crate) fn terminate_process(pid: u32) -> bool {

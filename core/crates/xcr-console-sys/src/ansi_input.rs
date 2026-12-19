@@ -34,6 +34,7 @@ impl UnixInputDecoder {
         let mut combined = Vec::with_capacity(self.len + incoming.len());
         combined.extend_from_slice(&self.carry[..self.len]);
         combined.extend_from_slice(incoming);
+        xcr_secrets::zeroize_bytes(&mut self.carry);
         self.len = 0;
 
         let consumed = parse_stream(&combined, false, out);
@@ -47,6 +48,7 @@ impl UnixInputDecoder {
                 let _ = parse_stream(rem, true, out);
             }
         }
+        xcr_secrets::zeroize_vec(&mut combined);
     }
 
     /// Flushes any buffered incomplete escape sequence (e.g., a standalone `Esc` keypress) after
@@ -58,8 +60,22 @@ impl UnixInputDecoder {
         let mut pending = [0u8; CARRY_CAP];
         let n = self.len;
         pending[..n].copy_from_slice(&self.carry[..n]);
+        xcr_secrets::zeroize_bytes(&mut self.carry);
         self.len = 0;
         let _ = parse_stream(&pending[..n], true, out);
+        xcr_secrets::zeroize_bytes(&mut pending);
+    }
+
+    /// Wipes any carried trailing input bytes immediately using volatile writes.
+    pub(crate) fn wipe(&mut self) {
+        xcr_secrets::zeroize_bytes(&mut self.carry);
+        self.len = 0;
+    }
+}
+
+impl Drop for UnixInputDecoder {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -286,5 +302,35 @@ mod tests {
         dec.flush_pending(&mut q);
         assert_eq!(q.pop_front(), Some(Event::Key(Key::Esc)));
         assert!(!dec.has_pending());
+        assert_eq!(dec.carry, [0u8; CARRY_CAP]);
+    }
+
+    #[test]
+    fn unix_input_decoder_wipes_carry_buffer_on_consume_and_drop() {
+        let mut dec = UnixInputDecoder::new();
+        let mut q = VecDeque::new();
+
+        // Partial 3-byte UTF-8 sequence populates carry buffer:
+        dec.push_bytes(b"\xe2\x88", &mut q);
+        assert_eq!(dec.len, 2);
+        assert_eq!(&dec.carry[..2], b"\xe2\x88");
+
+        // Completing the sequence wipes the carry buffer back to zero:
+        dec.push_bytes(b"\x80", &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('∀'))));
+        assert_eq!(dec.len, 0);
+        assert_eq!(dec.carry, [0u8; CARRY_CAP]);
+
+        // Explicit wipe clears pending carry bytes immediately:
+        dec.push_bytes(b"\xe2\x88", &mut q);
+        assert_eq!(dec.len, 2);
+        dec.wipe();
+        assert_eq!(dec.len, 0);
+        assert_eq!(dec.carry, [0u8; CARRY_CAP]);
+
+        // Drop runs wipe cleanly on remaining carry state:
+        dec.push_bytes(b"\x1b", &mut q);
+        assert!(dec.has_pending());
+        drop(dec);
     }
 }

@@ -12,7 +12,7 @@ use xcr_sdk::{DevicePairingReceiver, ZeroizingPassphrase, ZeroizingSeed};
 use crate::ops::{save_wallet_seed_atomic, with_network_lock};
 use crate::passphrase::{PIN_REFUSED, parse_pin, parse_unlock_secret};
 use crate::profiles::{
-    active_handle_badge, active_wallet_path, has_active_wallet, normalize_profile_slug,
+    active_handle_badge_for_role, active_wallet_path, has_active_wallet, normalize_profile_slug,
 };
 
 fn open_active_wallet(
@@ -88,9 +88,10 @@ pub fn set_reward_split_policy(
 ) -> Result<String, String> {
     let targets = parse_reward_split_spec(spec_csv)?;
     let wallet = open_active_wallet(layout, pin)?;
-    let master = ZeroizingSeed::new(
-        xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?,
-    );
+    let (master, _role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    let net_seed =
+        xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), layout.network_profile());
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let node_dir = layout.node_dir();
     let next_rev = match xcr_node::load_reward_policy_from_dir(&node_dir) {
@@ -98,13 +99,8 @@ pub fn set_reward_split_policy(
         Ok(None) => 1,
         Err(e) => return Err(sanitize_terminal_text(&e.to_string())),
     };
-    let policy = SignedRewardPolicy::sign_for_network(
-        master.as_bytes(),
-        layout.network_profile(),
-        next_rev,
-        targets,
-    )
-    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    let policy = SignedRewardPolicy::sign(net_seed.as_bytes(), next_rev, targets)
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
     xcr_node::save_reward_policy_to_dir(&node_dir, &policy)
         .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
     let status = xcr_console_node::status_at(layout);
@@ -123,7 +119,9 @@ pub fn approve_device_pairing_for_active_wallet(
     expected_six_words: &str,
 ) -> Result<String, String> {
     let wallet = open_active_wallet(layout, pin)?;
-    let badge = active_handle_badge(layout);
+    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    let badge = active_handle_badge_for_role(layout, role);
     let clean_hint = badge.as_deref().map(|b| {
         b.split_whitespace()
             .next()
@@ -131,13 +129,13 @@ pub fn approve_device_pairing_for_active_wallet(
             .trim_start_matches('@')
             .trim_end_matches(".xcr")
     });
-    xcr_wallet::cli_approve_device_pairing(
-        &wallet,
+    xcr_sdk::approve_device_pairing(
         request_uri.trim(),
         expected_six_words.trim(),
+        master.as_bytes(),
         clean_hint,
     )
-    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+    .map_err(sanitize_terminal_text)
 }
 
 /// Completes a post-quantum `ML-KEM-768` device pairing on the receiving machine, sealing the
@@ -153,10 +151,11 @@ pub fn complete_device_pairing_into_profile(
 ) -> Result<String, String> {
     parse_pin(pin)?;
     layout.ensure_dirs().map_err(|e| e.to_string())?;
-    let (seed, handle_hint) = receiver
+    let (mut raw_seed, handle_hint) = receiver
         .complete(bundle_uri.trim())
         .map_err(sanitize_terminal_text)?;
-    let seed = ZeroizingSeed::new(seed);
+    let seed = ZeroizingSeed::new(raw_seed);
+    xcr_secrets::zeroize_bytes(&mut raw_seed);
     let chosen_handle = desired_profile.or(handle_hint.as_deref());
 
     let (target_path, paired_slug) = if let Some(raw_h) = chosen_handle {
@@ -167,7 +166,7 @@ pub fn complete_device_pairing_into_profile(
     };
 
     if let Some(parent) = target_path.parent() {
-        xcr_sdk::owner_only::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
+        xcr_secrets::ensure_owner_only_dir(parent).map_err(|e| e.to_string())?;
     }
     let watch_path = crate::watch_only::watch_sidecar_path(&target_path);
     if (fs::symlink_metadata(&target_path).is_ok() || fs::symlink_metadata(&watch_path).is_ok())
@@ -187,19 +186,15 @@ pub fn complete_device_pairing_into_profile(
     if let Some(raw_h) = chosen_handle
         && let Ok(norm) = xcr_wallet::save_pending_handle(&target_path, raw_h)
     {
-        let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
-            seed.as_bytes(),
-            layout.network_profile(),
-        ));
+        let keys =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), layout.network_profile());
         let address = xcr_crypto::format_payable_address(
             &xcr_sdk::account_keypair(keys.as_bytes()).address(),
         );
         return Ok(format!("Paired wallet profile @{norm}.xcr ({address})."));
     }
-    let keys = ZeroizingSeed::new(xcr_sdk::network_seed(
-        seed.as_bytes(),
-        layout.network_profile(),
-    ));
+    let keys =
+        xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), layout.network_profile());
     let address =
         xcr_crypto::format_payable_address(&xcr_sdk::account_keypair(keys.as_bytes()).address());
     Ok(format!("Paired wallet ({address})."))

@@ -6,10 +6,12 @@ use xcr_console_node::{LiveSnapshot, NodeStatus};
 use xcr_console_render::{
     BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, Rect, SUCCESS, SUCCESS_SOFT,
     SURFACE, SURFACE_SUNKEN, Span, TEXT, Tile, Tone, WHITE, draw_tile_row, group, sparkline,
+    str_display_width,
 };
 
 use crate::chrome::{draw_actions_bar, draw_network_card, kv_spans, network_tiles};
 use crate::model::{NODE_ACTIONS, action_rows_needed};
+use crate::sanitize::sanitize_display_text;
 
 pub(crate) fn draw_node_body(
     canvas: &mut Canvas,
@@ -36,7 +38,8 @@ pub(crate) fn draw_node_body(
     } else {
         Tile::new("Status", "Stopped", "not running", Tone::Warning)
     };
-    let own = status.reward_line.contains("node's own wallet");
+    let clean_reward_line = sanitize_display_text(&status.reward_line);
+    let own = clean_reward_line.contains("node's own wallet");
     let rewards_tile = Tile::new(
         "Rewards",
         if own { "Node wallet" } else { "Your wallet" },
@@ -55,19 +58,7 @@ pub(crate) fn draw_node_body(
 
     let hero_inner = cw.saturating_sub(6);
     if hero_h >= 4 {
-        let right_reserve = if cw >= 72 { 28 } else { 0 };
-        let left_max = hero_inner.saturating_sub(right_reserve);
-        canvas.put_str(cx + 3, y, left_max, "THIS COMPUTER", HERO_MUTED, false);
-        canvas.put_str(cx + 3, y + 1, left_max, &hero_title, WHITE, true);
-        canvas.put_str(
-            cx + 3,
-            y + 2,
-            left_max,
-            &status.reward_line,
-            HERO_MUTED,
-            false,
-        );
-        if cw >= 72 {
+        let right_pair = (cw >= 72).then(|| {
             let epoch_txt = match snap.net {
                 Some(n) => format!("Epoch {} ", group(n.epoch)),
                 None => "Mesh offline ".to_owned(),
@@ -75,6 +66,23 @@ pub(crate) fn draw_node_body(
             let rpc_txt = status
                 .rpc
                 .map_or_else(|| "RPC inactive ".to_owned(), |r| format!("RPC {r} "));
+            (epoch_txt, rpc_txt)
+        });
+        let right_reserve = right_pair.as_ref().map_or(0, |(epoch_txt, rpc_txt)| {
+            str_display_width(epoch_txt).max(str_display_width(rpc_txt)) + 1
+        });
+        let left_max = hero_inner.saturating_sub(right_reserve);
+        canvas.put_str(cx + 3, y, left_max, "THIS COMPUTER", HERO_MUTED, false);
+        canvas.put_str(cx + 3, y + 1, left_max, &hero_title, WHITE, true);
+        canvas.put_str(
+            cx + 3,
+            y + 2,
+            left_max,
+            &clean_reward_line,
+            HERO_MUTED,
+            false,
+        );
+        if let Some((epoch_txt, rpc_txt)) = right_pair {
             canvas.put_spans_right(cx + cw - 2, y + 1, &[Span::bold(epoch_txt, WHITE)]);
             canvas.put_spans_right(cx + cw - 2, y + 2, &[Span::plain(rpc_txt, HERO_MUTED)]);
         }
@@ -84,7 +92,7 @@ pub(crate) fn draw_node_body(
             cx + 2,
             y + 1,
             hero_inner,
-            &status.reward_line,
+            &clean_reward_line,
             HERO_MUTED,
             false,
         );
@@ -196,7 +204,8 @@ pub(crate) fn draw_node_body(
             );
         } else {
             for (i, line) in slice.iter().enumerate() {
-                canvas.put_str(cx + 2, y + 1 + i, inner, line, MUTED, false);
+                let clean_line = sanitize_display_text(line);
+                canvas.put_str(cx + 2, y + 1 + i, inner, &clean_line, MUTED, false);
             }
         }
         y += log_h;
@@ -289,11 +298,12 @@ fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatus) {
     cy += 1;
 
     if cy < y_limit {
+        let clean_reward = sanitize_display_text(&status.reward_line);
         canvas.put_spans(
             rect.x + 2,
             cy,
             inner_w,
-            &kv_spans("Rewards", &status.reward_line, TEXT),
+            &kv_spans("Rewards", &clean_reward, TEXT),
         );
         cy += 1;
     }

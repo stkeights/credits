@@ -3,15 +3,171 @@
 
 use std::fmt::Write as _;
 
-use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_preserve_spaces};
+use xcr_console_sys::{
+    clamp_canvas_size, is_unsafe_terminal_char, sanitize_terminal_preserve_spaces,
+};
 
 use crate::backdrop::{BackdropCache, RainField};
 use crate::format::ellipsize;
 use crate::palette::{Mode, Rgb, TEXT, Tone, WHITE, lerp, write_bg, write_fg};
 
+/// Sentinel stored in the trailing cell (`x + 1`) occupied by a 2-column-wide glyph placed at `x`.
+pub const WIDE_CONTINUATION: char = '\0';
+
+/// Zero-dependency terminal display width for a Unicode scalar value:
+/// - `0` for control/unsafe characters, combining marks, zero-width marks, and variation selectors.
+/// - `2` for East Asian Wide, Fullwidth, Hangul syllables/initial Jamo, and wide Emoji ranges.
+/// - `1` for all other printable glyphs (including ASCII, Greek, box-drawing, block bars, and `∀`).
+#[inline]
+pub fn char_display_width(ch: char) -> usize {
+    if is_unsafe_terminal_char(ch) {
+        return 0;
+    }
+    let cp = ch as u32;
+    if is_zero_width_cp(cp) {
+        return 0;
+    }
+    if is_wide_cp(cp) {
+        return 2;
+    }
+    1
+}
+
+/// Total terminal column display width of `s`.
+#[inline]
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+#[inline]
+fn is_zero_width_cp(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x07FD
+            | 0x0900..=0x0902
+            | 0x093A
+            | 0x093C
+            | 0x0941..=0x0948
+            | 0x094D
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1160..=0x11FF
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+#[inline]
+fn is_wide_cp(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3040..=0x3247
+            | 0x3250..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x16FE0..=0x16FFF
+            | 0x17000..=0x187FF
+            | 0x18800..=0x18DF0
+            | 0x1AFF0..=0x1B2FF
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F200..=0x1F2FF
+            | 0x1F300..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F900..=0x1F9FF
+            | 0x1FA70..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    )
+}
+
 #[inline]
 pub(crate) fn safe_cell_char(ch: char) -> char {
     if is_unsafe_terminal_char(ch) { ' ' } else { ch }
+}
+
+/// Wipes every cell in `cells` (including spare allocation capacity) with volatile writes to
+/// blank space cells so sensitive UI modals cannot linger in framebuffer memory.
+pub(crate) fn wipe_cell_vec(cells: &mut Vec<Cell>, clear: bool) {
+    let orig_len = cells.len();
+    let cap = cells.capacity();
+    cells.resize(cap, Cell::default());
+    xcr_secrets::zeroize_slice(cells);
+    if clear {
+        cells.clear();
+    } else {
+        cells.truncate(orig_len);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +176,18 @@ pub struct Cell {
     pub fg: Rgb,
     pub bg: Rgb,
     pub bold: bool,
+}
+
+impl Default for Cell {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: Rgb(0, 0, 0),
+            bg: Rgb(0, 0, 0),
+            bold: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +258,7 @@ pub struct Canvas {
 
 impl Canvas {
     /// Creates a frame using the cached sky backdrop + optional ambient `∀` rain.
+    /// Defensively clamps dimensions to `1..=MAX_TUI_COLS` × `1..=MAX_TUI_ROWS`.
     pub fn with_backdrop(
         cols: usize,
         rows: usize,
@@ -97,14 +266,20 @@ impl Canvas {
         cache: &mut BackdropCache,
         rain: Option<&RainField>,
     ) -> Self {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        let (cols, rows) = clamp_canvas_size(cols, rows);
         let cells = cache.slice(cols, rows).to_vec();
         let mut canvas = Self { cols, rows, cells };
         if let Some(rain) = rain {
             rain.paint(&mut canvas, content_width);
         }
         canvas
+    }
+
+    /// Overwrites every cell's character and style with blank space using volatile writes
+    /// (`xcr_secrets::zeroize_slice`) so recovery phrases and passphrases never linger in
+    /// framebuffer memory after a sensitive modal closes.
+    pub fn wipe_sensitive(&mut self) {
+        wipe_cell_vec(&mut self.cells, false);
     }
 
     #[cfg(test)]
@@ -121,6 +296,78 @@ impl Canvas {
     #[inline]
     pub(crate) fn cell_mut(&mut self, x: usize, y: usize) -> &mut Cell {
         &mut self.cells[y * self.cols + x]
+    }
+
+    fn clear_wide_overlap(&mut self, x: usize, y: usize) {
+        if x >= self.cols || y >= self.rows {
+            return;
+        }
+        let row_base = y * self.cols;
+        let cur_ch = self.cells[row_base + x].ch;
+        if cur_ch == WIDE_CONTINUATION && x > 0 {
+            let left = &mut self.cells[row_base + (x - 1)];
+            if char_display_width(safe_cell_char(left.ch)) == 2 {
+                left.ch = ' ';
+            }
+        } else if char_display_width(safe_cell_char(cur_ch)) == 2 && x + 1 < self.cols {
+            let right = &mut self.cells[row_base + (x + 1)];
+            if right.ch == WIDE_CONTINUATION {
+                right.ch = ' ';
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_glyph_at(
+        &mut self,
+        x: usize,
+        y: usize,
+        limit: usize,
+        ch: char,
+        fg: Rgb,
+        pill_bg: Option<Rgb>,
+        bold: bool,
+    ) -> Option<usize> {
+        if y >= self.rows || x >= self.cols || x >= limit {
+            return None;
+        }
+        let safe = safe_cell_char(ch);
+        let width = char_display_width(safe);
+        if width == 0 {
+            return Some(x);
+        }
+        if width == 2 {
+            if x + 2 > limit || x + 2 > self.cols {
+                return None;
+            }
+            self.clear_wide_overlap(x, y);
+            self.clear_wide_overlap(x + 1, y);
+            let bg = {
+                let lead = self.cell_mut(x, y);
+                lead.ch = safe;
+                lead.fg = fg;
+                if let Some(pbg) = pill_bg {
+                    lead.bg = pbg;
+                }
+                lead.bold = bold;
+                lead.bg
+            };
+            let cont = self.cell_mut(x + 1, y);
+            cont.ch = WIDE_CONTINUATION;
+            cont.fg = fg;
+            cont.bg = bg;
+            cont.bold = bold;
+            return Some(x + 2);
+        }
+        self.clear_wide_overlap(x, y);
+        let c = self.cell_mut(x, y);
+        c.ch = safe;
+        c.fg = fg;
+        if let Some(pbg) = pill_bg {
+            c.bg = pbg;
+        }
+        c.bold = bold;
+        Some(x + 1)
     }
 
     /// Blends every cell's `fg` and `bg` toward `#040a14` by `amount` and clears `bold` so
@@ -140,6 +387,10 @@ impl Canvas {
         let x_end = (rect.x + rect.w).min(self.cols);
         let y_end = (rect.y + rect.h).min(self.rows);
         for y in rect.y..y_end {
+            if rect.x < x_end {
+                self.clear_wide_overlap(rect.x, y);
+                self.clear_wide_overlap(x_end - 1, y);
+            }
             for x in rect.x..x_end {
                 let c = self.cell_mut(x, y);
                 c.ch = ' ';
@@ -156,6 +407,10 @@ impl Canvas {
         let y_end = (rect.y + rect.h).min(self.rows);
         let denom = ((rect.w as f32) + (rect.h as f32) * 3.0).max(1.0);
         for y in rect.y..y_end {
+            if rect.x < x_end {
+                self.clear_wide_overlap(rect.x, y);
+                self.clear_wide_overlap(x_end - 1, y);
+            }
             let dy = (y - rect.y) as f32;
             for x in rect.x..x_end {
                 let dx = (x - rect.x) as f32;
@@ -213,8 +468,8 @@ impl Canvas {
         if let Some(badge) = right_badge {
             let clean_badge = sanitize_terminal_preserve_spaces(&badge.text);
             let clean_title = sanitize_terminal_preserve_spaces(title);
-            let bw = clean_badge.chars().count();
-            if bw + clean_title.chars().count() + 8 < rect.w {
+            let bw = str_display_width(&clean_badge);
+            if bw + str_display_width(&clean_title) + 8 < rect.w {
                 let bx = x1.saturating_sub(bw + 2);
                 self.put_spans(bx, y0, bw, std::slice::from_ref(badge));
             }
@@ -222,15 +477,12 @@ impl Canvas {
     }
 
     pub fn put_char(&mut self, x: usize, y: usize, ch: char, fg: Rgb, bold: bool) {
-        if x < self.cols && y < self.rows {
-            let c = self.cell_mut(x, y);
-            c.ch = safe_cell_char(ch);
-            c.fg = fg;
-            c.bold = bold;
-        }
+        let _ = self.write_glyph_at(x, y, self.cols, ch, fg, None, bold);
     }
 
-    /// Writes `text` at `(x, y)`, clipping to `max_w` with `…`. Returns the next column index.
+    /// Writes `text` at `(x, y)`, clipping to `max_w` display columns with `…`.
+    /// Wide glyphs advance by 2 columns (writing a [`WIDE_CONTINUATION`] sentinel cell) and
+    /// never overflow `max_w` or the right border. Returns the next column index.
     pub fn put_str(
         &mut self,
         x: usize,
@@ -244,23 +496,20 @@ impl Canvas {
             return x;
         }
         let avail = max_w.min(self.cols - x);
+        let limit = x + avail;
         let clean = sanitize_terminal_preserve_spaces(text);
         let clipped = ellipsize(&clean, avail);
         let mut cx = x;
         for ch in clipped.chars() {
-            if cx >= self.cols {
-                break;
+            match self.write_glyph_at(cx, y, limit, ch, fg, None, bold) {
+                Some(next_x) => cx = next_x,
+                None => break,
             }
-            let c = self.cell_mut(cx, y);
-            c.ch = safe_cell_char(ch);
-            c.fg = fg;
-            c.bold = bold;
-            cx += 1;
         }
         cx
     }
 
-    /// Writes styled `Span`s left-to-right within `max_w` columns. Returns the next column index.
+    /// Writes styled `Span`s left-to-right within `max_w` display columns. Returns the next column index.
     pub fn put_spans(&mut self, x: usize, y: usize, max_w: usize, spans: &[Span]) -> usize {
         if y >= self.rows || x >= self.cols || max_w == 0 {
             return x;
@@ -275,17 +524,10 @@ impl Canvas {
             let clean = sanitize_terminal_preserve_spaces(&span.text);
             let text = ellipsize(&clean, rem);
             for ch in text.chars() {
-                if cx >= limit {
-                    break;
+                match self.write_glyph_at(cx, y, limit, ch, span.fg, span.pill, span.bold) {
+                    Some(next_x) => cx = next_x,
+                    None => break,
                 }
-                let c = self.cell_mut(cx, y);
-                c.ch = safe_cell_char(ch);
-                c.fg = span.fg;
-                if let Some(bg) = span.pill {
-                    c.bg = bg;
-                }
-                c.bold = span.bold;
-                cx += 1;
             }
         }
         cx
@@ -295,7 +537,7 @@ impl Canvas {
     pub fn put_spans_right(&mut self, right_edge: usize, y: usize, spans: &[Span]) {
         let total: usize = spans
             .iter()
-            .map(|s| sanitize_terminal_preserve_spaces(&s.text).chars().count())
+            .map(|s| str_display_width(&sanitize_terminal_preserve_spaces(&s.text)))
             .sum();
         let right_edge = right_edge.min(self.cols);
         let start = right_edge.saturating_sub(total);
@@ -307,9 +549,29 @@ impl Canvas {
         if mode == Mode::Plain {
             let mut lines = Vec::with_capacity(self.rows);
             for y in 0..self.rows {
-                let row: String = (0..self.cols)
-                    .map(|x| safe_cell_char(self.cells[y * self.cols + x].ch))
-                    .collect();
+                let row_base = y * self.cols;
+                let mut row = String::with_capacity(self.cols);
+                for x in 0..self.cols {
+                    let cell = self.cells[row_base + x];
+                    if cell.ch == WIDE_CONTINUATION
+                        && x > 0
+                        && char_display_width(safe_cell_char(self.cells[row_base + (x - 1)].ch))
+                            == 2
+                    {
+                        continue;
+                    }
+                    let ch = safe_cell_char(cell.ch);
+                    let w = char_display_width(ch);
+                    if w == 0
+                        || (w == 2
+                            && (x + 1 >= self.cols
+                                || self.cells[row_base + (x + 1)].ch != WIDE_CONTINUATION))
+                    {
+                        row.push(' ');
+                    } else {
+                        row.push(ch);
+                    }
+                }
                 lines.push(row.trim_end().to_owned());
             }
             while lines.last().is_some_and(String::is_empty) {
@@ -335,8 +597,28 @@ impl Canvas {
                 self.cols
             };
 
+            let row_base = y * self.cols;
             for x in 0..x_limit {
-                let cell = self.cells[y * self.cols + x];
+                let cell = self.cells[row_base + x];
+                if cell.ch == WIDE_CONTINUATION
+                    && x > 0
+                    && char_display_width(safe_cell_char(self.cells[row_base + (x - 1)].ch)) == 2
+                {
+                    continue;
+                }
+                let raw_ch = safe_cell_char(cell.ch);
+                let width = char_display_width(raw_ch);
+                let emit_ch = if width == 2
+                    && x + 1 < x_limit
+                    && self.cells[row_base + (x + 1)].ch == WIDE_CONTINUATION
+                {
+                    raw_ch
+                } else if width == 2 || width == 0 {
+                    ' '
+                } else {
+                    raw_ch
+                };
+
                 if cell.bold != cur_bold {
                     if cell.bold {
                         out.push_str("\x1b[1m");
@@ -353,11 +635,11 @@ impl Canvas {
                     write_bg(&mut out, cell.bg, mode);
                     cur_bg = Some(cell.bg);
                 }
-                out.push(safe_cell_char(cell.ch));
+                out.push(emit_ch);
             }
 
             if y + 1 == self.rows && self.cols > 1 {
-                let last = self.cells[y * self.cols + (self.cols - 1)];
+                let last = self.cells[row_base + (self.cols - 1)];
                 if cur_bg != Some(last.bg) {
                     write_bg(&mut out, last.bg, mode);
                 }
@@ -374,6 +656,12 @@ impl Canvas {
         }
         out.push_str("\x1b[?2026l");
         out
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        self.wipe_sensitive();
     }
 }
 
@@ -460,5 +748,100 @@ mod tests {
         assert!(!plain.contains('\u{e0001}'));
         assert!(!plain.contains('\u{e0041}'));
         assert!(!plain.contains('\u{e007f}'));
+    }
+
+    #[test]
+    fn canvas_defensively_clamps_dimensions_to_max_tui_bounds() {
+        let huge = Canvas::new(65535, 65535, 100, None);
+        assert_eq!(huge.cols, usize::from(xcr_console_sys::MAX_TUI_COLS));
+        assert_eq!(huge.rows, usize::from(xcr_console_sys::MAX_TUI_ROWS));
+        assert_eq!(huge.cells.len(), 512 * 256);
+
+        let tiny = Canvas::new(0, 0, 10, None);
+        assert_eq!((tiny.cols, tiny.rows, tiny.cells.len()), (1, 1, 1));
+
+        let rain = RainField::new(65535, 65535);
+        let mut small = Canvas::new(80, 24, 80, Some(&rain));
+        assert_eq!((small.cols, small.rows), (80, 24));
+        small.wipe_sensitive();
+    }
+
+    #[test]
+    fn canvas_wipe_sensitive_overwrites_all_cells_with_blank_default() {
+        let mut canvas = Canvas::new(60, 6, 60, None);
+        let phrase = "abandon ability able about above absent absorb abstract";
+        canvas.put_str(2, 2, 56, phrase, WHITE, true);
+        assert!(canvas.render_full(Mode::Plain, None).contains("abandon"));
+
+        canvas.wipe_sensitive();
+        assert_eq!(canvas.cells.len(), 60 * 6);
+        assert!(canvas.cells.iter().all(|&c| c == Cell::default()));
+        let plain = canvas.render_full(Mode::Plain, None);
+        assert!(!plain.contains("abandon"));
+        assert!(!plain.contains("abstract"));
+    }
+
+    #[test]
+    fn wide_glyphs_advance_two_columns_and_preserve_card_borders() {
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width('∀'), 1);
+        assert_eq!(char_display_width('╭'), 1);
+        assert_eq!(char_display_width('你'), 2);
+        assert_eq!(char_display_width('🚀'), 2);
+        assert_eq!(char_display_width('Ａ'), 2);
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('\x1b'), 0);
+        assert_eq!(char_display_width('\u{200b}'), 0);
+
+        let mut canvas = Canvas::new(12, 3, 12, None);
+        canvas.draw_card(
+            Rect::new(0, 0, 12, 3),
+            "",
+            None,
+            BORDER_STRONG,
+            SURFACE_RAISED,
+            1.0,
+        );
+
+        // Exact fit inside 10 inner columns (x=1..11): 1 + 2 + 2 + 2 + 2 + 1 = 10
+        let end = canvas.put_str(1, 1, 10, "A你好世界Z", WHITE, false);
+        assert_eq!(end, 11);
+        assert_eq!(canvas.cells[12].ch, '│');
+        assert_eq!(canvas.cells[12 + 1].ch, 'A');
+        assert_eq!(canvas.cells[12 + 2].ch, '你');
+        assert_eq!(canvas.cells[12 + 3].ch, WIDE_CONTINUATION);
+        assert_eq!(canvas.cells[12 + 4].ch, '好');
+        assert_eq!(canvas.cells[12 + 5].ch, WIDE_CONTINUATION);
+        assert_eq!(canvas.cells[12 + 6].ch, '世');
+        assert_eq!(canvas.cells[12 + 7].ch, WIDE_CONTINUATION);
+        assert_eq!(canvas.cells[12 + 8].ch, '界');
+        assert_eq!(canvas.cells[12 + 9].ch, WIDE_CONTINUATION);
+        assert_eq!(canvas.cells[12 + 10].ch, 'Z');
+        assert_eq!(canvas.cells[12 + 11].ch, '│');
+
+        // Overwriting the continuation half clears the orphaned lead wide glyph:
+        canvas.put_char(3, 1, 'x', WHITE, false);
+        assert_eq!(canvas.cells[12 + 2].ch, ' ');
+        assert_eq!(canvas.cells[12 + 3].ch, 'x');
+
+        // Overflowing wide string clips with `…` and preserves right box border `│`:
+        canvas.put_str(1, 1, 10, "你好世界你好世界", WHITE, false);
+        assert_eq!(canvas.cells[12].ch, '│');
+        assert_eq!(canvas.cells[12 + 11].ch, '│');
+
+        // Wide char at the right edge (x = cols - 1) is safely skipped without panic or border damage:
+        canvas.put_char(11, 1, '🚀', WHITE, false);
+        assert_eq!(canvas.cells[12 + 11].ch, '│');
+
+        let plain = canvas.render_full(Mode::Plain, None);
+        assert!(!plain.contains('\0'));
+        let mid_line = plain.lines().nth(1).expect("middle card row");
+        assert!(mid_line.starts_with('│'), "mid_line={mid_line:?}");
+        assert!(mid_line.ends_with('│'), "mid_line={mid_line:?}");
+        assert!(mid_line.contains("你好世界…"), "mid_line={mid_line:?}");
+
+        let true_frame = canvas.render_full(Mode::True, None);
+        assert!(!true_frame.contains('\0'));
+        assert!(true_frame.contains('你'));
     }
 }

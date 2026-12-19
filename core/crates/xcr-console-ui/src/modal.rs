@@ -3,11 +3,14 @@
 
 use xcr_console_render::{
     BORDER_STRONG, Canvas, MUTED, PRIMARY, Rect, SUCCESS, SURFACE, SURFACE_SUNKEN, Span, TEXT,
-    Tone, WHITE, address_span_rows, ellipsize, wrap_words,
+    Tone, WHITE, address_span_rows, char_display_width, ellipsize, str_display_width, wrap_words,
 };
 
 use crate::chrome::kv_spans;
 use crate::model::{DialogLine, ModalView, container_bounds};
+use crate::sanitize::{
+    sanitize_display_multiline, sanitize_display_preserve_spaces, sanitize_display_text,
+};
 
 /// Dims the entire live dashboard + `∀` rain behind an elevated centred modal card.
 ///
@@ -36,30 +39,40 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
         match item {
             DialogLine::Blank => rendered.push(RenderedRow::Blank),
             DialogLine::Text(s) => {
-                for w in wrap_words(s, inner_w) {
+                let clean = sanitize_display_multiline(s);
+                for w in wrap_words(&clean, inner_w) {
                     rendered.push(RenderedRow::Spans(vec![Span::plain(w, TEXT)]));
                 }
             }
             DialogLine::Muted(s) => {
-                for w in wrap_words(s, inner_w) {
+                let clean = sanitize_display_multiline(s);
+                for w in wrap_words(&clean, inner_w) {
                     rendered.push(RenderedRow::Spans(vec![Span::plain(w, MUTED)]));
                 }
             }
             DialogLine::Chip(t, s) => {
-                rendered.push(RenderedRow::Spans(vec![Span::chip(*t, s)]));
+                let clean = sanitize_display_text(s);
+                rendered.push(RenderedRow::Spans(vec![Span::chip(*t, &clean)]));
             }
             DialogLine::KeyVal(k, v) => {
+                let clean_k = sanitize_display_text(k);
+                let clean_v = sanitize_display_text(v);
+                let kw = str_display_width(&clean_k);
+                let label_w = if kw < 11 { 11 } else { kw + 1 };
+                let val_budget = inner_w.saturating_sub(label_w);
                 rendered.push(RenderedRow::Spans(
-                    kv_spans(k, &ellipsize(v, inner_w.saturating_sub(11)), TEXT).to_vec(),
+                    kv_spans(&clean_k, &ellipsize(&clean_v, val_budget), TEXT).to_vec(),
                 ));
             }
             DialogLine::Address(addr) => {
-                for spans in address_span_rows(addr, inner_w.saturating_sub(2)) {
+                let clean = sanitize_display_text(addr);
+                for spans in address_span_rows(&clean, inner_w.saturating_sub(2)) {
                     rendered.push(RenderedRow::Spans(spans));
                 }
             }
             DialogLine::Code(raw) => {
-                for line in raw.lines() {
+                let clean = sanitize_display_multiline(raw);
+                for line in clean.lines() {
                     rendered.push(RenderedRow::Code(ellipsize(
                         line,
                         inner_w.saturating_sub(2),
@@ -91,9 +104,10 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
         _ => BORDER_STRONG,
     };
 
+    let clean_title = sanitize_display_text(modal.title);
     canvas.draw_card(
         Rect::new(modal_x, card_y, modal_w, card_h),
-        modal.title,
+        &clean_title,
         Some(&badge),
         border_c,
         SURFACE,
@@ -135,8 +149,9 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
     if let Some(inp) = &modal.input {
         let input_y = footer_y.saturating_sub(1);
         let label_y = input_y.saturating_sub(1);
-        if label_y > card_y && label_y != input_y && !inp.label.is_empty() {
-            canvas.put_str(modal_x + 3, label_y, inner_w, inp.label, PRIMARY, true);
+        let clean_label = sanitize_display_text(inp.label);
+        if label_y > card_y && label_y != input_y && !clean_label.is_empty() {
+            canvas.put_str(modal_x + 3, label_y, inner_w, &clean_label, PRIMARY, true);
         }
 
         let well_x = modal_x + 3;
@@ -148,8 +163,16 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
         let text_budget = well_w.saturating_sub(4).max(1);
 
         if inp.value.is_empty() {
-            if !inp.placeholder.is_empty() {
-                canvas.put_str(text_x, input_y, text_budget, inp.placeholder, MUTED, false);
+            let clean_placeholder = sanitize_display_text(inp.placeholder);
+            if !clean_placeholder.is_empty() {
+                canvas.put_str(
+                    text_x,
+                    input_y,
+                    text_budget,
+                    &clean_placeholder,
+                    MUTED,
+                    false,
+                );
             }
             cursor = Some((text_x.min(canvas.cols - 1), input_y.min(canvas.rows - 1)));
         } else {
@@ -158,7 +181,7 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
                 let visible_n = n.min(text_budget);
                 "•".repeat(visible_n)
             } else {
-                tail_chars(inp.value, text_budget)
+                tail_display_width(inp.value, text_budget)
             };
             let end_x = canvas.put_str(text_x, input_y, text_budget, &shown, WHITE, true);
             let cx = end_x.min((well_x + well_w).saturating_sub(1));
@@ -166,25 +189,40 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
         }
     }
 
-    if !modal.footer_hint.is_empty() && footer_y > card_y {
-        canvas.put_str(
-            modal_x + 3,
-            footer_y,
-            inner_w,
-            modal.footer_hint,
-            MUTED,
-            false,
-        );
+    let clean_footer = sanitize_display_text(modal.footer_hint);
+    if !clean_footer.is_empty() && footer_y > card_y {
+        canvas.put_str(modal_x + 3, footer_y, inner_w, &clean_footer, MUTED, false);
     }
 
     cursor
 }
 
-fn tail_chars(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
-        s.to_owned()
-    } else {
-        s.chars().skip(total - max_chars).collect()
+/// Returns the trailing suffix of `s` (after sanitizing unsafe terminal sequences while preserving
+/// typed ASCII spaces) whose terminal display width is at most `max_cols`. Wide glyphs (CJK,
+/// emoji) count as 2 columns and combining marks stay attached to their base glyph.
+fn tail_display_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
     }
+    let clean = sanitize_display_preserve_spaces(s);
+    if str_display_width(&clean) <= max_cols {
+        return clean;
+    }
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    for (idx, ch) in clean.char_indices() {
+        let w = char_display_width(ch);
+        if w > 0 {
+            clusters.push((idx, w));
+        }
+    }
+    let mut used = 0usize;
+    let mut start_byte = clean.len();
+    for &(b_start, w) in clusters.iter().rev() {
+        if used + w > max_cols {
+            break;
+        }
+        used += w;
+        start_byte = b_start;
+    }
+    clean[start_byte..].to_owned()
 }

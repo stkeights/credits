@@ -6,7 +6,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_uchar, c_uint, c_ulong, c_void};
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -378,6 +378,7 @@ pub(crate) fn poll_tty_events(
     if n > 0 {
         decoder.push_bytes(&buf[..n as usize], queue);
     }
+    xcr_secrets::zeroize_bytes(&mut buf);
 }
 
 /// Reads a single line directly from fd 0 byte-by-byte without `BufReader` buffering so secret
@@ -390,7 +391,7 @@ pub(crate) fn read_fd0_line() -> Option<Vec<u8>> {
         let n = unsafe { read(0, (&raw mut byte).cast(), 1) };
         if n == 1 {
             let b = byte;
-            byte = 0;
+            xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             raw.push(b);
             if b == b'\n' {
                 return Some(raw);
@@ -399,11 +400,13 @@ pub(crate) fn read_fd0_line() -> Option<Vec<u8>> {
                 return Some(raw);
             }
         } else if n == 0 {
+            xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             if raw.is_empty() {
                 return None;
             }
             return Some(raw);
         } else {
+            xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -498,6 +501,50 @@ pub(crate) fn process_image_name(pid: u32) -> Option<String> {
     }
     let comm = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!comm.is_empty()).then_some(comm)
+}
+
+pub(crate) fn process_cmdline(pid: u32) -> Option<String> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    // SAFETY: Signal 0 performs liveness/permission check without delivering a signal.
+    if unsafe { kill(pid_i32, 0) } != 0 {
+        return None;
+    }
+    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status"))
+        && status.lines().any(|l| {
+            l.strip_prefix("State:")
+                .is_some_and(|s| s.trim_start().starts_with('Z'))
+        })
+    {
+        return None;
+    }
+    if let Ok(file) = fs::File::open(format!("/proc/{pid}/cmdline")) {
+        let mut raw = Vec::new();
+        if file.take(64 * 1024).read_to_end(&mut raw).is_ok() {
+            return crate::parse_proc_cmdline(&raw);
+        }
+        return None;
+    }
+    if Path::new("/proc").is_dir() {
+        return None;
+    }
+    let ps_bin = ["/bin/ps", "/usr/bin/ps"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("/bin/ps");
+    let out = Command::new(ps_bin)
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!args.is_empty()).then_some(args)
 }
 
 pub(crate) fn terminate_process(pid: u32) -> bool {

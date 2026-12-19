@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use xcr_console_node::Layout;
+use xcr_sdk::SlotRole;
 
 /// Built-in backward-compatible profile name backed by `layout.wallet_file()` (`wallet.xcr`).
 pub const DEFAULT_PROFILE: &str = "default";
@@ -13,11 +14,16 @@ pub const DEFAULT_PROFILE: &str = "default";
 const ACTIVE_PROFILE_FILE: &str = "active_profile.txt";
 const WALLETS_DIR: &str = "wallets";
 
+fn read_owner_only_utf8(path: &Path) -> Option<String> {
+    let raw = xcr_secrets::read_owner_only_file(path).ok()?;
+    String::from_utf8(raw).ok()
+}
+
 /// Returns the active wallet profile name (`"default"` unless `active_profile.txt` names a valid
 /// non-default profile slug).
 pub fn active_profile_name(layout: &Layout) -> String {
     let active_file = layout.root.join(ACTIVE_PROFILE_FILE);
-    let Ok(raw) = fs::read_to_string(active_file) else {
+    let Some(raw) = read_owner_only_utf8(&active_file) else {
         return DEFAULT_PROFILE.to_owned();
     };
     let trimmed = raw.trim();
@@ -129,7 +135,7 @@ pub fn switch_wallet_profile(layout: &Layout, name: &str) -> Result<String, Stri
 pub(crate) fn write_active_profile(layout: &Layout, slug: &str) -> Result<(), String> {
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let active_file = layout.root.join(ACTIVE_PROFILE_FILE);
-    xcr_sdk::owner_only::write_owner_only_file(&active_file, format!("{slug}\n").as_bytes())
+    xcr_secrets::write_owner_only_file(&active_file, format!("{slug}\n").as_bytes())
         .map_err(|e| e.to_string())
 }
 
@@ -164,13 +170,37 @@ fn dot_sidecar(wallet_path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn read_claimed_handle_norm(wallet_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(claimed_handle_path(wallet_path)).ok()?;
+    let raw = read_owner_only_utf8(&claimed_handle_path(wallet_path))?;
     xcr_sdk::normalize_xcr_handle(raw.trim())
 }
 
 pub(crate) fn read_pending_handle_norm(wallet_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(pending_handle_path(wallet_path)).ok()?;
+    let raw = read_owner_only_utf8(&pending_handle_path(wallet_path))?;
     xcr_sdk::normalize_xcr_handle(raw.trim())
+}
+
+/// Role-aware variant of [`read_claimed_handle_norm`] that isolates duress decoy sessions (`H3`):
+/// when `role.is_decoy()`, never reads or exposes the real wallet's `.claimed_handle` sidecar.
+pub(crate) fn read_claimed_handle_norm_for_role(
+    wallet_path: &Path,
+    role: SlotRole,
+) -> Option<String> {
+    if role.is_decoy() {
+        return None;
+    }
+    read_claimed_handle_norm(wallet_path)
+}
+
+/// Role-aware variant of [`read_pending_handle_norm`] that isolates duress decoy sessions (`H3`):
+/// when `role.is_decoy()`, never reads or exposes the real wallet's `.pending_handle` sidecar.
+pub(crate) fn read_pending_handle_norm_for_role(
+    wallet_path: &Path,
+    role: SlotRole,
+) -> Option<String> {
+    if role.is_decoy() {
+        return None;
+    }
+    read_pending_handle_norm(wallet_path)
 }
 
 /// Reads the owned (`@handle.xcr`) or pending (`@handle.xcr (pending auto-claim)`) handle badge
@@ -188,6 +218,17 @@ pub fn active_handle_badge(layout: &Layout) -> Option<String> {
     })
 }
 
+/// Role-aware variant of [`active_handle_badge`] for unlocked sessions (`H3`).
+///
+/// When unlocked under a duress PIN (`SlotRole::Decoy`), always returns `None` so the real
+/// wallet's `.claimed_handle` / `.pending_handle` sidecar is never exposed.
+pub fn active_handle_badge_for_role(layout: &Layout, role: SlotRole) -> Option<String> {
+    if role.is_decoy() {
+        return None;
+    }
+    active_handle_badge(layout)
+}
+
 /// Reads the display string for any owned (`@handle.xcr`) or pending
 /// (`@handle.xcr (pending auto-claim)`) handle attached to `wallet_path`.
 pub(crate) fn read_wallet_handle_display(wallet_path: &Path) -> Option<String> {
@@ -203,9 +244,20 @@ pub(crate) fn read_wallet_handle_display(wallet_path: &Path) -> Option<String> {
     None
 }
 
+/// Role-aware variant of [`read_wallet_handle_display`] (`H3`).
+pub(crate) fn read_wallet_handle_display_for_role(
+    wallet_path: &Path,
+    role: SlotRole,
+) -> Option<String> {
+    if role.is_decoy() {
+        return None;
+    }
+    read_wallet_handle_display(wallet_path)
+}
+
 pub(crate) fn save_pending_handle(wallet_path: &Path, norm: &str) -> Result<(), String> {
     let _ = fs::remove_file(claimed_handle_path(wallet_path));
-    xcr_sdk::owner_only::write_owner_only_file(
+    xcr_secrets::write_owner_only_file(
         &pending_handle_path(wallet_path),
         format!("{norm}\n").as_bytes(),
     )
@@ -213,11 +265,24 @@ pub(crate) fn save_pending_handle(wallet_path: &Path, norm: &str) -> Result<(), 
 }
 
 pub(crate) fn promote_pending_handle(wallet_path: &Path, norm: &str) -> Result<(), String> {
-    xcr_sdk::owner_only::write_owner_only_file(
+    xcr_secrets::write_owner_only_file(
         &claimed_handle_path(wallet_path),
         format!("{norm}\n").as_bytes(),
     )
     .map_err(|e| e.to_string())?;
     let _ = fs::remove_file(pending_handle_path(wallet_path));
     Ok(())
+}
+
+/// Role-aware variant of [`promote_pending_handle`] (`H3`): no-op under `SlotRole::Decoy` so real
+/// handle sidecars are never modified or deleted.
+pub(crate) fn promote_pending_handle_for_role(
+    wallet_path: &Path,
+    norm: &str,
+    role: SlotRole,
+) -> Result<(), String> {
+    if role.is_decoy() {
+        return Ok(());
+    }
+    promote_pending_handle(wallet_path, norm)
 }

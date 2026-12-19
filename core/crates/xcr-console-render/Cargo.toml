@@ -12,3 +12,5 @@ workspace = true
 
 [dependencies]
 xcr-console-sys.workspace = true
+xcr-secrets.workspace = true
+xcr-types.workspace = true

@@ -7,16 +7,19 @@ use std::path::Path;
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::sanitize_terminal_text;
-use xcr_sdk::{ActivityEntry, EncryptedActivityLog, ZeroizingPassphrase, ZeroizingSeed};
-use xcr_types::Amount;
+use xcr_sdk::{ActivityEntry, EncryptedActivityLog, SlotRole, ZeroizingPassphrase, ZeroizingSeed};
+use xcr_types::{Amount, BITS_PER_CREDIT};
 
 use crate::ops::{open_wallet_for_layout, with_network_lock};
 use crate::passphrase::PIN_REFUSED;
+use crate::profiles::active_wallet_path;
 
 /// Reads up to `limit` recent activity lines (newest first) from the wallet's AEAD-encrypted
 /// `<wallet>.history` log plus any live unclaimed stealth outputs on the local node, sanitizing
 /// every string through [`sanitize_terminal_text`].
 ///
+/// Unlocks the wallet ONCE via [`xcr_wallet::load_master_seed_with_role_zeroizing`]. Under a
+/// duress PIN (`SlotRole::Decoy`), never reads the real wallet's `<wallet>.history` sidecar (`H3`).
 /// Returns `Ok(Vec::new())` when the wallet has no recorded activity yet.
 pub fn recent_activity_lines(
     layout: &Layout,
@@ -24,17 +27,36 @@ pub fn recent_activity_lines(
     limit: usize,
 ) -> Result<Vec<String>, String> {
     let wallet = open_wallet_for_layout(layout, pin)?;
-    let mut master = xcr_wallet::load_master_seed(&wallet).map_err(|_| PIN_REFUSED.to_owned())?;
-    let network = layout.network_profile();
-    let keys = ZeroizingSeed::new(xcr_sdk::network_seed(&master, network));
-    xcr_sdk::wipe_bytes(&mut master);
+    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    recent_activity_lines_with_seed(layout, &master, role, limit)
+}
 
+/// Zero-Argon2id cached-session variant of [`recent_activity_lines`], taking a pre-unlocked
+/// master seed and [`SlotRole`] (`C3` & `H3`).
+pub fn recent_activity_lines_with_seed(
+    layout: &Layout,
+    master_seed: &ZeroizingSeed,
+    role: SlotRole,
+    limit: usize,
+) -> Result<Vec<String>, String> {
     if limit == 0 {
         return Ok(Vec::new());
     }
 
-    let entries = with_network_lock(network, || xcr_wallet::cli_read_activity_history(&wallet))
-        .map_err(|_| PIN_REFUSED.to_owned())?;
+    let network = layout.network_profile();
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
+    let wallet_path = active_wallet_path(layout);
+
+    // H3: Under a duress decoy PIN, never read or expose the real wallet's `.history` sidecar.
+    let entries: Vec<ActivityEntry> = if role.is_decoy() {
+        Vec::new()
+    } else {
+        let history_path = xcr_wallet::sidecar_path_for_network(&wallet_path, network, "history");
+        EncryptedActivityLog::load(&history_path, keys.as_bytes())
+            .entries()
+            .to_vec()
+    };
 
     let mut lines = Vec::new();
 
@@ -121,15 +143,22 @@ fn format_sanitized_activity_entry(entry: &ActivityEntry) -> String {
 }
 
 /// Appends an entry to `<wallet>.history` if no entry with the same `(kind, reference)` exists yet.
+/// No-op when `role.is_decoy()` so a duress session never reads or overwrites the real wallet's
+/// `<wallet>.history` sidecar (`H3`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_history_dedup(
     wallet_path: &Path,
     network: NetworkProfile,
     net_seed: &[u8; 32],
+    role: SlotRole,
     kind: &str,
     amount: Amount,
     reference: &str,
     memo: &str,
 ) {
+    if role.is_decoy() {
+        return;
+    }
     let history_path = xcr_wallet::sidecar_path_for_network(wallet_path, network, "history");
     let existing = EncryptedActivityLog::load(&history_path, net_seed);
     if existing
@@ -151,5 +180,9 @@ pub(crate) fn append_history_dedup(
 
 fn format_exact_xcr(amount: Amount) -> String {
     let bits = amount.bits();
-    format!("{}.{:06} XCR", bits / 1_000_000, bits % 1_000_000)
+    format!(
+        "{}.{:012} XCR",
+        bits / BITS_PER_CREDIT,
+        bits % BITS_PER_CREDIT
+    )
 }

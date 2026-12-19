@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,7 +80,11 @@ fn check_readiness_at(layout: &Layout, now_unix: u64) -> ReadinessReport {
         check_release_authority(network),
         check_udp_and_rpc(&node_status, network),
         check_system_clock(now_unix, network, &layout.node_dir()),
-        check_wal_health(&layout.node_dir().join("credit.wal"), node_status.running),
+        check_wal_health_with_rpc(
+            &layout.node_dir().join("credit.wal"),
+            node_status.running,
+            node_status.rpc,
+        ),
     ];
     let all_ready = checks.iter().all(|c| c.ok);
     ReadinessReport {
@@ -370,7 +375,16 @@ fn read_exact_or_eof(reader: &mut impl Read, mut dst: &mut [u8]) -> io::Result<u
     Ok(total)
 }
 
+#[cfg(test)]
 fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
+    check_wal_health_with_rpc(wal_path, node_running, None)
+}
+
+fn check_wal_health_with_rpc(
+    wal_path: &Path,
+    node_running: bool,
+    live_rpc: Option<SocketAddr>,
+) -> ReadinessCheck {
     const LABEL: &str = "Ledger WAL health";
     if !wal_path.exists() {
         return ReadinessCheck {
@@ -404,7 +418,7 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
         return ReadinessCheck {
             label: LABEL,
             ok: false,
-            detail: format!("credit.wal is truncated ({file_len} bytes < 8-byte XCRWAL01 header)."),
+            detail: format!("credit.wal is truncated ({file_len} bytes < 8-byte XCRWAL02 header)."),
         };
     }
     let mut reader = BufReader::with_capacity(64 * 1024, file);
@@ -413,7 +427,40 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
         return ReadinessCheck {
             label: LABEL,
             ok: false,
-            detail: "credit.wal has an invalid XCRWAL01 header magic.".to_owned(),
+            detail: "credit.wal has an invalid XCRWAL02 header magic.".to_owned(),
+        };
+    }
+
+    // While a node is live, avoid linearly decoding the entire growing `credit.wal` from byte 0
+    // (which causes mid-write tail false alarms and multi-minute stalls at large WAL sizes):
+    // verify the header + non-zero size in O(1) and query live RPC telemetry when available.
+    if node_running {
+        if let Some(rpc_addr) = live_rpc
+            && let Ok(NodeRpcResponse::NetworkTelemetry {
+                epoch,
+                finalized_tx_count,
+                ..
+            }) = rpc_call(
+                rpc_addr,
+                &NodeRpcRequest::GetNetworkTelemetry,
+                Duration::from_millis(600),
+            )
+        {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail: format!(
+                    "Live node active (epoch {}, {finalized_tx_count} finalized txs); credit.wal header verified ({file_len} bytes; full scan skipped while running).",
+                    epoch.0
+                ),
+            };
+        }
+        return ReadinessCheck {
+            label: LABEL,
+            ok: true,
+            detail: format!(
+                "Node is running; credit.wal header verified ({file_len} bytes; stop node for full frame-by-frame scan)."
+            ),
         };
     }
 
@@ -437,9 +484,6 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
             }
         };
         if got_hdr < WAL_FRAME_HEADER_BYTES {
-            if node_running {
-                break;
-            }
             return ReadinessCheck {
                 label: LABEL,
                 ok: false,
@@ -461,9 +505,6 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
             };
         }
         if offset + min_frame + payload_len as u64 > file_len {
-            if node_running {
-                break;
-            }
             return ReadinessCheck {
                 label: LABEL,
                 ok: false,
@@ -476,9 +517,6 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
         if read_exact_or_eof(&mut reader, &mut payload).ok() != Some(payload_len)
             || read_exact_or_eof(&mut reader, &mut checksum).ok() != Some(WAL_FRAME_CHECKSUM_BYTES)
         {
-            if node_running {
-                break;
-            }
             return ReadinessCheck {
                 label: LABEL,
                 ok: false,
@@ -610,5 +648,104 @@ mod tests {
         assert!(plain.contains("[WARN] Reward routing:"));
         assert!(plain.contains("[WARN] System UTC clock:"));
         assert!(plain.contains("[WARN] Ledger WAL health:"));
+    }
+
+    #[test]
+    fn check_wal_health_skips_full_scan_while_node_is_running_and_uses_live_rpc() {
+        use std::io::Write as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::ChannelTag;
+        use xcr_types::{Address, Amount, EpochId, Hash32};
+
+        let tmp = TempLayout::new("readiness-live-wal");
+        tmp.layout.ensure_dirs().unwrap();
+        let wal_path = tmp.layout.node_dir().join("credit.wal");
+
+        // Write a real WAL with 1 record, then append an incomplete mid-write trailing fragment:
+        {
+            let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+            ledger
+                .append(WalRecord::RecordEpochSettlement {
+                    epoch: NodeEpochId(0),
+                    minted_emission: NodeAmount::from_credits(50).unwrap(),
+                    worker_fees: NodeAmount::ZERO,
+                    burned_fees: NodeAmount::ZERO,
+                    payouts: Vec::new(),
+                })
+                .unwrap();
+        }
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+            // Simulate an in-flight mid-write tail that would trip a linear offline scan:
+            f.write_all(b"\xFF\xEE\xDD\xCC\xBB\xAA\x99").unwrap();
+        }
+
+        // Offline scan catches the torn trailing frame:
+        let offline = check_wal_health(&wal_path, false);
+        assert!(
+            !offline.ok,
+            "offline scan must catch torn tail: {offline:?}"
+        );
+
+        // Live node scan verifies the 8-byte header in O(1) without failing on mid-write tail:
+        let live_header_only = check_wal_health(&wal_path, true);
+        assert!(
+            live_header_only.ok,
+            "live check must skip full scan and succeed: {live_header_only:?}"
+        );
+        assert!(live_header_only.detail.contains("header verified"));
+
+        // Live node scan with responsive local RPC includes live telemetry epoch/txs:
+        let mut server =
+            DatagramEndpoint::bind_loopback(0x77a2_0001, Duration::from_millis(40)).unwrap();
+        let rpc_addr = server.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                if pkt.frame.channel != ChannelTag::ClientRpcRequest {
+                    continue;
+                }
+                if let Some(NodeRpcRequest::GetNetworkTelemetry) =
+                    NodeRpcRequest::decode(&pkt.frame.payload)
+                {
+                    let reply = NodeRpcResponse::NetworkTelemetry {
+                        epoch: EpochId(7),
+                        circulating_supply: Amount::ZERO,
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 123,
+                        state_root: Hash32::ZERO,
+                        validator_address: Address::from_bytes([0u8; 32]),
+                        connected_peers: 3,
+                        active_miners: 2,
+                        peers_seen_24h: 3,
+                    };
+                    let _ =
+                        server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &reply.encode());
+                }
+            }
+        });
+
+        let live_rpc_check = check_wal_health_with_rpc(&wal_path, true, Some(rpc_addr));
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        assert!(live_rpc_check.ok, "got {live_rpc_check:?}");
+        assert!(
+            live_rpc_check.detail.contains("epoch 7")
+                && live_rpc_check.detail.contains("123 finalized txs"),
+            "expected live RPC telemetry in detail, got: {}",
+            live_rpc_check.detail
+        );
+
+        // Even while running, an invalid header magic is still flagged immediately:
+        let bad_wal = tmp.layout.node_dir().join("bad.wal");
+        fs::write(&bad_wal, b"NOTMAGIC12345678").unwrap();
+        let bad_live = check_wal_health(&bad_wal, true);
+        assert!(!bad_live.ok);
     }
 }

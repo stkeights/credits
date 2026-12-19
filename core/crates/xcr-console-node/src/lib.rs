@@ -14,9 +14,13 @@ pub mod wal;
 pub use headless::try_dispatch;
 pub use layout::{Layout, TempLayout};
 pub use lifecycle::{
-    NodeStatus, SEED_DNS_TIMEOUT, START_NODE, local_rpc, run_blocking, seed_peers,
-    select_bind_addr, start_detached, status, status_at, stop,
+    GRACEFUL_SHUTDOWN_TIMEOUT, MAX_NODE_LOG_BYTES, NODE_LOCK_FILE, NodeLockGuard, NodeStatus,
+    SEED_DNS_TIMEOUT, START_NODE, is_node_lock_held, local_rpc, run_blocking, seed_peers,
+    select_bind_addr, start_detached, status, status_at, stop, try_acquire_node_lock,
 };
 pub use readiness::{ReadinessCheck, ReadinessReport, check_readiness};
-pub use telemetry::{Account, LiveData, LiveSnapshot, Net, Via, fetch_snapshot, tail_log_lines};
+pub use telemetry::{
+    Account, LiveData, LiveSnapshot, Net, Via, bits_to_credits_f64, fetch_snapshot,
+    format_bits_xcr, tail_log_lines,
+};
 pub use xcr_consensus::MAINNET_GENESIS_ISO8601;
