@@ -34,6 +34,12 @@
 
 //! Payment instruments beyond a plain transfer: atomic swaps (HTLC), payment channels, limited
 //! session keys and token issues (digital cheques live in [`super::cheques`]).
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing the local sealed `XCRHTLC1` HTLC preimage store format, key derivation, or magic AAD
+//! strands users' open atomic swaps and unrevealed preimages.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
