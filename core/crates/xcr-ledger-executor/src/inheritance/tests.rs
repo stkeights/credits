@@ -75,7 +75,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
     let minted = Amount::from_credits(1_000).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: EpochId(0),
+            epoch: EpochId(1),
             minted_emission: minted,
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -152,6 +152,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
     let a_charity = build_direct_legacy_allocation(charity_account_kp.address(), 2_000).unwrap();
 
     let policy = LegacySplitPolicy {
+        version: xcr_primitives::LEGACY_POLICY_VERSION_V1,
         owner: owner_kp.address(),
         allocations: vec![a_spouse, a_friend, a_charity],
         inactivity_epochs: 5,
@@ -170,7 +171,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         &salt,
     );
     let mut anns = BTreeMap::new();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
 
     let (_, mutated, _) = execute_legacy_rpc(
         &crate::test_chain(),
@@ -227,7 +228,12 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         query(&mut owner_kp, owner, &crate::test_chain(), 8),
         query(&mut owner_kp, owner, &crate::test_chain(), 12),
         query(&mut owner_kp, owner, &other_chain, 10),
-        query(&mut stranger.clone(), owner, &crate::test_chain(), 10),
+        query(
+            &mut stranger.try_clone().unwrap(),
+            owner,
+            &crate::test_chain(),
+            10,
+        ),
         // The owner's signature, presented for another account.
         LegacyStatusQueryWire {
             owner: stranger.address(),
@@ -357,10 +363,9 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
 
     // Verify exact 50% / 30% / 20% split of remaining XCR (`1,000 XCR - fee`) and 10,000 `FOUND` tokens!
     let distributable = minted.checked_sub(fee).unwrap();
-    let expected_spouse = Amount::from_bits((distributable.bits() as u128 * 5_000 / 10_000) as u64);
-    let expected_friend = Amount::from_bits((distributable.bits() as u128 * 3_000 / 10_000) as u64);
-    let expected_charity =
-        Amount::from_bits((distributable.bits() as u128 * 2_000 / 10_000) as u64);
+    let expected_spouse = Amount::from_bits(distributable.bits() * 5_000 / 10_000);
+    let expected_friend = Amount::from_bits(distributable.bits() * 3_000 / 10_000);
+    let expected_charity = Amount::from_bits(distributable.bits() * 2_000 / 10_000);
     let rem = distributable
         .checked_sub(expected_spouse)
         .unwrap()
@@ -468,6 +473,7 @@ fn finalized_legacy_pages_fit_one_packet_and_reach_every_estate() {
             xcr_primitives::LegacyAllocation {
                 destination: Address::from_bytes([n; 32]),
                 share_bps: 100,
+                kem_alg: xcr_primitives::KEM_ALG_ML_KEM_768,
                 ephemeral_pub: [n; 32],
                 view_tag: n,
                 kem_ciphertext: vec![n; xcr_primitives::LEGACY_KEM_CT_BYTES],
@@ -483,7 +489,7 @@ fn finalized_legacy_pages_fit_one_packet_and_reach_every_estate() {
         .iter()
         .map(FinalizedLegacyEntryWire::wire_len)
         .sum();
-    assert!(unbudgeted > xcr_p2p::transport::MAX_FRAGMENTED_PACKET_BYTES);
+    assert!(unbudgeted > xcr_p2p::MAX_FINALIZED_LEGACY_PAGE_BYTES);
 
     let mut cursor = 0usize;
     let mut seen = Vec::new();
@@ -522,6 +528,15 @@ fn mainnet_legacy_plans_allow_a_25_year_window_and_no_longer() {
         let rules = *RuleSchedule::for_network(network).rules_at(EpochId(0));
         let chain = network.chain_domain();
         let (dir, mut ledger) = temp_ledger(tag);
+        ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_credits(100).unwrap(),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         let mut owner_kp =
             Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x51; 32]);
         let heir_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x52; 32]);
@@ -536,6 +551,7 @@ fn mainnet_legacy_plans_allow_a_25_year_window_and_no_longer() {
             })
             .unwrap();
         let policy = LegacySplitPolicy {
+            version: xcr_primitives::LEGACY_POLICY_VERSION_V1,
             owner: owner_kp.address(),
             allocations: vec![build_direct_legacy_allocation(heir_kp.address(), 10_000).unwrap()],
             inactivity_epochs,
@@ -566,7 +582,7 @@ fn mainnet_legacy_plans_allow_a_25_year_window_and_no_longer() {
                 sig: sign_hybrid(&mut owner_kp, &id),
             }),
             &mut ledger,
-            &mut 0i64,
+            &mut 0i128,
             EpochId(10),
             2_000,
             &rules,

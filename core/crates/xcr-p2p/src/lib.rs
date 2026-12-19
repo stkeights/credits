@@ -95,13 +95,18 @@ pub use handshake::{
     INBOUND_HANDSHAKE_TTL, InboundHandshakes, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
 };
 pub use kademlia_table::{
-    KademliaRoutingTable, PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
+    K_BUCKET_MAX_FAILURES, K_BUCKET_SIZE, K_BUCKET_STALE_AFTER, KademliaRoutingTable,
+    PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
 };
 pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
 pub use mainline_dht::{
-    MAINLINE_DHT_ROUTERS, find_and_announce_mainline_dht_peers, network_dht_infohash,
+    DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS, DhtBootstrapShardPlan,
+    MAINLINE_DHT_ROUTERS, dht_shard_count, find_and_announce_mainline_dht_peers,
+    network_dht_infohash, network_dht_shard_infohash, select_bootstrap_shard_plan,
 };
-pub use nat_detector::{NatDetector, NatTopology};
+pub use nat_detector::{
+    MAX_NAT_OBSERVATIONS, NAT_OBSERVATION_WINDOW, NAT_QUORUM_MIN_PEERS, NatDetector, NatTopology,
+};
 pub use p2p::{
     GOSSIP_SKETCH_KIND_CONTRACT_OPS, GOSSIP_SKETCH_KIND_SHARES, MAX_EPOCH_SEAL_SHARES,
     MAX_GOSSIP_SKETCH_IDS, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS,
@@ -111,14 +116,20 @@ pub use p2p::{
 };
 pub use partition_mode::{PartitionModeController, SettlementConnectivityMode};
 pub use peer_locator::{MultiTransportPeerRecord, TransportLocator};
+pub use rpc::CONTRACT_SEAL_PATIENCE;
+#[allow(deprecated)]
+pub use rpc::contract_op_id;
 pub use rpc::{
     AssetWireRecord, CancellableSendWireRecord, DeedWireRecord, EndorsementWireRecord,
-    GroupPledgeWireRecord, HtlcWireRecord, LiquidityPoolWireRecord, NodeRpcRequest,
-    NodeRpcResponse, OrderWireRecord, PayChanWireRecord, PersistentRpcChannel, PollWireRecord,
-    PriceFeedWireRecord, STEALTH_OUTPUTS_PER_PAGE, StealthOutputRecord, StealthOutputRecordV2,
-    fetch_all_stealth_outputs, rpc_call,
+    GroupPledgeWireRecord, HtlcWireRecord, LiquidityPoolWireRecord, MAX_COMPACT_HEADERS_PER_REPLY,
+    MAX_CONTRACT_RETRY_MS, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MIN_CONTRACT_RETRY_MS,
+    NodeRpcRequest, NodeRpcResponse, OrderWireRecord, PayChanWireRecord, PersistentRpcChannel,
+    PollWireRecord, PqPoolCompactHeadersResult, PriceFeedWireRecord, STEALTH_OUTPUTS_PER_PAGE,
+    StealthOutputRecord, StealthOutputRecordV2, StealthOutputRecordV3, StealthOutputWire,
+    StealthOutputsSinceResult, fetch_all_stealth_outputs, fetch_all_stealth_outputs_v3,
+    fetch_pq_pool_compact_headers, fetch_stealth_outputs_since, request_accepts_contract_pending,
+    rpc_call,
 };
-pub use rpc::{CONTRACT_SEAL_PATIENCE, contract_op_id};
 pub use rpc::{
     MAX_CANCELLABLE_SENDS_REPLY, MAX_LIMITED_KEY_QUERY, MAX_MILESTONE_PLEDGE_LIST,
     MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES, PQ_POOL_NOTES_PER_PAGE,
@@ -153,10 +164,10 @@ pub use sketch_reconcile::{
     siphash24,
 };
 pub use transport::{
-    DatagramEndpoint, QUIC_UDP_MAGIC, Xq02Header, can_dial, can_dial_from, can_dial_mode,
-    canonical_peer_addr, wire_peer_addr,
+    DatagramEndpoint, MAX_PREAUTH_COOKIES, PREAUTH_RPC_RESPONSE_AMPLIFICATION, QUIC_UDP_MAGIC,
+    Xq02Header, can_dial, can_dial_from, can_dial_mode, canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{
-    PeerBook, PeerSource, find_nearby_nodes, network_lan_discovery_ports,
+    MAX_NEARBY_NODES, PeerBook, PeerSource, find_nearby_nodes, network_lan_discovery_ports,
     resolve_bootstrap_specs_bounded, resolve_network_bootstrap_peers,
 };

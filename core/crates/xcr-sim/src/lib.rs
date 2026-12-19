@@ -34,23 +34,26 @@
 
 //! Deterministic long-horizon simulations of the economic rules (`docs/TESTING.md` §5).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Offline economic simulation harness only; safe to extend or refactor
+//!   locally without affecting Mainnet consensus, wire protocols, or persisted custody formats.
+//!
 //! The simulator steps the network's money one epoch at a time with the same functions the node
 //! settles epochs with: the issuance curve ([`EpochShareDag::phase1_epoch_emission`]), the fee
 //! split ([`FeeSplit::compute`]) and the Security Endurance Pool drip
 //! ([`SecurityEndurancePool::drip_for_epoch`]). Fee demand comes from a [`Scenario`]: silence,
 //! steady use, growth, boom and bust, and demand heavy enough that the burn outruns issuance.
 //! With a supply floor ([`Economy::with_supply_floor`]) each epoch's fees are split with the
-//! supply guard ([`FeeSplit::compute_with_supply_guard`]) exactly as a seal settles them: while
+//! legacy supply floor ([`FeeSplit::compute_with_legacy_supply_floor`]): while
 //! supply (everything issued less everything burned) is below the floor, a share of everything
 //! ever issued, the burn goes to the pool instead.
 //!
 //! Every epoch it checks that money is conserved to the bit and that nothing overflows; at the
 //! end of each year it records a [`YearRow`], so a run can be kept as evidence and charted.
-//! [`run_all_features`] keeps that supply floor and records the other planned Credits features
-//! once a year: forwarding pay stays off, the 1-bit fee floor is a counterfactual, archival is
-//! a label, and the rest do not move coins.
-//! The forwarding thermostat is locked in `xcr_ponc::forwarding_pay` (EdgeRelay still gated off);
-//! handle expiry joins the simulator as it is built.
+//! [`run_all_features`] keeps that supply floor and records the other Mainnet Credits features
+//! once a year: forwarding pay is active at genesis φ (`EDGE_RELAY_ACTIVATED = true`), the 1-bit
+//! fee floor is a counterfactual, archival is a label, and the rest do not move coins.
+//! The forwarding thermostat is active in `xcr_ponc::forwarding_pay` with a 50% hard cap.
 
 use xcr_ponc::EpochShareDag;
 use xcr_primitives::{Amount, BITS_PER_CREDIT, EpochId, FeeSplit, SecurityEndurancePool};
@@ -94,14 +97,14 @@ impl Scenario {
     }
 
     /// Fee demand, in bits per epoch, during `year` (from 0).
-    pub fn demand_bits(self, year: u64) -> u64 {
+    pub fn demand_bits(self, year: u64) -> u128 {
         match self {
             Scenario::Silent => 0,
             Scenario::Steady => BITS_PER_CREDIT,
             Scenario::Growth => {
                 let doublings = (year / 10).min(20) as u32;
                 (BITS_PER_CREDIT / 10)
-                    .saturating_mul(1u64 << doublings)
+                    .saturating_mul(1u128 << doublings)
                     .min(1_000 * BITS_PER_CREDIT)
             }
             Scenario::BoomAndBust => {
@@ -126,9 +129,9 @@ pub struct YearRow {
     /// Everything ever burned.
     pub burned_bits: u128,
     /// Held in the Security Endurance Pool.
-    pub pool_bits: u64,
+    pub pool_bits: u128,
     /// Issued, not burned and not in the pool: what holders and workers have.
-    pub circulating_bits: u64,
+    pub circulating_bits: u128,
     /// Fees paid during the year.
     pub fees_bits: u128,
     /// Paid to workers during the year: issuance, their fee share and the pool drip.
@@ -151,7 +154,7 @@ pub struct Economy {
     minted: u128,
     burned: u128,
     pool: SecurityEndurancePool,
-    circulating: u64,
+    circulating: u128,
     /// The supply floor, in basis points of everything ever issued (`0`: no floor).
     supply_floor_bps: u16,
     /// Whether the last epoch's fees were kept from burning.
@@ -183,12 +186,12 @@ impl Economy {
         self.minted - self.burned
     }
 
-    pub fn circulating_bits(&self) -> u64 {
+    pub fn circulating_bits(&self) -> u128 {
         self.circulating
     }
 
     /// Settles one epoch with `demand_bits` of fee demand; returns `(fees, paid_to_workers)`.
-    pub fn step(&mut self, demand_bits: u64) -> Result<(u64, u64), Violation> {
+    pub fn step(&mut self, demand_bits: u128) -> Result<(u128, u128), Violation> {
         let fail = |what: String| Violation {
             epoch: self.epoch,
             what,
@@ -200,20 +203,21 @@ impl Economy {
         let floor = self.minted * self.supply_floor_bps as u128 / 10_000;
         let split = FeeSplit::compute_with_legacy_supply_floor(
             Amount::from_bits(fee_bits),
-            Amount::from_bits(self.supply_bits().min(u64::MAX as u128) as u64),
-            Amount::from_bits(floor.min(u64::MAX as u128) as u64),
+            Amount::from_bits(self.supply_bits()),
+            Amount::from_bits(floor),
         );
         self.guarded = self.supply_bits() < floor;
-        let parts = split.worker_reward.bits() as u128
-            + split.endurance_deposit.bits() as u128
-            + split.burned.bits() as u128;
-        if parts != fee_bits as u128 {
+        let parts =
+            split.worker_reward.bits() + split.endurance_deposit.bits() + split.burned.bits();
+        if parts != fee_bits {
             return Err(fail(format!(
                 "fee split of {fee_bits} bits sums to {parts}"
             )));
         }
         let emission = EpochShareDag::phase1_epoch_emission(EpochId(self.epoch)).bits();
-        self.pool.deposit(split.endurance_deposit);
+        self.pool
+            .deposit(split.endurance_deposit)
+            .map_err(|_| fail("endurance pool overflows u128".to_owned()))?;
         let drip = self.pool.release_for_epoch().bits();
         let paid = emission
             .checked_add(split.worker_reward.bits())
@@ -224,11 +228,11 @@ impl Economy {
             .circulating
             .checked_sub(fee_bits)
             .and_then(|c| c.checked_add(paid))
-            .ok_or_else(|| fail("circulating supply leaves the u64 range".to_owned()))?;
-        self.minted += emission as u128;
-        self.burned += split.burned.bits() as u128;
+            .ok_or_else(|| fail("circulating supply leaves the u128 range".to_owned()))?;
+        self.minted += emission;
+        self.burned += split.burned.bits();
         // Conservation: everything issued is burned, pooled or circulating.
-        let accounted = self.burned + self.pool.balance.bits() as u128 + self.circulating as u128;
+        let accounted = self.burned + self.pool.balance.bits() + self.circulating;
         if accounted != self.minted {
             return Err(fail(format!(
                 "minted {} but burned + pooled + circulating = {accounted}",
@@ -259,8 +263,8 @@ pub fn run_with_supply_floor(
         let (mut fees, mut paid, mut guarded) = (0u128, 0u128, 0u64);
         for _ in 0..EPOCHS_PER_YEAR {
             let (f, p) = economy.step(demand)?;
-            fees += f as u128;
-            paid += p as u128;
+            fees += f;
+            paid += p;
             guarded += u64::from(economy.guarded());
         }
         rows.push(YearRow {
@@ -279,7 +283,7 @@ pub fn run_with_supply_floor(
 
 /// The rows as CSV, amounts in whole XCR.
 pub fn to_csv(rows: &[YearRow]) -> String {
-    let xcr = |bits: u128| bits / BITS_PER_CREDIT as u128;
+    let xcr = |bits: u128| bits / BITS_PER_CREDIT;
     let mut out = String::from(
         "year,minted_xcr,burned_xcr,pool_xcr,circulating_xcr,fees_xcr,paid_to_workers_xcr,guarded_epochs\n",
     );
@@ -289,8 +293,8 @@ pub fn to_csv(rows: &[YearRow]) -> String {
             r.year,
             xcr(r.minted_bits),
             xcr(r.burned_bits),
-            xcr(r.pool_bits as u128),
-            xcr(r.circulating_bits as u128),
+            xcr(r.pool_bits),
+            xcr(r.circulating_bits),
             xcr(r.fees_bits),
             xcr(r.paid_to_workers_bits),
             r.guarded_epochs
@@ -310,7 +314,7 @@ pub fn to_svg(title: &str, rows: &[YearRow]) -> String {
         .unwrap_or(1)
         .max(1) as f64;
     let n = rows.len().max(2) as f64 - 1.0;
-    let line = |f: &dyn Fn(&YearRow) -> u64| {
+    let line = |f: &dyn Fn(&YearRow) -> u128| {
         rows.iter()
             .enumerate()
             .map(|(i, r)| {

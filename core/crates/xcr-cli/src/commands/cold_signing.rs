@@ -42,9 +42,9 @@ use xcr_cli::{
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli export-pubkey`.
 pub(crate) fn cmd_export_pubkey(opts: &CliOpts) {
@@ -84,7 +84,7 @@ pub(crate) fn cmd_cold_prepare(opts: &CliOpts) {
             &pubkey_hex,
             &recipient,
             resolved_amount(),
-            Amount::from_bits(500),
+            Amount::from_bits(MIN_BASE_FEE_BITS),
             &memo,
             ent,
             node_addr,
@@ -120,7 +120,7 @@ pub(crate) fn cmd_cold_prepare(opts: &CliOpts) {
 fn print_cold_sign_output(out: &ColdSignOutput) {
     println!("=== AIR-GAPPED OFFLINE SIGNER VERIFICATION (0 NETWORK SOCKETS) ===");
     for line in out.review.lines() {
-        println!("{line}");
+        println!("{}", clean_term(&line));
     }
     if let Some(u) = out.unsigned() {
         println!("Nonce        : {}", u.nonce);
@@ -179,12 +179,15 @@ pub(crate) fn cmd_cold_broadcast(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Air-Gapped Tx Accepted : {accepted} ({message})");
+                println!(
+                    "Air-Gapped Tx Accepted : {accepted} ({})",
+                    clean_term(&message)
+                );
                 println!("Tx ID                  : {tx_id}");
                 println!("1-RTT WAN Latency      : {finality_latency_ms} ms");
                 println!("New WAL State Root     : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("cold-broadcast failed: {e}")),
         }
     }
@@ -269,7 +272,11 @@ pub(crate) fn cmd_cold_claim_broadcast(opts: &CliOpts) {
             for o in outcomes {
                 println!(
                     "{} claimed: {} {} ({}); Pocket balance {}",
-                    o.one_time_address, o.accepted, o.claimed, o.message, o.new_account_balance
+                    o.one_time_address,
+                    o.accepted,
+                    o.claimed,
+                    clean_term(&o.message),
+                    o.new_account_balance
                 );
             }
         }

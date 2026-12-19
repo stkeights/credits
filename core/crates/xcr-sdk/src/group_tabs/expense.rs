@@ -225,20 +225,20 @@ impl Expense {
         }
         let shares = match &self.split {
             Split::Equal(_) => {
-                let n = who.len() as u64;
+                let n = who.len() as u128;
                 let total = self.amount.bits();
                 if total < n {
                     return Err(TabError::ZeroShare);
                 }
                 let (each, extra) = (total / n, total % n);
-                let start = self.seq % n;
+                let start = u128::from(self.seq) % n;
                 who.iter()
                     .enumerate()
                     .map(|(i, a)| {
                         // Position of `i` counting round from `start`; the first `extra`
                         // positions carry one more bit.
-                        let offset = (i as u64 + n - start) % n;
-                        (*a, Amount::from_bits(each + u64::from(offset < extra)))
+                        let offset = (i as u128 + n - start) % n;
+                        (*a, Amount::from_bits(each + u128::from(offset < extra)))
                     })
                     .collect()
             }
@@ -338,8 +338,8 @@ impl Expense {
                         bundle_id,
                         terms: BundleTerms {
                             ops_bytes: ops.to_vec(),
-                            max_xcr_debit: Amount::from_bits(r.u64()?),
-                            fee: Amount::from_bits(r.u64()?),
+                            max_xcr_debit: Amount::from_bits(r.u128()?),
+                            fee: Amount::from_bits(r.u128()?),
                             salt: r.arr()?,
                         },
                     }
@@ -348,7 +348,7 @@ impl Expense {
             };
             let payer = r.address()?;
             let seq = r.u64()?;
-            let amount = Amount::from_bits(r.u64()?);
+            let amount = Amount::from_bits(r.u128()?);
             let tag = r.u8()?;
             let count = usize::from(r.u8()?);
             if count > MAX_GROUP_MEMBERS {
@@ -365,7 +365,7 @@ impl Expense {
                 1 => {
                     let mut list = Vec::with_capacity(count);
                     for _ in 0..count {
-                        list.push((r.address()?, Amount::from_bits(r.u64()?)));
+                        list.push((r.address()?, Amount::from_bits(r.u128()?)));
                     }
                     Split::Exact(list)
                 }

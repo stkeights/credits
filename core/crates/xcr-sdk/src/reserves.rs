@@ -36,6 +36,12 @@
 //! shows it holds at least what it owes them, without showing any customer's balance or who they
 //! are.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: Pure `xcrreserves1_` / `xcrreserve1_` wire framing, customer tags,
+//!   custodian IDs, and report challenges now delegate to `xcr-protocol`
+//!   (`xcr_wire_protocol::cold_sign_wire`), while local STARK proving/verification, ownership
+//!   signing, and CSV parsing remain here.
+//!
 //! A V3 report ([`ReservesReport`], `xcrreserves1_...`) is 100% curve-free and constant-size with
 //! respect to customer count:
 //!
@@ -65,31 +71,24 @@ use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::Digest;
 use xcr_stark_circuits::pool::{MAX_NOTE_VALUE, digest_bytes, digest_from_bytes};
-use xcr_stark_circuits::pq_reserves::MAX_CUSTOMER_TREE_DEPTH;
 use xcr_stark_circuits::{
     PqCustomerReserveEntry, PqCustomerSumSibling, PqCustomerTree, PqSolvencyProof,
     build_pq_customer_tree, prove_pq_solvency, verify_pq_solvency,
 };
+use xcr_wire_protocol::cold_sign_wire::{
+    self as wire, RESERVES_ORDER_DOMAIN, RESERVES_PQ_SALT_DOMAIN, RESERVES_SALT_DOMAIN,
+    RESERVES_SURPLUS_SEED_DOMAIN, reserves_custodian_id, reserves_customer_tag,
+    reserves_report_challenge,
+};
 
-use crate::hex::{hex_decode, hex_encode};
+pub use xcr_wire_protocol::cold_sign_wire::{
+    MAX_CUSTOMER_ID_BYTES, MAX_RESERVES_ADDRESSES, MAX_RESERVES_LABEL_BYTES, MAX_RESERVES_LEAVES,
+    RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX,
+};
+
+use crate::hex::hex_encode;
 use crate::ownership::{prove_account_ownership, verify_ownership};
 
-/// Text form of a report.
-pub const RESERVES_REPORT_PREFIX: &str = "xcrreserves1_";
-/// Text form of one customer's entry.
-pub const RESERVES_ENTRY_PREFIX: &str = "xcrreserve1_";
-/// Most customers (leaves) a report may list.
-pub const MAX_RESERVES_LEAVES: usize = 200_000;
-/// Most accounts a report may count as assets.
-pub const MAX_RESERVES_ADDRESSES: usize = 64;
-/// Longest report label (the shop's name).
-pub const MAX_RESERVES_LABEL_BYTES: usize = 64;
-/// Longest customer id the shop may use.
-pub const MAX_CUSTOMER_ID_BYTES: usize = 128;
-
-const ENTRY_VERSION: u8 = 2;
-const REPORT_VERSION: u8 = 3;
-const MAX_OWNERSHIP_PROOF_CHARS: usize = 32_768;
 const GOLDILOCKS_63BIT_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 
 /// Why a report can't be built, read or trusted.
@@ -310,18 +309,6 @@ impl Drop for LiabilitySet {
     }
 }
 
-fn customer_tag(label: &str, as_of_unix: u64, salt: &[u8; 16], customer_id: &str) -> Hash32 {
-    domain_hash(
-        "XCR.RESERVES.CUSTOMER.V1",
-        &[
-            label.as_bytes(),
-            &as_of_unix.to_le_bytes(),
-            salt,
-            customer_id.as_bytes(),
-        ],
-    )
-}
-
 fn check_label(label: &str) -> Result<&str, ReservesError> {
     let l = label.trim();
     if l.is_empty() || l.len() > MAX_RESERVES_LABEL_BYTES || l.contains(['\n', '\r']) {
@@ -348,7 +335,7 @@ fn pq_canonical_digest(bytes: &[u8; 32]) -> Digest {
 
 /// Derives 3 canonical 63-bit Goldilocks salt elements (`189` bits) from the 16-byte customer salt.
 fn pq_salt_fp(salt: &[u8; 16]) -> [Fp; 3] {
-    let mut digest = domain_hash("XCR.RESERVES.PQ_SALT.V1", &[salt]);
+    let mut digest = domain_hash(RESERVES_PQ_SALT_DOMAIN, &[salt]);
     let chunks = digest.0.as_chunks::<8>().0;
     let out = [
         Fp::new(u64::from_le_bytes(chunks[0]) & GOLDILOCKS_63BIT_MASK),
@@ -393,7 +380,7 @@ impl LiabilitySet {
         Some(PqCustomerReserveEntry {
             leaf_index: entry.index,
             customer_tag: pq_canonical_digest(&entry.tag().0),
-            balance_bits: entry.balance.bits(),
+            balance_bits: u64::try_from(entry.balance.bits()).ok()?,
             salt: pq_salt_fp(&entry.salt),
             siblings: entry.siblings.clone(),
         })
@@ -401,78 +388,57 @@ impl LiabilitySet {
 }
 
 impl ReservesEntry {
+    fn to_wire(&self) -> wire::ReservesEntryWire {
+        wire::ReservesEntryWire {
+            label: self.label.clone(),
+            as_of_unix: self.as_of_unix,
+            index: self.index,
+            customer_id: self.customer_id.clone(),
+            salt: self.salt,
+            balance: self.balance,
+            siblings: self
+                .siblings
+                .iter()
+                .map(|sib| wire::ReservesSiblingWire {
+                    hash_bytes: digest_bytes(&sib.hash),
+                    sum_bits: sib.sum_bits,
+                })
+                .collect(),
+        }
+    }
+
+    fn from_wire(w: wire::ReservesEntryWire) -> Result<Self, ReservesError> {
+        let mut siblings = Vec::with_capacity(w.siblings.len());
+        for sib in &w.siblings {
+            let hash = digest_from_bytes(&sib.hash_bytes).ok_or(ReservesError::Malformed)?;
+            siblings.push(PqCustomerSumSibling {
+                hash,
+                sum_bits: sib.sum_bits,
+            });
+        }
+        Ok(Self {
+            label: w.label.clone(),
+            as_of_unix: w.as_of_unix,
+            index: w.index,
+            customer_id: w.customer_id.clone(),
+            salt: w.salt,
+            balance: w.balance,
+            siblings,
+        })
+    }
+
     pub fn tag(&self) -> Hash32 {
-        customer_tag(&self.label, self.as_of_unix, &self.salt, &self.customer_id)
+        reserves_customer_tag(&self.label, self.as_of_unix, &self.salt, &self.customer_id)
     }
 
     pub fn to_code(&self) -> String {
-        let depth = self.siblings.len().min(MAX_CUSTOMER_TREE_DEPTH) as u8;
-        let mut raw = Vec::with_capacity(64 + (depth as usize) * 40);
-        raw.push(ENTRY_VERSION);
-        push_str8(&mut raw, &self.label);
-        raw.extend_from_slice(&self.as_of_unix.to_le_bytes());
-        raw.extend_from_slice(&self.index.to_le_bytes());
-        push_str8(&mut raw, &self.customer_id);
-        raw.extend_from_slice(&self.salt);
-        raw.extend_from_slice(&self.balance.bits().to_le_bytes());
-        raw.push(depth);
-        for sib in self.siblings.iter().take(depth as usize) {
-            raw.extend_from_slice(&digest_bytes(&sib.hash));
-            raw.extend_from_slice(&sib.sum_bits.to_le_bytes());
-        }
-        let code = format!("{RESERVES_ENTRY_PREFIX}{}", hex_encode(&raw));
-        xcr_secrets::wipe_vec(&mut raw);
-        code
+        self.to_wire().to_code()
     }
 
     pub fn from_code(code: &str) -> Result<Self, ReservesError> {
-        let mut raw = code
-            .trim()
-            .strip_prefix(RESERVES_ENTRY_PREFIX)
-            .and_then(hex_decode)
-            .ok_or(ReservesError::Malformed)?;
-        let res = (|| {
-            let mut r = Reader::new(&raw);
-            if r.u8()? != ENTRY_VERSION {
-                return Err(ReservesError::Malformed);
-            }
-            let label = r.str8()?;
-            let as_of_unix = r.u64()?;
-            let index = r.u32()?;
-            let customer_id = r.str8()?;
-            let salt = r.array::<16>()?;
-            let balance_bits = r.u64()?;
-            if balance_bits > MAX_NOTE_VALUE {
-                return Err(ReservesError::Malformed);
-            }
-            let balance = Amount::from_bits(balance_bits);
-            let depth = r.u8()? as usize;
-            if !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&depth) {
-                return Err(ReservesError::Malformed);
-            }
-            let mut siblings = Vec::with_capacity(depth);
-            for _ in 0..depth {
-                let hash_bytes = r.array::<32>()?;
-                let hash = digest_from_bytes(&hash_bytes).ok_or(ReservesError::Malformed)?;
-                let sum_bits = r.u64()?;
-                if sum_bits > MAX_NOTE_VALUE {
-                    return Err(ReservesError::Malformed);
-                }
-                siblings.push(PqCustomerSumSibling { hash, sum_bits });
-            }
-            r.end()?;
-            Ok(Self {
-                label,
-                as_of_unix,
-                index,
-                customer_id,
-                salt,
-                balance,
-                siblings,
-            })
-        })();
-        xcr_secrets::wipe_vec(&mut raw);
-        res
+        let wire_entry =
+            wire::ReservesEntryWire::from_code(code).map_err(|_| ReservesError::Malformed)?;
+        Self::from_wire(wire_entry)
     }
 }
 
@@ -513,14 +479,14 @@ pub fn commit_liabilities(
                 "Customer {id} is listed twice. Add their balances together first."
             )));
         }
-        if l.balance.bits() > MAX_NOTE_VALUE {
+        if l.balance.bits() > u128::from(MAX_NOTE_VALUE) {
             return Err(ReservesError::Invalid(
                 "A customer balance is larger than a report can prove.".into(),
             ));
         }
         total = total
             .checked_add(l.balance)
-            .filter(|t| t.bits() <= MAX_NOTE_VALUE)
+            .filter(|t| t.bits() <= u128::from(MAX_NOTE_VALUE))
             .ok_or_else(|| ReservesError::Invalid("The balances add up to too much.".into()))?;
     }
 
@@ -530,7 +496,7 @@ pub fn commit_liabilities(
         .map(|i| {
             (
                 domain_hash(
-                    "XCR.RESERVES.ORDER.V1",
+                    RESERVES_ORDER_DOMAIN,
                     &[&entropy, &(i as u64).to_le_bytes()],
                 ),
                 i,
@@ -550,15 +516,15 @@ pub fn commit_liabilities(
     for (slot, &(_, input)) in order.iter().enumerate() {
         let i = (input as u64).to_le_bytes();
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&domain_hash("XCR.RESERVES.SALT.V1", &[&entropy, &i]).0[..16]);
+        salt.copy_from_slice(&domain_hash(RESERVES_SALT_DOMAIN, &[&entropy, &i]).0[..16]);
         let (customer_id, balance) = match liabilities.get(input) {
             Some(l) => (l.customer_id.trim().to_owned(), l.balance),
             None => (format!("padding-{}", hex_encode(&salt)), Amount::ZERO),
         };
-        let tag = customer_tag(&label, as_of_unix, &salt, &customer_id);
+        let tag = reserves_customer_tag(&label, as_of_unix, &salt, &customer_id);
         pq_customers.push((
             pq_canonical_digest(&tag.0),
-            balance.bits(),
+            u64::try_from(balance.bits()).expect("checked <= MAX_NOTE_VALUE"),
             pq_salt_fp(&salt),
         ));
         if input < liabilities.len() {
@@ -628,13 +594,12 @@ impl ReservesReport {
         entry_count: u32,
         asset_total: Amount,
     ) -> String {
-        format!(
-            "Credits proof of reserves\nreport: {}\nas of: {}\npq_liabilities: {}\nentries: {}\nassets: {}",
-            label.trim(),
+        reserves_report_challenge(
+            label,
             as_of_unix,
-            hex_encode(pq_customer_tree_root),
+            pq_customer_tree_root,
             entry_count,
-            asset_total.bits()
+            asset_total,
         )
     }
 
@@ -671,7 +636,7 @@ impl ReservesReport {
         for (_, b) in wallets {
             asset_total = asset_total
                 .checked_add(*b)
-                .filter(|t| t.bits() <= MAX_NOTE_VALUE)
+                .filter(|t| t.bits() <= u128::from(MAX_NOTE_VALUE))
                 .ok_or_else(|| ReservesError::Invalid("The pockets add up to too much.".into()))?;
         }
         if asset_total < set.total {
@@ -682,12 +647,16 @@ impl ReservesReport {
         }
 
         let tree_root_bytes = digest_bytes(&set.tree.root);
-        let mut pq_seed = domain_hash(
-            "XCR.RESERVES.SURPLUS_SEED.V2",
-            &[&entropy, &tree_root_bytes],
-        )
-        .0;
-        let pq_res = prove_pq_solvency(&set.tree, asset_total.bits(), &pq_seed);
+        let mut pq_seed =
+            domain_hash(RESERVES_SURPLUS_SEED_DOMAIN, &[&entropy, &tree_root_bytes]).0;
+        let pq_res = prove_pq_solvency(
+            &set.tree,
+            asset_total.bits(),
+            set.as_of_unix,
+            0,
+            reserves_custodian_id(&set.label),
+            &pq_seed,
+        );
         xcr_secrets::wipe_bytes(&mut pq_seed);
         let pq_proof = pq_res.map_err(|_| ReservesError::BadSurplusProof)?;
 
@@ -725,6 +694,42 @@ impl ReservesReport {
         })
     }
 
+    fn to_wire(&self) -> wire::ReservesReportWire {
+        wire::ReservesReportWire {
+            label: self.label.clone(),
+            as_of_unix: self.as_of_unix,
+            entry_count: self.entry_count,
+            assets: self
+                .assets
+                .iter()
+                .map(|a| wire::AssetClaimWire {
+                    address: a.address,
+                    balance: a.balance,
+                    ownership_proof: a.ownership_proof.clone(),
+                })
+                .collect(),
+            surplus_proof: self.surplus_proof.clone(),
+        }
+    }
+
+    fn from_wire(w: wire::ReservesReportWire) -> Self {
+        Self {
+            label: w.label,
+            as_of_unix: w.as_of_unix,
+            entry_count: w.entry_count,
+            assets: w
+                .assets
+                .into_iter()
+                .map(|a| AssetClaim {
+                    address: a.address,
+                    balance: a.balance,
+                    ownership_proof: a.ownership_proof,
+                })
+                .collect(),
+            surplus_proof: w.surplus_proof,
+        }
+    }
+
     /// What the report counts as held.
     pub fn asset_total(&self) -> Option<Amount> {
         self.assets
@@ -733,77 +738,23 @@ impl ReservesReport {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(32 + self.surplus_proof.len());
-        raw.push(REPORT_VERSION);
-        push_str8(&mut raw, &self.label);
-        raw.extend_from_slice(&self.as_of_unix.to_le_bytes());
-        raw.extend_from_slice(&self.entry_count.to_le_bytes());
-        raw.push(self.assets.len() as u8);
-        for a in &self.assets {
-            raw.extend_from_slice(a.address.as_bytes());
-            raw.extend_from_slice(&a.balance.bits().to_le_bytes());
-            raw.extend_from_slice(&(a.ownership_proof.len() as u32).to_le_bytes());
-            raw.extend_from_slice(a.ownership_proof.as_bytes());
-        }
-        raw.extend_from_slice(&self.surplus_proof);
-        raw
+        self.to_wire().to_bytes()
     }
 
     pub fn from_bytes(raw: &[u8]) -> Result<Self, ReservesError> {
-        let mut r = Reader::new(raw);
-        if r.u8()? != REPORT_VERSION {
-            return Err(ReservesError::Malformed);
-        }
-        let label = r.str8()?;
-        let as_of_unix = r.u64()?;
-        let entry_count = r.u32()?;
-        if entry_count == 0 || (entry_count as usize) > MAX_RESERVES_LEAVES {
-            return Err(ReservesError::Malformed);
-        }
-        let m = r.u8()? as usize;
-        if m == 0 || m > MAX_RESERVES_ADDRESSES {
-            return Err(ReservesError::Malformed);
-        }
-        let mut assets = Vec::with_capacity(m);
-        for _ in 0..m {
-            let address = Address(r.array::<32>()?);
-            let balance = Amount::from_bits(r.u64()?);
-            let len = r.u32()? as usize;
-            if len > MAX_OWNERSHIP_PROOF_CHARS {
-                return Err(ReservesError::Malformed);
-            }
-            let ownership_proof =
-                String::from_utf8(r.take(len)?.to_vec()).map_err(|_| ReservesError::Malformed)?;
-            assets.push(AssetClaim {
-                address,
-                balance,
-                ownership_proof,
-            });
-        }
-        let surplus_proof = r.rest()?.to_vec();
-        if surplus_proof.is_empty() {
-            return Err(ReservesError::Malformed);
-        }
-        Ok(Self {
-            label,
-            as_of_unix,
-            entry_count,
-            assets,
-            surplus_proof,
-        })
+        wire::ReservesReportWire::from_bytes(raw)
+            .map(Self::from_wire)
+            .map_err(|_| ReservesError::Malformed)
     }
 
     pub fn to_text(&self) -> String {
-        format!("{RESERVES_REPORT_PREFIX}{}", hex_encode(&self.to_bytes()))
+        self.to_wire().to_text()
     }
 
     pub fn from_text(text: &str) -> Result<Self, ReservesError> {
-        let raw = text
-            .trim()
-            .strip_prefix(RESERVES_REPORT_PREFIX)
-            .and_then(hex_decode)
-            .ok_or(ReservesError::Malformed)?;
-        Self::from_bytes(&raw)
+        wire::ReservesReportWire::from_text(text)
+            .map(Self::from_wire)
+            .map_err(|_| ReservesError::Malformed)
     }
 }
 
@@ -837,7 +788,7 @@ pub fn verify_reserves(
     }
 
     let asset_total = report.asset_total().ok_or(ReservesError::Malformed)?;
-    if asset_total.bits() > MAX_NOTE_VALUE {
+    if asset_total.bits() > u128::from(MAX_NOTE_VALUE) {
         return Err(ReservesError::Malformed);
     }
 
@@ -860,7 +811,11 @@ pub fn verify_reserves(
     }
 
     // Post-quantum STARK solvency proof over the signed `pq_customer_tree_root`.
-    if pq_proof.statement.public_assets_bits != asset_total.bits() {
+    if pq_proof.statement.public_assets_bits != asset_total.bits()
+        || pq_proof.statement.timestamp_unix != report.as_of_unix
+        || pq_proof.statement.epoch != 0
+        || pq_proof.statement.custodian_id != reserves_custodian_id(&report.label)
+    {
         return Err(ReservesError::BadSurplusProof);
     }
     if verify_pq_solvency(&pq_proof).is_err() {
@@ -926,11 +881,13 @@ pub fn check_entry(
         return Err(ReservesError::EntryNotIncluded);
     }
     let pq_proof = parse_pq_solvency(&report.surplus_proof)?;
-    let expected_tag = customer_tag(&report.label, report.as_of_unix, &entry.salt, expected_id);
+    let expected_tag =
+        reserves_customer_tag(&report.label, report.as_of_unix, &entry.salt, expected_id);
     let mut pq_entry = PqCustomerReserveEntry {
         leaf_index: entry.index,
         customer_tag: pq_canonical_digest(&expected_tag.0),
-        balance_bits: entry.balance.bits(),
+        balance_bits: u64::try_from(entry.balance.bits())
+            .map_err(|_| ReservesError::EntryNotIncluded)?,
         salt: pq_salt_fp(&entry.salt),
         siblings: entry.siblings.clone(),
     };
@@ -980,63 +937,12 @@ pub fn parse_liabilities_csv(text: &str) -> Result<Vec<Liability>, ReservesError
     Ok(out)
 }
 
-fn push_str8(out: &mut Vec<u8>, s: &str) {
-    let b = &s.as_bytes()[..s.len().min(255)];
-    out.push(b.len() as u8);
-    out.extend_from_slice(b);
-}
-
-struct Reader<'a> {
-    raw: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(raw: &'a [u8]) -> Self {
-        Self { raw, pos: 0 }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ReservesError> {
-        let end = self.pos.checked_add(n).ok_or(ReservesError::Malformed)?;
-        let s = self
-            .raw
-            .get(self.pos..end)
-            .ok_or(ReservesError::Malformed)?;
-        self.pos = end;
-        Ok(s)
-    }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ReservesError> {
-        Ok(self.take(N)?.try_into().expect("length checked"))
-    }
-    fn u8(&mut self) -> Result<u8, ReservesError> {
-        Ok(self.take(1)?[0])
-    }
-    fn u32(&mut self) -> Result<u32, ReservesError> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-    fn u64(&mut self) -> Result<u64, ReservesError> {
-        Ok(u64::from_le_bytes(self.array()?))
-    }
-    fn str8(&mut self) -> Result<String, ReservesError> {
-        let n = self.u8()? as usize;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| ReservesError::Malformed)
-    }
-    fn end(&self) -> Result<(), ReservesError> {
-        (self.pos == self.raw.len())
-            .then_some(())
-            .ok_or(ReservesError::Malformed)
-    }
-    fn rest(&mut self) -> Result<&'a [u8], ReservesError> {
-        let s = self.raw.get(self.pos..).ok_or(ReservesError::Malformed)?;
-        self.pos = self.raw.len();
-        Ok(s)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex::hex_decode;
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
@@ -1157,7 +1063,15 @@ mod tests {
         }];
         let set = commit_liabilities("Thin Exchange", 1_800_000_000, &owed, 0, [3; 32]).unwrap();
         let claimed_total = xcr(100);
-        let pq_proof = prove_pq_solvency(&set.tree, claimed_total.bits(), &[4; 32]).unwrap();
+        let pq_proof = prove_pq_solvency(
+            &set.tree,
+            claimed_total.bits(),
+            set.as_of_unix,
+            0,
+            reserves_custodian_id(&set.label),
+            &[4; 32],
+        )
+        .unwrap();
         let pq_root = digest_bytes(&pq_proof.statement.customer_tree_root);
         let challenge = ReservesReport::challenge(
             &set.label,
@@ -1206,7 +1120,7 @@ mod tests {
     fn balances_beyond_60_bit_stark_bound_are_rejected() {
         let huge = vec![Liability {
             customer_id: "whale@example".into(),
-            balance: Amount::from_bits(MAX_NOTE_VALUE + 1),
+            balance: Amount::from_bits(u128::from(MAX_NOTE_VALUE) + 1),
         }];
         assert!(matches!(
             commit_liabilities("Shop", 1, &huge, 0, [1; 32]),
@@ -1216,7 +1130,7 @@ mod tests {
         let sum_overflow = vec![
             Liability {
                 customer_id: "whale1@example".into(),
-                balance: Amount::from_bits(MAX_NOTE_VALUE),
+                balance: Amount::from_bits(u128::from(MAX_NOTE_VALUE)),
             },
             Liability {
                 customer_id: "whale2@example".into(),
@@ -1392,7 +1306,15 @@ mod tests {
             [5; 32],
         )
         .unwrap();
-        let dummy_pq = prove_pq_solvency(&dummy_set.tree, tiny_assets.bits(), &[6; 32]).unwrap();
+        let dummy_pq = prove_pq_solvency(
+            &dummy_set.tree,
+            tiny_assets.bits(),
+            dummy_set.as_of_unix,
+            0,
+            reserves_custodian_id(&dummy_set.label),
+            &[6; 32],
+        )
+        .unwrap();
 
         // Case 1: splice `real_set.tree.root` onto `dummy_pq` and sign the challenge honestly.
         // Ownership passes, but `verify_pq_solvency` rejects because the STARK binds the root.

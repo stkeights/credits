@@ -43,7 +43,7 @@ use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_primitives::{AccountState, EpochId};
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn temp_wal(name: &str) -> std::path::PathBuf {
@@ -95,7 +95,7 @@ fn key(owner: Address, units_used: u64) -> StoredTradeKey {
         usage: TradeKeyUsage {
             day: 19_000,
             units: units_used,
-            fee_bits: 1_000 * units_used,
+            fee_bits: 1_000 * u128::from(units_used),
         },
         bind_id: Hash32::from_bytes([1; 32]),
     }

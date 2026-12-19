@@ -34,36 +34,20 @@
 
 //! Serving attested catch-up snapshots to joining peers: snapshot digests, pinned snapshot cache,
 //! and building sync item streams from sealed ledger state.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure canonical snapshot item ordering, digests, and attested state-root
+//!   commitments (`StateCommitment`) delegate to `xcr_epoch_kernel::snapshot_commitment`; this
+//!   module retains local CoW snapshot caching and serving orchestration.
 
 use super::*;
-use xcr_crypto::{Sha3_384, Sha3_512, Sha256, domain_hash_384, domain_hash_512};
+#[cfg(test)]
+pub(super) use xcr_epoch_kernel::snapshot_commitment::attested_snapshot_root;
+pub(super) use xcr_epoch_kernel::snapshot_commitment::{
+    MultiWidthSnapshotDigest, SnapshotDigest, SnapshotItemsDigest, attested_snapshot_commitment,
+    commitment_root_prefix, snapshot_contract_anchor,
+};
 use xcr_primitives::{DigestWidth, StateCommitment};
-
-/// 32-byte legacy projection of a [`StateCommitment`] (`V1_256` directly, or the leading 32
-/// bytes of a wide `V2_384`/`V3_512` commitment).
-pub(super) fn commitment_root_prefix(commitment: &StateCommitment) -> Hash32 {
-    match commitment {
-        StateCommitment::V1_256(h) => *h,
-        StateCommitment::V2_384(b) => {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&b[..32]);
-            Hash32::from_bytes(out)
-        }
-        StateCommitment::V3_512(b) => {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&b[..32]);
-            Hash32::from_bytes(out)
-        }
-    }
-}
-
-/// Width-matched digest of a snapshot's covered [`SyncItem`] stream (`CLAIM-SAFE-14`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SnapshotItemsDigest {
-    Bits256(Hash32),
-    Bits384([u8; 48]),
-    Bits512([u8; 64]),
-}
 
 /// The ledger as it stood right after one seal this node applied, kept to serve joiners once
 /// the next seal's certificate attests its commitment.
@@ -83,11 +67,38 @@ pub(super) struct SealSnapshot {
     /// Contract records and miner balances (between nullifiers and finalized txs).
     pub(super) mid: Arc<Vec<SyncItem>>,
     pub(super) finalized_txs: xcr_state::SharedSet<Hash32>,
-    /// Lazily expanded full item list for serving / disk encode.
-    materialized: std::sync::OnceLock<Arc<Vec<SyncItem>>>,
+    /// Lazily expanded full item list for serving / disk encode, shared across shallow clones
+    /// so background persistence never materializes `O(|State|)` items on the consensus thread (`C-3`).
+    materialized: Arc<std::sync::OnceLock<Arc<Vec<SyncItem>>>>,
 }
 
 impl SealSnapshot {
+    /// `O(1)` shallow clone sharing `Arc` slices and CoW [`xcr_state::SharedSet`]s so the
+    /// background snapshot writer can serialize off the main consensus loop (`C-3`).
+    pub(super) fn clone_shallow(&self) -> Self {
+        Self {
+            epoch: self.epoch,
+            root: self.root,
+            commitment: self.commitment,
+            head: Arc::clone(&self.head),
+            spent_nullifiers: self.spent_nullifiers.clone(),
+            mid: Arc::clone(&self.mid),
+            finalized_txs: self.finalized_txs.clone(),
+            materialized: Arc::clone(&self.materialized),
+        }
+    }
+
+    /// Total number of [`SyncItem`]s carried by this snapshot (`u64`) without forcing
+    /// materialization.
+    pub(super) fn item_count(&self) -> u64 {
+        if let Some(items) = self.materialized.get() {
+            return items.len() as u64;
+        }
+        (self.head.len() as u64)
+            .saturating_add(self.spent_nullifiers.len() as u64)
+            .saturating_add(self.mid.len() as u64)
+            .saturating_add(self.finalized_txs.len() as u64)
+    }
     /// Full sync item list in attested order (builds once).
     pub(super) fn items(&self) -> Arc<Vec<SyncItem>> {
         Arc::clone(self.materialized.get_or_init(|| {
@@ -139,7 +150,7 @@ impl SealSnapshot {
             spent_nullifiers: xcr_state::SharedSet::new(),
             mid: Arc::new(Vec::new()),
             finalized_txs: xcr_state::SharedSet::new(),
-            materialized: std::sync::OnceLock::new(),
+            materialized: Arc::new(std::sync::OnceLock::new()),
         };
         let _ = snap.materialized.set(items);
         snap
@@ -149,220 +160,6 @@ impl SealSnapshot {
 /// Snapshots kept: the one the latest certificate attests, and the one the next will.
 pub(super) const SEAL_SNAPSHOTS_KEPT: usize = 2;
 
-/// The root a validator's precommit attests for the state it held right after a seal: the
-/// ledger's state root together with the digest of every item of its catch-up snapshot
-/// ([`SnapshotDigest`]). The state root alone leaves out what the ledger tree does not hold,
-/// such as the fees waiting for the next seal, the finalized transaction ids and the reward
-/// tallies; with the digest, nothing a joiner adopts from a snapshot is left unproven.
-pub(super) fn attested_snapshot_root(ledger_root: &Hash32, items_digest: &Hash32) -> Hash32 {
-    domain_hash(
-        "XCR.NODE.SNAPSHOT_ROOT.V1",
-        &[ledger_root.as_bytes(), items_digest.as_bytes()],
-    )
-}
-
-/// Full-width versioned snapshot commitment (`CLAIM-SAFE-14`):
-/// - `V1_256`: bit-identical to [`attested_snapshot_root`];
-/// - `V2_384`: `SHA3-384` under `"XCR.NODE.SNAPSHOT_ROOT.V2"` over the 48-byte ledger commitment
-///   and 48-byte streamed items digest (no 256-bit choke point);
-/// - `V3_512`: `SHA3-512` under `"XCR.NODE.SNAPSHOT_ROOT.V2"` over the 64-byte ledger commitment
-///   and 64-byte streamed items digest.
-pub(super) fn attested_snapshot_commitment(
-    ledger_commitment: &StateCommitment,
-    items_digest: &SnapshotItemsDigest,
-) -> StateCommitment {
-    match (ledger_commitment, items_digest) {
-        (StateCommitment::V1_256(lr), SnapshotItemsDigest::Bits256(id)) => {
-            StateCommitment::V1_256(attested_snapshot_root(lr, id))
-        }
-        (StateCommitment::V2_384(lr), SnapshotItemsDigest::Bits384(id)) => {
-            StateCommitment::V2_384(domain_hash_384("XCR.NODE.SNAPSHOT_ROOT.V2", &[lr, id]))
-        }
-        (StateCommitment::V3_512(lr), SnapshotItemsDigest::Bits512(id)) => {
-            StateCommitment::V3_512(domain_hash_512("XCR.NODE.SNAPSHOT_ROOT.V2", &[lr, id]))
-        }
-        _ => {
-            debug_assert!(
-                false,
-                "ledger_commitment and items_digest widths must match"
-            );
-            *ledger_commitment
-        }
-    }
-}
-
-enum SnapshotHasher {
-    Sha256(Sha256),
-    Sha3_384(Sha3_384),
-    Sha3_512(Sha3_512),
-}
-
-/// A running digest of a snapshot's state items, in the order they are served. It leaves out
-/// what is proven another way: the chain of seals and the validator key bundles its
-/// certificates need (checked against the certificates), and hybrid account key bundles (each
-/// must hash to its account's key commitment, `PersistentLedger::key_bundle_fits`).
-pub(super) struct SnapshotDigest {
-    hasher: SnapshotHasher,
-    buf: Vec<u8>,
-}
-
-impl SnapshotDigest {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn new() -> Self {
-        Self::new_for_width(DigestWidth::Bits256)
-    }
-
-    pub(super) fn new_for_width(width: DigestWidth) -> Self {
-        let hasher = match width {
-            DigestWidth::Bits256 => {
-                let mut h = Sha256::new();
-                let domain = "XCR.NODE.SNAPSHOT_ITEMS.V1";
-                h.update(&(domain.len() as u32).to_le_bytes());
-                h.update(domain.as_bytes());
-                SnapshotHasher::Sha256(h)
-            }
-            DigestWidth::Bits384 => {
-                let mut h = Sha3_384::new();
-                let domain = "XCR.NODE.SNAPSHOT_ITEMS.V2";
-                h.update(&(domain.len() as u32).to_le_bytes());
-                h.update(domain.as_bytes());
-                SnapshotHasher::Sha3_384(h)
-            }
-            DigestWidth::Bits512 => {
-                let mut h = Sha3_512::new();
-                let domain = "XCR.NODE.SNAPSHOT_ITEMS.V2";
-                h.update(&(domain.len() as u32).to_le_bytes());
-                h.update(domain.as_bytes());
-                SnapshotHasher::Sha3_512(h)
-            }
-        };
-        Self {
-            hasher,
-            buf: Vec::new(),
-        }
-    }
-
-    /// Whether `item` is part of the digest.
-    pub(super) fn covers(item: &SyncItem) -> bool {
-        !matches!(
-            item,
-            SyncItem::KeyBundle { .. }
-                | SyncItem::ValidatorKeyBundle(_)
-                | SyncItem::GenesisSealLink { .. }
-                | SyncItem::SealLink { .. }
-                | SyncItem::HandoverSealLink { .. }
-                | SyncItem::Unrecognized { .. }
-        )
-    }
-
-    pub(super) fn add(&mut self, item: &SyncItem) {
-        if !Self::covers(item) {
-            return;
-        }
-        self.buf.clear();
-        item.encode_into(&mut self.buf);
-        let len_le = (self.buf.len() as u64).to_le_bytes();
-        match &mut self.hasher {
-            SnapshotHasher::Sha256(h) => {
-                h.update(&len_le);
-                h.update(&self.buf);
-            }
-            SnapshotHasher::Sha3_384(h) => {
-                h.update(&len_le);
-                h.update(&self.buf);
-            }
-            SnapshotHasher::Sha3_512(h) => {
-                h.update(&len_le);
-                h.update(&self.buf);
-            }
-        }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn finish(self) -> Hash32 {
-        match self.finish_typed() {
-            SnapshotItemsDigest::Bits256(h) => h,
-            SnapshotItemsDigest::Bits384(b) => {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(&b[..32]);
-                Hash32::from_bytes(out)
-            }
-            SnapshotItemsDigest::Bits512(b) => {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(&b[..32]);
-                Hash32::from_bytes(out)
-            }
-        }
-    }
-
-    pub(super) fn finish_typed(self) -> SnapshotItemsDigest {
-        match self.hasher {
-            SnapshotHasher::Sha256(h) => SnapshotItemsDigest::Bits256(Hash32(h.finalize())),
-            SnapshotHasher::Sha3_384(h) => SnapshotItemsDigest::Bits384(h.finalize()),
-            SnapshotHasher::Sha3_512(h) => SnapshotItemsDigest::Bits512(h.finalize()),
-        }
-    }
-}
-
-/// Streams incoming catch-up sync items into `SHA-256`, `SHA3-384`, and `SHA3-512` simultaneously
-/// with a single encoding pass so the joiner can verify the snapshot at whichever [`DigestWidth`]
-/// the attesting epoch's rules require (`CLAIM-SAFE-14`).
-pub(super) struct MultiWidthSnapshotDigest {
-    sha256: Sha256,
-    sha384: Sha3_384,
-    sha512: Sha3_512,
-    buf: Vec<u8>,
-}
-
-impl MultiWidthSnapshotDigest {
-    pub(super) fn new() -> Self {
-        let mut sha256 = Sha256::new();
-        let d1 = "XCR.NODE.SNAPSHOT_ITEMS.V1";
-        sha256.update(&(d1.len() as u32).to_le_bytes());
-        sha256.update(d1.as_bytes());
-
-        let d2 = "XCR.NODE.SNAPSHOT_ITEMS.V2";
-        let d2_len = (d2.len() as u32).to_le_bytes();
-        let mut sha384 = Sha3_384::new();
-        sha384.update(&d2_len);
-        sha384.update(d2.as_bytes());
-
-        let mut sha512 = Sha3_512::new();
-        sha512.update(&d2_len);
-        sha512.update(d2.as_bytes());
-
-        Self {
-            sha256,
-            sha384,
-            sha512,
-            buf: Vec::new(),
-        }
-    }
-
-    pub(super) fn add(&mut self, item: &SyncItem) {
-        if !SnapshotDigest::covers(item) {
-            return;
-        }
-        self.buf.clear();
-        item.encode_into(&mut self.buf);
-        let len_le = (self.buf.len() as u64).to_le_bytes();
-        self.sha256.update(&len_le);
-        self.sha256.update(&self.buf);
-        self.sha384.update(&len_le);
-        self.sha384.update(&self.buf);
-        self.sha512.update(&len_le);
-        self.sha512.update(&self.buf);
-    }
-
-    pub(super) fn finish(self) -> (Hash32, [u8; 48], [u8; 64]) {
-        (
-            Hash32(self.sha256.finalize()),
-            self.sha384.finalize(),
-            self.sha512.finalize(),
-        )
-    }
-}
-
 /// Digests a sealed catch-up snapshot at `width` without allocating SyncItems for every nullifier / tx.
 /// Item order matches [`build_seal_snapshot`] / historical [`build_sync_items`].
 #[allow(clippy::too_many_arguments)]
@@ -371,54 +168,24 @@ pub(super) fn digest_seal_snapshot_for_width(
     active_epoch: EpochId,
     active_epoch_seed: Hash32,
     endurance_pool: &SecurityEndurancePool,
-    unsettled_fee_bits: i64,
+    unsettled_fee_bits: i128,
     seal_time_unix: u64,
     ledger: &PersistentLedger,
     body: &SyncItem,
 ) -> SnapshotItemsDigest {
-    let mut digest = SnapshotDigest::new_for_width(width);
-    let header = SyncItem::Header {
+    let anchor = snapshot_contract_anchor(ledger);
+    let contract_records = ledger.contract_snapshot_records(anchor);
+    xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot_for_width(
+        width,
         active_epoch,
-        settled_epoch: ledger.latest_epoch,
         active_epoch_seed,
-        circulating_supply: ledger.circulating_supply,
-        total_burned: ledger.total_burned,
-        endurance_balance: endurance_pool.balance,
+        endurance_pool,
         unsettled_fee_bits,
         seal_time_unix,
-    };
-    digest.add(&header);
-    digest.add(body);
-    for (&address, sp) in &ledger.accounts {
-        digest.add(&SyncItem::Account {
-            address,
-            public_key: sp.public_key,
-            state: sp.state.clone(),
-        });
-    }
-    // Key bundles are excluded from the digest (`SnapshotDigest::covers`).
-    for (&address, &amount) in &ledger.stealth_utxos {
-        digest.add(&SyncItem::StealthUtxo { address, amount });
-    }
-    for &nullifier in &ledger.spent_nullifiers {
-        digest.add(&SyncItem::SpentNullifier(nullifier));
-    }
-    let anchor = ledger
-        .spent_nullifiers
-        .iter()
-        .find(|h| ledger.finalized_txs.contains(h))
-        .or_else(|| ledger.spent_nullifiers.iter().next())
-        .copied();
-    for rec in ledger.contract_snapshot_records(anchor) {
-        digest.add(&SyncItem::ContractRecord(rec.to_tagged_bytes()));
-    }
-    for (&address, &amount) in &ledger.miner_balances {
-        digest.add(&SyncItem::MinerBalance { address, amount });
-    }
-    for &tx_id in &ledger.finalized_txs {
-        digest.add(&SyncItem::FinalizedTx(tx_id));
-    }
-    digest.finish_typed()
+        ledger,
+        body,
+        &contract_records,
+    )
 }
 
 /// Digests a sealed catch-up snapshot at 256-bit V1 width (used by legacy/V1 tests).
@@ -428,13 +195,14 @@ pub(super) fn digest_seal_snapshot(
     active_epoch: EpochId,
     active_epoch_seed: Hash32,
     endurance_pool: &SecurityEndurancePool,
-    unsettled_fee_bits: i64,
+    unsettled_fee_bits: i128,
     seal_time_unix: u64,
     ledger: &PersistentLedger,
     body: &SyncItem,
 ) -> Hash32 {
-    match digest_seal_snapshot_for_width(
-        DigestWidth::Bits256,
+    let anchor = snapshot_contract_anchor(ledger);
+    let contract_records = ledger.contract_snapshot_records(anchor);
+    xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot(
         active_epoch,
         active_epoch_seed,
         endurance_pool,
@@ -442,10 +210,8 @@ pub(super) fn digest_seal_snapshot(
         seal_time_unix,
         ledger,
         body,
-    ) {
-        SnapshotItemsDigest::Bits256(h) => h,
-        _ => unreachable!("requested Bits256"),
-    }
+        &contract_records,
+    )
 }
 
 /// How long a catch-up snapshot stays pinned after its last page was requested.
@@ -547,7 +313,7 @@ pub(super) fn build_seal_snapshot(
     active_epoch: EpochId,
     active_epoch_seed: Hash32,
     endurance_pool: &SecurityEndurancePool,
-    unsettled_fee_bits: i64,
+    unsettled_fee_bits: i128,
     seal_time_unix: u64,
     ledger: &PersistentLedger,
     body: SyncItem,
@@ -584,11 +350,7 @@ pub(super) fn build_seal_snapshot(
     let spent_nullifiers = ledger.spent_nullifiers.clone();
     let finalized_txs = ledger.finalized_txs.clone();
 
-    let anchor = spent_nullifiers
-        .iter()
-        .find(|h| finalized_txs.contains(h))
-        .or_else(|| spent_nullifiers.iter().next())
-        .copied();
+    let anchor = snapshot_contract_anchor(ledger);
     let mut mid = Vec::new();
     for rec in ledger.contract_snapshot_records(anchor) {
         mid.push(SyncItem::ContractRecord(rec.to_tagged_bytes()));
@@ -605,7 +367,7 @@ pub(super) fn build_seal_snapshot(
         spent_nullifiers,
         mid: Arc::new(mid),
         finalized_txs,
-        materialized: std::sync::OnceLock::new(),
+        materialized: Arc::new(std::sync::OnceLock::new()),
     }
 }
 
@@ -616,7 +378,7 @@ pub(super) fn build_sync_items(
     active_epoch: EpochId,
     active_epoch_seed: Hash32,
     endurance_pool: &SecurityEndurancePool,
-    unsettled_fee_bits: i64,
+    unsettled_fee_bits: i128,
     seal_time_unix: u64,
     ledger: &PersistentLedger,
     body: SyncItem,

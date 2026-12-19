@@ -36,7 +36,7 @@
 use xcr_cli::cli_lane_advance;
 use xcr_p2p::NodeRpcResponse;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli lane-advance --lane N --to SEQ`: moves a payment lane forward, which cancels every
 /// payment pre-signed on it with a lower sequence number.
@@ -62,11 +62,11 @@ pub(crate) fn cmd_lane_advance(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Lane Advanced  : {accepted} ({message})");
+            println!("Lane Advanced  : {accepted} ({})", clean_term(&message));
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("lane-advance failed: {e}")),
     }
 }

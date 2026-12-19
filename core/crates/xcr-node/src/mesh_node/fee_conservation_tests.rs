@@ -47,7 +47,7 @@ const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
 const SEAL_TIME: u64 = 1_800_000_000;
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -60,12 +60,12 @@ struct Books {
     burned: u128,
 }
 
-fn books(l: &PersistentLedger, fees: i64, pool: &SecurityEndurancePool) -> Books {
+fn books(l: &PersistentLedger, fees: i128, pool: &SecurityEndurancePool) -> Books {
     assert!(fees >= 0);
     Books {
-        held: l.total_live_accounted_bits() + fees as u128 + pool.balance.bits() as u128,
-        supply: l.circulating_supply.bits() as u128,
-        burned: l.total_burned.bits() as u128,
+        held: l.total_live_accounted_bits() + fees as u128 + pool.balance.bits(),
+        supply: l.circulating_supply.bits(),
+        burned: l.total_burned.bits(),
     }
 }
 
@@ -90,11 +90,11 @@ fn bob_payment(fee: Amount) -> Transaction {
         commitment: Hash32::ZERO,
         innocence_nullifier: None,
     };
-    Transaction {
-        id: tx_signing_digest(&crate::test_chain(), &kind),
+    Transaction::new(
+        tx_signing_digest(&crate::test_chain(), &kind),
         kind,
-        signature_bytes: Vec::new(),
-    }
+        Vec::new(),
+    )
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     fs::create_dir_all(&dir).unwrap();
     let mut l = PersistentLedger::open(dir.join("credit.wal")).unwrap();
     l.append(WalRecord::RecordEpochSettlement {
-        epoch: EpochId(0),
+        epoch: EpochId(1),
         minted_emission: xcr(300),
         worker_fees: Amount::ZERO,
         burned_fees: Amount::ZERO,
@@ -120,12 +120,12 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
         })
         .unwrap();
     }
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     // A pool already holding money, so the seal drips some of it to the workers.
     let mut pool = SecurityEndurancePool::new();
-    pool.deposit(xcr(1_000));
+    pool.deposit(xcr(1_000)).unwrap();
     let start = books(&l, fees, &pool);
-    assert_eq!(start.supply + xcr(1_000).bits() as u128, start.held);
+    assert_eq!(start.supply + xcr(1_000).bits(), start.held);
 
     // An instant payment, applied and counted as a node applies a certified one.
     let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 3 + 7);
@@ -177,7 +177,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     let after_op = books(&l, fees, &pool);
     assert_fee_step(after_payment, after_op, "handle registration");
     assert_eq!(
-        fees as u64,
+        fees as u128,
         FeeSplit::compute(fee).unburned().bits() + FeeSplit::compute(handle_fee).unburned().bits()
     );
 
@@ -185,7 +185,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     // not), one settled to Bob after it. Each charge is a fee step; the cancel and the
     // settlement move money and create none.
     let rules = crate::test_genesis_rules();
-    let run = |l: &mut PersistentLedger, fees: &mut i64, req: &NodeRpcRequest| {
+    let run = |l: &mut PersistentLedger, fees: &mut i128, req: &NodeRpcRequest| {
         let (_, mutated, _) = run_contract_request(
             &crate::test_chain(),
             req,
@@ -210,7 +210,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
             &xcr_contracts::keys::account_keypair(&BOB).address(),
             xcr(5),
             SEAL_TIME + 600,
-            Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS + 3),
+            Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 100 + 3),
             [salt; 16],
         )
         .unwrap();
@@ -268,10 +268,10 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     // what is held grows by exactly what it minted.
     let mut schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     let seed = Hash32::from_bytes([0x7a; 32]);
-    let r1 = schedule.rules_at(EpochId(1));
+    let r1 = schedule.rules_at(EpochId(2));
     let miner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
     let share = ComputeShare::mine_cpu_share(
-        EpochId(1),
+        EpochId(2),
         &seed,
         miner.address(),
         None,
@@ -281,12 +281,12 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
         &r1.ponc_vm,
     );
     let sealed = [(share, miner.public_key(), miner.public_key())];
-    let (mut epoch, mut epoch_seed) = (EpochId(1), seed);
+    let (mut epoch, mut epoch_seed) = (EpochId(2), seed);
     let mut dag = new_share_dag(&schedule, epoch, epoch_seed);
-    let settled = Amount::from_bits(fees as u64);
+    let settled = Amount::from_bits(fees as u128);
     apply_epoch_seal(
         &mut schedule,
-        EpochId(1),
+        EpochId(2),
         settled,
         SEAL_TIME,
         &sealed,
@@ -307,7 +307,7 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     .unwrap();
     assert_eq!(fees, 0);
     let after_seal = books(&l, fees, &pool);
-    let minted = (after_seal.supply - after_op.supply) as u64;
+    let minted = after_seal.supply - after_op.supply;
     assert_eq!(
         minted,
         EpochShareDag::phase1_epoch_emission(EpochId(0)).bits()
@@ -316,14 +316,14 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
         after_seal.burned, after_op.burned,
         "the seal burns nothing more"
     );
-    assert_eq!(after_seal.held, after_op.held + minted as u128);
+    assert_eq!(after_seal.held, after_op.held + minted);
     // The miner was paid the emission, its share of the fees and the pool's drip.
     let paid = l.accounts[&miner.address()].state.balance.bits();
     assert!(paid > minted);
 
     // From start to finish: supply before = supply after + burned - minted.
     assert_eq!(
-        start.supply + minted as u128,
+        start.supply + minted,
         after_seal.supply + (after_seal.burned - start.burned)
     );
     let _ = fs::remove_dir_all(dir);

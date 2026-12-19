@@ -73,26 +73,30 @@ pub fn build_reserves(
     node: SocketAddr,
 ) -> Result<BuiltReserves, String> {
     let liabilities = parse_liabilities_csv(liabilities_csv).map_err(|e| e.to_string())?;
-    let set = commit_liabilities(
-        label,
-        now_unix,
-        &liabilities,
-        pad_to,
-        xcr_crypto::os_random_32(),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut liab_entropy = xcr_crypto::os_random_32();
+    let set_res = commit_liabilities(label, now_unix, &liabilities, pad_to, liab_entropy);
+    xcr_sdk::wipe_bytes(&mut liab_entropy);
+    let set = set_res.map_err(|e| e.to_string())?;
     let mut funded = Vec::with_capacity(wallets.len());
     for seed in wallets {
         let addr = xcr_sdk::account_keypair(seed).address();
-        funded.push((*seed, account_balance(&addr, node)?));
+        match account_balance(&addr, node) {
+            Ok(bal) => funded.push((*seed, bal)),
+            Err(e) => {
+                for (s, _) in &mut funded {
+                    xcr_sdk::wipe_bytes(s);
+                }
+                return Err(e);
+            }
+        }
     }
-    let report = ReservesReport::build(
-        &crate::cli_chain(),
-        &set,
-        &funded,
-        xcr_crypto::os_random_32(),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut rep_entropy = xcr_crypto::os_random_32();
+    let report_res = ReservesReport::build(&crate::cli_chain(), &set, &funded, rep_entropy);
+    xcr_sdk::wipe_bytes(&mut rep_entropy);
+    for (s, _) in &mut funded {
+        xcr_sdk::wipe_bytes(s);
+    }
+    let report = report_res.map_err(|e| e.to_string())?;
     let assets_total = report.asset_total().unwrap_or(Amount::ZERO);
     Ok(BuiltReserves {
         entries: set
@@ -112,6 +116,7 @@ pub fn load_reserves_report(source: &str) -> Result<ReservesReport, String> {
     let text = if s.starts_with(RESERVES_REPORT_PREFIX) {
         s.to_owned()
     } else if s.starts_with("http://") || s.starts_with("https://") {
+        xcr_sdk::http_client::require_https_for_non_loopback(s).map_err(|e| e.to_string())?;
         match http_request_limited(
             "GET",
             s,

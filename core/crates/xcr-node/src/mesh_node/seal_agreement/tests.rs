@@ -93,12 +93,14 @@ fn bench(authors: u8) -> Bench {
 fn body_of(b: &Bench, shares: SealShares, time_unix: u64, fees: u64) -> SealBody {
     let verified = verify_seal_shares(&b.rules, EpochId(0), &b.seed, &[], &shares)
         .expect("the bench's shares verify");
-    let settled_fees = Amount::from_bits(fees);
+    let settled_fees = Amount::from_bits(u128::from(fees));
     let place = SealPlace {
+        chain: CHAIN,
         rules: &b.rules,
         epoch: EpochId(0),
         epoch_seed: b.seed,
         prev_seal_id: Hash32::ZERO,
+        prev_cumulative_ponc_work: 0,
         endurance: SecurityEndurancePool::new(),
         supply: Default::default(),
         current_committee: None,
@@ -112,6 +114,7 @@ fn body_of(b: &Bench, shares: SealShares, time_unix: u64, fees: u64) -> SealBody
         settled_fees,
         &shares,
         &verified,
+        None,
     );
     let id = seal_header_id(&CHAIN, &header);
     SealBody {
@@ -172,6 +175,7 @@ fn header_with(
         next_epoch_seed: Hash32([0x11; 32]),
         next_committee_root: Hash32([0x22; 32]),
         endurance_after: Amount::from_bits(33),
+        ..SealHeader::default()
     }
 }
 
@@ -187,7 +191,7 @@ fn settled_knowledge(b: &Bench) -> KnownWork {
 
 const NOW: u64 = 1_800_000_000;
 
-fn verdict(b: &Bench, known: &KnownWork, body: &SealBody, first: bool, fees_seen: i64) -> Verdict {
+fn verdict(b: &Bench, known: &KnownWork, body: &SealBody, first: bool, fees_seen: i128) -> Verdict {
     judge_seal(
         body,
         first,
@@ -995,6 +999,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         Amount::ZERO,
         &shares0,
         &verified0,
+        None,
     );
     assert_eq!(comm1_elected.members().len(), 4);
     let link0 = SealLink {
@@ -1059,6 +1064,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         Amount::ZERO,
         &shares1,
         &verified1,
+        None,
     );
     let seal_id1 = seal_header_id(&chain, &header1);
     let state_root1 = node.seal_chain.last_root();

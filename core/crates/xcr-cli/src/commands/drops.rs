@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli drop-create`.
 pub(crate) fn cmd_drop_create(opts: &CliOpts) {
@@ -79,12 +79,12 @@ pub(crate) fn cmd_drop_create(opts: &CliOpts) {
                     ..
                 },
             )) => {
-                println!("Drop created  : {accepted} ({message})");
+                println!("Drop created  : {accepted} ({})", clean_term(&message));
                 println!("Shareable Link : {uri}");
                 println!("Drop ID        : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("drop-create failed: {e}")),
         }
     }
@@ -106,11 +106,11 @@ pub(crate) fn cmd_drop_claim(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Drop claimed  : {accepted} ({message})");
+            println!("Drop claimed  : {accepted} ({})", clean_term(&message));
             println!("Claimed Share  : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("drop-claim failed: {e}")),
     };
 }
@@ -131,11 +131,11 @@ pub(crate) fn cmd_drop_reclaim(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Drop reclaimed : {accepted} ({message})");
+            println!("Drop reclaimed : {accepted} ({})", clean_term(&message));
             println!("Returned       : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("drop-reclaim failed: {e}")),
     };
 }

@@ -62,8 +62,9 @@ pub use admin_cookie::{
 };
 pub use network_seed::{NETWORK_SEED_TAG, network_seed};
 pub use owner_only::{
-    create_new_owner_only_file, create_owner_only_dir, ensure_owner_only_dir, is_owner_only,
-    read_owner_only_file, write_owner_only_file,
+    DEFAULT_MAX_OWNER_ONLY_FILE_BYTES, create_new_owner_only_file, create_owner_only_dir,
+    ensure_owner_only_dir, is_owner_only, open_or_create_lock_file, read_owner_only_file,
+    read_owner_only_file_capped, write_owner_only_file,
 };
 pub use passphrase::ZeroizingPassphrase;
 pub use seed_version::{MOVE_TO_NEW_WALLET_MEMO, SEED_MARK, is_current_seed, new_master_seed};

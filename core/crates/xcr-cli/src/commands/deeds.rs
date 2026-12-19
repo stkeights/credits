@@ -43,7 +43,7 @@ use xcr_cli::{
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli deed-issue`.
 pub(crate) fn cmd_deed_issue(opts: &CliOpts) {
@@ -77,7 +77,7 @@ pub(crate) fn cmd_deed_issue(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Deed Minted: {accepted} ({message})");
+                println!("Deed Minted: {accepted} ({})", clean_term(&message));
                 println!("Deed ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
                 if accepted {
@@ -89,7 +89,7 @@ pub(crate) fn cmd_deed_issue(opts: &CliOpts) {
                     );
                 }
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("deed-issue failed: {e}")),
         }
     }
@@ -117,7 +117,7 @@ pub(crate) fn cmd_deed_send(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Deed Sent  : {accepted} ({message})");
+                println!("Deed Sent  : {accepted} ({})", clean_term(&message));
                 println!("Deed ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
                 if accepted {
@@ -129,7 +129,7 @@ pub(crate) fn cmd_deed_send(opts: &CliOpts) {
                     );
                 }
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("deed-send failed: {e}")),
         }
     }
@@ -172,7 +172,7 @@ pub(crate) fn cmd_endorse(opts: &CliOpts) {
                     ..
                 },
             )) => {
-                println!("Endorsement OK : {accepted} ({message})");
+                println!("Endorsement OK : {accepted} ({})", clean_term(&message));
                 println!("Endorsement ID : {contract_id}");
                 println!("Zero-PII Commit: {}", proof.commitment());
                 println!("WAL State Root : {new_state_root}");
@@ -183,7 +183,7 @@ pub(crate) fn cmd_endorse(opts: &CliOpts) {
                     println!("{}", proof.to_text());
                 }
             }
-            Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("endorse failed: {e}")),
         }
     }
@@ -206,11 +206,11 @@ pub(crate) fn cmd_endorse_revoke(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Endorsement revoked: {accepted} ({message})");
+                println!("Endorsement revoked: {accepted} ({})", clean_term(&message));
                 println!("Endorsement ID : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("endorse-revoke failed: {e}")),
         }
     }
@@ -243,7 +243,11 @@ pub(crate) fn cmd_deed_show(opts: &CliOpts) {
     let id = parse_id(&opts.contract_id_hex).unwrap_or_else(|e| fail(&e));
     match lookup_deed_or_endorsement(id, opts.node_addr) {
         Ok((Some(d), _)) => {
-            println!("Deed       : {} [{}]", d.title, d.collection);
+            println!(
+                "Deed       : {} [{}]",
+                clean_term(&d.title),
+                clean_term(&d.collection)
+            );
             println!("Deed ID    : {}", d.id);
             println!(
                 "Issued by  : {}",
@@ -267,7 +271,12 @@ pub(crate) fn cmd_deed_show(opts: &CliOpts) {
                 if !entries.is_empty() {
                     println!("Your record:");
                     for e in entries {
-                        println!("  {} {} {}", e.timestamp_unix, e.kind, e.memo);
+                        println!(
+                            "  {} {} {}",
+                            e.timestamp_unix,
+                            clean_term(&e.kind),
+                            clean_term(&e.memo)
+                        );
                     }
                 }
             }
@@ -286,7 +295,11 @@ pub(crate) fn cmd_endorse_verify(opts: &CliOpts) {
     match xcr_cli::endorsements::check_endorsement_proof_text(&opts.proof_arg, now, opts.node_addr)
     {
         Ok(Ok(c)) => {
-            println!("Endorsement : [{}] {}", c.endorsement.schema, c.claim);
+            println!(
+                "Endorsement : [{}] {}",
+                clean_term(&c.endorsement.schema),
+                clean_term(&c.claim)
+            );
             println!(
                 "Endorser    : {}",
                 xcr_primitives::hex_encode(c.endorsement.endorser.as_bytes())
@@ -319,7 +332,9 @@ pub(crate) fn cmd_deed_list(opts: &CliOpts) {
                 println!("1-of-1 Bearer Deeds ({}):", arts.len());
                 for (aid, _iss, own, col, title, chash) in arts {
                     println!(
-                        "  [{col}] `{title}` | owner={} | content={} | id={aid}",
+                        "  [{}] `{}` | owner={} | content={} | id={aid}",
+                        clean_term(&col),
+                        clean_term(&title),
                         own.short_hex(),
                         &chash.to_hex()[..16]
                     );
@@ -327,7 +342,8 @@ pub(crate) fn cmd_deed_list(opts: &CliOpts) {
                 println!("Zero-PII Verifiable Endorsements ({}):", atts.len());
                 for (id, att, sub, sch, comm, _exp, rev) in atts {
                     println!(
-                        "  [{sch}] subject={} | endorser={} | revoked={rev} | commit={} | id={id}",
+                        "  [{}] subject={} | endorser={} | revoked={rev} | commit={} | id={id}",
+                        clean_term(&sch),
                         sub.short_hex(),
                         att.short_hex(),
                         &comm.to_hex()[..16]

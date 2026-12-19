@@ -62,9 +62,11 @@ use xcr_cli::merchant::{
 use xcr_cli::{WalletFile, load_wallet_seed};
 
 use crate::passphrase_input::PassphraseInput;
+use crate::{clean_term, clean_term_multiline};
 use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_sdk::payment_receipts::{TravelRuleData, TravelRuleParty};
+use xcr_secrets::write_owner_only_file;
 
 const COMMANDS: [&str; 6] = [
     "reserves-build",
@@ -84,7 +86,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
     let opts = match Opts::parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             eprintln!("Commands: {}", COMMANDS.join(", "));
             return Some(2);
         }
@@ -101,7 +103,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
     Some(match res {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             1
         }
     })
@@ -288,7 +290,8 @@ fn reserves_build(o: &Opts) -> Result<(), String> {
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from("reserves-report.txt"));
-    fs::write(&out, built.report.to_text()).map_err(|e| format!("{}: {e}", out.display()))?;
+    write_owner_only_file(&out, built.report.to_text().as_bytes())
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     let entries_out = o
         .entries_out
         .clone()
@@ -297,7 +300,8 @@ fn reserves_build(o: &Opts) -> Result<(), String> {
     for (id, code) in &built.entries {
         csv_out.push_str(&format!("{id},{code}\n"));
     }
-    fs::write(&entries_out, csv_out).map_err(|e| format!("{}: {e}", entries_out.display()))?;
+    write_owner_only_file(&entries_out, csv_out.as_bytes())
+        .map_err(|e| format!("{}: {e}", entries_out.display()))?;
     println!("Report     : {} (publish this)", out.display());
     println!(
         "Entries    : {} (send each customer their own line, privately)",
@@ -338,10 +342,11 @@ fn reserves_verify(o: &Opts) -> Result<(), String> {
     )?;
     println!(
         "Report : {} (made {})",
-        check.label,
+        clean_term(&check.label),
         xcr_sdk::format_utc_minute(check.as_of_unix)
     );
-    println!("Pockets: {}", check.addresses.join(", "));
+    let safe_addrs: Vec<String> = check.addresses.iter().map(|a| clean_term(a)).collect();
+    println!("Pockets: {}", safe_addrs.join(", "));
     println!(
         "Held   : {} when made, {} now",
         check.asset_total.format_display(),
@@ -352,10 +357,10 @@ fn reserves_verify(o: &Opts) -> Result<(), String> {
         println!("Yours  : {}", b.format_display());
     }
     if check.ok {
-        println!("OK: {}", check.message);
+        println!("OK: {}", clean_term(&check.message));
         Ok(())
     } else {
-        Err(check.message)
+        Err(clean_term(&check.message))
     }
 }
 
@@ -435,12 +440,13 @@ fn pay(o: &Opts) -> Result<(), String> {
         now(),
         o.node,
     )?;
-    println!("{}", paid.message);
+    println!("{}", clean_term(&paid.message));
     println!("Payment: {}", paid.tx_id.to_hex());
     if !paid.posted {
         match &o.out {
             Some(p) => {
-                fs::write(p, &paid.receipt_code).map_err(|e| format!("{}: {e}", p.display()))?;
+                write_owner_only_file(p, paid.receipt_code.as_bytes())
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
                 println!("Receipt saved to {}.", p.display());
             }
             None => println!("Receipt:\n{}", paid.receipt_code),
@@ -460,32 +466,36 @@ fn receipt_accept(o: &Opts) -> Result<(), String> {
     }
     let seed = o.seed()?;
     let row = accept_receipt(&seed, &code, &book_path(o), now(), o.node)?;
-    println!("{}", accepted_message(&row));
+    println!("{}", clean_term(&accepted_message(&row)));
     println!("Receipt id: {}", row.id.to_hex());
     if !row.travel_rule.is_empty() {
-        println!("Travel rule: {}", row.travel_rule);
-        println!("IVMS101: {}", row.ivms101_json);
+        println!("Travel rule: {}", clean_term(&row.travel_rule));
+        println!("IVMS101: {}", clean_term(&row.ivms101_json));
     }
     Ok(())
 }
 
 fn receipts(o: &Opts) -> Result<(), String> {
     let seed = o.seed()?;
-    let rows = ReceiptBook::load(&book_path(o), &seed).rows();
+    let path = book_path(o);
+    let rows = ReceiptBook::load(&path, &seed)
+        .map_err(|e| format!("couldn't read {}: {e}", path.display()))?
+        .rows();
     if rows.is_empty() {
         println!("No receipts yet.");
     }
     for r in rows {
+        let invoice_disp = if r.invoice.is_empty() {
+            "-".to_owned()
+        } else {
+            clean_term(&r.invoice)
+        };
         println!(
             "{}  {}  {:>14}  {}{}{}",
             r.id.to_hex(),
             xcr_sdk::format_utc_minute(r.received_unix),
             r.amount.format_display(),
-            if r.invoice.is_empty() {
-                "-"
-            } else {
-                &r.invoice
-            },
+            invoice_disp,
             if r.refunded.is_zero() {
                 String::new()
             } else {
@@ -494,9 +504,9 @@ fn receipts(o: &Opts) -> Result<(), String> {
             if r.can_refund { "  (refundable)" } else { "" }
         );
         if !r.travel_rule.is_empty() {
-            println!("    travel rule: {}", r.travel_rule);
+            println!("    travel rule: {}", clean_term(&r.travel_rule));
             if o.ivms101 {
-                println!("    {}", r.ivms101_json);
+                println!("    {}", clean_term(&r.ivms101_json));
             }
         }
     }
@@ -509,7 +519,7 @@ fn refund(o: &Opts) -> Result<(), String> {
     let amount = o.amount.ok_or("--amount is required")?;
     let seed = o.seed()?;
     let msg = refund_receipt(&seed, &book_path(o), &id, amount, now(), o.node)?;
-    println!("{msg}");
+    println!("{}", clean_term(&msg));
     Ok(())
 }
 

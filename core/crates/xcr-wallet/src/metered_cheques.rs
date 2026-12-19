@@ -363,7 +363,7 @@ pub fn cli_metered_check_cancel(
 mod tests {
     use super::*;
 
-    fn xcr(credits: u64) -> Amount {
+    fn xcr(credits: u128) -> Amount {
         Amount::from_credits(credits).unwrap()
     }
 

@@ -34,6 +34,10 @@
 
 //! Client-side WAN state sync: bounded page windowing, in-flight snapshot assembly, reward tally
 //! reconciliation, and contract record parsing/import.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Paged WAN state-sync request/response sequencing and `SyncItem`
+//!   record decoding must stay wire-compatible with live snapshot servers; breaking changes strand joining nodes.
 
 use super::*;
 use xcr_epoch_kernel::seal_chain::{ChainTip, backs_rival_genesis, check_seal_link};
@@ -62,14 +66,23 @@ pub(super) struct InFlightWanSync {
     pub(super) peer: Option<SocketAddr>,
     /// The source peer's snapshot being paged through; 0 until its first page arrives.
     pub(super) snapshot_id: u64,
-    /// Pages in the snapshot, known from its first page.
-    pub(super) total_pages: u32,
+    /// Pages in the snapshot, known from its first page (`u64` internally for >4B-item scale, `C-3`).
+    pub(super) total_pages: u64,
     /// The next page to apply. Pages are applied strictly in order.
-    pub(super) next_apply: u32,
+    pub(super) next_apply: u64,
     /// The next page not yet requested.
-    pub(super) next_request: u32,
+    pub(super) next_request: u64,
     /// Pages that arrived ahead of `next_apply`, waiting their turn.
-    pub(super) received: BTreeMap<u32, Vec<SyncItem>>,
+    pub(super) received: BTreeMap<u64, Vec<SyncItem>>,
+    /// Additional ready peers verified to serve an identical snapshot (`(peer, peer_snapshot_id)`)
+    /// for multi-peer pipelined page fetching (`C-3`).
+    pub(super) mirror_peers: BTreeMap<SocketAddr, u64>,
+    /// Peers currently probed with page 0 to check whether they mirror this snapshot (`C-3`).
+    pub(super) mirror_probes: BTreeSet<SocketAddr>,
+    /// Rotating cursor striping page requests across `[primary] + mirror_peers` (`C-3`).
+    pub(super) mirror_cursor: usize,
+    /// Expected page-0 digest so mirror peers are admitted only when their page 0 is bit-identical.
+    pub(super) page0_digest: Option<Hash32>,
     /// Bytes of sync items kept for this snapshot, whether applied or still waiting.
     /// See [`MAX_UNCERTIFIED_SYNC_BYTES`].
     pub(super) held_bytes: usize,
@@ -101,7 +114,7 @@ pub(super) struct InFlightWanSync {
     /// `backs_rival_genesis` before their bytes are credited.
     pub(super) deferred_credit_links: Vec<usize>,
     /// Pages asked for and not yet received, with when they were last asked for.
-    pub(super) requested: BTreeMap<u32, Instant>,
+    pub(super) requested: BTreeMap<u64, Instant>,
     pub(super) last_progress_at: Option<Instant>,
     pub(super) active_epoch: EpochId,
     pub(super) settled_epoch: EpochId,
@@ -109,7 +122,7 @@ pub(super) struct InFlightWanSync {
     pub(super) circulating_supply: Amount,
     pub(super) total_burned: Amount,
     pub(super) endurance_balance: Amount,
-    pub(super) unsettled_fee_bits: i64,
+    pub(super) unsettled_fee_bits: i128,
     /// The time of the seal that opened `active_epoch`.
     pub(super) seal_time_unix: u64,
     pub(super) accounts: BTreeMap<Address, StoredAccount>,
@@ -148,7 +161,7 @@ impl InFlightWanSync {
 
     /// Starts over on snapshot `snapshot_id`, dropping everything gathered so far. Every
     /// item must come from one snapshot, or the joiner could miss or repeat state.
-    pub(super) fn restart_on_snapshot(&mut self, snapshot_id: u64, total_pages: u32) {
+    pub(super) fn restart_on_snapshot(&mut self, snapshot_id: u64, total_pages: u64) {
         let (peer, progress) = (self.peer, self.last_progress_at);
         *self = Self {
             peer,
@@ -158,6 +171,23 @@ impl InFlightWanSync {
             last_progress_at: progress,
             ..Self::default()
         };
+    }
+
+    /// Whether `src` is participating in this sync (primary peer, confirmed mirror, or active probe).
+    pub(super) fn accepts_peer(&self, src: SocketAddr) -> bool {
+        self.peer == Some(src)
+            || self.mirror_peers.contains_key(&src)
+            || self.mirror_probes.contains(&src)
+    }
+
+    /// Computes a deterministic hash of a page's framed items so mirror peers are enrolled only
+    /// when their page 0 matches the primary peer's page 0 bit-for-bit.
+    pub(super) fn page_items_digest(items: &[SyncItem]) -> Hash32 {
+        let mut buf = Vec::new();
+        for item in items {
+            item.encode_framed(&mut buf);
+        }
+        domain_hash("XCR.SYNC.PAGE0_MATCH.V1", &[&buf])
     }
 
     /// Takes one page from the source peer. Pages may arrive in any order; they are applied
@@ -201,7 +231,30 @@ impl InFlightWanSync {
         total_pages: u32,
         items: Vec<SyncItem>,
         now: Instant,
-        max_pages: u32,
+        max_pages: u64,
+        max_bytes: usize,
+    ) -> SyncProgress {
+        self.accept_bounded_u64(
+            snapshot_id,
+            u64::from(page),
+            u64::from(total_pages),
+            items,
+            now,
+            max_pages,
+            max_bytes,
+        )
+    }
+
+    /// `u64`-indexed core page ingestion (`C-3`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn accept_bounded_u64(
+        &mut self,
+        snapshot_id: u64,
+        page: u64,
+        total_pages: u64,
+        items: Vec<SyncItem>,
+        now: Instant,
+        max_pages: u64,
         max_bytes: usize,
     ) -> SyncProgress {
         // A page with nothing in it is not a snapshot. Honest pages always carry at least
@@ -229,11 +282,13 @@ impl InFlightWanSync {
             {
                 return SyncProgress::OverLimit;
             }
+            let p0_digest = Self::page_items_digest(&items);
             self.restart_on_snapshot(snapshot_id, total_pages);
+            self.page0_digest = Some(p0_digest);
         } else if total_pages != self.total_pages
             || page < self.next_apply
             || self.received.contains_key(&page)
-            || page.saturating_sub(self.next_apply) >= SYNC_PAGE_WINDOW as u32
+            || page.saturating_sub(self.next_apply) >= SYNC_PAGE_WINDOW as u64
         {
             return SyncProgress::Ignored;
         } else if self.unverified_bytes().saturating_add(page_bytes) > max_bytes
@@ -285,11 +340,13 @@ impl InFlightWanSync {
     pub(super) fn requests_due(&mut self, now: Instant) -> Vec<P2pMessage> {
         let mut out = Vec::new();
         for (&page, asked) in &mut self.requested {
-            if now.saturating_duration_since(*asked) >= SYNC_PAGE_RETRY {
+            if now.saturating_duration_since(*asked) >= SYNC_PAGE_RETRY
+                && let Ok(page_u32) = u32::try_from(page)
+            {
                 *asked = now;
                 out.push(P2pMessage::SyncChunkRequest {
                     snapshot_id: self.snapshot_id,
-                    page,
+                    page: page_u32,
                 });
             }
         }
@@ -299,13 +356,77 @@ impl InFlightWanSync {
         while self.next_request < self.total_pages
             && self.requested.len() + self.received.len() < SYNC_PAGE_WINDOW
         {
+            let Ok(page_u32) = u32::try_from(self.next_request) else {
+                break;
+            };
             let page = self.next_request;
             self.next_request += 1;
             self.requested.insert(page, now);
             out.push(P2pMessage::SyncChunkRequest {
                 snapshot_id: self.snapshot_id,
-                page,
+                page: page_u32,
             });
+        }
+        out
+    }
+
+    /// Multi-peer pipelined version of [`Self::requests_due`] (`C-3`): probes up to 3 eligible
+    /// ready peers once `chain_verified` is true and stripes page fetches round-robin across
+    /// `[primary] + mirror_peers` up to [`SYNC_PAGE_WINDOW`] (`16`) pages in flight.
+    pub(super) fn requests_due_multi_peer(
+        &mut self,
+        now: Instant,
+        eligible_peers: &[SocketAddr],
+    ) -> Vec<(SocketAddr, P2pMessage)> {
+        let Some(primary) = self.peer else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // Probe up to 3 additional ready peers when the snapshot spans more than one window.
+        if self.chain_verified
+            && self.page0_digest.is_some()
+            && self.total_pages > SYNC_PAGE_WINDOW as u64
+            && self.mirror_peers.len() + self.mirror_probes.len() < 3
+        {
+            for &peer in eligible_peers {
+                if peer == primary
+                    || self.mirror_peers.contains_key(&peer)
+                    || self.mirror_probes.contains(&peer)
+                {
+                    continue;
+                }
+                self.mirror_probes.insert(peer);
+                out.push((
+                    peer,
+                    P2pMessage::SyncChunkRequest {
+                        snapshot_id: 0,
+                        page: 0,
+                    },
+                ));
+                if self.mirror_peers.len() + self.mirror_probes.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        let mut pool: Vec<(SocketAddr, u64)> = Vec::with_capacity(1 + self.mirror_peers.len());
+        pool.push((primary, self.snapshot_id));
+        for (&peer, &sid) in &self.mirror_peers {
+            pool.push((peer, sid));
+        }
+        let base_msgs = self.requests_due(now);
+        for msg in base_msgs {
+            if let P2pMessage::SyncChunkRequest { page, .. } = msg {
+                let idx = self.mirror_cursor % pool.len();
+                self.mirror_cursor = self.mirror_cursor.wrapping_add(1);
+                let (target_peer, target_sid) = pool[idx];
+                out.push((
+                    target_peer,
+                    P2pMessage::SyncChunkRequest {
+                        snapshot_id: target_sid,
+                        page,
+                    },
+                ));
+            }
         }
         out
     }
@@ -612,23 +733,17 @@ pub(super) enum SyncProgress {
     OverLimit,
 }
 
-/// Catch-up pages a joiner keeps in flight at once (each up to `MAX_SYNC_PAGE_BYTES`).
-/// A page further than this ahead of the next page to apply is not stored.
-/// Pages asked for at once while syncing from a peer. Strictly below `MAX_PENDING_PER_PEER` (`8`)
-/// in `xcr-p2p` so in-flight multi-fragment `SyncChunkResponse` pages never collide with
-/// concurrent `SealVote` / `SealProposal` / `GossipShare` fragments under jitter.
-pub(super) const SYNC_PAGE_WINDOW: usize = 4;
-/// Most pages one catch-up snapshot may name. The peer chooses the count, and the
-/// certificate check runs only after the last page; `u32::MAX` would keep the joiner
-/// applying pages until it runs out of memory. A full page holds about 1,500 of the
-/// smallest items, so this is on the order of a hundred million such records, and
-/// [`MAX_UNCERTIFIED_SYNC_BYTES`] stops a snapshot of full pages well before that.
-pub(super) const MAX_SYNC_PAGES: u32 = 65_536;
-/// Most bytes of sync items held before the snapshot's seals are checked. The joiner
-/// keeps the peer's state in memory until the last page, then certifies it. Past this,
-/// the snapshot is refused. The cap belongs to this node, not to consensus: a later
-/// release can raise it when honest ledgers grow past it.
-pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = 512 * 1024 * 1024;
+/// Catch-up pages a joiner keeps in flight at once across primary + mirror peers (`C-3`).
+pub(super) const SYNC_PAGE_WINDOW: usize = 16;
+/// Most pages one catch-up snapshot may name (`16,777,216`, widened to `u64` internally for
+/// multi-million-account state while still rejecting absurd `u32::MAX` pre-cert claims, `C-3`).
+pub(super) const MAX_SYNC_PAGES: u64 = 16_777_216;
+/// Most bytes of sync items held after the leading seal-link certificate chain is verified (`C-3`:
+/// raised from 512 MiB to 16 GiB on 64-bit targets so large ledgers sync cleanly).
+#[cfg(target_pointer_width = "64")]
+pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = 16 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = 1024 * 1024 * 1024;
 /// Tight pre-certificate byte bound (`4 MiB`) allowed before the peer's leading `SealLink`
 /// quorum certificates have been verified (`NODE-06`).
 pub(super) const MAX_PRE_CERT_SYNC_BYTES: usize = 4 * 1024 * 1024;
@@ -638,7 +753,7 @@ pub(super) const SYNC_PAGE_RETRY: Duration = Duration::from_millis(300);
 /// A catch-up snapshot split into pages once, so every request for page `p` gets the same items.
 pub(super) struct SyncPages {
     pub(super) items: Vec<SyncItem>,
-    pub(super) starts: Vec<u32>,
+    pub(super) starts: Vec<u64>,
 }
 
 impl SyncPages {
@@ -669,13 +784,13 @@ pub(super) fn parse_synced_contracts(records: &[Vec<u8>]) -> Option<Vec<WalRecor
         .collect()
 }
 
-/// Applies parsed contract-state records after a catch-up sync, through the normal WAL apply.
+/// Applies parsed contract-state records after a catch-up sync, including snapshot records.
 pub(super) fn import_synced_contracts(
     ledger: &mut PersistentLedger,
     records: Vec<WalRecord>,
 ) -> io::Result<()> {
     for rec in records {
-        ledger.append_nosync(rec)?;
+        ledger.append_snapshot_nosync(rec)?;
     }
     Ok(())
 }

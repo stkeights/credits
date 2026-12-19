@@ -451,11 +451,9 @@ mod tests {
             parse_recipient(&format!(" {labeled} ")).unwrap().recipient,
             Recipient::Account(labeled.clone())
         );
+        // Raw unchecksummed 64-hex addresses are rejected (`U-04` strict checksum enforcement).
         let full = "ab".repeat(32);
-        assert_eq!(
-            parse_recipient(&full).unwrap().recipient,
-            Recipient::Account(full.clone())
-        );
+        assert!(parse_recipient(&full).is_err());
         for h in ["@Alice.xcr", "@alice", "alice.xcr"] {
             assert_eq!(
                 parse_recipient(h).unwrap().recipient,

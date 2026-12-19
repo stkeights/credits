@@ -71,6 +71,7 @@ pub struct SettlementPlan {
 pub fn settle_balances(balances: &[Balance]) -> Result<SettlementPlan, TabError> {
     let mut seen = BTreeSet::new();
     let mut total: i128 = 0;
+    let mut sum_pos: i128 = 0;
     let mut open: Vec<(Address, i128)> = Vec::new();
     for b in balances {
         if !seen.insert(b.member) {
@@ -78,7 +79,9 @@ pub fn settle_balances(balances: &[Balance]) -> Result<SettlementPlan, TabError>
         }
         total = total.checked_add(b.net_bits).ok_or(TabError::Overflow)?;
         if b.net_bits != 0 {
-            if b.net_bits.unsigned_abs() > u128::from(u64::MAX) {
+            if b.net_bits > 0 {
+                sum_pos = sum_pos.checked_add(b.net_bits).ok_or(TabError::Overflow)?;
+            } else if b.net_bits == i128::MIN {
                 return Err(TabError::Overflow);
             }
             open.push((b.member, b.net_bits));
@@ -161,15 +164,14 @@ pub(super) fn zero_sum_partition(values: &[i128]) -> Vec<Vec<usize>> {
 /// creditor until nothing is owed. Every payment clears at least one member and the last clears
 /// two, so `k` members take at most `k - 1` payments. Ties go to the lower address.
 pub(super) fn greedy_transfers(members: &[(Address, i128)], out: &mut Vec<SettlementTransfer>) {
-    // Callers have checked that every balance fits in 64 bits.
-    let side = |negative: bool| -> Vec<(Address, u64)> {
+    let side = |negative: bool| -> Vec<(Address, u128)> {
         members
             .iter()
             .filter(|(_, v)| *v != 0 && (*v < 0) == negative)
-            .map(|(a, v)| (*a, u64::try_from(v.unsigned_abs()).unwrap_or(u64::MAX)))
+            .map(|(a, v)| (*a, v.unsigned_abs()))
             .collect()
     };
-    let largest = |list: &[(Address, u64)]| -> Option<usize> {
+    let largest = |list: &[(Address, u128)]| -> Option<usize> {
         let mut pick: Option<usize> = None;
         for (i, (address, amount)) in list.iter().enumerate() {
             if *amount == 0 {

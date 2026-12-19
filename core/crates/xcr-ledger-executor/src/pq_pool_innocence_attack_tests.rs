@@ -60,6 +60,13 @@ use crate::pq_pool::execute_pq_pool_rpc;
 
 const FEE: u64 = 10;
 
+fn pool_rules() -> xcr_consensus::ProtocolRules {
+    xcr_consensus::ProtocolRules {
+        min_base_fee_bits: u128::from(FEE),
+        ..crate::test_genesis_rules()
+    }
+}
+
 fn alice() -> SpendingKey {
     SpendingKey::from_seed(&[0xa2; 32])
 }
@@ -72,7 +79,7 @@ struct World {
     _dir: std::path::PathBuf,
     chain: ChainDomain,
     ledger: PersistentLedger,
-    fees: i64,
+    fees: i128,
     account: Keypair,
     alice: SpendingKey,
     /// The pool's note tree, as the node holds it.
@@ -85,6 +92,15 @@ impl World {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+        ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: xcr_primitives::EpochId(1),
+                minted_emission: Amount::from_credits(100).unwrap(),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         let account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa1; 32]);
         ledger
             .append(WalRecord::UpsertAccount {
@@ -117,7 +133,7 @@ impl World {
             &req,
             &mut self.ledger,
             &mut self.fees,
-            &crate::test_genesis_rules(),
+            &pool_rules(),
         )
         .unwrap()
         .unwrap()
@@ -154,7 +170,7 @@ impl World {
             .unwrap();
         tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
         assert!(self.submit(&tx));
-        let position = self.tree.append(tx.outputs[0].cm);
+        let position = self.tree.append(tx.outputs[0].cm).unwrap() as u32;
         self.note_of(&alice(), position)
     }
 
@@ -183,7 +199,7 @@ impl World {
     fn node_tree(&self) -> NoteTree {
         let mut t = NoteTree::new();
         for cm in self.pool() {
-            t.append(cm);
+            t.append(cm).unwrap();
         }
         t
     }
@@ -200,7 +216,7 @@ impl World {
             .iter()
             .map(|i| {
                 let mut i = (*i).clone();
-                i.path = tree.path(i.position).unwrap();
+                i.path = tree.path(u64::from(i.position)).unwrap();
                 i
             })
             .collect();
@@ -278,7 +294,7 @@ fn admit(
         return Err("the network did not accept this payment".into());
     }
     let pool = w.pool();
-    set.carry_forward(&w.chain, tx, poi, &pool)
+    set.carry_forward(&w.chain, tx, poi, tx.era, &pool)
         .map_err(|e| e.to_string())
 }
 
@@ -308,7 +324,7 @@ fn a_proof_about_clean_note_a_cannot_vouch_for_a_spend_of_note_b() {
     // Allowed: paying from A with A's proof.
     let tx_a = w.pay_bob(&a, 0x21);
     let mut a_in = a.clone();
-    a_in.path = w.tree.path(a.position).unwrap();
+    a_in.path = w.tree.path(u64::from(a.position)).unwrap();
     let poi_a = prove_pool_innocence(
         &w.chain,
         &tx_a,
@@ -322,7 +338,7 @@ fn a_proof_about_clean_note_a_cannot_vouch_for_a_spend_of_note_b() {
     // Refused: the wallet can't build a proof for B (not in the set), nor pass A off as B's input.
     let tx_b = w.pay_bob(&b, 0x22);
     let mut b_in = b.clone();
-    b_in.path = w.tree.path(b.position).unwrap();
+    b_in.path = w.tree.path(u64::from(b.position)).unwrap();
     assert!(
         prove_pool_innocence(
             &w.chain,
@@ -394,7 +410,7 @@ fn a_proof_of_innocence_cannot_be_replayed_or_reused() {
     let b = w.deposit(2_000, 0x32);
     let (root, leaf_a) = clean_set(&a);
     let mut a_in = a.clone();
-    a_in.path = w.tree.path(a.position).unwrap();
+    a_in.path = w.tree.path(u64::from(a.position)).unwrap();
 
     let tx1 = w.pay_bob(&a, 0x41);
     let tx2 = w.pay_bob(&a, 0x42);
@@ -435,7 +451,7 @@ fn a_proof_of_innocence_cannot_be_replayed_or_reused() {
     // A has now been spent, so it can vouch for no further payment: a fresh proof for a new
     // payment from A is valid on paper, and the network refuses the payment.
     let tx3 = w.pay_bob(&a, 0x44);
-    a_in.path = w.tree.path(a.position).unwrap();
+    a_in.path = w.tree.path(u64::from(a.position)).unwrap();
     let poi3 = prove_pool_innocence(
         &w.chain,
         &tx3,
@@ -513,7 +529,7 @@ fn a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs() {
     let foreign = prove(&w, &tx, &inputs, &other, 4);
     assert!(admit(&mut w, &mut set, &tx, &foreign).is_err());
     assert_eq!(
-        set.carry_forward(&w.chain, &tx, &foreign, &w.pool()),
+        set.carry_forward(&w.chain, &tx, &foreign, tx.era, &w.pool()),
         Err(CarryError::Innocence(InnocenceError::RootNotAccepted))
     );
 
@@ -525,7 +541,7 @@ fn a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs() {
     };
     assert!(admit(&mut w, &mut set, &mixed, &partial).is_err());
     assert_eq!(
-        set.carry_forward(&w.chain, &mixed, &partial, &w.pool()),
+        set.carry_forward(&w.chain, &mixed, &partial, mixed.era, &w.pool()),
         Err(CarryError::Innocence(InnocenceError::WrongProofCount))
     );
 
@@ -535,7 +551,7 @@ fn a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs() {
     let (tx2, _) = w.pay(&[&a], &[(&alice, 980, 0x67)]);
     assert!(admit(&mut w, &mut set, &tx2, &poi1).is_err());
     assert_eq!(
-        set.carry_forward(&w.chain, &tx2, &poi1, &w.pool()),
+        set.carry_forward(&w.chain, &tx2, &poi1, tx2.era, &w.pool()),
         Err(CarryError::Innocence(InnocenceError::NotThisTransaction))
     );
     assert_eq!(set.len(), leaves_before);

@@ -112,7 +112,10 @@ impl CoPilotMemo {
                 cancel_until_unix,
             } => {
                 let mut raw = send_id.as_bytes().to_vec();
-                raw.extend_from_slice(&amount.bits().to_le_bytes());
+                // 80-bit little-endian amount (up to ~1.2e12 XCR at 12 decimals), the widest exact
+                // fixed-width integer that keeps the base64url memo within `MAX_STEALTH_MEMO_BYTES`.
+                const MAX_NOTE_BITS: u128 = (1u128 << 80) - 1;
+                raw.extend_from_slice(&amount.bits().min(MAX_NOTE_BITS).to_le_bytes()[..10]);
                 // Seconds since 1970 fit 32 bits until the year 2106; later is clipped to that.
                 let until = u32::try_from(*cancel_until_unix).unwrap_or(u32::MAX);
                 raw.extend_from_slice(&until.to_le_bytes());
@@ -157,11 +160,15 @@ impl CoPilotMemo {
         }
         let raw = b64url_decode(body)?;
         match (kind, raw.len()) {
-            ('A', 44) => Some(Self::NoteSend {
-                send_id: Hash32::from_bytes(raw[..32].try_into().ok()?),
-                amount: Amount::from_bits(u64::from_le_bytes(raw[32..40].try_into().ok()?)),
-                cancel_until_unix: u64::from(u32::from_le_bytes(raw[40..44].try_into().ok()?)),
-            }),
+            ('A', 46) => {
+                let mut amt_le = [0u8; 16];
+                amt_le[..10].copy_from_slice(&raw[32..42]);
+                Some(Self::NoteSend {
+                    send_id: Hash32::from_bytes(raw[..32].try_into().ok()?),
+                    amount: Amount::from_bits(u128::from_le_bytes(amt_le)),
+                    cancel_until_unix: u64::from(u32::from_le_bytes(raw[42..46].try_into().ok()?)),
+                })
+            }
             ('B', 46) => Some(Self::NoteRecipient {
                 recipient: Address::from_bytes(raw[..32].try_into().ok()?),
                 send_prefix: raw[32..36].try_into().ok()?,

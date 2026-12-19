@@ -45,7 +45,7 @@
 //! A refused release is never installed by this node: the reason is kept in
 //! `releases/build-<N>/rejected.txt` across restarts.
 
-use super::health::{HealthMeter, HealthWatch};
+use super::health::{HealthMeter, HealthWatch, RollbackCause};
 use super::shadow::{ShadowRun, ShadowVerdict, required_shadow_seals};
 use super::*;
 
@@ -66,6 +66,7 @@ pub struct Safeguards {
     pub(super) health: HealthMeter,
     pub(super) watch: Option<HealthWatch>,
     pub(super) switched_at: Instant,
+    pub(super) last_rollback_cause: Option<RollbackCause>,
 }
 
 impl Safeguards {
@@ -79,6 +80,7 @@ impl Safeguards {
             health: HealthMeter::default(),
             watch: None,
             switched_at: Instant::now(),
+            last_rollback_cause: None,
         }
     }
 }
@@ -98,9 +100,32 @@ fn shadow_seals_for(network: NetworkProfile, by_rule: u64) -> u64 {
 
 impl NodeSwarmUpdater {
     /// Sets the network this node runs, which the safeguards check releases for.
+    /// Re-validates any previously reloaded manifests against the network's rules (enforcing
+    /// the Frozen Mainnet Protocol Invariant when switching to [`NetworkProfile::Mainnet`]).
     #[must_use]
     pub fn with_network(mut self, network: NetworkProfile) -> Self {
         self.safeguards.network = network;
+        if network == NetworkProfile::Mainnet {
+            let epoch = self.compute_window.last_epoch().unwrap_or(0);
+            let disallowed: Vec<u64> = self
+                .manifests
+                .iter()
+                .filter(|(_, m)| !self.release_authorized(m, epoch))
+                .map(|(&b, _)| b)
+                .collect();
+            for b in disallowed {
+                self.manifests.remove(&b);
+                self.staged_verified_exes.remove(&b);
+                self.seeded_binaries.retain(|(sb, _), _| *sb != b);
+                if self
+                    .active_download
+                    .as_ref()
+                    .is_some_and(|d| d.build_number == b)
+                {
+                    self.active_download = None;
+                }
+            }
+        }
         self
     }
 
@@ -147,30 +172,23 @@ impl NodeSwarmUpdater {
         }
         let dir = self.build_dir(build);
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(dir.join(REJECTED_FILE), format!("{why}\n"));
+        let _ = crate::binary_swap::write_regular_file_atomically(
+            &dir.join(REJECTED_FILE),
+            format!("{why}\n").as_bytes(),
+        );
         self.safeguards.refused.insert(build, why.to_owned());
     }
 
-    /// Checks the staged binary of `build` against the money rules (§12 item 1). Refuses the
-    /// build if it fails.
-    pub(super) fn check_money_rules(&mut self, build: u64, staged: &Path) -> Result<(), String> {
-        let first_seen = self.first_seen_epoch.get(&build).copied().unwrap_or(0);
-        match super::constitution::run_constitution_check(
-            staged,
-            self.safeguards.network,
-            first_seen,
-        ) {
-            Ok(first_new_rule) => {
-                self.safeguards.first_new_rule.insert(build, first_new_rule);
-                if let Some(epoch) = first_new_rule {
-                    let _ = fs::write(self.build_dir(build).join(NEW_RULE_FILE), epoch.to_string());
-                }
-                Ok(())
-            }
-            Err(why) => {
-                self.refuse_build(build, &why);
-                Err(why)
-            }
+    /// Persists the `first_new_rule_epoch` found during pre-flight constitution verification.
+    pub(super) fn record_first_new_rule_epoch(&mut self, build: u64, first_new_rule: Option<u64>) {
+        self.safeguards.first_new_rule.insert(build, first_new_rule);
+        if let Some(epoch) = first_new_rule {
+            let dir = self.build_dir(build);
+            let _ = fs::create_dir_all(&dir);
+            let _ = crate::binary_swap::write_regular_file_atomically(
+                &dir.join(NEW_RULE_FILE),
+                epoch.to_string().as_bytes(),
+            );
         }
     }
 
@@ -205,15 +223,22 @@ impl NodeSwarmUpdater {
     fn mark_passed(&mut self, build: u64, epoch: u64, how: &str) {
         eprintln!("[upgrade] build {build} passed its shadow run ({how}) at epoch {epoch}");
         self.safeguards.passed.insert(build, epoch);
-        let _ = fs::write(self.build_dir(build).join(PASSED_FILE), epoch.to_string());
+        let dir = self.build_dir(build);
+        let _ = fs::create_dir_all(&dir);
+        let _ = crate::binary_swap::write_regular_file_atomically(
+            &dir.join(PASSED_FILE),
+            epoch.to_string().as_bytes(),
+        );
     }
 
-    /// Drives the shadow run (§12 item 2): reads what it said, and starts one for the newest
-    /// staged build that has not passed. `wal` is this node's log.
+    /// Drives the background pre-flight worker and shadow run (§12 item 2): harvests completed
+    /// pre-flight verifications, reads what the shadow said, and starts one for the newest staged
+    /// build that has not passed. `wal` is this node's log.
     pub fn drive_safeguards(&mut self, active_epoch: u64, wal: &Path) {
         if self.mode == AutoUpdateMode::Off {
             return;
         }
+        let _ = self.poll_pending_preflight();
         if let Some(shadow) = self.safeguards.shadow.as_mut() {
             let build = shadow.build;
             match shadow.poll() {
@@ -286,6 +311,13 @@ impl NodeSwarmUpdater {
         if let Some(why) = self.safeguards.refused.get(&build) {
             let short: String = why.chars().take(50).collect();
             return Some(format!("rejected: {short}"));
+        }
+        if self
+            .pending_preflight
+            .as_ref()
+            .is_some_and(|p| p.build_number == build)
+        {
+            return Some("verifying (pre-flight)".to_owned());
         }
         if let Some(shadow) = self.safeguards.shadow.as_ref().filter(|s| s.build == build) {
             let (agreed, required) = shadow.progress();

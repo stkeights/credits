@@ -34,6 +34,11 @@
 
 //! Crash-safe on-disk [`OneTimeLeafStore`] for hash-based WOTS+/Merkle guardian keys.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `XCR_WOTS_NEXT_LEAF_V1` counter formatting and parsing now
+//!   delegate to `xcr-protocol` (`xcr_crypto::wallet_derivation`), while local OS locking,
+//!   owner-only file creation, and durable atomic rename remain here.
+//!
 //! A [`SignatureScheme::WotsPlusMerkle`](xcr_crypto::SignatureScheme::WotsPlusMerkle) key holds
 //! [`WOTS_MAX_SIGNATURES`] one-time keys. Signing two different messages with the same one-time
 //! key lets anyone forge signatures, so this store keeps a durable "next unused leaf" counter per
@@ -53,108 +58,36 @@
 //! `XCR_WOTS_NEXT_LEAF_V1 <next_unused_leaf>\n`
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use xcr_crypto::wallet_derivation::{format_wots_leaf_counter, parse_wots_leaf_counter};
 use xcr_crypto::{OneTimeLeafStore, WOTS_MAX_SIGNATURES};
 use xcr_primitives::Hash32;
 
-const LEAF_FILE_MAGIC: &str = "XCR_WOTS_NEXT_LEAF_V1";
-const LOCK_MAX_ATTEMPTS: u32 = 400;
-const LOCK_BACKOFF_MS: u64 = 5;
-
 /// Serializes all `FileLeafStore` mutations within this process so threads sharing a guardian key
-/// never race on `wots-<hex>.lock` or treat their own process's active lock as stale.
+/// serialize cleanly before acquiring the OS kernel exclusive lock on `wots-<hex>.lock`.
 static PROCESS_LEAF_LOCK: Mutex<()> = Mutex::new(());
 
-fn now_unix_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
-}
-
-fn pid_is_dead(pid: u32) -> bool {
-    if pid == 0 || pid == std::process::id() {
-        return false;
-    }
-    // Linux lists a live process as a directory under `/proc`. `xcr-secrets` and `xcr-sdk` do
-    // not expose a process query for any other platform (`OpenProcess` is not among their
-    // Windows calls, and `unsafe` is forbidden in this crate). A lock on those platforms is
-    // therefore not treated as abandoned merely because time has passed.
-    #[cfg(target_os = "linux")]
-    {
-        !Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
-/// `Some` only when `lock_path` names a process that is gone.
-///
-/// The age of the file is never enough. A live process may hold the lock longer than any
-/// timeout, and taking it would let two signers use the same one-time leaf. An empty or
-/// unreadable lock has no process to check, so it is kept as well.
-fn lock_appears_stale(lock_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(lock_path).ok()?;
-    let pid = raw
-        .split_whitespace()
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())?;
-    pid_is_dead(pid).then_some(raw)
-}
-
 struct KeyLockGuard {
-    path: PathBuf,
+    file: fs::File,
 }
 
 impl Drop for KeyLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
+        // Intentionally NEVER unlink the lockfile: removing a lockfile while another process holds
+        // or opens the same path creates an inode split-brain race where two processes lock two
+        // different inodes simultaneously. The OS kernel automatically releases the lock if this
+        // process exits or crashes on Linux, macOS, and Windows alike.
     }
 }
 
 fn acquire_key_lock(lock_path: &Path) -> io::Result<KeyLockGuard> {
-    let mut prior_stale: Option<String> = None;
-    for _ in 0..LOCK_MAX_ATTEMPTS {
-        match xcr_secrets::owner_only::create_new_owner_only_file(lock_path) {
-            Ok(mut f) => {
-                let stamp = format!("{} {}\n", std::process::id(), now_unix_millis());
-                let _ = f.write_all(stamp.as_bytes());
-                let _ = f.flush();
-                return Ok(KeyLockGuard {
-                    path: lock_path.to_path_buf(),
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if let Some(snapshot) = lock_appears_stale(lock_path) {
-                    if prior_stale.as_deref() == Some(snapshot.as_str()) {
-                        // The leaf counter is a different file. Removing the lock must not
-                        // rewrite it, forwards or back.
-                        let _ = fs::remove_file(lock_path);
-                        prior_stale = None;
-                        continue;
-                    }
-                    prior_stale = Some(snapshot);
-                } else {
-                    prior_stale = None;
-                }
-                thread::sleep(Duration::from_millis(LOCK_BACKOFF_MS));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!(
-            "timed out waiting for WOTS+ leaf lock {}",
-            lock_path.display()
-        ),
-    ))
+    let file = xcr_secrets::open_or_create_lock_file(lock_path)?;
+    file.lock()?;
+    Ok(KeyLockGuard { file })
 }
 
 /// Durable per-key WOTS+ leaf counters stored as small files in one directory.
@@ -179,29 +112,15 @@ impl FileLeafStore {
         self.dir.join(format!("wots-{}.lock", key_root.to_hex()))
     }
 
-    fn temp_counter_path(&self, key_root: &Hash32) -> PathBuf {
-        self.dir.join(format!(
-            "wots-{}.{}.leaf.tmp",
-            key_root.to_hex(),
-            std::process::id()
-        ))
-    }
-
     fn write_counter_locked(&self, key_root: &Hash32, next_leaf: u32) -> io::Result<()> {
         let path = self.counter_path(key_root);
-        let tmp = self.temp_counter_path(key_root);
-        let _ = fs::remove_file(&tmp);
-        let mut file = xcr_secrets::owner_only::create_new_owner_only_file(&tmp)?;
-        let res = (|| {
-            writeln!(file, "{LEAF_FILE_MAGIC} {next_leaf}")?;
-            file.sync_all()?;
-            drop(file);
-            xcr_durable_fs::rename_durably(&tmp, &path)
-        })();
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        res
+        let formatted = format_wots_leaf_counter(next_leaf).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("WOTS+ leaf counter {next_leaf} exceeds maximum"),
+            )
+        })?;
+        xcr_secrets::owner_only::write_owner_only_file(&path, formatted.as_bytes())
     }
 
     /// Records a **brand-new, never-used** key so it can start signing at leaf 0.
@@ -268,29 +187,18 @@ fn read_counter(path: &Path) -> io::Result<u32> {
     let text = fs::read_to_string(path)?;
     // A record a newer version wrote is refused, never reset: it may count leaves already used.
     xcr_secrets::key_file::WOTS_LEAF_COUNTER.refuse_newer(path, text.as_bytes())?;
-    let malformed = || {
+    parse_wots_leaf_counter(text.as_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("malformed WOTS+ leaf counter file {}", path.display()),
         )
-    };
-    let mut parts = text.split_whitespace();
-    if parts.next() != Some(LEAF_FILE_MAGIC) {
-        return Err(malformed());
-    }
-    let value: u32 = parts
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(malformed)?;
-    if parts.next().is_some() || value > WOTS_MAX_SIGNATURES {
-        return Err(malformed());
-    }
-    Ok(value)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::wallet_derivation::WOTS_LEAF_FILE_MAGIC as LEAF_FILE_MAGIC;
     use xcr_crypto::{Keypair, OneTimeSignError, SignatureScheme};
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -422,12 +330,9 @@ mod tests {
         store.register_new_key(&root).unwrap();
         assert!(xcr_secrets::is_owner_only(&store.counter_path(&root)));
 
-        // Take the lock over only when its process is gone. A nonexistent Linux pid is
-        // gone, so the workers must clear that lock. A timestamp alone is not enough, so a
-        // pid this platform cannot prove dead is not planted.
-        if pid_is_dead(999_999_999) {
-            fs::write(store.lock_path(&root), "999999999 1\n").unwrap();
-        }
+        // A leftover lockfile from a crashed process (on Linux, macOS, or Windows) has no live
+        // OS kernel lock on it and must NEVER brick the guardian key.
+        fs::write(store.lock_path(&root), "999999999 1\n").unwrap();
 
         let barrier = Arc::new(Barrier::new(16));
         let mut handles = Vec::with_capacity(16);
@@ -457,57 +362,61 @@ mod tests {
         let expected: BTreeSet<u32> = (0..128).collect();
         assert_eq!(all_leaves, expected);
         assert_eq!(store.next_unused_leaf(&root).unwrap(), 128);
-        assert!(!store.lock_path(&root).exists());
+        // The persistent lockfile is never unlinked on drop and is cleanly unlocked afterward.
+        assert!(store.lock_path(&root).exists());
+        let probe = xcr_secrets::open_or_create_lock_file(&store.lock_path(&root)).unwrap();
+        probe.try_lock().expect("OS kernel lock released cleanly");
+        probe.unlock().unwrap();
         assert!(xcr_secrets::is_owner_only(&store.counter_path(&root)));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_lock_is_deleted_only_when_its_process_is_gone_and_the_counter_never_moves_backward() {
-        let dir = scratch_dir("wots-lock-only-if-dead");
+    fn os_kernel_lock_blocks_concurrent_holder_and_persists_without_bricking() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = scratch_dir("wots-os-kernel-lock");
         let root = Hash32([0x11; 32]);
         let mut store = FileLeafStore::open(&dir).unwrap();
         store.register_new_key(&root).unwrap();
         assert_eq!(store.reserve_next_leaf(&root), Ok(0));
         assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
-        let counter = fs::read_to_string(store.counter_path(&root)).unwrap();
 
-        let lock = store.lock_path(&root);
-        // This process, recorded long ago: age does not make the lock ours to take.
-        fs::write(&lock, format!("{} 1\n", std::process::id())).unwrap();
-        assert!(lock_appears_stale(&lock).is_none());
-        assert_eq!(
-            fs::read_to_string(store.counter_path(&root)).unwrap(),
-            counter
+        let lock_path = store.lock_path(&root);
+        assert!(lock_path.exists());
+        assert!(xcr_secrets::is_owner_only(&lock_path));
+
+        // Hold an external OS exclusive lock on the persistent lockfile (simulating another
+        // process actively reserving a WOTS+ leaf).
+        let external = xcr_secrets::open_or_create_lock_file(&lock_path).unwrap();
+        external.lock().unwrap();
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let dir_bg = dir.clone();
+        let worker = std::thread::spawn(move || {
+            let mut s = FileLeafStore::open(&dir_bg).unwrap();
+            let leaf = s.reserve_next_leaf(&root).unwrap();
+            finished_bg.store(true, Ordering::SeqCst);
+            leaf
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "worker must block while another holder owns the OS exclusive lock"
         );
-
-        // No process id at all, however old the file looks.
-        fs::write(&lock, "").unwrap();
-        assert!(lock_appears_stale(&lock).is_none());
-        fs::write(&lock, "not-a-pid 1\n").unwrap();
-        assert!(lock_appears_stale(&lock).is_none());
         assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
 
-        // Some other pid, with a timestamp 30s would have called abandoned.
-        fs::write(&lock, "999999999 1\n").unwrap();
-        if pid_is_dead(999_999_999) {
-            assert!(lock_appears_stale(&lock).is_some());
-            assert_eq!(store.reserve_next_leaf(&root), Ok(1));
-            assert_eq!(store.next_unused_leaf(&root).unwrap(), 2);
-            assert!(!store.lock_path(&root).exists());
-        } else {
-            assert!(
-                lock_appears_stale(&lock).is_none(),
-                "a lock is not stale merely because it is old"
-            );
-            assert_eq!(
-                fs::read_to_string(store.counter_path(&root)).unwrap(),
-                counter
-            );
-            assert_eq!(store.next_unused_leaf(&root).unwrap(), 1);
-            let _ = fs::remove_file(&lock);
-        }
+        // Release the external OS lock: worker wakes up immediately and reserves leaf 1.
+        external.unlock().unwrap();
+        drop(external);
+        assert_eq!(worker.join().unwrap(), 1);
+        assert_eq!(store.next_unused_leaf(&root).unwrap(), 2);
+        assert!(lock_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

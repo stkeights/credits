@@ -33,100 +33,13 @@
 // ============================================================================================== //
 
 //! Finding peers on the same local network by multicast beacon.
+//!
+//! Frozen pure `XCL1` LAN beacon framing and IP-scope filtering live in
+//! `xcr_wire_protocol::discovery_wire` and are re-exported here.
 
 use super::*;
 
-pub(super) fn compute_lan_chain_tag(chain_id: &str, run: u32) -> [u8; 16] {
-    let h = domain_hash(
-        "XCR.SERVERLESS.LAN_BEACON_TAG.V1",
-        &[chain_id.as_bytes(), &run.to_le_bytes()],
-    );
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&h.0[..16]);
-    tag
-}
-
-/// Unkeyed domain hash of a beacon. It is not a per-node authenticator. A decoded
-/// beacon is not a dial target: this path has no key that could authenticate `p2p_port`.
-pub(super) fn compute_lan_mac(chain_id: &str, run: u32, header_and_body: &[u8]) -> [u8; 8] {
-    let h = domain_hash(
-        "XCR.SERVERLESS.LAN_BEACON_MAC.V1",
-        &[chain_id.as_bytes(), &run.to_le_bytes(), header_and_body],
-    );
-    let mut mac = [0u8; 8];
-    mac.copy_from_slice(&h.0[..8]);
-    mac
-}
-
-/// Authenticated 102-byte local LAN discovery frame bound strictly to `(chain_id, run)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LanRendezvousFrame {
-    pub node_address: Address,
-    pub static_x25519: [u8; 32],
-    pub p2p_port: u16,
-    pub nonce: u64,
-}
-
-impl LanRendezvousFrame {
-    #[must_use]
-    pub fn encode(&self, chain_id: &str, run: u32) -> [u8; LAN_FRAME_LEN] {
-        let mut buf = [0u8; LAN_FRAME_LEN];
-        buf[0..4].copy_from_slice(&LAN_RENDEZVOUS_MAGIC);
-        buf[4..20].copy_from_slice(&compute_lan_chain_tag(chain_id, run));
-        buf[20..52].copy_from_slice(self.node_address.as_bytes());
-        buf[52..84].copy_from_slice(&self.static_x25519);
-        buf[84..86].copy_from_slice(&self.p2p_port.to_le_bytes());
-        buf[86..94].copy_from_slice(&self.nonce.to_le_bytes());
-        let mac = compute_lan_mac(chain_id, run, &buf[..94]);
-        buf[94..102].copy_from_slice(&mac);
-        buf
-    }
-
-    #[must_use]
-    pub fn decode(bytes: &[u8], expected_chain_id: &str, expected_run: u32) -> Option<Self> {
-        if bytes.len() != LAN_FRAME_LEN || bytes[0..4] != LAN_RENDEZVOUS_MAGIC {
-            return None;
-        }
-        let expected_tag = compute_lan_chain_tag(expected_chain_id, expected_run);
-        if !ct_eq_slice(&bytes[4..20], &expected_tag) {
-            return None;
-        }
-        let expected_mac = compute_lan_mac(expected_chain_id, expected_run, &bytes[..94]);
-        if !ct_eq_slice(&bytes[94..102], &expected_mac) {
-            return None;
-        }
-        let p2p_port = u16::from_le_bytes(bytes[84..86].try_into().ok()?);
-        if p2p_port == 0 {
-            return None;
-        }
-        Some(Self {
-            node_address: Address::from_bytes(bytes[20..52].try_into().ok()?),
-            static_x25519: bytes[52..84].try_into().ok()?,
-            p2p_port,
-            nonce: u64::from_le_bytes(bytes[86..94].try_into().ok()?),
-        })
-    }
-}
-
-/// Returns `true` strictly for loopback, RFC 1918 private, RFC 3927 link-local, RFC 4193 IPv6 ULA,
-/// or IPv6 link-local addresses (`NODE-07`), rejecting all public WAN, unspecified, broadcast, and
-/// multicast addresses so `LanRendezvousBeacon` can never be abused as a WAN UDP reflector.
-pub fn is_lan_or_loopback_ip(ip: std::net::IpAddr) -> bool {
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(v6),
-        },
-        v4 => v4,
-    };
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
-            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-        }
-    }
-}
+pub use xcr_wire_protocol::discovery_wire::{LanRendezvousFrame, is_lan_or_loopback_ip};
 
 /// Non-blocking Wi-Fi / Ethernet LAN rendezvous helper (`239.255.88.67:9509`) enabling automatic
 /// peer discovery with zero internet connectivity and zero bootstrap servers.

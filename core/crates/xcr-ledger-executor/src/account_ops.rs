@@ -63,7 +63,7 @@ pub fn execute_account_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules_now: &ProtocolRules,
     network: NetworkProfile,
     reserved_stealth: Option<&mut BTreeMap<Address, Amount>>,
@@ -82,6 +82,9 @@ pub fn execute_account_rpc(
         }
         NodeRpcRequest::ClaimStealthUtxo {
             one_time_address, ..
+        }
+        | NodeRpcRequest::ClaimStealthUtxoV3 {
+            one_time_address, ..
         } => {
             // At a seal a claim takes exactly what the seal reserved of the output, once.
             let take = reserved_stealth
@@ -90,10 +93,11 @@ pub fn execute_account_rpc(
                 xcr_state_transition::account_ops::claim_stealth(chain, req, ledger, &ctx, take);
             let empties = matches!(&outcome, xcr_state_transition::Outcome::Write(change)
                 if !change.records.iter().any(|r| matches!(r, WalRecord::KeepStealthRemainder { .. })));
-            let (resp, mutated) =
+            let (mut resp, mutated) =
                 crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
                     crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
                 })?;
+            crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
             if empties {
                 stealth_announcements.remove(one_time_address);
             }

@@ -51,7 +51,7 @@ pub(super) const FEE: u64 = 10;
 /// The rules the pool tests run under: the genesis rules with the tests' minimum fee.
 pub(super) fn rules() -> ProtocolRules {
     ProtocolRules {
-        min_base_fee_bits: FEE,
+        min_base_fee_bits: u128::from(FEE),
         ..crate::test_genesis_rules()
     }
 }
@@ -65,7 +65,7 @@ pub(super) fn chain() -> ChainDomain {
 pub(super) struct PoolWorld {
     pub(super) dir: PathBuf,
     pub(super) ledger: PersistentLedger,
-    pub(super) fees: i64,
+    pub(super) fees: i128,
     pub(super) account: Keypair,
     pub(super) alice: SpendingKey,
     pub(super) bob: SpendingKey,
@@ -80,14 +80,23 @@ pub(super) fn world(name: &str) -> PoolWorld {
     let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
     let account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
     ledger
-        .append(WalRecord::UpsertAccount {
-            address: account.address(),
-            public_key: account.public_key(),
-            state: AccountState::new(
-                Amount::from_credits(100).unwrap(),
-                Amount::from_credits(100).unwrap(),
-            ),
-        })
+        .append_batch(vec![
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_credits(100).unwrap(),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            },
+            WalRecord::UpsertAccount {
+                address: account.address(),
+                public_key: account.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(100).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            },
+        ])
         .unwrap();
     PoolWorld {
         dir,
@@ -136,7 +145,7 @@ pub(super) fn shield(w: &mut PoolWorld, amount: u64, seed: u8) -> u32 {
             .unwrap()
             .unwrap();
     assert!(applied, "{answer:?}");
-    let pos = w.tree.append(tx.outputs[0].cm);
+    let pos = w.tree.append(tx.outputs[0].cm).unwrap() as u32;
     record_seal_anchor(&mut w.ledger).unwrap();
     pos
 }
@@ -153,7 +162,7 @@ pub(super) fn pay_bob(w: &PoolWorld, pos: u32, to_bob: u64, seed: u8) -> PoolSpe
     let note = alices_note(w, pos);
     let input = SpendInput {
         position: pos,
-        path: w.tree.path(pos).unwrap(),
+        path: w.tree.path(u64::from(pos)).unwrap(),
         ask: w.alice.ask,
         nk: w.alice.nk,
         note: note.clone(),
@@ -234,7 +243,7 @@ pub(super) fn book(w: &PoolWorld, member: usize) -> PoolSpendBook {
 /// What a member does with a vote request: check, hold, and vote if its book allows.
 pub(super) fn member_votes(w: &PoolWorld, book: &mut PoolSpendBook, spend: &PoolSpend) -> bool {
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
-    if check_spend(&chain(), spend, &w.ledger, FEE, &anchors, true).is_err() {
+    if check_spend(&chain(), spend, &w.ledger, u128::from(FEE), &anchors, true).is_err() {
         return false;
     }
     book.hold(spend.clone(), EPOCH);
@@ -307,7 +316,7 @@ fn a_certified_pool_spend_is_final_and_the_seal_applies_it() {
     // The proposer (the fourth member) holds the spend and lists it; every voter accepts.
     books[3].hold(spend.clone(), EPOCH);
     books[3].certify(spend.id, cert.clone());
-    let list = books[3].build_list(&c, EPOCH, &w.ledger, FEE);
+    let list = books[3].build_list(&c, EPOCH, &w.ledger, u128::from(FEE));
     assert_eq!(list.spends, vec![spend.id]);
     for b in books.iter().take(3) {
         assert_eq!(
@@ -328,7 +337,7 @@ fn a_certified_pool_spend_is_final_and_the_seal_applies_it() {
     assert!(w.ledger.spent_nullifiers.contains(&spend.nullifiers[0]));
     assert_eq!(
         w.ledger.pq_pool_balance,
-        Amount::from_bits(pool_before.bits() - FEE)
+        Amount::from_bits(pool_before.bits() - u128::from(FEE))
     );
     // The proposer lets go of the settled spend but keeps its outputs for the recipient.
     books[3].after_seal(&w.ledger, EPOCH);
@@ -401,7 +410,14 @@ fn a_conflicting_second_spend_is_refused() {
     );
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
     assert_eq!(
-        check_spend(&chain(), &second, &w.ledger, FEE, &anchors, true),
+        check_spend(
+            &chain(),
+            &second,
+            &w.ledger,
+            u128::from(FEE),
+            &anchors,
+            true
+        ),
         Err("double spend: nullifier already used")
     );
     let pool = w.ledger.pq_pool_balance;
@@ -452,7 +468,7 @@ fn a_seal_that_omits_a_certified_spend_is_refused_and_the_spend_still_applies() 
     );
     // The next proposer, which holds every voted spend, lists it, and the seal applies it.
     books[1].hold(other.clone(), EPOCH);
-    let list = books[1].build_list(&c, EPOCH, &w.ledger, FEE);
+    let list = books[1].build_list(&c, EPOCH, &w.ledger, u128::from(FEE));
     assert!(list.spends.contains(&spend.id) && list.spends.contains(&other.id));
     for b in books.iter_mut().take(3) {
         b.hold(other.clone(), EPOCH);
@@ -506,4 +522,83 @@ fn corrupt_pool_spend_votes_file_fails_closed() {
         .expect("corrupt pool_spend_votes.bin must return Err");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pq_pool_compact_headers_extracts_headers_filters_shard_and_round_trips_wire() {
+    let alice = SpendingKey::from_seed(&[0x91; 32]);
+    let bob = SpendingKey::from_seed(&[0x92; 32]);
+    let mut notes = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..5u8 {
+        let recipient = if i % 2 == 0 {
+            alice.address()
+        } else {
+            bob.address()
+        };
+        let (_note, enc_note) =
+            create_note(&recipient, 1_000 + u64::from(i), b"memo", &[0xa0 + i; 32])
+                .expect("create note");
+        let note_shard = u16::from_le_bytes([enc_note.scan_hint[0], enc_note.scan_hint[1]]);
+        let eph = enc_note.ephemeral_x25519.unwrap_or([0u8; 32]);
+        expected.push((enc_note.view_tag, eph, note_shard));
+        notes.push(xcr_stark_circuits::pool_tx::note_bytes(&enc_note));
+    }
+
+    // Wire round-trip check for request tag 245.
+    let req = NodeRpcRequest::GetPqPoolCompactHeaders {
+        start_index: 1,
+        shard_hint: None,
+        limit: 2,
+    };
+    assert_eq!(NodeRpcRequest::decode(&req.encode()), Some(req));
+
+    // Paginated unfiltered query (start_index = 1, limit = 2).
+    let resp = pool_spend_handlers::pq_pool_compact_headers_response(&notes, 1, None, 2);
+    assert_eq!(NodeRpcResponse::decode(&resp.encode()), Some(resp.clone()));
+    let NodeRpcResponse::PqPoolCompactHeaders {
+        total_notes,
+        start_index,
+        headers,
+    } = resp
+    else {
+        panic!("expected PqPoolCompactHeaders");
+    };
+    assert_eq!(total_notes, 5);
+    assert_eq!(start_index, 1);
+    assert_eq!(headers, expected[1..3]);
+
+    // Shard filter returns strictly matching notes.
+    let target_shard = expected[0].2;
+    let filtered =
+        pool_spend_handlers::pq_pool_compact_headers_response(&notes, 0, Some(target_shard), 0);
+    let NodeRpcResponse::PqPoolCompactHeaders {
+        total_notes: f_total,
+        headers: f_headers,
+        ..
+    } = filtered
+    else {
+        panic!("expected PqPoolCompactHeaders");
+    };
+    assert_eq!(f_total, 5);
+    let expected_matching: Vec<_> = expected
+        .iter()
+        .copied()
+        .filter(|h| h.2 == target_shard)
+        .collect();
+    assert_eq!(f_headers, expected_matching);
+
+    // Out-of-range cursor echoes `start_index` verbatim with empty headers.
+    let past = pool_spend_handlers::pq_pool_compact_headers_response(&notes, 500, None, 10);
+    let NodeRpcResponse::PqPoolCompactHeaders {
+        total_notes: p_total,
+        start_index: p_start,
+        headers: p_headers,
+    } = past
+    else {
+        panic!("expected PqPoolCompactHeaders");
+    };
+    assert_eq!(p_total, 5);
+    assert_eq!(p_start, 500);
+    assert!(p_headers.is_empty());
 }

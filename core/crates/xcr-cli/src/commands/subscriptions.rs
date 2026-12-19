@@ -53,7 +53,7 @@ use xcr_sdk::{
 };
 
 use crate::passphrase_input::PassphraseInput;
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 /// `xcr-cli sub-add`.
 pub(crate) fn cmd_sub_add(opts: &CliOpts) {
@@ -80,8 +80,10 @@ pub(crate) fn cmd_sub_add(opts: &CliOpts) {
         now_unix,
     ) {
         Ok(id) => println!(
-            "Created pull-free subscription #{id}: `{sub_label}` ({} every {sub_interval}s -> `{recipient}`). Cancel anytime with `sub-cancel --id {id}`.",
-            resolved_amount().format_symbolic()
+            "Created pull-free subscription #{id}: `{}` ({} every {sub_interval}s -> `{}`). Cancel anytime with `sub-cancel --id {id}`.",
+            clean_term(&sub_label),
+            resolved_amount().format_symbolic(),
+            clean_term(&recipient)
         ),
         Err(e) => fail(&format!("sub-add failed: {e}")),
     };
@@ -99,11 +101,11 @@ pub(crate) fn cmd_sub_list(opts: &CliOpts) {
                     "  #{:<2} [{:<9}] {:<18} | {} / {}s | paid={} cycles | to={}",
                     m.id,
                     st,
-                    m.label,
+                    clean_term(&m.label),
                     m.amount.format_symbolic(),
                     m.interval_secs,
                     m.completed_cycles,
-                    m.recipient
+                    clean_term(&m.recipient)
                 );
             }
         }
@@ -140,7 +142,8 @@ pub(crate) fn cmd_sub_run(opts: &CliOpts) {
             println!("Executed {} due subscription payment(s):", paid.len());
             for (id, lbl, amt, tid) in paid {
                 println!(
-                    "  [PAID SUB #{id}] {lbl} -> {} (tx={tid})",
+                    "  [PAID SUB #{id}] {} -> {} (tx={tid})",
+                    clean_term(&lbl),
                     amt.format_symbolic()
                 );
             }
@@ -435,14 +438,14 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
         Ok(Some(cmd)) => cmd,
         Ok(None) => return None,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             return Some(2);
         }
     };
     Some(match run_mandate_cli(parsed) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             1
         }
     })
@@ -470,7 +473,7 @@ fn print_mandate_receipt(
             new_state_root,
             message,
         } => {
-            println!("{label:<15}: true ({message})");
+            println!("{label:<15}: true ({})", clean_term(&message));
             println!("{id_label:<15}: {contract_id}");
             println!("Amount         : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
@@ -480,9 +483,12 @@ fn print_mandate_receipt(
             accepted: false,
             message,
             ..
-        } => Err(format!("{cmd} refused: {message}")),
-        NodeRpcResponse::Error(e) => Err(format!("{cmd} error: {e}")),
-        other => Err(format!("{cmd} unexpected reply: {other:?}")),
+        } => Err(format!("{cmd} refused: {}", clean_term(&message))),
+        NodeRpcResponse::Error(e) => Err(format!("{cmd} error: {}", clean_term(&e))),
+        other => Err(format!(
+            "{cmd} unexpected reply: {}",
+            clean_term(&format!("{other:?}"))
+        )),
     }
 }
 

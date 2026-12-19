@@ -41,6 +41,80 @@ use std::time::Duration;
 /// Largest HTTP response a wallet reads.
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
 
+/// Maximum nesting depth permitted by the strict JSON parser.
+const MAX_JSON_DEPTH: usize = 32;
+
+/// Returns `true` iff `host` is a literal loopback authority (`localhost`, `127.0.0.1`, or `::1`).
+pub(crate) fn is_literal_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Rejects cleartext `http://` URLs targeting non-loopback hosts, allowing only `https://` for
+/// remote hosts and `http://` for literal loopback (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn require_https_for_non_loopback(url: &str) -> io::Result<()> {
+    let url = url.trim();
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "URL must use https:// (or http:// on loopback only)",
+        ));
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty()
+        || host_port.contains(['@', ' ', '\r', '\n'])
+        || host_port.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "malformed URL authority",
+        ));
+    }
+    let (host_only, _) = crate::handles::split_handle_authority(host_port)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "malformed URL host"))?;
+    if is_https || is_literal_loopback_host(host_only) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cleartext http:// is forbidden for non-loopback hosts; use https://",
+        ))
+    }
+}
+
+/// Resolves `addr_spec` (`host:port`) with a bounded `timeout` so a stalled OS DNS resolver
+/// cannot hang the caller indefinitely. Literal IP:port specs are parsed directly without spawning.
+pub fn resolve_socket_addrs_timeout(
+    addr_spec: &str,
+    timeout: Duration,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(sa) = addr_spec.parse::<SocketAddr>() {
+        return Ok(vec![sa]);
+    }
+    let spec = addr_spec.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(String::from("xcr-dns-resolve"))
+        .spawn(move || {
+            let res = spec.to_socket_addrs().map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| io::Error::other(format!("DNS resolver thread failed: {e}")))?;
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS resolution timed out",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "DNS resolver thread terminated unexpectedly",
+        )),
+    }
+}
+
 /// Makes one plain-HTTP request and returns `(status, body)`. Only `http://` URLs: this crate has
 /// no TLS, so an `https://` link is refused with an error saying so rather than sent in the clear.
 pub fn http_request(
@@ -99,10 +173,8 @@ pub fn http_request_limited(
     } else {
         format!("{host_only}:{port}")
     };
-    let literal_loopback = host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "::1";
-    let addrs: Vec<SocketAddr> = addr_spec.to_socket_addrs()?.collect();
+    let literal_loopback = is_literal_loopback_host(host_only);
+    let addrs = resolve_socket_addrs_timeout(&addr_spec, timeout)?;
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -153,11 +225,24 @@ pub fn http_request_limited(
     Ok((status, body))
 }
 
+/// Rejects private, loopback, link-local, metadata, NAT64, 6to4, Teredo, deprecated site-local,
+/// documentation, multicast, and other non-routable IPv4/IPv6 addresses (SSRF protection).
+pub fn reject_private_ip(ip: IpAddr) -> io::Result<()> {
+    if is_blocked_ssrf_ip(ip) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refused connection to private, loopback, link-local, or non-routable IP address",
+        ));
+    }
+    Ok(())
+}
+
 /// Enforces SSRF IP filtering for [`http_request_limited`].
 ///
 /// Literal loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) may connect only to loopback IPs.
 /// Non-loopback targets are refused if they resolve to loopback, private RFC1918/ULA, link-local
-/// (including cloud metadata `169.254.169.254`), CGNAT, unspecified, broadcast, or multicast IPs.
+/// (including cloud metadata `169.254.169.254`), CGNAT, NAT64, 6to4, Teredo, deprecated
+/// site-local, documentation, unspecified, broadcast, or multicast IPs.
 fn validate_http_target_ip(ip: IpAddr, literal_loopback: bool) -> io::Result<()> {
     let canonical = ip.to_canonical();
     if literal_loopback {
@@ -169,19 +254,13 @@ fn validate_http_target_ip(ip: IpAddr, literal_loopback: bool) -> io::Result<()>
             "loopback hostname resolved to a non-loopback address",
         ));
     }
-    if is_blocked_ssrf_ip(canonical) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refused connection to private, loopback, link-local, or non-routable IP address",
-        ));
-    }
-    Ok(())
+    reject_private_ip(canonical)
 }
 
-fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -190,16 +269,46 @@ fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || a == 0
                 || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
                 || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
                 || a >= 240
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
+            let s = v6.segments();
+            let is_nat64_well_known = s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0;
+            let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+            let is_6to4 = s[0] == 0x2002;
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+            let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+            let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+            let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000;
+            let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+            let is_v4_compatible =
+                s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+            let is_v4_translated =
+                s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || is_site_local
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_6to4
+                || is_teredo
+                || is_documentation
+                || is_benchmarking
+                || is_discard
+                || is_v4_compatible
+                || is_v4_translated
         }
     }
 }
@@ -218,94 +327,354 @@ pub fn dechunk(mut s: &str) -> Option<String> {
     }
 }
 
-/// Reads a JSON string starting at the opening quote; returns it and the byte after the quote.
-fn json_string_at(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = s[start + 1..].char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' => return Some((out, start + 1 + i + 1)),
-            '\\' => match chars.next()?.1 {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'b' | 'f' => {}
-                'u' => {
-                    let hex: String = (0..4).filter_map(|_| chars.next().map(|x| x.1)).collect();
-                    let cp = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-                }
-                _ => return None,
-            },
-            c => out.push(c),
-        }
-    }
-    None
+/// Lightweight strict RFC 8259 JSON AST used by `xcr-sdk` parsers (zero external crates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
 }
 
-/// Every `"key": "value"` string pair in `json`, in order, at any depth. Enough for the flat
-/// replies wallets read (pay buttons, covered-fee answers); not a general JSON parser.
-pub fn json_string_pairs(json: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let b = json.as_bytes();
-    while i < b.len() {
-        if b[i] == b'"' {
-            let Some((key, after)) = json_string_at(json, i) else {
-                break;
-            };
-            let mut j = after;
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if b.get(j) == Some(&b':') {
-                j += 1;
-                while j < b.len() && b[j].is_ascii_whitespace() {
-                    j += 1;
+impl JsonValue {
+    /// Returns the unique top-level object member named `key` (returning `None` if absent or
+    /// duplicated, preventing duplicate-key smuggling).
+    pub(crate) fn object_field(&self, key: &str) -> Option<&JsonValue> {
+        let Self::Object(entries) = self else {
+            return None;
+        };
+        let mut found = None;
+        for (k, v) in entries {
+            if k == key {
+                if found.is_some() {
+                    return None;
                 }
-                if b.get(j) == Some(&b'"') {
-                    let Some((val, end)) = json_string_at(json, j) else {
-                        break;
-                    };
-                    out.push((key, val));
-                    i = end;
-                    continue;
-                }
+                found = Some(v);
             }
-            i = after;
-        } else {
-            i += 1;
+        }
+        found
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
         }
     }
+
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self
+                .consume_literal(b"true")
+                .map(|()| JsonValue::Bool(true)),
+            b'f' => self
+                .consume_literal(b"false")
+                .map(|()| JsonValue::Bool(false)),
+            b'n' => self.consume_literal(b"null").map(|()| JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
+            _ => None,
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let hex = self.src.get(self.pos..self.pos + 4)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += 4;
+        u16::from_str_radix(hex, 16).ok()
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u1 = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&u1) {
+                                // High surrogate: require a following `\uXXXX` low surrogate.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let u2 = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + ((u32::from(u1) - 0xD800) << 10)
+                                    + (u32::from(u2) - 0xDC00);
+                                out.push(char::from_u32(cp)?);
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(u32::from(u1))?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    let ch = self.src[self.pos..].chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Some(self.src[start..self.pos].to_owned())
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Object(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Strictly parses a complete RFC 8259 JSON document (rejecting malformed syntax, unescaped
+/// controls, excessive nesting depth, or trailing garbage).
+pub(crate) fn parse_json(json: &str) -> Option<JsonValue> {
+    let mut scanner = JsonScanner::new(json);
+    let val = scanner.parse_value(0)?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return None;
+    }
+    Some(val)
+}
+
+fn collect_string_pairs(val: &JsonValue, out: &mut Vec<(String, String)>) {
+    match val {
+        JsonValue::Object(entries) => {
+            for (k, v) in entries {
+                match v {
+                    JsonValue::String(s) => out.push((k.clone(), s.clone())),
+                    JsonValue::Object(_) | JsonValue::Array(_) => collect_string_pairs(v, out),
+                    _ => {}
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                collect_string_pairs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every `"key": "value"` string pair in a strictly valid JSON document, in document order.
+pub fn json_string_pairs(json: &str) -> Vec<(String, String)> {
+    let Some(root) = parse_json(json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_string_pairs(&root, &mut out);
     out
 }
 
-/// The first string value under `key`.
+/// Top-level string value under `key` in a strictly valid JSON object.
+///
+/// Never matches text inside string values, nested objects, malformed JSON, or duplicate keys.
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
-    json_string_pairs(json)
-        .into_iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v)
+    let root = parse_json(json)?;
+    match root.object_field(key)? {
+        JsonValue::String(s) => Some(s.clone()),
+        _ => None,
+    }
 }
 
-/// The boolean under `key` (`"key": true`).
+/// Top-level boolean value under `key` (`"key": true` or `"key": false`) in a strictly valid JSON
+/// object.
+///
+/// Never matches text inside string values (e.g. `"error": "failed \"accepted\": true"`), nested
+/// objects, non-boolean strings, malformed JSON, or duplicate keys.
 pub fn json_bool_field(json: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{key}\"");
-    let at = json.find(&pat)? + pat.len();
-    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
+    let root = parse_json(json)?;
+    match root.object_field(key)? {
+        JsonValue::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+/// Top-level unsigned 64-bit integer value under `key` in a strictly valid JSON object.
+///
+/// Never matches text inside string values, nested objects, signed/fractional numbers, or
+/// duplicate keys.
+pub fn json_u64_field(json: &str, key: &str) -> Option<u64> {
+    let root = parse_json(json)?;
+    match root.object_field(key)? {
+        JsonValue::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => n.parse::<u64>().ok(),
+        _ => None,
     }
 }
 
@@ -403,5 +772,106 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn json_field_parsers_resist_string_escape_nesting_and_duplicate_spoofing() {
+        // Escaped `"accepted": true` inside an error string must NEVER spoof `accepted: true`.
+        let spoofed_err = r#"{"error":"failed \"accepted\": true","accepted":false}"#;
+        assert_eq!(json_bool_field(spoofed_err, "accepted"), Some(false));
+
+        let spoofed_only_str = r#"{"error":"failed \"accepted\": true","count":"42"}"#;
+        assert_eq!(json_bool_field(spoofed_only_str, "accepted"), None);
+        assert_eq!(json_u64_field(spoofed_only_str, "count"), None);
+
+        // Nested objects must not spoof top-level security fields.
+        let nested_spoof = r#"{"meta":{"accepted":true,"stealth_uri":"evil","height":99},"accepted":false,"height":7}"#;
+        assert_eq!(json_bool_field(nested_spoof, "accepted"), Some(false));
+        assert_eq!(json_string_field(nested_spoof, "stealth_uri"), None);
+        assert_eq!(json_u64_field(nested_spoof, "height"), Some(7));
+
+        // Non-boolean prefix (`trueish`) and duplicate keys must be rejected.
+        assert_eq!(json_bool_field(r#"{"accepted":trueish}"#, "accepted"), None);
+        assert_eq!(
+            json_bool_field(r#"{"accepted":true,"accepted":false}"#, "accepted"),
+            None
+        );
+        assert_eq!(json_string_field(r#"{"k":"a","k":"b"}"#, "k"), None);
+
+        // Excessive nesting depth is refused cleanly without stack overflow.
+        let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse_json(&deep).is_none());
+
+        // Surrogate pair decoding and u64 parsing work cleanly on valid objects.
+        let valid = r#"{"ok":true,"n":12345,"neg":-1,"flt":1.5,"emoji":"\uD83D\uDE00"}"#;
+        assert_eq!(json_bool_field(valid, "ok"), Some(true));
+        assert_eq!(json_u64_field(valid, "n"), Some(12345));
+        assert_eq!(json_u64_field(valid, "neg"), None);
+        assert_eq!(json_u64_field(valid, "flt"), None);
+        assert_eq!(json_string_field(valid, "emoji").as_deref(), Some("😀"));
+    }
+
+    #[test]
+    fn ssrf_filter_blocks_ipv6_nat64_6to4_teredo_sitelocal_doc_multicast_and_v4_mapped() {
+        for addr_str in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "100::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.1.1",
+            "::127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+        ] {
+            let ip: IpAddr = addr_str.parse().unwrap();
+            assert_eq!(
+                reject_private_ip(ip).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "expected SSRF filter to reject {addr_str}"
+            );
+        }
+        // Public routable IPv6 (outside special-purpose/doc/transition ranges) is permitted.
+        let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        assert!(reject_private_ip(public_v6).is_ok());
+    }
+
+    #[test]
+    fn require_https_for_non_loopback_enforces_tls_remotely() {
+        assert!(
+            require_https_for_non_loopback("https://pay.example.com/.well-known/xcr-pay.json")
+                .is_ok()
+        );
+        assert!(require_https_for_non_loopback("http://127.0.0.1:8080/api").is_ok());
+        assert!(require_https_for_non_loopback("http://localhost:8080/api").is_ok());
+        assert!(require_https_for_non_loopback("http://[::1]:8080/api").is_ok());
+
+        for bad in [
+            "http://pay.example.com/api",
+            "http://127.0.0.1.nip.io/api",
+            "http://10.0.0.1:8080/api",
+        ] {
+            assert_eq!(
+                require_https_for_non_loopback(bad).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            require_https_for_non_loopback("file:///etc/passwd")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

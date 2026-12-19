@@ -36,11 +36,11 @@
 //! new release it compares its own health with the day before, and goes back to the previous
 //! release by itself if seals or confirmations got clearly slower, or seals stopped.
 //!
-//! The release being replaced measures the baseline and writes it, with the end of the watch, to
-//! `<data_dir>/releases/health_watch.txt` just before the switch. The new release reads it when
-//! it starts and keeps measuring. Going back is safe for the whole watch: it ends no later than
-//! the first rule the previous release does not know activates, and until then the shadow run
-//! proved both releases compute the same ledger.
+//! Distinguishes local binary degradation from transient P2P network silence / eclipse (WAL
+//! Audit H-2): a `NO_SEAL_ROLLBACK` applies a bounded cooldown retry window before retrying the
+//! release (escalating to a permanent blacklist only after [`MAX_NETWORK_SILENCE_ROLLBACKS`]
+//! repeated failures), preventing a transient P2P eclipse from permanently blacklisting a valid
+//! security update.
 
 use super::*;
 use std::collections::VecDeque;
@@ -58,10 +58,32 @@ pub const CONFIRM_SLOWDOWN_PERCENT: u64 = 200;
 pub const CONFIRM_SLOWER_BY: Duration = Duration::from_millis(500);
 /// No seal for this long rolls back.
 pub const NO_SEAL_ROLLBACK: Duration = Duration::from_secs(600);
+/// Cooldown duration (seconds) before a build rolled back due to transient network silence may be
+/// retried once P2P connectivity recovers (6 hours, WAL Audit H-2).
+pub const NETWORK_SILENCE_RETRY_COOLDOWN_SECS: u64 = 6 * 3_600;
+/// Repeated network-silence rollbacks of the same build before escalating to permanent blacklist.
+pub const MAX_NETWORK_SILENCE_ROLLBACKS: u32 = 3;
 /// Confirmations needed before their median counts.
 const MIN_CONFIRMATIONS: usize = 20;
 const WATCH_FILE: &str = "health_watch.txt";
 const ROLLED_BACK_FILE: &str = "rolled_back.txt";
+
+/// Classification of a health-watch rollback trigger (WAL Audit H-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackCause {
+    /// No seals arrived for [`NO_SEAL_ROLLBACK`]: may be a transient P2P eclipse, so apply a
+    /// bounded cooldown retry instead of permanent blacklisting.
+    TransientNetworkSilence,
+    /// Measured local seal or payment-confirmation slowdown relative to baseline: permanent.
+    LocalDegradation,
+}
+
+/// Structured rollback verdict combining human-readable reason and fault classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackDecision {
+    pub reason: String,
+    pub cause: RollbackCause,
+}
 
 /// Times between seals and payment confirmations, newest last.
 #[derive(Debug, Default)]
@@ -96,12 +118,21 @@ fn median(mut v: Vec<u64>) -> Option<u64> {
     Some(v[v.len() / 2])
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl HealthMeter {
     /// Notes a seal applied at `now`.
     pub fn on_seal(&mut self, now: Instant) {
         if let Some(last) = self.last_seal {
-            self.seal_ms
-                .push_back(now.saturating_duration_since(last).as_millis() as u64);
+            let elapsed_ms = now
+                .saturating_duration_since(last)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            self.seal_ms.push_back(elapsed_ms);
             let excess = self
                 .seal_ms
                 .len()
@@ -175,9 +206,58 @@ pub fn rollback_reason(
     rollback_reason_with_peers(watch, meter, confirmations_ms, since_last_seal, 1)
 }
 
+/// Peer-connectivity-aware rollback assessment using overflow-free `u128`/saturating arithmetic
+/// (WAL Audit H-2, M-1).
+pub fn assess_rollback_with_peers(
+    watch: &HealthWatch,
+    meter: &HealthMeter,
+    confirmations_ms: &[u64],
+    since_last_seal: Duration,
+    connected_peers: usize,
+) -> Option<RollbackDecision> {
+    if connected_peers > 0 && since_last_seal >= NO_SEAL_ROLLBACK {
+        return Some(RollbackDecision {
+            reason: format!(
+                "no seal for {} minutes after switching to build {}",
+                since_last_seal.as_secs() / 60,
+                watch.build
+            ),
+            cause: RollbackCause::TransientNetworkSilence,
+        });
+    }
+    if let (Some(base), true) = (watch.seal_ms, meter.seals() >= HEALTH_SAMPLE)
+        && let Some(now) = meter.median_seal_ms(HEALTH_SAMPLE)
+        && u128::from(now) * 100 > u128::from(base) * u128::from(SEAL_SLOWDOWN_PERCENT)
+        && u128::from(now) > u128::from(base).saturating_add(SEAL_SLOWER_BY.as_millis())
+    {
+        return Some(RollbackDecision {
+            reason: format!(
+                "seals take {now} ms apart on build {}, against {base} ms before the switch",
+                watch.build
+            ),
+            cause: RollbackCause::LocalDegradation,
+        });
+    }
+    if let Some(base) = watch.confirm_ms
+        && confirmations_ms.len() >= MIN_CONFIRMATIONS
+        && let Some(now) = median(confirmations_ms.to_vec())
+        && u128::from(now) * 100 > u128::from(base) * u128::from(CONFIRM_SLOWDOWN_PERCENT)
+        && u128::from(now) > u128::from(base).saturating_add(CONFIRM_SLOWER_BY.as_millis())
+    {
+        return Some(RollbackDecision {
+            reason: format!(
+                "payments take {now} ms to confirm on build {}, against {base} ms before the switch",
+                watch.build
+            ),
+            cause: RollbackCause::LocalDegradation,
+        });
+    }
+    None
+}
+
 /// Peer-connectivity-aware rollback check (`docs/SELF_REGULATION.md` §4.1 `SR-13`): suppresses
-/// `NO_SEAL_ROLLBACK` (and permanent build blacklisting) when `connected_peers == 0` because a
-/// local ISP/router outage disconnected the node rather than the new build breaking consensus.
+/// `NO_SEAL_ROLLBACK` when `connected_peers == 0` because a local ISP/router outage disconnected
+/// the node rather than the new build breaking consensus.
 pub fn rollback_reason_with_peers(
     watch: &HealthWatch,
     meter: &HealthMeter,
@@ -185,35 +265,101 @@ pub fn rollback_reason_with_peers(
     since_last_seal: Duration,
     connected_peers: usize,
 ) -> Option<String> {
-    if connected_peers > 0 && since_last_seal >= NO_SEAL_ROLLBACK {
-        return Some(format!(
-            "no seal for {} minutes after switching to build {}",
-            since_last_seal.as_secs() / 60,
-            watch.build
-        ));
+    assess_rollback_with_peers(
+        watch,
+        meter,
+        confirmations_ms,
+        since_last_seal,
+        connected_peers,
+    )
+    .map(|d| d.reason)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollbackRecord {
+    Permanent,
+    Cooldown {
+        retry_after_unix: u64,
+        attempts: u32,
+    },
+}
+
+fn parse_rolled_back_entries(text: &str) -> BTreeMap<u64, RollbackRecord> {
+    let mut entries = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(build) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let record = match parts.next() {
+            None => RollbackRecord::Permanent,
+            Some("cooldown") => {
+                let retry_after_unix = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let attempts = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                if attempts >= MAX_NETWORK_SILENCE_ROLLBACKS {
+                    RollbackRecord::Permanent
+                } else {
+                    RollbackRecord::Cooldown {
+                        retry_after_unix,
+                        attempts,
+                    }
+                }
+            }
+            Some(_) => RollbackRecord::Permanent,
+        };
+        match (entries.get(&build).copied(), record) {
+            (Some(RollbackRecord::Permanent), _) | (_, RollbackRecord::Permanent) => {
+                entries.insert(build, RollbackRecord::Permanent);
+            }
+            (
+                Some(RollbackRecord::Cooldown {
+                    retry_after_unix: prev_until,
+                    attempts: prev_attempts,
+                }),
+                RollbackRecord::Cooldown {
+                    retry_after_unix,
+                    attempts,
+                },
+            ) => {
+                let merged_attempts = prev_attempts.max(attempts);
+                if merged_attempts >= MAX_NETWORK_SILENCE_ROLLBACKS {
+                    entries.insert(build, RollbackRecord::Permanent);
+                } else {
+                    entries.insert(
+                        build,
+                        RollbackRecord::Cooldown {
+                            retry_after_unix: prev_until.max(retry_after_unix),
+                            attempts: merged_attempts,
+                        },
+                    );
+                }
+            }
+            (None, rec) => {
+                entries.insert(build, rec);
+            }
+        }
     }
-    if let (Some(base), true) = (watch.seal_ms, meter.seals() >= HEALTH_SAMPLE)
-        && let Some(now) = meter.median_seal_ms(HEALTH_SAMPLE)
-        && now * 100 > base * SEAL_SLOWDOWN_PERCENT
-        && now > base + SEAL_SLOWER_BY.as_millis() as u64
-    {
-        return Some(format!(
-            "seals take {now} ms apart on build {}, against {base} ms before the switch",
-            watch.build
-        ));
+    entries
+}
+
+fn format_rolled_back_entries(entries: &BTreeMap<u64, RollbackRecord>) -> String {
+    let mut out = String::new();
+    for (&build, &rec) in entries {
+        match rec {
+            RollbackRecord::Permanent => out.push_str(&format!("{build}\n")),
+            RollbackRecord::Cooldown {
+                retry_after_unix,
+                attempts,
+            } => out.push_str(&format!("{build} cooldown {retry_after_unix} {attempts}\n")),
+        }
     }
-    if let Some(base) = watch.confirm_ms
-        && confirmations_ms.len() >= MIN_CONFIRMATIONS
-        && let Some(now) = median(confirmations_ms.to_vec())
-        && now * 100 > base * CONFIRM_SLOWDOWN_PERCENT
-        && now > base + CONFIRM_SLOWER_BY.as_millis() as u64
-    {
-        return Some(format!(
-            "payments take {now} ms to confirm on build {}, against {base} ms before the switch",
-            watch.build
-        ));
-    }
-    None
+    out
 }
 
 impl NodeSwarmUpdater {
@@ -221,13 +367,71 @@ impl NodeSwarmUpdater {
         self.releases_dir().join(WATCH_FILE)
     }
 
-    /// Builds this node rolled back from, which it never installs again by itself.
-    pub fn rolled_back_builds(&self) -> BTreeSet<u64> {
-        fs::read_to_string(self.releases_dir().join(ROLLED_BACK_FILE))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.trim().parse().ok())
+    /// Builds currently blocked from auto-reinstall at wall-clock `now_unix`: permanent rollbacks
+    /// are always blocked; transient P2P-silence rollbacks are blocked only until their cooldown
+    /// expires (unless repeated [`MAX_NETWORK_SILENCE_ROLLBACKS`] times, WAL Audit H-2).
+    pub fn rolled_back_builds_at(&self, now_unix: u64) -> BTreeSet<u64> {
+        let text =
+            fs::read_to_string(self.releases_dir().join(ROLLED_BACK_FILE)).unwrap_or_default();
+        parse_rolled_back_entries(&text)
+            .into_iter()
+            .filter_map(|(build, rec)| match rec {
+                RollbackRecord::Permanent => Some(build),
+                RollbackRecord::Cooldown {
+                    retry_after_unix,
+                    attempts,
+                } => (attempts >= MAX_NETWORK_SILENCE_ROLLBACKS || now_unix < retry_after_unix)
+                    .then_some(build),
+            })
             .collect()
+    }
+
+    /// Builds this node rolled back from that are currently ineligible for automatic reinstall.
+    pub fn rolled_back_builds(&self) -> BTreeSet<u64> {
+        self.rolled_back_builds_at(unix_now_secs())
+    }
+
+    /// Persists a rollback record for `build` at `now_unix`: local degradation permanently blocks
+    /// `build`, whereas transient network silence applies a bounded retry cooldown and only
+    /// escalates to permanent after [`MAX_NETWORK_SILENCE_ROLLBACKS`] occurrences (WAL Audit H-2).
+    pub(crate) fn record_rollback_entry_at(
+        &self,
+        build: u64,
+        cause: RollbackCause,
+        now_unix: u64,
+    ) -> io::Result<()> {
+        fs::create_dir_all(self.releases_dir())?;
+        let rolled_back_path = self.releases_dir().join(ROLLED_BACK_FILE);
+        crate::binary_swap::ensure_not_symlink(&rolled_back_path)?;
+        let existing = fs::read_to_string(&rolled_back_path).unwrap_or_default();
+        let mut entries = parse_rolled_back_entries(&existing);
+        let next = match (cause, entries.get(&build).copied()) {
+            (RollbackCause::LocalDegradation, _) | (_, Some(RollbackRecord::Permanent)) => {
+                RollbackRecord::Permanent
+            }
+            (
+                RollbackCause::TransientNetworkSilence,
+                Some(RollbackRecord::Cooldown { attempts, .. }),
+            ) => {
+                let next_attempts = attempts.saturating_add(1);
+                if next_attempts >= MAX_NETWORK_SILENCE_ROLLBACKS {
+                    RollbackRecord::Permanent
+                } else {
+                    RollbackRecord::Cooldown {
+                        retry_after_unix: now_unix
+                            .saturating_add(NETWORK_SILENCE_RETRY_COOLDOWN_SECS),
+                        attempts: next_attempts,
+                    }
+                }
+            }
+            (RollbackCause::TransientNetworkSilence, None) => RollbackRecord::Cooldown {
+                retry_after_unix: now_unix.saturating_add(NETWORK_SILENCE_RETRY_COOLDOWN_SECS),
+                attempts: 1,
+            },
+        };
+        entries.insert(build, next);
+        let formatted = format_rolled_back_entries(&entries);
+        crate::binary_swap::write_regular_file_atomically(&rolled_back_path, formatted.as_bytes())
     }
 
     /// Writes the baseline for the switch to `build`, measured by this (the replaced) release,
@@ -276,7 +480,7 @@ impl NodeSwarmUpdater {
         self.health_rollback_due_with_peers(active_epoch, 1)
     }
 
-    /// [`Self::health_rollback_due`] conditioned on active P2P connectivity (`SR-13`).
+    /// [`Self::health_rollback_due`] conditioned on active P2P connectivity (`SR-13`, WAL Audit H-2).
     pub fn health_rollback_due_with_peers(
         &mut self,
         active_epoch: u64,
@@ -289,6 +493,7 @@ impl NodeSwarmUpdater {
                 watch.build
             );
             self.safeguards.watch = None;
+            self.safeguards.last_rollback_cause = None;
             let _ = fs::remove_file(self.watch_path());
             return None;
         }
@@ -298,18 +503,20 @@ impl NodeSwarmUpdater {
             .last_seal
             .unwrap_or(self.safeguards.switched_at)
             .elapsed();
-        rollback_reason_with_peers(
+        let decision = assess_rollback_with_peers(
             watch,
             &self.safeguards.health,
             &recent_confirmations(HEALTH_SAMPLE),
             since_last_seal,
             connected_peers,
-        )
+        )?;
+        self.safeguards.last_rollback_cause = Some(decision.cause);
+        Some(decision.reason)
     }
 
-    /// Goes back to the previous release: records this build as rolled back so it is never
-    /// installed again by itself, puts `<exe>.prev` back in place and returns the executable to
-    /// start. Logs `[upgrade] ROLLED BACK`.
+    /// Goes back to the previous release: records this build as rolled back (permanent on local
+    /// degradation, bounded cooldown retry on transient P2P silence), puts `<exe>.prev` back in
+    /// place and returns the executable to start. Logs `[upgrade] ROLLED BACK`.
     ///
     /// The live image stays in place until an atomic write of the previous bytes finishes.
     /// Those bytes are restored only when they match the hash stored beside the boot guard at
@@ -327,16 +534,22 @@ impl NodeSwarmUpdater {
                 e
             }
         })?;
-        fs::create_dir_all(self.releases_dir())?;
-        let rolled_back_path = self.releases_dir().join(ROLLED_BACK_FILE);
-        crate::binary_swap::ensure_not_symlink(&rolled_back_path)?;
-        let mut list = fs::read_to_string(&rolled_back_path).unwrap_or_default();
-        list.push_str(&format!("{}\n", self.current_build));
-        crate::binary_swap::write_regular_file_atomically(&rolled_back_path, list.as_bytes())?;
+        let cause = self
+            .safeguards
+            .last_rollback_cause
+            .take()
+            .unwrap_or_else(|| {
+                if why.starts_with("no seal for ") {
+                    RollbackCause::TransientNetworkSilence
+                } else {
+                    RollbackCause::LocalDegradation
+                }
+            });
+        self.record_rollback_entry_at(self.current_build, cause, unix_now_secs())?;
         let _ = fs::remove_file(self.watch_path());
         self.safeguards.watch = None;
         eprintln!(
-            "[upgrade] ROLLED BACK from build {} to the previous release: {why}",
+            "[upgrade] ROLLED BACK from build {} to the previous release ({cause:?}): {why}",
             self.current_build
         );
         Ok(restored)
@@ -399,5 +612,64 @@ mod tests {
         );
         // The watch survives a restart as text.
         assert_eq!(HealthWatch::from_text(&w.to_text()), Some(w));
+    }
+
+    /// WAL Audit H-2 & M-1: Extreme `u64::MAX` timings never panic under `overflow-checks = true`,
+    /// and transient P2P silence uses a bounded cooldown retry instead of permanent blacklisting.
+    #[test]
+    fn health_arithmetic_is_overflow_safe_and_network_silence_uses_bounded_cooldown() {
+        let extreme = watch(u64::MAX, u64::MAX);
+        assert_eq!(
+            rollback_reason(
+                &extreme,
+                &meter(60_000, 60),
+                &[u64::MAX; 30],
+                Duration::ZERO
+            ),
+            None
+        );
+        let low = watch(1, 1);
+        assert!(
+            rollback_reason(&low, &meter(60_000, 60), &[u64::MAX; 30], Duration::ZERO).is_some()
+        );
+
+        let dir = env::temp_dir().join(format!(
+            "xcr_health_cooldown_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let node = NodeSwarmUpdater::open(
+            dir.clone(),
+            Address([1; 32]),
+            AutoUpdateMode::Canary,
+            ReleaseAuthority::single_signer(&[0x55; 32]),
+        );
+
+        // 1st transient P2P silence rollback blocks during cooldown, then unblocks after cooldown.
+        node.record_rollback_entry_at(700, RollbackCause::TransientNetworkSilence, 1_000)
+            .unwrap();
+        assert!(node.rolled_back_builds_at(1_000).contains(&700));
+        assert!(
+            !node
+                .rolled_back_builds_at(1_000 + NETWORK_SILENCE_RETRY_COOLDOWN_SECS)
+                .contains(&700),
+            "transient P2P eclipse must not permanently blacklist a valid release"
+        );
+
+        // Repeated transient rollbacks escalate to permanent after MAX_NETWORK_SILENCE_ROLLBACKS.
+        node.record_rollback_entry_at(700, RollbackCause::TransientNetworkSilence, 50_000)
+            .unwrap();
+        node.record_rollback_entry_at(700, RollbackCause::TransientNetworkSilence, 100_000)
+            .unwrap();
+        assert!(node.rolled_back_builds_at(u64::MAX).contains(&700));
+
+        // Local degradation permanently blacklists immediately.
+        node.record_rollback_entry_at(701, RollbackCause::LocalDegradation, 1_000)
+            .unwrap();
+        assert!(node.rolled_back_builds_at(u64::MAX).contains(&701));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

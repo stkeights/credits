@@ -35,89 +35,52 @@
 //! Versioned headers for the files that hold keys, and the rules for reading, migrating and
 //! never overwriting them (`docs/SECURITY.md`, "Wallet file versions").
 //!
-//! Every file that holds a key or a key's state starts with a magic that names its family and
-//! its format version: the family's ASCII name, then the version in decimal ([`KeyFileFamily`]).
-//! Wallet files are `XCRSEED1` (plain) or `XCRENC01`..`XCRENC06` (sealed); the node's identity is
-//! `XCRNKEY1`; a guardian key file and a WOTS+ leaf counter are text files whose first word is
-//! `XCR_GUARDIAN_KEY_V1` or `XCR_WOTS_NEXT_LEAF_V1`.
+//! Frozen pure key-file header inspection (`KeyFileFamily`, `PLAIN_WALLET`, `SEALED_WALLET`,
+//! `NODE_IDENTITY`, `GUARDIAN_KEY`, `WOTS_LEAF_COUNTER`, `KEY_FILE_FAMILIES`) lives in
+//! `xcr_crypto::keystore_codec`; this module wraps it with `std::fs`/`std::io` refusal and
+//! backup-migration helpers.
 //!
-//! The rules every reader follows:
-//!
-//! 1. **A format never changes in place.** Any change to what a version's bytes mean gets a new
-//!    version number, and every version ever written stays readable. The fixture files in
-//!    `crates/xcr-sdk/tests/vectors/wallet_files/` hold one wallet file of each version, and a
-//!    test fails if the current version's serialisation changes.
-//! 2. **A newer version is refused, never written over.** A file whose version is above the
-//!    newest this build knows ([`KeyFileFamily::newer_version`]) gets [`newer_format_error`]
-//!    (kind [`io::ErrorKind::Unsupported`]): the user is told to upgrade, and the file is left as
-//!    it is, never truncated, replaced or "repaired".
-//! 3. **An older version is migrated only after it opened.** Once the old file has been read and
-//!    decrypted, [`replace_keeping_backup`] keeps its bytes beside it as `<name>.v<old>.bak`
-//!    (owner-only) and then writes the current version atomically (temporary file, `fsync`,
-//!    rename, folder `fsync`). The copy stays until the migrated file next opens successfully,
-//!    when [`remove_migration_backups`] deletes it.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Versioned key-file headers (`XCRSEED1`, `XCRENC01`..`XCRENC06`,
+//!   `XCRNKEY1`, `XCR_GUARDIAN_KEY_V1`, `XCR_WOTS_NEXT_LEAF_V1`) and refuse-newer/backup rules are permanently frozen; add new versions instead of editing in place.
 
 use std::fs;
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use crate::owner_only::write_owner_only_file;
 
-/// One family of key files: the magic's name and how its version is written.
+/// One family of key files: thin OS-I/O wrapper around
+/// [`xcr_crypto::keystore_codec::KeyFileFamily`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyFileFamily {
-    /// The magic before the version, e.g. `XCRENC`.
-    pub name: &'static str,
-    /// How many decimal digits the version takes in a binary header (`2` for `XCRENC06`), or `0`
-    /// for a text file, whose version runs to the first space or line end
-    /// (`XCR_GUARDIAN_KEY_V1 ...`).
-    pub digits: usize,
-    /// The newest version this build reads and writes.
-    pub newest: u32,
-    /// What the file is, for messages ("wallet file").
-    pub what: &'static str,
+pub struct KeyFileFamily(pub xcr_crypto::keystore_codec::KeyFileFamily);
+
+impl Deref for KeyFileFamily {
+    type Target = xcr_crypto::keystore_codec::KeyFileFamily;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// Plain wallet file: `XCRSEED1` + the 32-byte master seed.
-pub const PLAIN_WALLET: KeyFileFamily = KeyFileFamily {
-    name: "XCRSEED",
-    digits: 1,
-    newest: 1,
-    what: "wallet file",
-};
+pub const PLAIN_WALLET: KeyFileFamily = KeyFileFamily(xcr_crypto::keystore_codec::PLAIN_WALLET);
 
 /// Passphrase-sealed wallet file: `XCRENC01`..`XCRENC06` (`xcr_sdk::keystore`, `xcr_sdk::duress`).
-pub const SEALED_WALLET: KeyFileFamily = KeyFileFamily {
-    name: "XCRENC",
-    digits: 2,
-    newest: 6,
-    what: "wallet file",
-};
+pub const SEALED_WALLET: KeyFileFamily = KeyFileFamily(xcr_crypto::keystore_codec::SEALED_WALLET);
 
 /// The node's peer and validator identity, `node_identity.bin`: `XCRNKEY1` + 32-byte seed.
-pub const NODE_IDENTITY: KeyFileFamily = KeyFileFamily {
-    name: "XCRNKEY",
-    digits: 1,
-    newest: 1,
-    what: "node identity file",
-};
+pub const NODE_IDENTITY: KeyFileFamily = KeyFileFamily(xcr_crypto::keystore_codec::NODE_IDENTITY);
 
 /// A device's guardian key, `guardian-key.txt` (`xcr_sdk::guardian_keys`).
-pub const GUARDIAN_KEY: KeyFileFamily = KeyFileFamily {
-    name: "XCR_GUARDIAN_KEY_V",
-    digits: 0,
-    newest: 1,
-    what: "guardian key file",
-};
+pub const GUARDIAN_KEY: KeyFileFamily = KeyFileFamily(xcr_crypto::keystore_codec::GUARDIAN_KEY);
 
 /// A WOTS+ guardian key's next-unused-leaf counter, `wots-<root>.leaf`
 /// (`xcr_sdk::wots_leaf_store`).
-pub const WOTS_LEAF_COUNTER: KeyFileFamily = KeyFileFamily {
-    name: "XCR_WOTS_NEXT_LEAF_V",
-    digits: 0,
-    newest: 1,
-    what: "guardian key usage record",
-};
+pub const WOTS_LEAF_COUNTER: KeyFileFamily =
+    KeyFileFamily(xcr_crypto::keystore_codec::WOTS_LEAF_COUNTER);
 
 /// Every key-file family, for checks that must cover them all.
 pub const KEY_FILE_FAMILIES: [KeyFileFamily; 5] = [
@@ -131,39 +94,28 @@ pub const KEY_FILE_FAMILIES: [KeyFileFamily; 5] = [
 impl KeyFileFamily {
     /// The version in `raw`'s header, if it starts with this family's magic. `None` for any
     /// other file.
+    #[inline]
     pub fn version(&self, raw: &[u8]) -> Option<u32> {
-        let rest = raw.strip_prefix(self.name.as_bytes())?;
-        let digits = if self.digits == 0 {
-            let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            match rest.get(n) {
-                None => &rest[..n],
-                Some(b) if b.is_ascii_whitespace() => &rest[..n],
-                Some(_) => return None,
-            }
-        } else {
-            rest.get(..self.digits)?
-        };
-        if digits.is_empty() || digits.len() > 9 || !digits.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(digits).ok()?.parse().ok()
+        self.0.version(raw)
     }
 
     /// `Some(version)` when `raw` is this family's file in a version newer than this build
-    /// reads ([`Self::newest`]).
+    /// reads (`self.newest`).
+    #[inline]
     pub fn newer_version(&self, raw: &[u8]) -> Option<u32> {
-        self.version(raw).filter(|v| *v > self.newest)
+        self.0.newer_version(raw)
     }
 
     /// The magic of `version`: `XCRENC06`, `XCR_GUARDIAN_KEY_V1`.
+    #[inline]
     pub fn magic(&self, version: u32) -> String {
-        format!("{}{:0width$}", self.name, version, width = self.digits)
+        self.0.magic(version)
     }
 
     /// [`newer_format_error`] when `raw`, read from `path`, is from a newer version.
     pub fn refuse_newer(&self, path: &Path, raw: &[u8]) -> io::Result<()> {
-        match self.newer_version(raw) {
-            Some(v) => Err(newer_format_error(path, self.what, &self.magic(v))),
+        match self.0.newer_version(raw) {
+            Some(v) => Err(newer_format_error(path, self.0.what, &self.0.magic(v))),
             None => Ok(()),
         }
     }

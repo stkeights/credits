@@ -34,7 +34,7 @@ fn seeded_ledger(
             public_key: kp.public_key(),
             state: AccountState::new(
                 Amount::from_credits(5).unwrap(),
-                Amount::from_bits(u64::MAX),
+                Amount::from_bits(u128::from(u64::MAX)),
             ),
         })
         .unwrap();

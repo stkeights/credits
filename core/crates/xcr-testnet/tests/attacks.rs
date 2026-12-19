@@ -50,14 +50,17 @@ use xcr_p2p::{
     ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage,
     SealReserves, SyncItem, hello_chain_id_hash, rpc_call,
 };
-use xcr_primitives::{AccountState, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
+use xcr_primitives::{
+    AccountState, Amount, BITS_PER_CREDIT, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32,
+    MIN_BASE_FEE_BITS,
+};
 use xcr_testnet::{Account, Config, NETWORK, Testnet, wait_for};
 
 const WAIT: Duration = Duration::from_secs(90);
 /// How long to listen for an answer that must not come.
 const QUIET: Duration = Duration::from_millis(400);
 
-fn xcr(credits: u64) -> Amount {
+fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).unwrap()
 }
 
@@ -141,7 +144,11 @@ impl Stranger {
         };
         let (mut cipher, _) = state.finish(&self.identity, &flight4).expect("flight 4");
         let hello = P2pMessage::Hello {
-            chain_id_hash: hello_chain_id_hash(NETWORK.chain_id(), NETWORK.run()),
+            chain_id_hash: hello_chain_id_hash(
+                NETWORK.chain_id(),
+                NETWORK.run(),
+                &NETWORK.genesis_hash(),
+            ),
             protocol_version: 1,
             max_known_version: 1,
             build_number: 0,
@@ -264,7 +271,10 @@ fn catch_up_sync_refuses_a_ledger_without_a_seal_certificate() {
         victim
             .log()
             .lines()
-            .find(|l| l.starts_with("[sync] not adopting the state"))
+            .find(|l| {
+                l.starts_with("[sync] not adopting the state")
+                    || l.starts_with("[sync] refusing uncertified sync stream")
+            })
             .map(str::to_owned)
     });
     eprintln!("{refusal}");
@@ -462,7 +472,7 @@ fn hopping_one_coin_through_new_accounts_earns_no_free_transfers() {
         &net,
         &hop1,
         &hop2,
-        Amount::from_bits(500_000),
+        Amount::from_bits(BITS_PER_CREDIT / 2),
         0,
         2
     ));
@@ -471,7 +481,7 @@ fn hopping_one_coin_through_new_accounts_earns_no_free_transfers() {
         &net,
         &alice,
         &hop1,
-        Amount::from_bits(18_500_000),
+        Amount::from_bits(18 * BITS_PER_CREDIT + BITS_PER_CREDIT / 2),
         1,
         3
     ));
@@ -544,7 +554,8 @@ fn a_minority_that_seals_its_own_epoch_0_cannot_pull_honest_nodes_onto_it() {
 /// thermostat step bound on `ForwardingPhi`.
 #[test]
 fn forged_and_colluding_relay_receipts_and_throttling_cannot_steal_rewards() {
-    let mut config = Config::new("relay-attacks", 5).with_edge_relay_rewards(true);
+    let relay_active = xcr_ponc::edge_relay_accepted();
+    let mut config = Config::new("relay-attacks", 5).with_edge_relay_rewards(relay_active);
     config.epoch_ms = 2_000;
     let net = Testnet::start(config);
     let all = net.all();
@@ -700,7 +711,7 @@ fn forged_and_colluding_relay_receipts_and_throttling_cannot_steal_rewards() {
             &alice,
             &xcr_testnet::recipient("throttled-merchant"),
             Amount::from_chips(50).unwrap(),
-            Amount::from_bits(1_000),
+            Amount::from_bits(100 * MIN_BASE_FEE_BITS),
             2,
         )
         .expect("throttled payment answered");
@@ -731,21 +742,29 @@ fn forged_and_colluding_relay_receipts_and_throttling_cannot_steal_rewards() {
             !ledger.miner_balances.contains_key(&thief_addr),
             "thief appeared in miner_balances on node {i}"
         );
-        let phi_bytes = ledger
-            .forwarding_phi_bytes
-            .expect("ForwardingPhi persisted");
-        let phi = xcr_ponc::ForwardingPhi::from_bytes(&phi_bytes).expect("decode ForwardingPhi");
-        assert!(phi.phi_bps <= xcr_ponc::PHI_HARD_CAP_BPS);
-        // Within a single day (< 1,440 epochs), bounded daily stepping ensures short-term
-        // latency throttling cannot spike `phi_bps` above genesis + 1% step.
-        assert!(
-            phi.phi_bps <= xcr_ponc::PHI_GENESIS_BPS.saturating_add(5),
-            "throttling spiked phi_bps beyond bounded step: {phi:?}"
-        );
-        if let Some(prev) = agreed_phi {
-            assert_eq!(phi, prev, "node {i} diverged on ForwardingPhi");
+        if relay_active {
+            let phi_bytes = ledger
+                .forwarding_phi_bytes
+                .expect("ForwardingPhi persisted");
+            let phi =
+                xcr_ponc::ForwardingPhi::from_bytes(&phi_bytes).expect("decode ForwardingPhi");
+            assert!(phi.phi_bps <= xcr_ponc::PHI_HARD_CAP_BPS);
+            // Within a single day (< 1,440 epochs), bounded daily stepping ensures short-term
+            // latency throttling cannot spike `phi_bps` above genesis + 1% step.
+            assert!(
+                phi.phi_bps <= xcr_ponc::PHI_GENESIS_BPS.saturating_add(5),
+                "throttling spiked phi_bps beyond bounded step: {phi:?}"
+            );
+            if let Some(prev) = agreed_phi {
+                assert_eq!(phi, prev, "node {i} diverged on ForwardingPhi");
+            } else {
+                agreed_phi = Some(phi);
+            }
         } else {
-            agreed_phi = Some(phi);
+            assert!(
+                ledger.forwarding_phi_bytes.is_none(),
+                "ForwardingPhi must stay untouched while EDGE_RELAY_ACTIVATED is false"
+            );
         }
     }
 }

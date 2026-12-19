@@ -34,12 +34,19 @@
 
 //! A proposed seal as a validator holds it, and its verdict on it (the rules are
 //! `xcr_epoch_kernel::seal::judge_seal`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Validator seal-proposal evaluation, reserve checks, and `Verdict`
+//!   rules govern committee voting; unilateral edits split validator agreement and fork Mainnet.
 
 use super::*;
 
 pub(in crate::mesh_node) use xcr_epoch_kernel::seal::SupplyBeforeSeal;
 pub(super) use xcr_epoch_kernel::seal::Verdict;
-use xcr_epoch_kernel::seal::{SealToJudge, ValidatorView, seal_header, seal_outcome_with_context};
+use xcr_epoch_kernel::seal::{
+    RelaySealContext, SealHeaderContext, SealToJudge, ValidatorView,
+    seal_header_v2_with_relay_context,
+};
 
 /// A proposed seal whose shares have all been verified.
 pub(super) struct SealBody {
@@ -89,10 +96,12 @@ impl SealBody {
 /// Where a seal sits: its epoch and seed, the seal before it, and the Security Endurance Pool
 /// before it.
 pub(in crate::mesh_node) struct SealPlace<'a> {
+    pub(in crate::mesh_node) chain: ChainDomain,
     pub(in crate::mesh_node) rules: &'a RuleSchedule,
     pub(in crate::mesh_node) epoch: EpochId,
     pub(in crate::mesh_node) epoch_seed: Hash32,
     pub(in crate::mesh_node) prev_seal_id: Hash32,
+    pub(in crate::mesh_node) prev_cumulative_ponc_work: u128,
     pub(in crate::mesh_node) endurance: SecurityEndurancePool,
     /// The money supply before the seal ([`SupplyBeforeSeal`]).
     pub(in crate::mesh_node) supply: SupplyBeforeSeal,
@@ -101,7 +110,10 @@ pub(in crate::mesh_node) struct SealPlace<'a> {
 }
 
 /// The header of a seal with these verified contents at `place`, and the committee it elects:
-/// what this node itself computes the seal leads to.
+/// what this node itself computes the seal leads to. Uses
+/// [`seal_header_v2_with_relay_context`] so header construction and seal application commit
+/// the exact same `relay_context_digest`, `payout_root`, and `body_digest` (`Boundary Audit P0.3`).
+#[allow(clippy::too_many_arguments)]
 pub(in crate::mesh_node) fn header_of(
     place: &SealPlace<'_>,
     time_unix: u64,
@@ -110,28 +122,31 @@ pub(in crate::mesh_node) fn header_of(
     settled_fees: Amount,
     shares: &[(ComputeShare, PublicKey, PublicKey)],
     verified: &VerifiedSeal,
+    relay_context: Option<&RelaySealContext>,
 ) -> (SealHeader, QuorumCommittee) {
-    let outcome = seal_outcome_with_context(
-        place.rules,
-        place.epoch,
-        &place.epoch_seed,
-        settled_fees,
-        place.supply,
-        verified,
-        place.endurance,
-        place.current_committee,
-        Some(&place.proven_miners),
-    );
-    let header = seal_header(
-        place.epoch,
-        &place.epoch_seed,
-        &place.prev_seal_id,
+    let ctx = SealHeaderContext {
+        chain: place.chain,
+        shard_id: 0,
+        rules: place.rules,
+        epoch: place.epoch,
+        epoch_seed: place.epoch_seed,
+        prev_seal_id: place.prev_seal_id,
+        state_root: Hash32::ZERO,
+        prev_cumulative_ponc_work: place.prev_cumulative_ponc_work,
+        endurance_before: place.endurance,
+        supply: place.supply,
+        current_committee: place.current_committee,
+        proven_miners: Some(&place.proven_miners),
+    };
+    let (header, outcome) = seal_header_v2_with_relay_context(
+        &ctx,
         time_unix,
         ops,
         reserves,
         settled_fees,
         shares,
-        &outcome,
+        verified,
+        relay_context,
     );
     (header, outcome.next_committee)
 }
@@ -153,7 +168,7 @@ pub(super) fn judge_seal(
     known: &KnownWork,
     dag: &EpochShareDag,
     share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
-    unsettled_fee_bits: i64,
+    unsettled_fee_bits: i128,
 ) -> Verdict {
     let seal = SealToJudge {
         time_unix: body.time_unix,
@@ -171,18 +186,11 @@ pub(super) fn judge_seal(
         share_meta,
         unsettled_fee_bits,
     };
-    let ops_requiring_fee = if unsettled_fee_bits > 0 {
-        body.ops.len()
-    } else {
-        0
-    };
-    let matured_fee_floor = u64::from(unsettled_fee_bits > 0);
-    xcr_epoch_kernel::seal::judge_seal_with_ops(
+    xcr_epoch_kernel::seal::judge_seal_with_ops_and_unsettled_fees(
         &seal,
         first_proposal,
         &view,
-        ops_requiring_fee,
-        matured_fee_floor,
+        body.ops.len(),
     )
 }
 

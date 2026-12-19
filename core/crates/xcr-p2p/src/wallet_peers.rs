@@ -307,6 +307,72 @@ impl PeerBook {
         }
     }
 
+    /// Records that `addr` answered cleanly, clearing its failure count and pinning it as `current`
+    /// (for non-built-in peers or when no other usable peer exists). Callers may follow up with
+    /// [`Self::save`] to persist.
+    pub fn succeeded(&mut self, addr: SocketAddr) {
+        let mut is_non_builtin = false;
+        if let Some(p) = self.peers.iter_mut().find(|p| p.addr == addr) {
+            p.failures = 0;
+            is_non_builtin = p.source != PeerSource::BuiltIn;
+        }
+        if is_non_builtin || self.usable().next().is_none() {
+            self.current = Some(addr);
+        }
+    }
+
+    /// Returns candidate peers in deterministic failover priority order (`H11`):
+    /// 1. The active `current` peer (if still usable).
+    /// 2. Remaining usable non-built-in peers, ordered by lowest consecutive failures first and
+    ///    shuffled across network ranges using `entropy`.
+    /// 3. Set-aside hand-added peers (lowest failures first).
+    /// 4. Built-in bootstrap peers (shuffled by `entropy`) as last resort.
+    pub fn candidate_peers(&self, entropy: &[u8; 32]) -> Vec<SocketAddr> {
+        let mut out = Vec::with_capacity(self.peers.len() + self.built_in.len());
+        let mut push_unique = |addr: SocketAddr| {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        };
+
+        if let Some(cur) = self.current
+            && self.usable().any(|p| p.addr == cur)
+        {
+            push_unique(cur);
+        }
+
+        // Usable non-built-in peers ordered by failure tier (`0`, `1`, ..., `DROP_AFTER_FAILURES - 1`).
+        for failures_tier in 0..DROP_AFTER_FAILURES {
+            let tier: Vec<SocketAddr> = self
+                .usable()
+                .filter(|p| p.failures == failures_tier)
+                .map(|p| p.addr)
+                .collect();
+            for addr in varied_sample(&tier, tier.len(), None, entropy) {
+                push_unique(addr);
+            }
+        }
+
+        // Hand-added peers that exceeded `DROP_AFTER_FAILURES` are still retried before built-ins.
+        let mut hand_fallback: Vec<(u32, SocketAddr)> = self
+            .peers
+            .iter()
+            .filter(|p| p.source == PeerSource::AddedByHand && p.failures >= DROP_AFTER_FAILURES)
+            .map(|p| (p.failures, p.addr))
+            .collect();
+        hand_fallback.sort_by_key(|(f, _)| *f);
+        for (_, addr) in hand_fallback {
+            push_unique(addr);
+        }
+
+        // Built-in seeds last, shuffled by `entropy`.
+        for addr in varied_sample(&self.built_in, self.built_in.len(), None, entropy) {
+            push_unique(addr);
+        }
+
+        out
+    }
+
     /// `addr` didn't answer, or answered wrongly: move off it, and forget it after a few times
     /// (built-in and hand-added nodes are only set aside).
     pub fn failed(&mut self, addr: SocketAddr) {
@@ -326,7 +392,9 @@ impl PeerBook {
         }
     }
 
-    /// Writes the list (built-in nodes aside) to its file, whole or not at all.
+    /// Writes the list (built-in nodes aside) to its file atomically via
+    /// [`xcr_secrets::write_owner_only_file`] (exclusive randomized temp + `0600`/owner-only ACL +
+    /// `fsync` + durable rename), eliminating predictable `.tmp` race/symlink hazards (`H11`).
     pub fn save(&self) {
         let Some(file) = &self.file else {
             return;
@@ -344,10 +412,7 @@ impl PeerBook {
                 format!("{} {source}\n", p.addr)
             })
             .collect();
-        let tmp = file.with_extension("tmp");
-        if xcr_durable_fs::write_synced(&tmp, text.as_bytes()).is_ok() {
-            let _ = xcr_durable_fs::rename_durably(&tmp, file);
-        }
+        let _ = xcr_secrets::write_owner_only_file(file, text.as_bytes());
     }
 
     /// How many peers each introducer supplied, for display and tests.
@@ -362,15 +427,57 @@ impl PeerBook {
     }
 }
 
+/// Maximum LAN nodes returned by a single [`find_nearby_nodes`] broadcast sweep (`M-1`).
+pub const MAX_NEARBY_NODES: usize = 32;
+/// Maximum UDP packets drained during a single [`find_nearby_nodes`] sweep (`M-1`).
+const MAX_NEARBY_RX_PACKETS: usize = 256;
+/// Maximum distinct ports probed in a single [`find_nearby_nodes`] sweep.
+const MAX_NEARBY_PROBE_PORTS: usize = 16;
+
+/// Validates a single LAN discovery reply (`M-1`):
+/// - Source IP MUST be strictly LAN / RFC 1918 / link-local / loopback (rejects all WAN/public IPs).
+/// - Source port MUST be non-zero and match one of the probed `ports`.
+/// - Frame MUST use explicit `XQ02`/`XCR1` `ClientRpcResponse` framing carrying `NodeRpcResponse::Peers`.
+pub(crate) fn accept_nearby_reply(
+    src: SocketAddr,
+    frame: &crate::WireFrame,
+    probed_ports: &[u16],
+) -> bool {
+    let src = crate::canonical_peer_addr(src);
+    if src.port() == 0
+        || !crate::discovery::is_lan_or_loopback_ip(src.ip())
+        || !probed_ports.contains(&src.port())
+    {
+        return false;
+    }
+    frame.channel == ChannelTag::ClientRpcResponse
+        && matches!(
+            NodeRpcResponse::decode(&frame.payload),
+            Some(NodeRpcResponse::Peers { .. })
+        )
+}
+
 /// Asks every node on the local network for introductions (an IPv4 broadcast to `ports`), and
-/// returns the ones that answered within `wait`. Some systems don't let an app broadcast (iOS
-/// without the multicast entitlement); then this finds nothing, and introductions come from
-/// elsewhere.
+/// returns up to [`MAX_NEARBY_NODES`] LAN/RFC1918/link-local nodes that answered within `wait`.
+///
+/// Uses explicit `XQ02`/`XCR1` `ChannelTag::ClientRpcRequest` framing (`GetPeers { limit: 0 }`)
+/// cleanly separated from `ChannelTag::P2p*` mesh traffic and from `LAN_RENDEZVOUS_PORT` (`9509`,
+/// `XCL1` multicast beacons), and strictly rejects non-LAN source IPs (`M-1`).
 pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
+    let probed_ports: Vec<u16> = ports
+        .iter()
+        .copied()
+        .filter(|&p| p != 0)
+        .take(MAX_NEARBY_PROBE_PORTS)
+        .collect();
+    if probed_ports.is_empty() || wait.is_zero() {
+        return Vec::new();
+    }
+    let read_timeout = wait.clamp(Duration::from_millis(10), Duration::from_millis(200));
     let Ok(mut ep) = DatagramEndpoint::bind(
         SocketAddr::from(([0, 0, 0, 0], 0)),
         0xc11e_0002,
-        Duration::from_millis(200),
+        read_timeout,
     ) else {
         return Vec::new();
     };
@@ -379,26 +486,26 @@ pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
     }
     // Asking for no peers: the answer itself shows a node is there.
     let payload = NodeRpcRequest::GetPeers { limit: 0 }.encode();
-    for port in ports {
+    for &port in &probed_ports {
         let _ = ep.send_1rtt_raw(
-            SocketAddr::from(([255, 255, 255, 255], *port)),
+            SocketAddr::from(([255, 255, 255, 255], port)),
             ChannelTag::ClientRpcRequest,
             &payload,
         );
     }
     let deadline = std::time::Instant::now() + wait;
     let mut found = Vec::new();
-    while std::time::Instant::now() < deadline {
+    let mut rx_packets = 0usize;
+    while std::time::Instant::now() < deadline
+        && found.len() < MAX_NEARBY_NODES
+        && rx_packets < MAX_NEARBY_RX_PACKETS
+    {
         let Ok((src, pkt)) = ep.recv_packet() else {
             continue;
         };
-        let f = pkt.frame;
-        let answered = f.channel == ChannelTag::ClientRpcResponse
-            && matches!(
-                NodeRpcResponse::decode(&f.payload),
-                Some(NodeRpcResponse::Peers { .. })
-            );
-        if answered && !found.contains(&src) {
+        rx_packets += 1;
+        let src = crate::canonical_peer_addr(src);
+        if accept_nearby_reply(src, &pkt.frame, &probed_ports) && !found.contains(&src) {
             found.push(src);
         }
     }
@@ -526,11 +633,14 @@ pub fn resolve_bootstrap_specs_bounded(
 }
 
 /// Default UDP ports probed via LAN broadcast (`255.255.255.255`) for `network`.
-/// Includes fallback ports so multiple nodes on the same host/LAN still auto-discover.
+///
+/// Mainnet (`9500, 9502, 9504`) and TestnetBeta (`9501, 9503, 9505`) use disjoint port sets so
+/// LAN discovery broadcasts never cross-talk across networks, and all are distinct from the
+/// multicast `XCL1` beacon port [`crate::LAN_RENDEZVOUS_PORT`] (`9509`).
 pub fn network_lan_discovery_ports(network: xcr_consensus::NetworkProfile) -> &'static [u16] {
     match network {
-        xcr_consensus::NetworkProfile::Mainnet => &[9500, 9502, 9503, 9504, 9505],
-        xcr_consensus::NetworkProfile::TestnetBeta => &[9501, 9502, 9503, 9504, 9505],
+        xcr_consensus::NetworkProfile::Mainnet => &[9500, 9502, 9504],
+        xcr_consensus::NetworkProfile::TestnetBeta => &[9501, 9503, 9505],
         xcr_consensus::NetworkProfile::LocalDevnet => &[],
     }
 }
@@ -682,7 +792,6 @@ mod tests {
     fn the_list_is_saved_and_failing_nodes_are_forgotten() {
         let dir = std::env::temp_dir().join(format!("xcr-wallet-peers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
         let file = dir.join("peers-testnet.txt");
         let seed = a("1.1.1.1:9501");
         let mine = a("8.8.8.77:9501");
@@ -699,9 +808,101 @@ mod tests {
             book.failed(a("9.9.9.1:9501"));
             book.failed(mine);
         }
-        let known: Vec<_> = PeerBook::open(Some(file), &[seed]).known();
+        let known: Vec<_> = PeerBook::open(Some(file.clone()), &[seed]).known();
         assert!(!known.iter().any(|(p, _)| *p == a("9.9.9.1:9501")));
         assert!(known.iter().any(|(p, _)| *p == mine));
+        // H11: saved peer file is owner-only and leaves no predictable `.tmp` file behind.
+        assert!(xcr_secrets::is_owner_only(&file));
+        assert!(!file.with_extension("tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_book_candidate_peers_orders_by_priority_and_tracks_succeeded_failed_h11() {
+        let seed = a("1.1.1.1:9501");
+        let p1 = a("8.8.8.1:9501");
+        let p2 = a("9.9.9.1:9501");
+        let p3 = a("149.112.112.9:9501");
+        let mut book = PeerBook::open(None, &[seed]);
+        book.add_by_hand(p1);
+        book.introduce(|_| Some(vec![p2, p3]));
+
+        // Pin p2 as succeeded -> p2 must appear first in `candidate_peers`, built-in seed last!
+        book.succeeded(p2);
+        let cands = book.candidate_peers(&[0x42; 32]);
+        assert_eq!(cands.first().copied(), Some(p2));
+        assert_eq!(cands.last().copied(), Some(seed));
+        assert_eq!(cands.len(), 4);
+
+        // Fail p2 once -> p2 drops behind healthy 0-failure peers (p1, p3), still ahead of seed.
+        book.failed(p2);
+        let cands_after_fail = book.candidate_peers(&[0x42; 32]);
+        assert_ne!(cands_after_fail[0], p2);
+        assert_eq!(cands_after_fail.last().copied(), Some(seed));
+        let pos_p2 = cands_after_fail.iter().position(|&x| x == p2).unwrap();
+        let pos_seed = cands_after_fail.iter().position(|&x| x == seed).unwrap();
+        assert!(pos_p2 < pos_seed);
+    }
+
+    #[test]
+    fn nearby_node_filter_rejects_public_wan_and_separates_network_ports_m1() {
+        let peers_frame = crate::WireFrame {
+            channel: ChannelTag::ClientRpcResponse,
+            payload: NodeRpcResponse::Peers { peers: Vec::new() }.encode(),
+        };
+        let wrong_channel = crate::WireFrame {
+            channel: ChannelTag::ShareDagGossip,
+            payload: peers_frame.payload.clone(),
+        };
+        let wrong_payload = crate::WireFrame {
+            channel: ChannelTag::ClientRpcResponse,
+            payload: NodeRpcResponse::AckShutdown.encode(),
+        };
+        let main_ports = network_lan_discovery_ports(xcr_consensus::NetworkProfile::Mainnet);
+        let test_ports = network_lan_discovery_ports(xcr_consensus::NetworkProfile::TestnetBeta);
+
+        // Mainnet and TestnetBeta LAN broadcast port sets are disjoint and don't collide with 9509.
+        assert!(main_ports.iter().all(|p| !test_ports.contains(p)));
+        assert!(!main_ports.contains(&crate::LAN_RENDEZVOUS_PORT));
+        assert!(!test_ports.contains(&crate::LAN_RENDEZVOUS_PORT));
+
+        // RFC 1918 / link-local / loopback sources on a probed port are accepted.
+        for ok in [
+            "192.168.1.20:9500",
+            "10.0.0.15:9502",
+            "172.16.4.9:9504",
+            "169.254.12.34:9500",
+            "127.0.0.1:9500",
+        ] {
+            assert!(
+                accept_nearby_reply(ok.parse().unwrap(), &peers_frame, main_ports),
+                "expected LAN source accepted: {ok}"
+            );
+        }
+
+        // Public WAN IPs, wrong ports, and wrong framing/channels are strictly rejected!
+        for bad in [
+            "8.8.8.8:9500",
+            "1.1.1.1:9500",
+            "203.0.113.5:9500",
+            "100.64.0.1:9500",
+            "192.168.1.20:9501", // Testnet port when probing Mainnet
+            "192.168.1.20:0",
+        ] {
+            assert!(
+                !accept_nearby_reply(bad.parse().unwrap(), &peers_frame, main_ports),
+                "expected non-LAN/wrong-port source rejected: {bad}"
+            );
+        }
+        assert!(!accept_nearby_reply(
+            "192.168.1.20:9500".parse().unwrap(),
+            &wrong_channel,
+            main_ports
+        ));
+        assert!(!accept_nearby_reply(
+            "192.168.1.20:9500".parse().unwrap(),
+            &wrong_payload,
+            main_ports
+        ));
     }
 }

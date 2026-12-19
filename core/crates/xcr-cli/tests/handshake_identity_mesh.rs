@@ -163,8 +163,8 @@ fn a_node_gives_a_session_only_to_a_proven_hybrid_identity() {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: PathBuf::from(dir),
             seed_peers: Vec::new(),
-            min_quorum_peers: 1,
-            epoch_interval: Duration::from_secs(60),
+            min_quorum_peers: NETWORK.min_genesis_quorum_peers(),
+            epoch_interval: Duration::from_millis(NETWORK.epoch_interval_ms()),
             rules: None,
         })
         .expect("run node");
@@ -290,7 +290,11 @@ fn a_node_gives_a_session_only_to_a_proven_hybrid_identity() {
 
     // 7. The session works: the node answers our `Hello` with its own, under the session keys.
     let hello = P2pMessage::Hello {
-        chain_id_hash: hello_chain_id_hash(NETWORK.chain_id(), NETWORK.run()),
+        chain_id_hash: hello_chain_id_hash(
+            NETWORK.chain_id(),
+            NETWORK.run(),
+            &NETWORK.genesis_hash(),
+        ),
         protocol_version: 1,
         max_known_version: 1,
         build_number: 0,
@@ -316,7 +320,12 @@ fn a_node_gives_a_session_only_to_a_proven_hybrid_identity() {
             node_said_hello = matches!(
                 P2pMessage::decode(&plain),
                 Some(P2pMessage::Hello { chain_id_hash, .. })
-                    if chain_id_hash == hello_chain_id_hash(NETWORK.chain_id(), NETWORK.run())
+                    if chain_id_hash
+                        == hello_chain_id_hash(
+                            NETWORK.chain_id(),
+                            NETWORK.run(),
+                            &NETWORK.genesis_hash(),
+                        )
             );
         }
     }

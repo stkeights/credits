@@ -42,10 +42,13 @@ pub fn issued_keys_path(dir: &Path, owner: &Address, network: &str) -> PathBuf {
     dir.join(format!("limited-keys-{}-{network}.txt", owner.short_hex()))
 }
 
-/// Reads the issued-key list (`<label>\t<public grant hex>` per line). Unreadable lines are
-/// skipped, so one bad line never hides the rest.
+/// Reads the issued-key list (`<label>\t<public grant hex>` per line) from an owner-only file.
+/// Unreadable lines are skipped, so one bad line never hides the rest.
 pub fn read_issued_keys(path: &Path) -> Vec<(String, LimitedKeyGrant)> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(raw) = xcr_sdk::owner_only::read_owner_only_file(path) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(raw) else {
         return Vec::new();
     };
     text.lines()
@@ -62,20 +65,31 @@ pub(super) fn append_issued_key(
     label: &str,
     grant: &LimitedKeyGrant,
 ) -> io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        xcr_sdk::owner_only::create_owner_only_dir(parent)?;
     }
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(
-        f,
-        "{}\t{}",
+    let mut lock_os = path.as_os_str().to_owned();
+    lock_os.push(".lock");
+    let lock_file = xcr_sdk::owner_only::open_or_create_lock_file(&PathBuf::from(lock_os))?;
+    lock_file.lock()?;
+
+    let mut buf = match xcr_sdk::owner_only::read_owner_only_file(path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    if !buf.is_empty() && !buf.ends_with(b"\n") {
+        buf.push(b'\n');
+    }
+    let line = format!(
+        "{}\t{}\n",
         url_encode(label),
         hex_encode(&grant.public_grant().to_bytes())
-    )
+    );
+    buf.extend_from_slice(line.as_bytes());
+    xcr_sdk::owner_only::write_owner_only_file(path, &buf)
 }
 
 pub(super) fn load_issued_keys(
@@ -157,17 +171,19 @@ pub(super) fn issue_limited_key(
         crate::recipient_shield::ShieldTo::nobody,
         crate::recipient_shield::ShieldTo::address,
     );
-    crate::recipient_shield::gate(&seed, &shield_to, max_spend).map_err(|e| e.to_string())?;
-    let entropy = xcr_crypto::os_random_32();
-    let grant = LimitedKeyGrant::issue(
+    crate::recipient_shield::gate(seed.as_bytes(), &shield_to, max_spend)
+        .map_err(|e| e.to_string())?;
+    let mut entropy = xcr_crypto::os_random_32();
+    let grant_res = LimitedKeyGrant::issue(
         &crate::cli_chain(),
-        &seed,
+        seed.as_bytes(),
         max_spend,
         allowed,
         ctx.now_unix.saturating_add(valid_for_secs),
         entropy,
-    )
-    .map_err(str::to_owned)?;
+    );
+    xcr_sdk::zeroize_bytes(&mut entropy);
+    let grant = grant_res.map_err(str::to_owned)?;
     let owner = grant.owner;
     append_issued_key(
         &issued_keys_path(ctx.dir, &owner, ctx.network),
@@ -180,7 +196,7 @@ pub(super) fn issue_limited_key(
         label: label.to_owned(),
         uri: grant.to_uri(),
     });
-    view.limited_keys = load_issued_keys(ctx, &seed, false);
+    view.limited_keys = load_issued_keys(ctx, seed.as_bytes(), false);
     Ok(format!(
         "Limited key \"{label}\" is ready. Copy it to the app now: it isn't shown again."
     ))
@@ -192,7 +208,7 @@ pub(super) fn revoke_limited_key(
     session_id: Hash32,
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
-    let owner = xcr_sdk::account_keypair(&seed).address();
+    let owner = xcr_sdk::account_keypair(seed.as_bytes()).address();
     let Some((label, grant)) = read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
         .into_iter()
         .find(|(_, g)| g.session_id == session_id)
@@ -200,7 +216,7 @@ pub(super) fn revoke_limited_key(
         return Err("This wallet didn't issue that key.".into());
     };
     let (_, actor_pubkey, actor_signature_bytes) =
-        sign_limited_key_revoke(&crate::cli_chain(), &seed, &session_id);
+        sign_limited_key_revoke(&crate::cli_chain(), seed.as_bytes(), &session_id);
     let res = rpc_call(
         ctx.node,
         &NodeRpcRequest::ExecuteLimitedKey {
@@ -210,7 +226,7 @@ pub(super) fn revoke_limited_key(
             spend_id: Hash32::ZERO,
             recipient: Address::default(),
             amount: Amount::ZERO,
-            fee: Amount::ZERO,
+            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
             spend_salt: [0u8; 16],
             actor_pubkey,
             actor_signature_bytes,
@@ -226,7 +242,7 @@ pub(super) fn revoke_limited_key(
     {
         view.new_limited_key = None;
     }
-    view.limited_keys = load_issued_keys(ctx, &seed, true);
+    view.limited_keys = load_issued_keys(ctx, seed.as_bytes(), true);
     Ok(format!(
         "\"{label}\" is revoked. It can't spend anything more."
     ))

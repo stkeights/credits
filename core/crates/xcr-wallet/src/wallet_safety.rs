@@ -54,7 +54,7 @@ use xcr_sdk::{
 pub const MAX_ALERTS: usize = 50;
 
 /// An unexplained drop in balance smaller than this is a fee, not worth an alert.
-pub const QUIET_OUTFLOW_BITS: u64 = 10 * MIN_BASE_FEE_BITS;
+pub const QUIET_OUTFLOW_BITS: u128 = 10 * MIN_BASE_FEE_BITS;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -388,8 +388,12 @@ mod tests {
     fn review_notes_flag_new_known_and_look_alike_recipients() {
         let maya = format!("9f2{}b7e", "c".repeat(58));
         let lookalike = format!("9f2{}b7e", "d".repeat(58));
-        let maya_text =
-            xcr_crypto::format_payable_address(&xcr_crypto::parse_payable_address(&maya).unwrap());
+        let maya_text = xcr_crypto::format_payable_address(&Address::from_bytes(
+            xcr_sdk::decode_hex_32(&maya).unwrap(),
+        ));
+        let lookalike = xcr_crypto::format_payable_address(&Address::from_bytes(
+            xcr_sdk::decode_hex_32(&lookalike).unwrap(),
+        ));
         let mut v = SafetyView::default();
         apply(
             SafetyAction::AddContact {

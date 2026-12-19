@@ -88,7 +88,7 @@ pub fn execute_vault_rpc(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     active_epoch: EpochId,
     now_unix: u64,
     rules: &ProtocolRules,
@@ -96,7 +96,7 @@ pub fn execute_vault_rpc(
     if !is_vault_request(req) {
         return Ok(None);
     }
-    crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+    let mut out = crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
         let Some(outcome) = xcr_state_transition::inheritance::execute_at_epoch(
             chain,
@@ -109,7 +109,11 @@ pub fn execute_vault_rpc(
         };
         let (resp, mutated) = crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
         Ok(Some((resp, mutated, Vec::new())))
-    })
+    })?;
+    if let Some((ref mut resp, mutated, _)) = out {
+        crate::refresh_receipt_state_root(resp, mutated, ledger);
+    }
+    Ok(out)
 }
 
 /// Releases any queued Safety Vault withdrawals whose cooling window has elapsed

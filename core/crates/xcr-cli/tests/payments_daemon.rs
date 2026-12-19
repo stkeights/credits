@@ -131,7 +131,7 @@ fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -199,18 +199,18 @@ fn limited_key_issue_spend_list_and_revoke() {
         ),
         "{spend:?}"
     );
-    assert_eq!(
-        balance(&alice, node),
-        alice_start
-            .checked_sub(xcr(2).saturating_add(fee()))
-            .unwrap()
-    );
+    let paid_fee = alice_start
+        .checked_sub(balance(&alice, node))
+        .unwrap()
+        .checked_sub(xcr(2))
+        .unwrap();
+    assert!(paid_fee >= fee(), "paid_fee={paid_fee:?}");
     assert_eq!(balance(&shop, node), shop_start.saturating_add(xcr(2)));
 
     // The wallet's list shows what was spent.
     run(PaymentsAction::RefreshLimitedKeys, &ctx, &mut view).unwrap();
-    // The fee counts toward the limit: the key cost Alice 2 XCR plus the fee.
-    let used = xcr(2).saturating_add(fee());
+    // The fee counts toward the limit: the key cost Alice 2 XCR plus the weight-scaled fee.
+    let used = xcr(2).saturating_add(paid_fee);
     assert_eq!(view.limited_keys[0].spent, Some(used));
     assert_eq!(view.limited_keys[0].status(now()), KeyStatus::Active);
     assert_eq!(
@@ -308,7 +308,7 @@ fn covered_fee_request_settles_only_when_someone_covers_it() {
 
     // Whoever holds the request can't make Alice pay the fee: without a cover, or with any fee,
     // it's refused, because the one-off key's limit is the payment itself.
-    for fee_bits in [MIN_BASE_FEE_BITS, 1_000_000] {
+    for fee_bits in [MIN_BASE_FEE_BITS, xcr(1).bits()] {
         let resp = rpc_call(
             node,
             &NodeRpcRequest::ExecuteLimitedKey {
@@ -357,10 +357,8 @@ fn covered_fee_request_settles_only_when_someone_covers_it() {
         alice_start.checked_sub(xcr(3)).unwrap()
     );
     assert_eq!(balance(&shop, node), shop_start.saturating_add(xcr(3)));
-    assert_eq!(
-        balance(&helper, node),
-        helper_start.checked_sub(fee()).unwrap()
-    );
+    let covered_fee = helper_start.checked_sub(balance(&helper, node)).unwrap();
+    assert!(covered_fee >= fee(), "covered_fee={covered_fee:?}");
 
     // Covering it twice doesn't pay twice.
     assert!(
@@ -373,7 +371,7 @@ fn covered_fee_request_settles_only_when_someone_covers_it() {
     );
     assert_eq!(
         balance(&helper, node),
-        helper_start.checked_sub(fee()).unwrap()
+        helper_start.checked_sub(covered_fee).unwrap()
     );
     assert_eq!(
         balance(&alice, node),
@@ -469,10 +467,12 @@ fn presigned_transfer_prepared_signed_offline_and_sent_later() {
         &mut view,
     )
     .unwrap();
-    assert_eq!(
-        balance(&alice, node),
-        alice_mid.checked_sub(xcr(4).saturating_add(fee())).unwrap()
-    );
+    let presigned_fee = alice_mid
+        .checked_sub(balance(&alice, node))
+        .unwrap()
+        .checked_sub(xcr(4))
+        .unwrap();
+    assert!(presigned_fee >= fee(), "presigned_fee={presigned_fee:?}");
     assert_eq!(balance(&bob, node), bob_mid.saturating_add(xcr(4)));
 
     // It can't be sent twice.
@@ -546,10 +546,41 @@ fn local_currency_invoice_is_paid_at_the_reference_price() {
     // The keys come from the wallet's seed on the network the CLI runs for.
     let payer_seed = xcr_cli::cli_keys_seed(&payer_seed);
     let (cafe_addr, _) = cli_init_wallet(&WalletFile::new(&cafe), [0xCA; 32], node).unwrap();
-    let reporters: Vec<PathBuf> = (0..3u8)
+    // Seven oracle reporters, each funded above the 100 XCR reporter bond (`ORACLE_REPORTER_BOND_BITS`)
+    // so both `SubmitPriceReport` and the 7-reporter quorum (`MIN_ORACLE_QUORUM`) succeed.
+    let reporters: Vec<PathBuf> = (0..7u8)
         .map(|i| {
             let w = dir.join(format!("reporter{i}.wallet"));
-            cli_init_wallet(&WalletFile::new(&w), [0x90 + i; 32], node).unwrap();
+            let (rep_addr, _) =
+                cli_init_wallet(&WalletFile::new(&w), [0x90 + i; 32], node).unwrap();
+            let rep_hex = hex(&rep_addr);
+            for d in 0..5u8 {
+                let donor = dir.join(format!("donor_{i}_{d}.wallet"));
+                let mut donor_seed = [0u8; 32];
+                donor_seed[0] = 0xD0;
+                donor_seed[1] = i;
+                donor_seed[2] = d;
+                cli_init_wallet(&WalletFile::new(&donor), donor_seed, node).unwrap();
+                let resp = xcr_cli::cli_parallel_lane_pay(
+                    &WalletFile::new(&donor),
+                    &rep_hex,
+                    1,
+                    xcr(19),
+                    node,
+                )
+                .unwrap();
+                assert!(
+                    matches!(
+                        resp,
+                        NodeRpcResponse::ContractReceipt { accepted: true, .. }
+                    ),
+                    "donor top-up failed: {resp:?}"
+                );
+            }
+            assert!(
+                balance(&w, node) >= xcr(105),
+                "reporter {i} underfunded for 100 XCR bond"
+            );
             w
         })
         .collect();
@@ -582,9 +613,18 @@ fn local_currency_invoice_is_paid_at_the_reference_price() {
     .unwrap_err();
     assert!(none.contains("Nobody reports a USD price"), "{none}");
 
-    // Three reporters: the trimmed median is 2.50 USD per XCR.
+    // Seven reporters: the trimmed median is 2.50 USD per XCR.
     let t0 = now();
-    for (w, micros) in reporters.iter().zip([2_400_000u64, 2_500_000, 2_600_000]) {
+    let initial_prices = [
+        2_400_000u64,
+        2_500_000,
+        2_500_000,
+        2_500_000,
+        2_500_000,
+        2_500_000,
+        2_600_000,
+    ];
+    for (w, micros) in reporters.iter().zip(initial_prices) {
         let r = xcr_cli::cli_submit_price_report(&WalletFile::new(w), "USD/XCR", micros, t0, node)
             .unwrap();
         assert!(
@@ -602,9 +642,9 @@ fn local_currency_invoice_is_paid_at_the_reference_price() {
     .unwrap();
     let q = view.local_quote.clone().unwrap();
     assert_eq!(q.price_micros, 2_500_000);
-    assert_eq!(q.reporters, 3);
+    assert_eq!(q.reporters, 7);
     assert_eq!(q.xcr_due, xcr(6));
-    assert_eq!(q.max_xcr, Amount::from_bits(6_120_000));
+    assert_eq!(q.max_xcr, Amount::from_chips(612).unwrap());
 
     let (payer_start, cafe_start) = (balance(&payer, node), balance(&cafe, node));
     run(
@@ -617,20 +657,21 @@ fn local_currency_invoice_is_paid_at_the_reference_price() {
     )
     .unwrap();
     assert_eq!(balance(&cafe, node), cafe_start.saturating_add(xcr(6)));
-    assert_eq!(
-        balance(&payer, node),
-        payer_start
-            .checked_sub(xcr(6).saturating_add(fee()))
-            .unwrap()
-    );
+    let pay_fee = payer_start
+        .checked_sub(balance(&payer, node))
+        .unwrap()
+        .checked_sub(xcr(6))
+        .unwrap();
+    assert!(pay_fee >= fee(), "pay_fee={pay_fee:?}");
 
-    // The price falls to 1.00 USD per XCR: $15 is now 15 XCR, more than the 6.12 XCR the payer
-    // agreed to, so the payment is refused and nothing moves.
+    // The price falls 10% (within the 15% circuit breaker) to 2.25 USD per XCR: $15 is now
+    // 6.666... XCR, more than the 6.12 XCR the payer agreed to, so the payment is refused and
+    // nothing moves.
     for w in &reporters {
         let r = xcr_cli::cli_submit_price_report(
             &WalletFile::new(w),
             "USD/XCR",
-            1_000_000,
+            2_250_000,
             t0 + 60,
             node,
         )

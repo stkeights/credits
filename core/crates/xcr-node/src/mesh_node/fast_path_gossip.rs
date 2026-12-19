@@ -88,18 +88,21 @@ impl NodeState {
                                 }
                             }
                             self.vote_reissue_guard.insert(key, now);
-                            self.vote_queue.push(QueuedVote {
-                                reply_to: Some(src),
-                                request_id,
-                                tx_id: tx.id,
-                            });
-                            self.vote_queue_since.get_or_insert(now);
-                            self.maybe_issue_relay_ack(
-                                src,
-                                xcr_ponc::RelayTrafficKind::FastPayment,
-                                1,
-                                &tx.id,
-                            );
+                            if self.push_vote_queue(
+                                QueuedVote {
+                                    reply_to: Some(src),
+                                    request_id,
+                                    tx_id: tx.id,
+                                },
+                                now,
+                            ) {
+                                self.maybe_issue_relay_ack(
+                                    src,
+                                    xcr_ponc::RelayTrafficKind::FastPayment,
+                                    1,
+                                    &tx.id,
+                                );
+                            }
                         }
                     }
                 } else if let Some(slot) = fast_path_slot(&tx) {
@@ -135,10 +138,11 @@ impl NodeState {
                                 .copied()
                                 .unwrap_or(Amount::ZERO);
                             let already_spent = local_amt.is_zero()
-                                && self.ledger.spent_nullifiers.contains(&domain_hash(
-                                    "XCR.STEALTH.CLAIM_NULL.V1",
-                                    &[input_one_time_address.as_bytes()],
-                                ));
+                                && self.ledger.spent_nullifiers.contains(
+                                    &xcr_state_transition::fast_pay::stealth_claim_nullifier_v1(
+                                        input_one_time_address,
+                                    ),
+                                );
                             if local_amt < *input_amount && !already_spent {
                                 let _ = send_encrypted(
                                     &mut self.endpoint,
@@ -167,7 +171,7 @@ impl NodeState {
                             false,
                             min_fee_bits,
                             self.active_epoch,
-                            self.seal.last_seal_time_unix / 86_400,
+                            xcr_state_transition::day_index(self.seal.last_seal_time_unix),
                             self.payment_guards.frozen_in(self.active_epoch),
                             self.payment_guards.frozen_stealth_in(self.active_epoch),
                         )
@@ -178,18 +182,21 @@ impl NodeState {
                         {
                             self.non_equivocation_locks.insert(slot, tx.id);
                             self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
-                            self.vote_queue.push(QueuedVote {
-                                reply_to: Some(src),
-                                request_id,
-                                tx_id: tx.id,
-                            });
-                            self.vote_queue_since.get_or_insert_with(Instant::now);
-                            self.maybe_issue_relay_ack(
-                                src,
-                                xcr_ponc::RelayTrafficKind::FastPayment,
-                                1,
-                                &tx.id,
-                            );
+                            if self.push_vote_queue(
+                                QueuedVote {
+                                    reply_to: Some(src),
+                                    request_id,
+                                    tx_id: tx.id,
+                                },
+                                Instant::now(),
+                            ) {
+                                self.maybe_issue_relay_ack(
+                                    src,
+                                    xcr_ponc::RelayTrafficKind::FastPayment,
+                                    1,
+                                    &tx.id,
+                                );
+                            }
                         } else if let Some(waiters) = self.in_flight_peer_votes.get_mut(&tx.id) {
                             if waiters.len() < 64 && !waiters.contains(&(src, request_id)) {
                                 waiters.push((src, request_id));
@@ -210,6 +217,7 @@ impl NodeState {
                                     sender,
                                     value_commitment,
                                     bulletproof_672,
+                                    signature_preverified: true,
                                 })
                                 .is_ok()
                             {
@@ -266,6 +274,7 @@ impl NodeState {
                 &mut self.non_equivocation_locks,
                 &mut self.unsettled_fee_bits,
                 &mut self.endpoint,
+                &mut self.rpc_rate_limiter,
                 &mut self.sessions,
                 &self.rules,
             )? {
@@ -379,14 +388,22 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
+            let now = Instant::now();
+            if !self.p2p_request_budget.allow_request(src, now) {
+                return Ok(Flow::Continue);
+            }
             for id in missing_tx_ids.into_iter().take(24) {
                 if let Some(stored) = self.commit_tracker.by_id.get(&id).cloned() {
-                    let _ = send_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                    let reply = stored.to_message();
+                    if !self.p2p_request_budget.allow_response_bytes(
                         src,
-                        &stored.to_message(),
-                    );
+                        reply.encoded_size_hint(),
+                        false,
+                        now,
+                    ) {
+                        break;
+                    }
+                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
                 }
             }
         }
@@ -402,16 +419,24 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
+            let now = Instant::now();
+            if !self.p2p_request_budget.allow_request(src, now) {
+                return Ok(Flow::Continue);
+            }
             for n in from_nonce..from_nonce.saturating_add(16) {
                 if let Some(&id) = self.commit_tracker.by_sender_nonce.get(&(sender, n))
                     && let Some(stored) = self.commit_tracker.by_id.get(&id)
                 {
-                    let _ = send_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                    let reply = stored.to_message();
+                    if !self.p2p_request_budget.allow_response_bytes(
                         src,
-                        &stored.to_message(),
-                    );
+                        reply.encoded_size_hint(),
+                        false,
+                        now,
+                    ) {
+                        break;
+                    }
+                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
                 } else {
                     break;
                 }

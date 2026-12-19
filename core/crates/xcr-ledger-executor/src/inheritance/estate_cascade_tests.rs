@@ -50,7 +50,7 @@ use xcr_primitives::{AccountState, LegacySplitPolicy, MIN_BASE_FEE_BITS};
 
 const WINDOW: u64 = 10;
 
-fn credits(n: u64) -> Amount {
+fn credits(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -81,6 +81,15 @@ impl Estate {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
+        ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: credits(10_000),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         let owner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x61; 32]);
         let spouse = StealthKeypair::from_seed(&[0x62; 32]);
         let friend = StealthKeypair::from_seed(&[0x63; 32]);
@@ -96,6 +105,7 @@ impl Estate {
                 .unwrap();
         }
         let policy = LegacySplitPolicy {
+            version: xcr_primitives::LEGACY_POLICY_VERSION_V1,
             owner: owner.address(),
             allocations: vec![
                 build_stealth_legacy_allocation(&spouse.meta_address(), 5_000, "", &[0x71; 32])
@@ -170,10 +180,17 @@ impl Estate {
             claimant_pubkey: claimant.public_key(),
             spend_pub: heir.meta_address().spend_pub,
             stealth_tweak,
-            claim_signature: heir.sign_claim(&crate::test_chain(), &dest, &claimant.address()),
+            claim_signature: heir
+                .sign_claim(
+                    &crate::test_chain(),
+                    &dest,
+                    &claimant.address(),
+                    &stealth_tweak,
+                )
+                .to_bytes(),
         };
         let mut reserved = BTreeMap::from([(dest, self.utxo(&dest))]);
-        let mut fees = 0i64;
+        let mut fees = 0i128;
         let (_, mutated, _) = crate::account_ops::execute_account_rpc(
             &crate::test_chain(),
             &req,
@@ -194,7 +211,7 @@ impl Estate {
     fn held_claim(&mut self, claim_id: Hash32) -> bool {
         let (actor, actor_pubkey, _, signature_bytes) =
             sign_held_payment_claim(&crate::test_chain(), &self.charity_seed, &claim_id);
-        let mut fees = 0i64;
+        let mut fees = 0i128;
         let (_, mutated) = crate::execute_pools_rpc_at(
             &crate::test_chain(),
             &NodeRpcRequest::ClaimOrReclaimHeldPayment {

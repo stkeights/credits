@@ -34,74 +34,28 @@
 
 //! What a Mainnet node does with a Bitcoin genesis proof (`xcr_consensus::btc_genesis`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Bitcoin genesis-proof verification and canonical crossing-block
+//!   selection fix the Mainnet `Epoch 0` seed; unilateral edits unlock divergent chains. Pure
+//!   frozen consensus logic now delegates to `xcr_epoch_kernel::genesis_unlock` in `xcr-protocol`.
+//!
 //! A node in genesis standby unlocks `Epoch 0` from the first proof that verifies. From then on
 //! its seed is fixed: a later proof is compared with what the node already has and never
 //! replaces it. Since every proof that verifies selects the same Bitcoin block, the first one a
 //! node sees is as good as any other.
 
-use xcr_consensus::{BitcoinGenesisChainProof, GenesisCrossing, VerifiableGenesisBeacon};
-use xcr_primitives::Hash32;
-
-/// The proof a node unlocked `Epoch 0` with, kept to hand to peers still in standby.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GenesisUnlock {
-    /// The proof in its shortest form (`BitcoinGenesisChainProof::canonical`).
-    pub proof: BitcoinGenesisChainProof,
-    /// Hash of the Bitcoin block the proof selects.
-    pub crossing_hash: Hash32,
-}
-
-/// What a verified genesis proof means for the node it was given to.
-#[derive(Debug, PartialEq, Eq)]
-pub enum GenesisProofVerdict {
-    /// The node was in standby: start `Epoch 0` from `beacon` and keep `unlock`.
-    Unlock {
-        beacon: VerifiableGenesisBeacon,
-        crossing: GenesisCrossing,
-        unlock: GenesisUnlock,
-    },
-    /// The node had already left standby, so the proof changes nothing. `same_block` is `false`
-    /// when the node knows which Bitcoin block it started from and the proof selects another.
-    AlreadyUnlocked { same_block: bool },
-}
-
-/// Verifies `proof` and decides what it does to a node.
-///
-/// `verify` is `VerifiableGenesisBeacon::from_mainnet_bitcoin_chain` in the node, which has no
-/// other verifier; tests pass one built on a synthetic checkpoint. A proof that fails to verify
-/// is an error whether or not the node is in standby, so the caller can say why.
-pub fn judge_genesis_proof(
-    standby_locked: bool,
-    unlocked: Option<&GenesisUnlock>,
-    proof: &BitcoinGenesisChainProof,
-    verify: impl FnOnce(
-        &BitcoinGenesisChainProof,
-    ) -> Result<(VerifiableGenesisBeacon, GenesisCrossing), &'static str>,
-) -> Result<GenesisProofVerdict, &'static str> {
-    let (beacon, crossing) = verify(proof)?;
-    if !standby_locked {
-        return Ok(GenesisProofVerdict::AlreadyUnlocked {
-            same_block: unlocked.is_none_or(|u| u.crossing_hash == crossing.block_hash),
-        });
-    }
-    Ok(GenesisProofVerdict::Unlock {
-        beacon,
-        crossing,
-        unlock: GenesisUnlock {
-            proof: proof.canonical(&crossing),
-            crossing_hash: crossing.block_hash,
-        },
-    })
-}
-
+pub use xcr_epoch_kernel::genesis_unlock::{
+    GenesisProofVerdict, GenesisUnlock, judge_genesis_proof, judge_mainnet_genesis_proof,
+};
 pub use xcr_p2p::btc_genesis_fetch::genesis_chain_candidate_from_headers_reply;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use xcr_consensus::{
-        BitcoinCheckpoint, BitcoinHeaderRules, GENESIS_CROSSING_CONFIRMATIONS,
-        MAINNET_GENESIS_UNIX, MAX_GENESIS_CHAIN_HEADERS, bitcoin_sha256d,
+        BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules,
+        GENESIS_CROSSING_CONFIRMATIONS, GenesisCrossing, MAINNET_GENESIS_UNIX,
+        MAX_GENESIS_CHAIN_HEADERS, VerifiableGenesisBeacon, bitcoin_sha256d,
     };
 
     const G: u64 = MAINNET_GENESIS_UNIX;

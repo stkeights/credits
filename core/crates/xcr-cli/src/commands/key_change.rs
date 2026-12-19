@@ -39,7 +39,7 @@
 use xcr_cli::key_change::{cli_change_account_key, cli_key_record, cli_register_escape_key};
 use xcr_p2p::NodeRpcResponse;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 fn print_receipt(what: &str, resp: NodeRpcResponse) {
     match resp {
@@ -50,7 +50,7 @@ fn print_receipt(what: &str, resp: NodeRpcResponse) {
             message,
             ..
         } => {
-            println!("{what} : {message}");
+            println!("{what} : {}", clean_term(&message));
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }

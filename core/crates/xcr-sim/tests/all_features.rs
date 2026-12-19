@@ -36,9 +36,9 @@
 
 use xcr_consensus::work_credit::MICRO_SCALE;
 use xcr_consensus::{
-    HOLDER_REFUSAL_BPS, KeyRotationRules, MAINNET_GENESIS_UNIX, MAX_CLOCK_STEP_PER_EPOCH_SECS,
-    NetworkProfile, RuleSchedule, StateHygieneRules, WorkPerCreditEma, holder_snapshot_epoch,
-    holders_refuse,
+    HOLDER_REFUSAL_BPS, KeyRotationRules, MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX,
+    MAX_CLOCK_STEP_PER_EPOCH_SECS, NetworkProfile, RuleSchedule, StateHygieneRules,
+    WorkPerCreditEma, holder_snapshot_epoch, holders_refuse,
 };
 use xcr_ponc::{
     EDGE_RELAY_ACTIVATED, PHI_GENESIS_BPS, PHI_HARD_CAP_BPS, edge_relay_accepted,
@@ -68,7 +68,7 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
     let uncapped = Scenario::BurnOutrunsIssuance.demand_bits(0);
     let one_epoch_burn = FeeSplit::compute(Amount::from_bits(uncapped)).burned.bits();
     assert_eq!(one_epoch_burn, 15 * BITS_PER_CREDIT);
-    let slack = u128::from(one_epoch_burn);
+    let slack = one_epoch_burn;
     let floor_bps = u128::from(TEST_SUPPLY_FLOOR_BPS);
 
     let initial_low = DynamicFeeController::new_elastic_1bit_floor()
@@ -87,26 +87,43 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
     let first_archival_year = dormancy.div_ceil(EPOCHS_PER_YEAR);
 
     const {
-        assert!(!EDGE_RELAY_ACTIVATED);
+        assert!(EDGE_RELAY_ACTIVATED);
         assert!(PHI_GENESIS_BPS <= PHI_HARD_CAP_BPS);
+        assert!(BITS_PER_CREDIT == 1_000_000_000_000);
+        assert!(MIN_BASE_FEE_BITS == 10_000_000);
+        assert!(MAINNET_GENESIS_UNIX == 1_798_761_600);
     }
-    assert!(!edge_relay_accepted());
+    assert_eq!(MAINNET_GENESIS_ISO8601, "2027-01-01T00:00:00Z");
+    assert_eq!(NetworkProfile::Mainnet.chain_id(), "xcr-mainnet-2027");
+    assert!(edge_relay_accepted());
     assert_eq!(PHI_HARD_CAP_BPS, 5_000);
     let (capped, rest) = split_reward_pools(10_000, PHI_HARD_CAP_BPS.saturating_add(1));
     assert_eq!(capped + rest, 10_000);
-    assert!(u128::from(capped) * 2 <= 10_000);
+    assert!(capped * 2 <= 10_000);
 
-    assert_eq!(
-        schedule.rules_at(EpochId(0)).min_base_fee_bits,
-        MIN_BASE_FEE_BITS
-    );
-    assert!(!schedule.shielded_pool_deposits_scheduled());
-    assert!(!schedule.rules_at(EpochId(u64::MAX)).shielded_pool_deposits);
-    assert_eq!(
-        schedule.rules_at(EpochId(0)).key_rotation,
-        KeyRotationRules::OFF
-    );
-    assert!(!schedule.rules_at(EpochId(0)).demo_fiat_mediator_enabled);
+    let genesis = *schedule.rules_at(EpochId(0));
+    assert_eq!(genesis.min_base_fee_bits, MIN_BASE_FEE_BITS);
+    assert!(genesis.hybrid_accounts_only);
+    assert!(!genesis.polls_enabled);
+    assert!(!genesis.demo_fiat_mediator_enabled);
+    assert!(genesis.recursive_zk_fold_enabled);
+    assert!(genesis.dynamic_ponc_difficulty);
+    assert!(genesis.stateless_guardian_keys);
+    assert!(genesis.pool_note_eras);
+    assert!(genesis.seal_time_cap);
+    assert!(genesis.shielded_pool_deposits);
+    assert!(genesis.records_release_handover);
+    assert!(genesis.fast_pool_spends);
+    assert!(genesis.supply_line);
+    assert!(genesis.elastic_fee_rooms);
+    assert!(genesis.cohort_committee_rotation);
+    assert!(genesis.edge_relay_rewards);
+    assert!(genesis.certified_bft_dag_ordering);
+    assert!(genesis.records_work_rate);
+    assert!(genesis.median_seal_clock);
+    assert!(schedule.shielded_pool_deposits_scheduled());
+    assert!(schedule.rules_at(EpochId(u64::MAX)).shielded_pool_deposits);
+    assert_eq!(genesis.key_rotation, KeyRotationRules::DEPLOYMENT);
     assert_eq!(MICRO_SCALE, 1_000_000);
     let mut spike = WorkPerCreditEma::new(MICRO_SCALE);
     let before_spike = spike.rate_micros();
@@ -119,8 +136,10 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
 
     let per_year = u128::from(EPOCHS_PER_YEAR) * u128::from(MAX_CLOCK_STEP_PER_EPOCH_SECS);
     let mut previous_high = MIN_BASE_FEE_BITS;
+    let mut cumulative_fees = 0u128;
 
     for (row, money_row) in rows.iter().zip(money.iter()) {
+        cumulative_fees = cumulative_fees.saturating_add(row.fees_bits);
         assert_eq!(row.minted_bits, money_row.minted_bits);
         assert_eq!(row.burned_bits, money_row.burned_bits);
         assert_eq!(row.pool_bits, money_row.pool_bits);
@@ -129,13 +148,10 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
         assert_eq!(row.guarded_epochs, money_row.guarded_epochs);
         assert_eq!(
             row.minted_bits,
-            row.burned_bits + u128::from(row.pool_bits) + u128::from(row.circulating_bits)
+            row.burned_bits + row.pool_bits + row.circulating_bits
         );
         assert_eq!(row.state_total_bits, row.minted_bits - row.burned_bits);
-        assert_eq!(
-            row.state_total_bits,
-            u128::from(row.pool_bits) + u128::from(row.circulating_bits)
-        );
+        assert_eq!(row.state_total_bits, row.pool_bits + row.circulating_bits);
 
         let supply = row.minted_bits - row.burned_bits;
         assert!(
@@ -144,8 +160,8 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
             row.year
         );
 
-        assert!(!row.edge_relay_activated);
-        assert_eq!(row.relay_rewards_bits, 0);
+        assert!(row.edge_relay_activated);
+        assert_eq!(row.relay_rewards_bits, row.relay_at_genesis_phi_bits);
         assert!(row.relay_at_genesis_phi_bits.saturating_mul(2) <= row.fees_bits);
         assert!(row.relay_at_hard_cap_bits.saturating_mul(2) <= row.fees_bits);
         assert!(row.relay_at_genesis_phi_bits <= row.relay_at_hard_cap_bits);
@@ -161,15 +177,15 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
         assert_eq!(row.fee_floor_epochs_checked, EPOCHS_PER_YEAR);
 
         let expected_archival = if row.year >= first_archival_year {
-            u128::from(row.year - first_archival_year + 1) * u128::from(BITS_PER_CREDIT)
+            u128::from(row.year - first_archival_year + 1) * BITS_PER_CREDIT
         } else {
             0
         };
         assert_eq!(row.archival_labeled_bits, expected_archival);
-        assert!(row.archival_labeled_bits <= u128::from(row.circulating_bits));
+        assert!(row.archival_labeled_bits <= row.circulating_bits);
         assert_eq!(row.archival_coin_delta_bits, 0);
         assert_eq!(
-            u128::from(row.key_bundles_evicted) * u128::from(BITS_PER_CREDIT),
+            u128::from(row.key_bundles_evicted) * BITS_PER_CREDIT,
             row.archival_labeled_bits
         );
 
@@ -189,8 +205,8 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
             holder_snapshot_epoch(EpochId(row.year * EPOCHS_PER_YEAR)).0
         );
 
-        assert_eq!(row.shielded_pool_balance_bits, 0);
-        assert!(!row.shielded_deposits_open);
+        assert_eq!(row.shielded_pool_balance_bits, cumulative_fees);
+        assert!(row.shielded_deposits_open);
 
         assert_eq!(
             u128::from(row.clock_unix),
@@ -210,7 +226,7 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
         assert_eq!(row.view_tag_coin_delta_bits, 0);
         assert_eq!(row.transport_coin_delta_bits, 0);
         assert_eq!(row.reserves_coin_delta_bits, 0);
-        assert!(!row.key_rotation_enabled);
+        assert!(row.key_rotation_enabled);
         assert_eq!(row.key_rotation_balance_delta_bits, 0);
     }
 

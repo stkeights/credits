@@ -38,7 +38,7 @@ use xcr_cli::{cli_presigned_broadcast, cli_presigned_prepare, cli_presigned_prep
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli presigned-prepare`.
 pub(crate) fn cmd_presigned_prepare(opts: &CliOpts) {
@@ -96,12 +96,15 @@ pub(crate) fn cmd_presigned_broadcast(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("Pre-signed transfer settled: {accepted} ({message})");
+            println!(
+                "Pre-signed transfer settled: {accepted} ({})",
+                clean_term(&message)
+            );
             println!("Paid Amount    : {}", amount.format_symbolic());
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("presigned-broadcast failed: {e}")),
     };
 }

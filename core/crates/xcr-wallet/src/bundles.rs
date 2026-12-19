@@ -169,22 +169,24 @@ pub fn cli_execute_bundle_ops_with_seed(
             )?;
         }
     }
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
-        sign_bundle(&crate::cli_chain(), seed, ops, max_xcr_debit, fee, salt)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::ExecuteBundle {
-            batch_id,
-            sender,
-            sender_pubkey,
-            ops_bytes,
-            max_xcr_debit,
-            fee,
-            salt,
-            signature_bytes,
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
+                sign_bundle(&crate::cli_chain(), seed, ops, max_xcr_debit, fee, salt)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            Ok::<_, io::Error>(NodeRpcRequest::ExecuteBundle {
+                batch_id,
+                sender,
+                sender_pubkey,
+                ops_bytes,
+                max_xcr_debit,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }

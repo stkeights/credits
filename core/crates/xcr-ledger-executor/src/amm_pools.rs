@@ -75,7 +75,7 @@ pub fn execute_amm_pools_rpc_at(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<Option<(NodeRpcResponse, bool)>> {

@@ -94,14 +94,26 @@ fn child_peer_entrypoint() -> bool {
         .filter(|s| !s.is_empty())
         .map(|s| vec![s.parse().unwrap()])
         .unwrap_or_default();
-    let rules = Some(RuleSchedule::for_network(net));
+    let (min_quorum_peers, epoch_interval, rules) = if net.allows_operator_consensus_overrides() {
+        (
+            1,
+            Duration::from_millis(900),
+            Some(RuleSchedule::for_network(net)),
+        )
+    } else {
+        (
+            net.min_genesis_quorum_peers(),
+            Duration::from_millis(net.epoch_interval_ms()),
+            None,
+        )
+    };
     run_mesh_peer(MeshPeerConfig {
         network: net,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: PathBuf::from(dir),
         seed_peers,
-        min_quorum_peers: 1,
-        epoch_interval: Duration::from_millis(900),
+        min_quorum_peers,
+        epoch_interval,
         rules,
     })
     .unwrap();
@@ -229,31 +241,27 @@ fn bitcoin_header_chain_genesis_proof_and_pre_2027_mainnet_standby_gate() {
                 }
                 other => panic!("expected GenesisUnlocked reply, got {other:?}"),
             };
-        // The same chain as hexadecimal, and a bare Bitcoin block hash: both refused, and the
-        // node's seed is the same afterwards.
+        // The same chain as hexadecimal is refused, and the retired tag-7 RPC returns Unsupported;
+        // the node's seed is the same afterwards.
         let combined_hex = xcr_primitives::hex_encode(&proof.to_bytes());
-        let replies = [
-            unlock_genesis_with_headers_hex(&combined_hex, peer.addr).unwrap(),
-            cli_unlock_mainnet_genesis(
-                &crossing.block_hash.to_hex(),
-                "a block hash is not a proof",
-                peer.addr,
-            )
-            .unwrap(),
-        ];
-        for reply in replies {
-            match reply {
-                NodeRpcResponse::GenesisUnlocked {
-                    unlocked,
-                    epoch0_seed,
-                    ..
-                } => {
-                    assert!(!unlocked);
-                    assert_eq!(epoch0_seed, standby_seed);
-                }
-                other => panic!("expected GenesisUnlocked reply, got {other:?}"),
+        match unlock_genesis_with_headers_hex(&combined_hex, peer.addr).unwrap() {
+            NodeRpcResponse::GenesisUnlocked {
+                unlocked,
+                epoch0_seed,
+                ..
+            } => {
+                assert!(!unlocked);
+                assert_eq!(epoch0_seed, standby_seed);
             }
+            other => panic!("expected GenesisUnlocked reply, got {other:?}"),
         }
+        let retired_err = cli_unlock_mainnet_genesis(
+            &crossing.block_hash.to_hex(),
+            "a block hash is not a proof",
+            peer.addr,
+        )
+        .unwrap_err();
+        assert_eq!(retired_err.kind(), std::io::ErrorKind::Unsupported);
         // A chain of the largest permitted size (46 KB, sent as fragments) reaches the node
         // and is answered the same way; one header more is refused before it is sent.
         let mut long_times = times.clone();

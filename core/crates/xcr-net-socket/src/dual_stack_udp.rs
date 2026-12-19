@@ -45,15 +45,63 @@
 //! 4. safe conversion into `std::net::UdpSocket` via `From<OwnedSocket>` / `From<OwnedFd>`.
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+
+/// Best-effort kernel UDP `SO_RCVBUF` / `SO_SNDBUF` sizing cascade (16 MiB → 8 MiB → 4 MiB → 1 MiB)
+/// so burst consensus and gossip datagrams do not silently overflow tiny OS defaults (e.g. 64 KiB
+/// on Windows or 212 KiB on Linux).
+pub const UDP_SOCKET_BUFFER_CASCADE: [usize; 4] = [
+    16 * 1024 * 1024,
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    1024 * 1024,
+];
+
+/// Best-effort raises `SO_RCVBUF` and `SO_SNDBUF` on `socket` using [`UDP_SOCKET_BUFFER_CASCADE`],
+/// stepping down from 16 MiB to 1 MiB and never failing if OS limits (`rmem_max` / `maxsockbuf`)
+/// are smaller.
+pub fn configure_udp_buffers(socket: &UdpSocket) {
+    imp::configure_buffers(socket);
+}
+
+/// Returns `true` iff `addr` is strictly a loopback address (`127.0.0.0/8`, `::1`, or IPv4-mapped
+/// loopback `::ffff:127.0.0.0/104`). Returns `false` for wildcard (`0.0.0.0`, `::`) and all
+/// non-loopback addresses.
+#[inline]
+pub fn is_loopback_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Returns `true` iff `socket` is bound strictly to a loopback interface (never wildcard `0.0.0.0`
+/// or `::`), guaranteeing every datagram it receives arrived over loopback rather than from a
+/// spoofed remote source address.
+#[inline]
+pub fn is_socket_bound_loopback(socket: &UdpSocket) -> bool {
+    socket.local_addr().is_ok_and(is_loopback_addr)
+}
+
+/// Returns `true` iff BOTH the local socket bind address and the peer source address are strictly
+/// loopback addresses.
+#[inline]
+pub fn received_strictly_on_loopback(local_addr: SocketAddr, src: SocketAddr) -> bool {
+    is_loopback_addr(local_addr) && is_loopback_addr(src)
+}
 
 /// Binds a UDP socket at `bind_addr`, clearing `IPV6_V6ONLY` before `bind` when `bind_addr` is
-/// IPv6 so `[::]` accepts and sends both native IPv6 and IPv4-mapped (`::ffff:a.b.c.d`) datagrams.
+/// IPv6 so `[::]` accepts and sends both native IPv6 and IPv4-mapped (`::ffff:a.b.c.d`) datagrams,
+/// and applies best-effort [`configure_udp_buffers`] sizing.
 pub fn bind_dual_stack_udp(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
-    match bind_addr {
-        SocketAddr::V4(_) => UdpSocket::bind(bind_addr),
-        SocketAddr::V6(v6) => imp::bind_v6(v6),
-    }
+    let sock = match bind_addr {
+        SocketAddr::V4(_) => UdpSocket::bind(bind_addr)?,
+        SocketAddr::V6(v6) => imp::bind_v6(v6)?,
+    };
+    configure_udp_buffers(&sock);
+    Ok(sock)
 }
 
 #[cfg(windows)]
@@ -61,7 +109,7 @@ pub fn bind_dual_stack_udp(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
 mod imp {
     use std::io;
     use std::net::{SocketAddrV6, UdpSocket};
-    use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
     use std::sync::OnceLock;
 
     const WINSOCK_VERSION_2_2: u16 = 0x0202;
@@ -70,6 +118,9 @@ mod imp {
     const IPPROTO_UDP: i32 = 17;
     const IPPROTO_IPV6: i32 = 41;
     const IPV6_V6ONLY: i32 = 27;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
     const WSA_FLAG_OVERLAPPED: u32 = 0x01;
     const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
     const INVALID_SOCKET: usize = usize::MAX;
@@ -211,10 +262,65 @@ mod imp {
         Ok(UdpSocket::from(owned))
     }
 
+    pub(super) fn configure_buffers(sock: &UdpSocket) {
+        let raw = sock.as_raw_socket() as usize;
+        for opt in [SO_RCVBUF, SO_SNDBUF] {
+            for &size in &super::UDP_SOCKET_BUFFER_CASCADE {
+                let val = size as i32;
+                // SAFETY: `sock` owns a valid Winsock handle, and `val` is a 4-byte `int` (`DWORD`).
+                let rc = unsafe {
+                    setsockopt(
+                        raw,
+                        SOL_SOCKET,
+                        opt,
+                        (&raw const val).cast::<u8>(),
+                        core::mem::size_of::<i32>() as i32,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn socket_buffer_sizes(sock: &UdpSocket) -> io::Result<(usize, usize)> {
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn getsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *mut u8,
+                optlen: *mut i32,
+            ) -> i32;
+        }
+
+        let raw = sock.as_raw_socket() as usize;
+        let read_opt = |opt: i32| -> io::Result<usize> {
+            let mut val: i32 = 0;
+            let mut len = core::mem::size_of::<i32>() as i32;
+            // SAFETY: `sock` owns a valid Winsock handle; `val` and `len` are writable 4-byte locals.
+            let rc = unsafe {
+                getsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    opt,
+                    (&raw mut val).cast::<u8>(),
+                    &raw mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(usize::try_from(val).unwrap_or(0))
+        };
+        Ok((read_opt(SO_RCVBUF)?, read_opt(SO_SNDBUF)?))
+    }
+
     #[cfg(test)]
     pub(super) fn ipv6_only_flag(sock: &UdpSocket) -> io::Result<bool> {
-        use std::os::windows::io::AsRawSocket;
-
         #[link(name = "ws2_32")]
         unsafe extern "system" {
             fn getsockopt(
@@ -248,8 +354,6 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn raw_bound_sockaddr_bytes(sock: &UdpSocket) -> io::Result<[u8; 28]> {
-        use std::os::windows::io::AsRawSocket;
-
         #[link(name = "ws2_32")]
         unsafe extern "system" {
             fn getsockname(s: usize, name: *mut SockAddrIn6, namelen: *mut i32) -> i32;
@@ -288,7 +392,7 @@ mod imp {
 mod imp {
     use std::io;
     use std::net::{SocketAddrV6, UdpSocket};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     const AF_INET6: i32 = 10;
     const SOCK_DGRAM: i32 = 2;
@@ -296,6 +400,9 @@ mod imp {
     const IPPROTO_UDP: i32 = 17;
     const IPPROTO_IPV6: i32 = 41;
     const IPV6_V6ONLY: i32 = 26;
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUF: i32 = 7;
+    const SO_RCVBUF: i32 = 8;
 
     #[repr(C)]
     pub(super) struct SockAddrIn6 {
@@ -371,10 +478,64 @@ mod imp {
         Ok(UdpSocket::from(owned))
     }
 
+    pub(super) fn configure_buffers(sock: &UdpSocket) {
+        let fd = sock.as_raw_fd();
+        for opt in [SO_RCVBUF, SO_SNDBUF] {
+            for &size in &super::UDP_SOCKET_BUFFER_CASCADE {
+                let val = size as i32;
+                // SAFETY: `sock` owns a valid fd, and `val` is a 4-byte `int`.
+                let rc = unsafe {
+                    setsockopt(
+                        fd,
+                        SOL_SOCKET,
+                        opt,
+                        (&raw const val).cast::<core::ffi::c_void>(),
+                        core::mem::size_of::<i32>() as u32,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn socket_buffer_sizes(sock: &UdpSocket) -> io::Result<(usize, usize)> {
+        unsafe extern "C" {
+            fn getsockopt(
+                fd: i32,
+                level: i32,
+                optname: i32,
+                optval: *mut core::ffi::c_void,
+                optlen: *mut u32,
+            ) -> i32;
+        }
+
+        let fd = sock.as_raw_fd();
+        let read_opt = |opt: i32| -> io::Result<usize> {
+            let mut val: i32 = 0;
+            let mut len = core::mem::size_of::<i32>() as u32;
+            // SAFETY: `sock` owns a valid fd; `val` and `len` are writable 4-byte locals.
+            let rc = unsafe {
+                getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    opt,
+                    (&raw mut val).cast::<core::ffi::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(usize::try_from(val).unwrap_or(0))
+        };
+        Ok((read_opt(SO_RCVBUF)?, read_opt(SO_SNDBUF)?))
+    }
+
     #[cfg(test)]
     pub(super) fn ipv6_only_flag(sock: &UdpSocket) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
-
         unsafe extern "C" {
             fn getsockopt(
                 fd: i32,
@@ -405,8 +566,6 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn raw_bound_sockaddr_bytes(sock: &UdpSocket) -> io::Result<[u8; 28]> {
-        use std::os::fd::AsRawFd;
-
         unsafe extern "C" {
             fn getsockname(fd: i32, addr: *mut SockAddrIn6, addrlen: *mut u32) -> i32;
         }
@@ -442,7 +601,7 @@ mod imp {
 mod imp {
     use std::io;
     use std::net::{SocketAddrV6, UdpSocket};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     #[cfg(not(target_os = "freebsd"))]
     const AF_INET6: i32 = 30;
@@ -453,6 +612,9 @@ mod imp {
     const IPPROTO_UDP: i32 = 17;
     const IPPROTO_IPV6: i32 = 41;
     const IPV6_V6ONLY: i32 = 27;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
     const F_SETFD: i32 = 2;
     const FD_CLOEXEC: i32 = 1;
 
@@ -538,10 +700,64 @@ mod imp {
         Ok(UdpSocket::from(owned))
     }
 
+    pub(super) fn configure_buffers(sock: &UdpSocket) {
+        let fd = sock.as_raw_fd();
+        for opt in [SO_RCVBUF, SO_SNDBUF] {
+            for &size in &super::UDP_SOCKET_BUFFER_CASCADE {
+                let val = size as i32;
+                // SAFETY: `sock` owns a valid fd, and `val` is a 4-byte `int`.
+                let rc = unsafe {
+                    setsockopt(
+                        fd,
+                        SOL_SOCKET,
+                        opt,
+                        (&raw const val).cast::<core::ffi::c_void>(),
+                        core::mem::size_of::<i32>() as u32,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn socket_buffer_sizes(sock: &UdpSocket) -> io::Result<(usize, usize)> {
+        unsafe extern "C" {
+            fn getsockopt(
+                fd: i32,
+                level: i32,
+                optname: i32,
+                optval: *mut core::ffi::c_void,
+                optlen: *mut u32,
+            ) -> i32;
+        }
+
+        let fd = sock.as_raw_fd();
+        let read_opt = |opt: i32| -> io::Result<usize> {
+            let mut val: i32 = 0;
+            let mut len = core::mem::size_of::<i32>() as u32;
+            // SAFETY: `sock` owns a valid fd; `val` and `len` are writable 4-byte locals.
+            let rc = unsafe {
+                getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    opt,
+                    (&raw mut val).cast::<core::ffi::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(usize::try_from(val).unwrap_or(0))
+        };
+        Ok((read_opt(SO_RCVBUF)?, read_opt(SO_SNDBUF)?))
+    }
+
     #[cfg(test)]
     pub(super) fn ipv6_only_flag(sock: &UdpSocket) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
-
         unsafe extern "C" {
             fn getsockopt(
                 fd: i32,
@@ -572,8 +788,6 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn raw_bound_sockaddr_bytes(sock: &UdpSocket) -> io::Result<[u8; 28]> {
-        use std::os::fd::AsRawFd;
-
         unsafe extern "C" {
             fn getsockname(fd: i32, addr: *mut SockAddrIn6, addrlen: *mut u32) -> i32;
         }
@@ -625,6 +839,8 @@ mod imp {
     pub(super) fn bind_v6(v6: SocketAddrV6) -> io::Result<UdpSocket> {
         UdpSocket::bind(SocketAddr::V6(v6))
     }
+
+    pub(super) fn configure_buffers(_sock: &UdpSocket) {}
 }
 
 #[cfg(test)]
@@ -742,5 +958,82 @@ mod tests {
         let our_bytes = imp::raw_bound_sockaddr_bytes(&our_sock).unwrap();
         assert_eq!(our_bytes, std_bytes);
         assert_eq!(our_sock.local_addr().unwrap().port(), assigned_port);
+    }
+
+    #[test]
+    #[cfg(any(
+        windows,
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd"
+    ))]
+    fn dual_stack_bind_raises_udp_rcvbuf_and_sndbuf_best_effort() {
+        let v4 = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (rcv4, snd4) = imp::socket_buffer_sizes(&v4).expect("getsockopt v4 buffers");
+        assert!(
+            rcv4 >= 1024 * 1024,
+            "expected v4 SO_RCVBUF >= 1 MiB, got {rcv4}"
+        );
+        assert!(
+            snd4 >= 1024 * 1024,
+            "expected v4 SO_SNDBUF >= 1 MiB, got {snd4}"
+        );
+
+        if let Ok(v6) = bind_dual_stack_udp("[::]:0".parse().unwrap()) {
+            let (rcv6, snd6) = imp::socket_buffer_sizes(&v6).expect("getsockopt v6 buffers");
+            assert!(
+                rcv6 >= 1024 * 1024,
+                "expected v6 SO_RCVBUF >= 1 MiB, got {rcv6}"
+            );
+            assert!(
+                snd6 >= 1024 * 1024,
+                "expected v6 SO_SNDBUF >= 1 MiB, got {snd6}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_binding_check_rejects_wildcard_and_remote_addresses() {
+        use super::{is_loopback_addr, is_socket_bound_loopback, received_strictly_on_loopback};
+
+        let lo4: SocketAddr = "127.0.0.1:9400".parse().unwrap();
+        let lo6: SocketAddr = "[::1]:9400".parse().unwrap();
+        let lo_mapped: SocketAddr = "[::ffff:127.0.0.1]:9400".parse().unwrap();
+        let any4: SocketAddr = "0.0.0.0:9400".parse().unwrap();
+        let any6: SocketAddr = "[::]:9400".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.10:9400".parse().unwrap();
+
+        assert!(is_loopback_addr(lo4));
+        assert!(is_loopback_addr(lo6));
+        assert!(is_loopback_addr(lo_mapped));
+        assert!(!is_loopback_addr(any4));
+        assert!(!is_loopback_addr(any6));
+        assert!(!is_loopback_addr(lan));
+
+        // Wildcard bind must NEVER treat a spoofed loopback source as strictly loopback!
+        assert!(received_strictly_on_loopback(lo4, lo4));
+        assert!(received_strictly_on_loopback(lo6, lo6));
+        assert!(!received_strictly_on_loopback(any4, lo4));
+        assert!(!received_strictly_on_loopback(any6, lo6));
+        assert!(!received_strictly_on_loopback(any6, lo4));
+        assert!(!received_strictly_on_loopback(lo4, lan));
+
+        let sock_lo = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(is_socket_bound_loopback(&sock_lo));
+
+        let sock_any = bind_dual_stack_udp("0.0.0.0:0".parse().unwrap()).unwrap();
+        assert!(!is_socket_bound_loopback(&sock_any));
     }
 }

@@ -313,7 +313,7 @@ fn need_seed(ctx: &PaymentsCtx<'_>) -> Result<[u8; 32], String> {
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 /// `Ok(message)` for an accepted receipt, `Err(why)` otherwise.
@@ -585,34 +585,43 @@ fn pay(
         String::from("Pay an @handle or an address: address that's on the network.")
     })?;
     let salt = xcr_sdk::random_salt16("XCR.FAMILY.SPEND_SALT.V1");
-    let (spend_id, sig) = sign_family_spend(
-        &crate::cli_chain(),
-        seed,
-        &key,
-        &grant,
-        recipient,
-        amount,
-        salt,
-    )
-    .map_err(String::from)?;
-    receipt(rpc_call(
-        ctx.node,
-        &NodeRpcRequest::ExecuteLimitedKey {
-            is_revoke: false,
-            grant_bytes: grant.to_bytes(),
-            session_id: grant.session_id,
-            spend_id,
-            recipient,
-            amount,
-            fee: fee(),
-            spend_salt: salt,
-            actor_pubkey: grant.session_pubkey,
-            actor_signature_bytes: sig,
-            sponsor: None,
-        },
-        RPC_TIMEOUT,
-    ))
-    .map(|_| format!("Paid {} from your Family Pocket.", amount.format_display()))
+    let grant_bytes = grant.to_bytes();
+    let (req, used_fee) =
+        crate::helpers::build_weight_fee_request(MIN_BASE_FEE_BITS, fee(), |op_fee| {
+            let (spend_id, sig) = sign_family_spend(
+                &crate::cli_chain(),
+                seed,
+                &key,
+                &grant,
+                recipient,
+                amount,
+                op_fee,
+                salt,
+            )
+            .map_err(String::from)?;
+            Ok::<_, String>(NodeRpcRequest::ExecuteLimitedKey {
+                is_revoke: false,
+                grant_bytes: grant_bytes.clone(),
+                session_id: grant.session_id,
+                spend_id,
+                recipient,
+                amount,
+                fee: op_fee,
+                spend_salt: salt,
+                actor_pubkey: grant.session_pubkey,
+                actor_signature_bytes: sig,
+                sponsor: None,
+            })
+        })?;
+    if now.spent.is_some() && amount.saturating_add(used_fee) > now.left() {
+        return Err(format!(
+            "That's more than your pocket has left ({}, including the {} fee). Ask your parent instead.",
+            now.left().format_display(),
+            used_fee.format_display()
+        ));
+    }
+    receipt(rpc_call(ctx.node, &req, RPC_TIMEOUT))
+        .map(|_| format!("Paid {} from your Family Pocket.", amount.format_display()))
 }
 
 fn make_ask(
@@ -760,7 +769,7 @@ fn end(
             spend_id: Hash32::ZERO,
             recipient: Address::default(),
             amount: Amount::ZERO,
-            fee: Amount::ZERO,
+            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
             spend_salt: [0; 16],
             actor_pubkey,
             actor_signature_bytes,

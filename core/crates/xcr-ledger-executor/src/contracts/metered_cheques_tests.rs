@@ -55,9 +55,9 @@ const METER: [u8; 32] = [0x11; 32];
 const OTHER_METER: [u8; 32] = [0x22; 32];
 const T0: u64 = 1_900_000_000;
 const EXPIRY: u64 = T0 + 3_600;
-const FEE: u64 = MIN_BASE_FEE_BITS;
+const FEE: u128 = MIN_BASE_FEE_BITS;
 
-fn xcr(credits: u64) -> Amount {
+fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).unwrap()
 }
 
@@ -65,7 +65,7 @@ fn addr(seed: &[u8; 32]) -> Address {
     xcr_sdk::account_keypair(seed).address()
 }
 
-fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> u64 {
+fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> u128 {
     l.accounts[&addr(seed)].state.balance.bits()
 }
 
@@ -81,7 +81,7 @@ fn run_under(
         req,
         l,
         &mut BTreeMap::new(),
-        &mut 0i64,
+        &mut 0i128,
         rules,
         now,
     )
@@ -131,7 +131,7 @@ fn ledger(name: &str) -> (PersistentLedger, PathBuf) {
             .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: AccountState::new(xcr(credits), xcr(50)),
+                state: AccountState::new(xcr(credits), xcr(100)),
             })
             .unwrap();
     }
@@ -226,8 +226,8 @@ fn a_cash_within_the_reading_pays_the_payee_and_the_drawer_pays_the_fee() {
     let (ok, msg, mutated) = run(&mut l, &cash(&chk, &reading, amount, &BOB), T0);
     assert!(ok && mutated, "{msg}");
     assert!(msg.contains("metered cheque cashed"), "{msg}");
-    assert_eq!(balance(&l, &ALICE), 50_000_000 - amount.bits() - FEE);
-    assert_eq!(balance(&l, &BOB), 10_000_000 + amount.bits());
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - amount.bits() - FEE);
+    assert_eq!(balance(&l, &BOB), xcr(10).bits() + amount.bits());
     assert!(l.spent_nullifiers.contains(&chk.check_id));
     // The burned part of the fee leaves the supply, exactly as for a plain cheque.
     let burned = FeeSplit::compute(Amount::from_bits(FEE)).burned;
@@ -246,7 +246,7 @@ fn a_cash_for_exactly_the_reading_or_exactly_the_ceiling_is_accepted() {
     let reading = reading_by(&METER, &full, xcr(20));
     let (ok, msg, _) = run(&mut l, &cash(&full, &reading, xcr(20), &BOB), T0);
     assert!(ok, "{msg}");
-    assert_eq!(balance(&l, &BOB), 10_000_000 + 28_000_000);
+    assert_eq!(balance(&l, &BOB), xcr(10).bits() + xcr(28).bits());
     done(path);
 }
 
@@ -288,7 +288,7 @@ fn more_than_the_ceiling_is_refused_whatever_the_meter_signed() {
         T0,
         "above the cheque's ceiling",
     );
-    assert_eq!(balance(&l, &ALICE), 50_000_000);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits());
     done(path);
 }
 
@@ -425,8 +425,8 @@ fn plain_and_metered_cheques_are_refused_by_the_request_of_the_other_kind() {
         };
         refused(&mut l, &metered_as_plain, T0, "invalid or tampered");
     }
-    assert_eq!(balance(&l, &ALICE), 50_000_000);
-    assert_eq!(balance(&l, &BOB), 10_000_000);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits());
+    assert_eq!(balance(&l, &BOB), xcr(10).bits());
     // Neither attempt used the cheques up.
     assert!(!l.spent_nullifiers.contains(&metered.check_id));
     assert!(!l.spent_nullifiers.contains(&plain.check_id));
@@ -506,7 +506,7 @@ fn a_cheque_the_drawer_cancelled_cannot_be_cashed() {
     let (ok, msg, mutated) = run(&mut l, &cancel(&chk, &ALICE), T0);
     assert!(ok && mutated, "{msg}");
     // A cancel costs the drawer the network's minimum fee.
-    assert_eq!(balance(&l, &ALICE), 50_000_000 - FEE);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - FEE);
     assert!(l.spent_nullifiers.contains(&chk.check_id));
     refused(
         &mut l,
@@ -520,7 +520,7 @@ fn a_cheque_the_drawer_cancelled_cannot_be_cashed() {
         T0,
         "already cashed or cancelled",
     );
-    assert_eq!(balance(&l, &BOB), 10_000_000);
+    assert_eq!(balance(&l, &BOB), xcr(10).bits());
     done(path);
 }
 
@@ -549,8 +549,8 @@ fn a_cashed_cheque_cannot_be_cashed_again_or_cancelled() {
         T0 + 3,
         "already cashed or cancelled",
     );
-    assert_eq!(balance(&l, &ALICE), 50_000_000 - 5_000_000 - FEE);
-    assert_eq!(balance(&l, &BOB), 15_000_000);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - xcr(5).bits() - FEE);
+    assert_eq!(balance(&l, &BOB), xcr(15).bits());
     done(path);
 }
 
@@ -594,11 +594,21 @@ fn a_cheque_bounces_when_the_account_is_short_and_stays_good_for_later() {
     // Nothing was locked when Alice wrote a cheque for more than she holds.
     let chk = cheque_to(&BOB, xcr(80), 7);
     let reading = reading_by(&METER, &chk, xcr(60));
-    refused(&mut l, &cash(&chk, &reading, xcr(60), &BOB), T0, "bounced");
+    refused(
+        &mut l,
+        &cash(&chk, &reading, xcr(60), &BOB),
+        T0,
+        "insufficient balance",
+    );
     // The amount alone is not enough: the fee comes on top.
-    refused(&mut l, &cash(&chk, &reading, xcr(50), &BOB), T0, "bounced");
+    refused(
+        &mut l,
+        &cash(&chk, &reading, xcr(50), &BOB),
+        T0,
+        "insufficient balance",
+    );
     assert!(!l.spent_nullifiers.contains(&chk.check_id));
-    let most = Amount::from_bits(50_000_000 - FEE);
+    let most = Amount::from_bits(xcr(50).bits() - FEE);
     let (ok, msg, _) = run(&mut l, &cash(&chk, &reading, most, &BOB), T0);
     assert!(ok, "{msg}");
     assert_eq!(balance(&l, &ALICE), 0);
@@ -617,7 +627,7 @@ fn a_payee_with_no_account_is_refused_and_no_account_is_opened() {
         "no Pocket to be paid into",
     );
     assert!(!l.accounts.contains_key(&addr(&NEWCOMER)));
-    assert_eq!(balance(&l, &ALICE), 50_000_000);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits());
     done(path);
 }
 
@@ -628,7 +638,7 @@ fn a_cheque_to_oneself_costs_the_fee_and_moves_nothing_else() {
     let reading = reading_by(&METER, &chk, xcr(8));
     let (ok, msg, _) = run(&mut l, &cash(&chk, &reading, xcr(8), &ALICE), T0);
     assert!(ok, "{msg}");
-    assert_eq!(balance(&l, &ALICE), 50_000_000 - FEE);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - FEE);
     done(path);
 }
 
@@ -647,7 +657,7 @@ fn a_cash_spends_from_the_account_of_the_drawer_and_no_other() {
             &request,
             l,
             &mut BTreeMap::new(),
-            &mut 0i64,
+            &mut 0i128,
             &rules,
             T0,
         )
@@ -671,7 +681,7 @@ fn a_cash_spends_from_the_account_of_the_drawer_and_no_other() {
         Some(addr(&ALICE))
     );
     assert_eq!(l.record_count(), records);
-    assert_eq!(balance(&l, &ALICE), 50_000_000);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits());
     assert!(!l.spent_nullifiers.contains(&chk.check_id));
 
     // A seal that reserved the drawer's Account: one record, and the cash is done.
@@ -680,7 +690,7 @@ fn a_cash_spends_from_the_account_of_the_drawer_and_no_other() {
     l.end_spend_guard();
     assert!(mutated);
     assert_eq!(l.record_count(), records + 1);
-    assert_eq!(balance(&l, &BOB), 18_000_000);
+    assert_eq!(balance(&l, &BOB), xcr(18).bits());
     done(path);
 }
 
@@ -802,15 +812,21 @@ fn cancelling_a_plain_cheque_costs_the_drawer_the_fee() {
         "only check drawer",
     );
     let records = l.record_count();
-    let (ok, msg, mutated) = run(&mut l, &cancel_by(&ALICE, &plain), T0);
+    let cancel_req = cancel_by(&ALICE, &plain);
+    let expected_cancel_fee = xcr_state_transition::weight_min_fee(
+        &cancel_req,
+        &xcr_state_transition::Ctx::new(&crate::test_genesis_rules(), T0),
+    )
+    .bits();
+    let (ok, msg, mutated) = run(&mut l, &cancel_req, T0);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &ALICE), 50_000_000 - FEE);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - expected_cancel_fee);
     assert!(l.spent_nullifiers.contains(&plain.check_id));
     assert!(l.record_count() > records);
     // Sent again: nothing more is charged.
     let (_, _, mutated) = run(&mut l, &cancel_by(&ALICE, &plain), T0 + 1);
     assert!(!mutated);
-    assert_eq!(balance(&l, &ALICE), 50_000_000 - FEE);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - expected_cancel_fee);
 
     // A drawer whose Account cannot pay the fee cannot cancel.
     let broke = [0x5A; 32];
@@ -834,7 +850,7 @@ fn cancelling_a_plain_cheque_costs_the_drawer_the_fee() {
         &mut l,
         &cancel_by(&broke, &theirs),
         T0,
-        "cannot pay the fee",
+        "insufficient balance",
     );
     done(path);
 }
@@ -846,7 +862,7 @@ fn status(l: &mut PersistentLedger, check_id: Hash32) -> u8 {
         &NodeRpcRequest::GetCheckStatus { check_id },
         l,
         &mut BTreeMap::new(),
-        &mut 0i64,
+        &mut 0i128,
         &crate::test_genesis_rules(),
         T0,
     )

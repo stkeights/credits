@@ -33,9 +33,16 @@
 // ============================================================================================== //
 
 //! Zero-dependency dual-stack UDP socket binding (`xcr-net-socket`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local OS dual-stack UDP socket binding wrapper; safe to adjust locally for
+//!   platform compatibility without altering any `XQ02` wire bytes or consensus behavior.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod dual_stack_udp;
-pub use dual_stack_udp::bind_dual_stack_udp;
+pub use dual_stack_udp::{
+    UDP_SOCKET_BUFFER_CASCADE, bind_dual_stack_udp, configure_udp_buffers, is_loopback_addr,
+    is_socket_bound_loopback, received_strictly_on_loopback,
+};

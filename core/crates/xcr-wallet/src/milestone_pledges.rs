@@ -51,7 +51,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::milestone_pledges::{
     MAX_TRANCHES, MIN_TRANCHES, Tranche, UNLOCKS_WHEN_FUNDED, sign_group_pledge_veto,
     sign_milestone_pledge_create, validate_schedule,
@@ -146,6 +146,7 @@ pub fn milestone_pledge_create_with_seed(
     validate_schedule(tranches, deadline_unix)
         .map_err(|e| invalid(format!("That schedule is not allowed: {e}.")))?;
     let beneficiary = cli_resolve_account_address(beneficiary, node_addr)?;
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_milestone_pledge_create(
         &crate::cli_chain(),
         seed,
@@ -154,7 +155,7 @@ pub fn milestone_pledge_create_with_seed(
         goal,
         deadline_unix,
         tranches,
-        Amount::from_bits(MIN_BASE_FEE_BITS),
+        fee,
         salt,
     )
     .map_err(invalid)?;
@@ -172,7 +173,7 @@ pub fn milestone_pledge_create_with_seed(
                 .iter()
                 .map(|t| (t.share_bps, t.unlock_unix))
                 .collect(),
-            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+            fee,
             salt,
             signature_bytes,
         },
@@ -216,7 +217,7 @@ pub fn milestone_pledge_veto_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (backer, backer_pubkey, veto_id, signature_bytes) = sign_group_pledge_veto(
         &crate::cli_chain(),
         seed,

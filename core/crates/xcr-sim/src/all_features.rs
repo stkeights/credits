@@ -1,9 +1,10 @@
 //! One deterministic run of every planned Credits feature beside the supply-floor economy.
 //!
-//! Money moves only in [`Economy::step`]. Forwarding pay is counted at genesis φ and at the
-//! hard cap but not paid while EdgeRelay is off. The 1-bit fee floor is a low-utilisation
-//! counterfactual; the live minimum stays the genesis premium. Archival labels coins without
-//! minting or burning them. The other columns are checks that a rule moved no coins.
+//! Money moves only in [`Economy::step`]. Forwarding pay is live at Mainnet genesis
+//! (`EDGE_RELAY_ACTIVATED = true`) at genesis φ and checked against the hard 50% cap. The 1-bit
+//! fee floor is a low-utilisation counterfactual; the live minimum stays the genesis premium.
+//! Archival labels coins without minting or burning them. The other columns are checks that a rule
+//! moved no coins.
 //!
 //! Overlay transport locators (SAFE-07b) and the proof-of-reserves circuit (SAFE-08) are not in
 //! `xcr-ponc`, `xcr-consensus`, or `xcr-primitives`. Those columns record zero coin movement
@@ -34,11 +35,11 @@ pub struct AllFeaturesYearRow {
     pub year: u64,
     pub minted_bits: u128,
     pub burned_bits: u128,
-    pub pool_bits: u64,
-    pub circulating_bits: u64,
+    pub pool_bits: u128,
+    pub circulating_bits: u128,
     pub fees_bits: u128,
     pub guarded_epochs: u64,
-    /// Live relay rewards. Zero while EdgeRelay is off.
+    /// Live relay rewards at genesis φ (active at Mainnet genesis when [`EDGE_RELAY_ACTIVATED`] is true).
     pub relay_rewards_bits: u128,
     /// Counterfactual forwarding pool at [`PHI_GENESIS_BPS`], taken from that year's fees.
     pub relay_at_genesis_phi_bits: u128,
@@ -48,13 +49,13 @@ pub struct AllFeaturesYearRow {
     /// Epochs whose forwarding split was checked against half of that epoch's fees.
     pub forwarding_epochs_checked: u64,
     /// Live genesis minimum. It is not stepped.
-    pub genesis_min_base_fee_bits: u64,
+    pub genesis_min_base_fee_bits: u128,
     /// Low-utilisation counterfactual (`DynamicFeeController::new_elastic_1bit_floor`).
-    pub low_util_base_fee_bits: u64,
+    pub low_util_base_fee_bits: u128,
     /// Largest single down-step of the low-utilisation fee this year.
-    pub low_util_max_step_down_bits: u64,
+    pub low_util_max_step_down_bits: u128,
     /// High-utilisation fee. Its floor is the genesis minimum.
-    pub high_util_base_fee_bits: u64,
+    pub high_util_base_fee_bits: u128,
     pub fee_floor_epochs_checked: u64,
     /// Coins labeled archival. Not removed from circulation and not added to the state total.
     pub archival_labeled_bits: u128,
@@ -68,7 +69,7 @@ pub struct AllFeaturesYearRow {
     pub holder_pool_at_snapshot: u128,
     pub holder_snapshot_epoch: u64,
     pub holder_coin_delta_bits: u128,
-    pub shielded_pool_balance_bits: u64,
+    pub shielded_pool_balance_bits: u128,
     pub shielded_deposits_open: bool,
     /// Model clock, advanced every epoch by at most [`MAX_CLOCK_STEP_PER_EPOCH_SECS`].
     pub clock_unix: u64,
@@ -97,9 +98,9 @@ const HOLDER_SNAPSHOT_POOL: u128 = 10_000;
 /// Local simulation supply floor (50% of cumulative issuance) used by `Economy::with_supply_floor`.
 const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
-/// Runs burn-outruns-issuance for `years` on the legacy supply floor and records one row per year.
+/// Runs burn-outruns-issuance for `years` on the local test supply floor and records one row per year.
 ///
-/// The floor is the one [`Economy`] already settles (`LEGACY_SUPPLY_FLOOR_BPS`), so a burn that
+/// The floor is the one [`Economy`] settles via [`TEST_SUPPLY_FLOOR_BPS`], so a burn that
 /// outruns issuance cannot shrink supply by more than one epoch of the 15% burn.
 pub fn run_all_features(years: u64) -> Result<Vec<AllFeaturesYearRow>, Violation> {
     let rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
@@ -114,8 +115,8 @@ pub fn run_all_features(years: u64) -> Result<Vec<AllFeaturesYearRow>, Violation
 struct MoneySnap {
     minted: u128,
     burned: u128,
-    pool: u64,
-    circulating: u64,
+    pool: u128,
+    circulating: u128,
 }
 
 impl MoneySnap {
@@ -132,8 +133,8 @@ impl MoneySnap {
         let after = Self::of(economy);
         self.minted.abs_diff(after.minted)
             + self.burned.abs_diff(after.burned)
-            + u128::from(self.pool.abs_diff(after.pool))
-            + u128::from(self.circulating.abs_diff(after.circulating))
+            + self.pool.abs_diff(after.pool)
+            + self.circulating.abs_diff(after.circulating)
     }
 }
 
@@ -146,16 +147,16 @@ struct FeatureSim {
     median: ConsensusClock,
     archival_labeled: u128,
     key_bundles_evicted: u64,
-    shielded_pool: u64,
+    shielded_pool: u128,
     deposits_open: bool,
-    genesis_min_fee: u64,
+    genesis_min_fee: u128,
     dormancy_epochs: u64,
     fees: u128,
     relay_live: u128,
     relay_genesis: u128,
     relay_cap: u128,
     guarded: u64,
-    low_drop: u64,
+    low_drop: u128,
     forwarding_checked: u64,
     fee_checked: u64,
     work_checked: u64,
@@ -165,8 +166,11 @@ struct FeatureSim {
 
 impl FeatureSim {
     fn new(rules: &RuleSchedule) -> Result<Self, Violation> {
-        if EDGE_RELAY_ACTIVATED || edge_relay_accepted() {
-            return Err(violation(0, "EDGE_RELAY_ACTIVATED must stay false"));
+        if !EDGE_RELAY_ACTIVATED || !edge_relay_accepted() {
+            return Err(violation(
+                0,
+                "EDGE_RELAY_ACTIVATED and edge_relay_accepted must be true",
+            ));
         }
         if TEST_SUPPLY_FLOOR_BPS == 0 {
             return Err(violation(0, "the supply floor is unset"));
@@ -181,11 +185,11 @@ impl FeatureSim {
                 ),
             ));
         }
-        if genesis.shielded_pool_deposits || rules.shielded_pool_deposits_scheduled() {
-            return Err(violation(0, "shielded-pool deposits are open"));
+        if !genesis.shielded_pool_deposits || !rules.shielded_pool_deposits_scheduled() {
+            return Err(violation(0, "shielded-pool deposits are closed"));
         }
-        if genesis.key_rotation != KeyRotationRules::OFF {
-            return Err(violation(0, "key rotation is on"));
+        if genesis.key_rotation != KeyRotationRules::DEPLOYMENT {
+            return Err(violation(0, "key rotation is not in deployment posture"));
         }
         let dormancy = genesis.state_hygiene.account_archive_dormancy_epochs;
         if dormancy == 0 {
@@ -253,7 +257,7 @@ impl FeatureSim {
                 self.shielded_pool = self.shielded_pool.saturating_add(fee_bits);
             }
             self.note_work_rate(epoch, paid)?;
-            self.fees += u128::from(fee_bits);
+            self.fees += fee_bits;
             self.guarded += u64::from(self.economy.guarded());
         }
         self.finish_year(year, rules)
@@ -289,7 +293,7 @@ impl FeatureSim {
         Ok(())
     }
 
-    fn note_forwarding(&mut self, epoch: u64, fee_bits: u64) -> Result<(), Violation> {
+    fn note_forwarding(&mut self, epoch: u64, fee_bits: u128) -> Result<(), Violation> {
         let live = if edge_relay_accepted() {
             split_reward_pools(fee_bits, PHI_GENESIS_BPS).0
         } else {
@@ -297,22 +301,20 @@ impl FeatureSim {
         };
         let at_genesis = split_reward_pools(fee_bits, PHI_GENESIS_BPS).0;
         let at_cap = split_reward_pools(fee_bits, PHI_HARD_CAP_BPS).0;
-        if u128::from(at_genesis).saturating_mul(2) > u128::from(fee_bits)
-            || u128::from(at_cap).saturating_mul(2) > u128::from(fee_bits)
-        {
+        if at_genesis.saturating_mul(2) > fee_bits || at_cap.saturating_mul(2) > fee_bits {
             return Err(violation(
                 epoch,
                 "a forwarding counterfactual exceeded half of the epoch's fees",
             ));
         }
-        self.relay_live += u128::from(live);
-        self.relay_genesis += u128::from(at_genesis);
-        self.relay_cap += u128::from(at_cap);
+        self.relay_live += live;
+        self.relay_genesis += at_genesis;
+        self.relay_cap += at_cap;
         self.forwarding_checked += 1;
         Ok(())
     }
 
-    fn note_work_rate(&mut self, epoch: u64, paid: u64) -> Result<(), Violation> {
+    fn note_work_rate(&mut self, epoch: u64, paid: u128) -> Result<(), Violation> {
         let prev = self.work.rate_micros();
         let snap = MoneySnap::of(&self.economy);
         let (work_units, distributed) = if epoch.is_multiple_of(2) {
@@ -378,10 +380,13 @@ impl FeatureSim {
                 "a closed shielded pool gained a balance",
             ));
         }
-        if self.relay_live != 0 || EDGE_RELAY_ACTIVATED {
+        if !EDGE_RELAY_ACTIVATED
+            || self.relay_live != self.relay_genesis
+            || self.relay_live.saturating_mul(2) > self.fees
+        {
             return Err(violation(
                 self.economy.epoch,
-                "live forwarding pay was not zero while EdgeRelay is off",
+                "live forwarding pay diverged from genesis phi or exceeded half of fees",
             ));
         }
         if self.relay_genesis.saturating_mul(2) > self.fees
@@ -408,9 +413,7 @@ impl FeatureSim {
 
         let state_total = self.economy.supply_bits();
         if state_total != self.economy.minted - self.economy.burned
-            || state_total
-                != u128::from(self.economy.pool.balance.bits())
-                    + u128::from(self.economy.circulating)
+            || state_total != self.economy.pool.balance.bits() + self.economy.circulating
         {
             return Err(violation(
                 self.economy.epoch,
@@ -471,10 +474,8 @@ impl FeatureSim {
         let state_before = self.economy.supply_bits();
         let circulating_before = self.economy.circulating;
         if self.economy.epoch >= self.dormancy_epochs {
-            let next = self
-                .archival_labeled
-                .saturating_add(u128::from(BITS_PER_CREDIT));
-            if next > u128::from(circulating_before) {
+            let next = self.archival_labeled.saturating_add(BITS_PER_CREDIT);
+            if next > circulating_before {
                 return Err(violation(
                     self.economy.epoch,
                     "archival label would exceed circulating coins",
@@ -501,7 +502,7 @@ impl FeatureSim {
         let mut tally = HolderTally::default();
         let mut nullifier = [0u8; 32];
         nullifier[..8].copy_from_slice(&(year + 1).to_le_bytes());
-        if !tally.count(nullifier, no_weight as u64, false) {
+        if !tally.count(nullifier, no_weight, false) {
             return Err(violation(
                 self.economy.epoch,
                 "holder signal was not counted",
@@ -600,10 +601,10 @@ impl FeatureSim {
             0,
             1,
         ));
-        if !matches!(IpSubnetBucket::of_ip(ip), IpSubnetBucket::V6Slash48(_)) {
+        if !matches!(IpSubnetBucket::of_ip(ip), IpSubnetBucket::V6Slash32(_)) {
             return Err(violation(
                 self.economy.epoch,
-                "an IPv6 address was not a /48 bucket",
+                "an IPv6 address was not a /32 bucket",
             ));
         }
         // Seat caps are not coins. Overlay locators are outside the three crates; they add none.
@@ -628,8 +629,13 @@ impl FeatureSim {
     ) -> Result<(bool, u128), Violation> {
         let snap = MoneySnap::of(&self.economy);
         let delta = self.coin_delta(&snap, "key rotation")?;
-        if year_rules.key_rotation.enabled || year_rules.key_rotation != KeyRotationRules::OFF {
-            return Err(violation(self.economy.epoch, "key rotation must stay off"));
+        if !year_rules.key_rotation.enabled
+            || year_rules.key_rotation != KeyRotationRules::DEPLOYMENT
+        {
+            return Err(violation(
+                self.economy.epoch,
+                "key rotation must stay in deployment posture",
+            ));
         }
         Ok((year_rules.key_rotation.enabled, delta))
     }
@@ -664,7 +670,7 @@ impl FeatureSim {
     fn check_supply_floor(&self) -> Result<(), Violation> {
         // One epoch of the 15% burn on 100 XCR of demand: the same slack the supply-floor test allows,
         // because the seal compares the floor before the epoch's burn.
-        let slack = 15 * u128::from(BITS_PER_CREDIT);
+        let slack = 15 * BITS_PER_CREDIT;
         let floor_bps = u128::from(TEST_SUPPLY_FLOOR_BPS);
         let supply = self.economy.supply_bits();
         if supply * 10_000 + slack * 10_000 < self.economy.minted * floor_bps {

@@ -55,9 +55,10 @@ impl NodeSwarmUpdater {
         }
         let manifest = self.manifests.get(&build)?;
         // Checked again now, not only when the manifest arrived: since then the policy may
-        // have been replaced. The keys must still allow this update to be sent, and 85% of
-        // compute must have backed it for the whole grace period. No mode skips this.
-        if !self.release_installable(manifest, active_epoch) {
+        // have been replaced. Delegates to `verify_release_installable`, enforcing the Frozen
+        // Mainnet Protocol Invariant, founder-key sunset, and full-window 85% compute
+        // supermajority + grace period in Phase 2. No mode skips this.
+        if !self.release_installable(manifest, active_epoch, rules) {
             return None;
         }
         // The money-rule check passed when the build was staged; the shadow run must have
@@ -65,14 +66,12 @@ impl NodeSwarmUpdater {
         let cleared_at = self.shadow_passed_at(build)?;
         let max_known_ver = rules.max_known_version();
 
+        // WAL Audit C-9: Never allow unauthenticated peer `Hello` counts (`peers_ahead`) to
+        // bypass `AutoUpdateMode::LockedIn`.
         if self.mode == AutoUpdateMode::LockedIn && manifest.protocol_version > max_known_ver {
             let has_locked = !rules.upcoming(EpochId(active_epoch)).is_empty();
-            let peers_ahead = peer_hellos
-                .iter()
-                .filter(|(_, max_v, _)| *max_v >= manifest.protocol_version)
-                .count();
             let emergency_required = manifest.required_by_epoch.is_some();
-            if !has_locked && !emergency_required && peers_ahead * 3 < peer_hellos.len().max(1) {
+            if !has_locked && !emergency_required {
                 return None;
             }
         }
@@ -159,7 +158,9 @@ impl NodeSwarmUpdater {
                     let soonest = match &self.safeguards.shadow {
                         Some(s) if s.build == latest_seen_build => {
                             let (agreed, required) = s.progress();
-                            active_epoch.0 + required.saturating_sub(agreed)
+                            active_epoch
+                                .0
+                                .saturating_add(required.saturating_sub(agreed))
                         }
                         _ => u,
                     };
@@ -170,10 +171,13 @@ impl NodeSwarmUpdater {
         } else {
             ("current".to_owned(), active_epoch.0)
         };
-        let peers_ahead_count = peer_hellos
-            .iter()
-            .filter(|(_, max_v, b)| *max_v > max_proto || *b > self.current_build)
-            .count() as u32;
+        let peers_ahead_count = u32::try_from(
+            peer_hellos
+                .iter()
+                .filter(|(_, max_v, b)| *max_v > max_proto || *b > self.current_build)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         let signalled = rules.signalled_statuses(active_epoch);
         // The public countdown (§12 item 5): every rule change scheduled at a fixed epoch, with
         // the epochs left. Signalled ones that locked in say so below.
@@ -210,7 +214,10 @@ impl NodeSwarmUpdater {
                 total_weight,
                 window_end_epoch,
             } => {
-                let pct = (yes_weight * 100).checked_div(total_weight).unwrap_or(0);
+                let pct = yes_weight
+                    .saturating_mul(100)
+                    .checked_div(total_weight)
+                    .unwrap_or(0);
                 format!(
                     "v{version}(bit {bit}): signaling {pct}% until epoch {}",
                     window_end_epoch.0
@@ -251,7 +258,7 @@ impl NodeSwarmUpdater {
             rollout_unlock_epoch,
             active_epoch: active_epoch.0,
             peers_ahead_count,
-            total_peers: peer_hellos.len() as u32,
+            total_peers: u32::try_from(peer_hellos.len()).unwrap_or(u32::MAX),
             signalled_summary: if sig_parts.is_empty() {
                 "none".to_owned()
             } else {

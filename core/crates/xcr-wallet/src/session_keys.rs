@@ -96,38 +96,37 @@ pub fn cli_session_spend(
         )
     })?;
     let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    let (spend_id, actor_signature_bytes) = grant
-        .sign_session_spend(&crate::cli_chain(), recipient, amount, spend_salt)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let sponsor = if let Some(sp_path) = sponsor_wallet {
-        let sp_seed = load_wallet_seed(sp_path)?;
-        Some(sign_covered_fee(
-            &crate::cli_chain(),
-            &sp_seed,
-            &spend_id,
-            fee,
-        ))
-    } else {
-        None
+    let sponsor_seed = match sponsor_wallet {
+        Some(sp_path) => Some(load_wallet_seed(sp_path)?),
+        None => None,
     };
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::ExecuteLimitedKey {
-            is_revoke: false,
-            grant_bytes: grant.public_grant().to_bytes(),
-            session_id: grant.session_id,
-            spend_id,
-            recipient,
-            amount,
-            fee,
-            spend_salt,
-            actor_pubkey: grant.session_pubkey,
-            actor_signature_bytes,
-            sponsor,
+    let grant_bytes = grant.public_grant().to_bytes();
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let (spend_id, actor_signature_bytes) = grant
+                .sign_session_spend(&crate::cli_chain(), recipient, amount, fee, spend_salt)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let sponsor = sponsor_seed
+                .as_ref()
+                .map(|sp_seed| sign_covered_fee(&crate::cli_chain(), sp_seed, &spend_id, fee));
+            Ok::<_, io::Error>(NodeRpcRequest::ExecuteLimitedKey {
+                is_revoke: false,
+                grant_bytes: grant_bytes.clone(),
+                session_id: grant.session_id,
+                spend_id,
+                recipient,
+                amount,
+                fee,
+                spend_salt,
+                actor_pubkey: grant.session_pubkey,
+                actor_signature_bytes,
+                sponsor,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_session_revoke(
@@ -153,7 +152,7 @@ pub fn cli_session_revoke(
             spend_id: Hash32::ZERO,
             recipient: Address::default(),
             amount: Amount::ZERO,
-            fee: Amount::ZERO,
+            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
             spend_salt: [0u8; 16],
             actor_pubkey,
             actor_signature_bytes,

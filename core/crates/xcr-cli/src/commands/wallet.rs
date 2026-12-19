@@ -47,8 +47,8 @@ use xcr_cli::{
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 
-use crate::passphrase_input::PassphraseInput;
-use crate::{CliOpts, fail};
+use crate::passphrase_input::{PassphraseInput, ZeroizingString};
+use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 /// `xcr-cli init-wallet`.
 pub(crate) fn cmd_init_wallet(opts: &CliOpts) {
@@ -80,7 +80,7 @@ pub(crate) fn cmd_init_wallet(opts: &CliOpts) {
                     );
                 }
             }
-            Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("init-wallet failed: {e}")),
         }
     }
@@ -147,7 +147,7 @@ pub(crate) fn cmd_encrypt_wallet(opts: &CliOpts) {
         passphrases,
         ..
     } = opts.clone();
-    let mut raw = std::fs::read(wallet_path.path())
+    let mut raw = xcr_cli::duress_pin::read_wallet_file(wallet_path.path())
         .unwrap_or_else(|e| fail(&format!("encrypt-wallet failed: {e}")));
     let encrypted = xcr_sdk::is_encrypted_wallet_bytes(&raw);
     xcr_sdk::wipe_vec(&mut raw);
@@ -239,7 +239,7 @@ pub(crate) fn cmd_move_wallet(opts: &CliOpts) {
         let new_wallet = if new_path.exists() {
             passphrases.other_wallet(new_path.clone())
         } else if wallet_path.is_file()
-            && std::fs::read(wallet_path.path()).is_ok_and(|mut raw| {
+            && xcr_cli::duress_pin::read_wallet_file(wallet_path.path()).is_ok_and(|mut raw| {
                 let enc = xcr_sdk::is_encrypted_wallet_bytes(&raw);
                 xcr_sdk::wipe_vec(&mut raw);
                 enc
@@ -306,7 +306,7 @@ pub(crate) fn cmd_prove_address(opts: &CliOpts) {
                 address.short_hex(),
                 xcr_sdk::hex_encode(address.as_bytes())
             );
-            println!("Challenge: {}", challenge_arg.trim());
+            println!("Challenge: {}", clean_term(challenge_arg.trim()));
             match &out_path {
                 Some(p) => match std::fs::write(p, format!("{proof}\n")) {
                     Ok(()) => println!(
@@ -464,7 +464,7 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     let res = match run_watch_cli(cmd, &args[1..]) {
         Ok(()) => 0,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            eprintln!("error: {}", clean_term_multiline(&msg));
             1
         }
     };
@@ -567,15 +567,20 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
                 })?;
-            let mut raw_uri = positionals.get(1).cloned().or(viewing_uri).ok_or_else(|| {
-                String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
-            })?;
-            if raw_uri == "-" {
+            let mut raw_uri = positionals
+                .get(1)
+                .cloned()
+                .or(viewing_uri)
+                .map(ZeroizingString::new)
+                .ok_or_else(|| {
+                    String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
+                })?;
+            if raw_uri.as_str() == "-" || raw_uri.as_str().starts_with('@') {
                 raw_uri = input
-                    .resolve_secret_arg("xcrwatch1", "-")
+                    .resolve_secret_arg("xcrwatch1", raw_uri.as_str())
                     .map_err(|e| e.to_string())?;
             }
-            let desc = cli_import_watch_descriptor(&watch_file, &raw_uri)
+            let desc = cli_import_watch_descriptor(&watch_file, raw_uri.as_str())
                 .map_err(|e| format!("import-watch-key failed: {e}"))?;
             print_imported_watch_descriptor(&watch_file, &desc);
             Ok(())
@@ -620,7 +625,10 @@ fn print_exported_watch_descriptor(desc: &xcr_sdk::WatchOnlyDescriptor, uri: &st
     println!("Stealth Short Code : {}", desc.stealth_short_code());
     println!(
         "Handle Hint        : {}",
-        desc.handle_hint.as_deref().unwrap_or("(none)")
+        desc.handle_hint
+            .as_deref()
+            .map(clean_term)
+            .unwrap_or_else(|| "(none)".to_owned())
     );
     println!("Watch-Only URI     : {uri}");
     println!(
@@ -634,7 +642,10 @@ fn print_imported_watch_descriptor(watch_file: &Path, desc: &xcr_sdk::WatchOnlyD
     println!("Stealth Short Code : {}", desc.stealth_short_code());
     println!(
         "Handle Hint        : {}",
-        desc.handle_hint.as_deref().unwrap_or("(none)")
+        desc.handle_hint
+            .as_deref()
+            .map(clean_term)
+            .unwrap_or_else(|| "(none)".to_owned())
     );
 }
 
@@ -643,7 +654,7 @@ fn print_watch_audit_report(watch_file: &Path, report: &xcr_cli::WatchAuditRepor
     println!("Account Address    : {}", report.account_address);
     println!("Stealth Short Code : {}", report.stealth_short_code);
     if let Some(ref h) = report.handle_hint {
-        println!("Handle Hint        : {h}");
+        println!("Handle Hint        : {}", clean_term(h));
     }
     println!(
         "Account Balance    : {} (nonce {})",
@@ -664,7 +675,7 @@ fn print_watch_audit_report(watch_file: &Path, report: &xcr_cli::WatchAuditRepor
             .memo
             .as_deref()
             .filter(|m| !m.is_empty())
-            .map(|m| format!(" | Memo: \"{m}\""))
+            .map(|m| format!(" | Memo: \"{}\"", clean_term(m)))
             .unwrap_or_default();
         println!(
             "  [STEALTH] {} : {}{memo_suffix}",

@@ -39,7 +39,7 @@ use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
 use crate::commands::deposit_filter::explain_deposit_filter_refusal;
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli pay-free`.
 pub(crate) fn cmd_pay_free(opts: &CliOpts) {
@@ -74,13 +74,13 @@ pub(crate) fn cmd_pay_free(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("Zero-Fee Pay   : {accepted} ({message})");
+            println!("Zero-Fee Pay   : {accepted} ({})", clean_term(&message));
             explain_deposit_filter_refusal(accepted, &message, &recipient, node_addr);
             println!("Paid Amount    : {}", amount.format_symbolic());
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("pay-free failed: {e}")),
     };
 }

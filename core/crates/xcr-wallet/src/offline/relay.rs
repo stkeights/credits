@@ -269,7 +269,25 @@ pub(super) fn relay_state_io(
                     target_hex,
                     ..
                 } if target_hex.eq_ignore_ascii_case(&hex) => Ok(RelayState::Settled),
-                NodeRpcResponse::InspectResult { .. } => Ok(RelayState::NotThere),
+                NodeRpcResponse::InspectResult { .. } => {
+                    // Lane payments keep `spent_nullifiers` O(1) via monotonic lane sequence
+                    // numbers instead of recording each `tx_id`, so check the node's receipt log
+                    // by exact `op_id` to distinguish a settled lane payment from a cancelled one.
+                    if matches!(
+                        r.request,
+                        NodeRpcRequest::ParallelLanePay { .. }
+                            | NodeRpcRequest::ParallelLanePayV2 { .. }
+                    ) {
+                        #[allow(deprecated)]
+                        let op_id = xcr_p2p::contract_op_id(&r.request.encode());
+                        if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
+                            rpc_call(node, &NodeRpcRequest::GetContractReceipt { op_id }, timeout)
+                        {
+                            return Ok(RelayState::Settled);
+                        }
+                    }
+                    Ok(RelayState::NotThere)
+                }
                 _ => Err(unreadable()),
             }
         }
@@ -561,7 +579,7 @@ pub(super) fn sign_for_relay(
     while used.contains(&lane_id) {
         lane_id = lane_id % MAX_LANE_ID + 1;
     }
-    let fee = Amount::from_bits(s.rules.min_base_fee_bits);
+    let fee = Amount::from_bits(s.rules.min_base_fee_bits.saturating_mul(12));
     let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::cli_chain(),
         &s.seed,
@@ -690,7 +708,7 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
     let node = s.ctx.node;
     let me = s.me;
     let seed = s.seed;
-    let fee = Amount::from_bits(s.rules.min_base_fee_bits);
+    let fee = Amount::from_bits(s.rules.min_base_fee_bits.saturating_mul(12));
     let o = outbox_item(&mut s.book, tx_id)?;
     if o.from != me || o.offline_payment {
         return Err(

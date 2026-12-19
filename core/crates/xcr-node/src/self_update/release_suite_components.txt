@@ -11,7 +11,7 @@ codec.b64 canonical stray_low_bits
 codec.wire ints flags bytes text lists opt unique sampler tables
 component xcr-csprng wiped_bytes wiped_slice wiped_vec empty_fill fills_differ random_32_differ os_rng_contract=xcr_csprng_only_no_weaker_fallback
 component xcr-crypto hybrid=accept address=accept stealth=round_trip
-crypto.address payable=accept truncated=refuse checksum=refuse raw64=accept node=separated
+crypto.address payable=accept truncated=refuse checksum=refuse raw64=refuse node=separated
 crypto.hash sha256=separated blake2b=separated keccak=separated argon2=gated
 crypto.edwards scalar=gated point=torsion-gated schnorr=accept flipped=refuse
 crypto.x25519 agree=accept low-order=zero
@@ -27,7 +27,7 @@ ponc.difficulty zero_digest_q8=65536 ff_digest_q8=0 cap_q8=64000 silence=emergen
 ponc.vm devnet=stable nonce=changes signal=changes rounds=0-and-1
 ponc.weights zero_digest=high ff_digest=low zk_tx=0-refused cap=10000 fold=pinned
 ponc.share mine=accept weight=nonzero id-flip=refuse low-difficulty=refuse earn-only=refuse edge=refuse zk=accept
-ponc.forwarding_pay sims=green edge_relay=disabled phi_cap=half sqrt=pinned thermostat=pinned
+ponc.forwarding_pay sims=green edge_relay=enabled phi_cap=half sqrt=pinned thermostat=pinned
 component xcr-bulletproofs bulletproof=accept commitment-flip=refuse width=gated
 zk.commit open=accept wrong=refuse pedersen=torsion-gated
 zk.range width=1-and-64 accept illegal=none flipped=refuse
@@ -36,7 +36,7 @@ zk.transfer conserve=accept mismatch=none fee-flip=refuse
 zk.memo round-trip=accept truncated=refuse wrong-key=refuse
 component xcr-consensus work_credit rules holder_consent btc_genesis governance upgrade_weight seal_vote clock lifecycle committee vote_batch bft_dag fast_path sharding signing
 consensus.work_credit stays_at_zero_work stays_at_zero_credits moves step_le_1pct unit_step=2
-consensus.rules mainnet_supply_line=true mainnet_legacy_supply_floor=0 mainnet_shielded_deposits=false testnet_supply_line=false_to_true_at_1000000 testnet_legacy_supply_floor=0 testnet_shielded_deposits=true signal_lock=accept signal_fail=refuse
+consensus.rules mainnet_supply_line=true mainnet_shielded_deposits=true testnet_supply_line=false_to_true_at_1000000 testnet_shielded_deposits=true signal_lock=accept signal_fail=refuse
 consensus.holder_consent refuse=tenth_and_more_no accept=silence accept=under_tenth accept=yes_ge_no seal=encoded params=10pct_43200
 consensus.btc_genesis empty=refuse short=refuse min_constructor=accept pinned=refuse_synthetic chain=accept
 consensus.governance weight=full_then_half proposal=lock_and_reject grace=holds activation=accept
@@ -48,7 +48,7 @@ consensus.committee zero_weight=drop bundle=accept bundle=refuse cap=under_one_t
 consensus.vote_batch empty=refuse one=accept proof=accept tampered=refuse quorum=both_sides
 consensus.bft_dag insert=accept forged=refuse missing_parent=refuse commit=both_sides
 consensus.fast_path vault=refuse fee=refuse unknown=refuse signature=refuse nonce=refuse balance=refuse daily=refuse quorum=both_sides equivocation=refuse
-consensus.sharding prefix=0_to_8 empty_root=zero wave=accept vault=refuse
+consensus.sharding prefix=0_to_16 empty_root=zero wave=accept vault=refuse
 consensus.signing same=stable nonce=differs kind=differs
 component xcr-p2p loopback_private unspecified_refused link_local_refused public_accepted empty_krpc_refused krpc_round_trip truncated_krpc_refused peer_one garbage_refused
 component xcr-wire-protocol frame_round_trip bad_magic_refused short_refused bad_version_refused unknown_channel_refused bad_checksum_refused length_overclaim_refused rpc_round_trip rpc_unknown_tag_refused rpc_truncated_refused rpc_length_overclaim_refused rpc_bound_refused p2p_round_trip p2p_unknown_tag_refused p2p_truncated_refused p2p_length_overclaim_refused p2p_rule_refused hello_trailing_kept handshake_exact retired_refused socket_family_refused
@@ -92,9 +92,9 @@ secrets.key_file current_ok newer_err foreign_none
 secrets.owner missing_fails written_private
 component xcr-stark full_prove_not_in_suite field merkle fri poly transcript verifier
 stark.field p_reduces canonical=both_sides inv_zero=zero batch_inv=accept
-stark.merkle empty=refuse one_leaf=accept tampered=refuse
+stark.merkle empty=refuse one_leaf=accept tampered=refuse sha3_384=ok
 stark.fri fold=depends_on_input empty=empty stark.poly eval=boundary ntt=roundtrip
-stark.transcript pow=both_sides stark.layout accept=small refuse=bad_params stark.verifier malformed=refuse full_prove_not_in_suite
+stark.transcript pow=both_sides stark.layout accept=small refuse=bad_params stark.verifier malformed=refuse suite384=ok full_prove_not_in_suite
 component xcr-stark-circuits full_prove_not_in_suite pool pool_tx holder_signal clean_origin pq_reserves
 stark.pool note=max_accept note=over_refuse decrypt=both_sides tree=accept tampered=refuse era=boundary view_tag=reserved
 stark.pool_tx empty=refuse short=refuse well_formed=accept uri=both_sides balance=boundary proof=refuse

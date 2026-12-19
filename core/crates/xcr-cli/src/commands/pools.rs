@@ -40,7 +40,7 @@ use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 use xcr_sdk::is_canonical_pool_fee_tier;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// Parses and validates `--fee-bps <5|30|100>` into one of the canonical constant-product fee tiers.
 pub(crate) fn parse_pool_fee_bps(raw: &str) -> Result<u16, String> {
@@ -99,12 +99,12 @@ pub(crate) fn cmd_liquidity_add(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Pool liquidity : {accepted} ({message})");
+                println!("Pool liquidity : {accepted} ({})", clean_term(&message));
                 println!("Fee tier       : {pool_fee_bps} bps");
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("{cmd} failed: {e}")),
         }
     }
@@ -134,7 +134,8 @@ pub(crate) fn cmd_swap(opts: &CliOpts) {
         salt.copy_from_slice(&h[..16]);
         let is_buy = !dex_sell;
         let amt_in = if is_buy {
-            resolved_amount().bits()
+            u64::try_from(resolved_amount().bits())
+                .unwrap_or_else(|_| fail("amount exceeds u64 bit limit"))
         } else {
             asset_supply
         };
@@ -154,11 +155,11 @@ pub(crate) fn cmd_swap(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Hybrid Router  : {accepted} ({message})");
+                println!("Hybrid Router  : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("swap failed: {e}")),
         }
     }
@@ -173,14 +174,16 @@ pub(crate) fn cmd_liquidity_list(opts: &CliOpts) {
             println!("Liquidity pools ({}):", pools.len());
             for (aid, ticker, rxcr, rast, lp) in pools {
                 println!(
-                    "  [{ticker}] reserve_xcr={} | reserve_asset={rast} | lp_shares={lp} | id={aid}",
+                    "  [{}] reserve_xcr={} | reserve_asset={rast} | lp_shares={lp} | id={aid}",
+                    clean_term(&ticker),
                     rxcr.format_symbolic()
                 );
             }
             println!("Reference prices ({}):", feeds.len());
             for (fid, med, cnt, ts) in feeds {
                 println!(
-                    "  [{fid}] median={}.{:06} | reporters={cnt} | updated={ts}",
+                    "  [{}] median={}.{:06} | reporters={cnt} | updated={ts}",
+                    clean_term(&fid),
                     med / 1_000_000,
                     med % 1_000_000
                 );

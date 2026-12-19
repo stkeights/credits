@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PayChanWireRecord};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{
     ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, sign_paychan_open,
     sign_paychan_reclaim,
@@ -66,7 +66,7 @@ pub fn cli_paychan_open(
         &crate::recipient_shield::ShieldTo::both(payee_str, payee),
         deposit,
     )?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
         &crate::cli_chain(),
         &seed,

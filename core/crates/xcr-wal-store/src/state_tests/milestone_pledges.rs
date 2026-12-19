@@ -47,7 +47,7 @@ use xcr_primitives::{AccountState, EpochId};
 const DEADLINE: u64 = 1_900_000_000;
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn addr(n: u8) -> Address {
@@ -138,12 +138,12 @@ fn a_record_that_released_more_tranches_than_it_has_is_refused() {
 #[test]
 fn held_money_follows_the_state() {
     let open = pledge(MILESTONE_OPEN);
-    assert_eq!(open.held_bits(), u128::from(xcr(40).bits()));
+    assert_eq!(open.held_bits(), xcr(40).bits());
     let mut funded = pledge(MILESTONE_FUNDED);
-    assert_eq!(funded.held_bits(), u128::from(xcr(40).bits()));
+    assert_eq!(funded.held_bits(), xcr(40).bits());
     funded.released_tranches = 1;
     assert_eq!(funded.released_amount(), xcr(10));
-    assert_eq!(funded.held_bits(), u128::from(xcr(30).bits()));
+    assert_eq!(funded.held_bits(), xcr(30).bits());
     funded.released_tranches = 3;
     assert_eq!(funded.held_bits(), 0);
     let mut vetoed = pledge(MILESTONE_VETOED);
@@ -151,7 +151,7 @@ fn held_money_follows_the_state() {
     assert_eq!(vetoed.held_bits(), 0);
     assert!(!vetoed.is_live());
     vetoed.owed = vec![(addr(3), xcr(7))];
-    assert_eq!(vetoed.held_bits(), u128::from(xcr(7).bits()));
+    assert_eq!(vetoed.held_bits(), xcr(7).bits());
     assert!(vetoed.is_live());
     assert_eq!(pledge(MILESTONE_COMPLETED).held_bits(), 0);
     assert!(!pledge(MILESTONE_COMPLETED).is_live());

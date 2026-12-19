@@ -43,7 +43,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::{LocalHandleBook, resolve_remote_handle_for_network};
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli alias-set`.
 pub(crate) fn cmd_alias_set(opts: &CliOpts) {
@@ -67,7 +67,7 @@ pub(crate) fn cmd_alias_set(opts: &CliOpts) {
         }
         println!(
             "Saved local handle {} -> {}",
-            handle_arg,
+            clean_term(&handle_arg),
             book_path.display()
         );
     }
@@ -86,7 +86,11 @@ pub(crate) fn cmd_resolve(opts: &CliOpts) {
         }
         let book = LocalHandleBook::load(&xcr_cli::cli_sidecar_path(&wallet_path, "aliases"));
         if let Some(meta) = book.resolve(&handle_arg) {
-            println!("Resolved Local Alias `{handle_arg}` -> {}", meta.to_uri());
+            println!(
+                "Resolved Local Alias `{}` -> {}",
+                clean_term(&handle_arg),
+                meta.to_uri()
+            );
         } else {
             match resolve_remote_handle_for_network(
                 &handle_arg,
@@ -94,9 +98,16 @@ pub(crate) fn cmd_resolve(opts: &CliOpts) {
                 Duration::from_secs(3),
             ) {
                 Ok(meta) => {
-                    println!("Resolved Remote Handle `{handle_arg}` -> {}", meta.to_uri())
+                    println!(
+                        "Resolved Remote Handle `{}` -> {}",
+                        clean_term(&handle_arg),
+                        meta.to_uri()
+                    )
                 }
-                Err(e) => fail(&format!("resolve failed for `{handle_arg}`: {e}")),
+                Err(e) => fail(&format!(
+                    "resolve failed for `{}`: {e}",
+                    clean_term(&handle_arg)
+                )),
             }
         }
     }
@@ -121,12 +132,12 @@ pub(crate) fn cmd_handle_register(opts: &CliOpts) {
                 ..
             },
         )) => {
-            println!("Handle Bound   : {accepted} ({message})");
-            println!("On-Chain Name  : {disp}");
+            println!("Handle Bound   : {accepted} ({})", clean_term(&message));
+            println!("On-Chain Name  : {}", clean_term(&disp));
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("handle-register failed: {e}")),
     };
 }
@@ -161,11 +172,11 @@ pub(crate) fn cmd_handle_transfer(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Handle Moved   : {accepted} ({message})");
+                println!("Handle Moved   : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("handle-transfer failed: {e}")),
         }
     }
@@ -190,11 +201,11 @@ pub(crate) fn cmd_handle_release(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Released       : {accepted} ({message})");
+            println!("Released       : {accepted} ({})", clean_term(&message));
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("handle-release failed: {e}")),
     }
 }
@@ -215,14 +226,14 @@ pub(crate) fn cmd_handle_resolve(opts: &CliOpts) {
             owner_since_epoch,
         }) => {
             println!("Found          : {found}");
-            println!("Handle         : @{normalized_name}.xcr");
+            println!("Handle         : @{}.xcr", clean_term(&normalized_name));
             println!("Owner Pocket   : {}", owner.short_hex());
-            println!("Stealth URI    : {stealth_uri}");
+            println!("Stealth URI    : {}", clean_term(&stealth_uri));
             // Apps warn when this is recent: the handle may have been released or freed and
             // taken by someone else.
             println!("Owner Since    : epoch {owner_since_epoch}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("handle-resolve failed: {e}")),
     };
 }

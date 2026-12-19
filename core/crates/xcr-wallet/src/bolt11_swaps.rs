@@ -36,14 +36,20 @@
 //! non-custodial automated `XCR <-> BTC (Lightning)` quote & settlement responder (`swap-maker`).
 
 use core::fmt;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{ct_eq_slice, domain_hash, sha256};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, BITS_PER_CREDIT, Hash32};
-use xcr_sdk::http_client::{dechunk, json_bool_field, json_escape, json_string_field};
+use xcr_sdk::http_client::{
+    dechunk, json_bool_field, json_escape, json_string_field, require_https_for_non_loopback,
+    resolve_socket_addrs_timeout,
+};
 use xcr_sdk::{
     Bolt11Invoice, build_bitcoin_p2wsh_htlc, decode_hex_32, generate_htlc_secret, hex_encode,
     parse_decimal_xcr, url_decode,
@@ -53,7 +59,7 @@ use crate::atomic_swaps::{HtlcView, StoredSwapSecret, persist_swap_secret};
 use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
 use crate::htlc::{cli_htlc_claim, cli_htlc_lock};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::wallet_file::{WalletFile, load_wallet_seed};
+use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
 
 /// Minimum required asymmetric timelock safety margin (`120` seconds):
 /// - When Maker locks `XCR` for `LN -> XCR`, the BOLT-11 invoice expiry must exceed the on-chain
@@ -68,9 +74,16 @@ pub const MAX_SWAP_SPREAD_BPS: u16 = 2_500;
 /// Strict maximum HTTP request body accepted by the swap-maker JSON responder (`8 KiB`).
 pub const MAX_SWAP_HTTP_BODY_BYTES: usize = 8 * 1024;
 
+/// Maximum concurrent HTTP worker threads allowed by the swap-maker responder (`M4`).
+pub const MAX_SWAP_HTTP_WORKERS: usize = 16;
+
 const MAX_SWAP_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const MAX_LND_REST_RESPONSE_BYTES: usize = 64 * 1024;
 const SWAP_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const SWAP_HTTP_REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const SWAP_HTTP_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const SWAP_HTTP_RATE_LIMIT_MAX_REQS_PER_IP: u32 = 60;
+const SWAP_HTTP_RATE_LIMIT_MAX_IPS: usize = 4_096;
 
 /// Generates a fresh `(preimage_hex, payment_hash_hex, bolt11_invoice)` tuple for testing or
 /// coordinating an instant Lightning <-> `XCR` atomic swap.
@@ -80,9 +93,10 @@ pub fn cli_generate_bolt11_swap_invoice(
     description: &str,
     expiry_secs: u64,
     now_unix: u64,
-    entropy: [u8; 32],
+    mut entropy: [u8; 32],
 ) -> io::Result<(String, String, String)> {
-    let (preimage, hashlock) = generate_htlc_secret(&entropy);
+    let (mut preimage, hashlock) = generate_htlc_secret(&entropy);
+    xcr_sdk::wipe_bytes(&mut entropy);
     let dummy_sig = [0x5a; 65];
     let inv = Bolt11Invoice::encode_with_sig(
         network_prefix,
@@ -93,8 +107,10 @@ pub fn cli_generate_bolt11_swap_invoice(
         expiry_secs,
         &dummy_sig,
     )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok((Hash32(preimage).to_hex(), hashlock.to_hex(), inv))
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    let preimage_hex = Hash32(preimage).to_hex();
+    xcr_sdk::wipe_bytes(&mut preimage);
+    Ok((preimage_hex, hashlock.to_hex(), inv?))
 }
 
 /// Decodes and verifies a `BOLT-11` Lightning invoice (`lnbc...`, `lntb...`, `lnbcrt...`).
@@ -193,7 +209,7 @@ pub struct SwapMakerConfig {
     pub max_total_inventory_xcr: Amount,
     /// Maker spread in basis points (`0..=2_500`, default `50` bps = `0.50%`).
     pub min_spread_bps: u16,
-    /// Reference exchange rate in satoshis per `1.000000 XCR` (`1_000_000` bits).
+    /// Reference exchange rate in satoshis per `1.000000000000 XCR` (`BITS_PER_CREDIT` bits).
     pub sats_per_xcr: u64,
     /// On-chain Credits HTLC lock duration in seconds when Maker locks `XCR` (default `900`).
     pub htlc_timelock_secs: u64,
@@ -386,6 +402,8 @@ impl LndRestBackend {
                 "LND REST endpoint must be host:port (e.g. 127.0.0.1:8080)",
             ));
         }
+        // Cleartext HTTP carrying an LND macaroon is ONLY allowed over literal loopback (`H10`).
+        require_https_for_non_loopback(&format!("http://{clean_host}/"))?;
         let mac = macaroon_hex.into().trim().to_ascii_lowercase();
         if mac.is_empty()
             || !mac.len().is_multiple_of(2)
@@ -410,10 +428,20 @@ impl LndRestBackend {
                 "malformed LND REST path",
             ));
         }
-        let sock =
-            self.host_port.to_socket_addrs()?.next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "could not resolve LND host")
-            })?;
+        let addrs = resolve_socket_addrs_timeout(&self.host_port, self.timeout)?;
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "could not resolve LND host",
+            ));
+        }
+        if addrs.iter().any(|sa| !sa.ip().is_loopback()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cleartext LND REST backend only connects to loopback addresses",
+            ));
+        }
+        let sock = addrs[0];
         let mut stream = TcpStream::connect_timeout(&sock, self.timeout)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
@@ -936,13 +964,11 @@ impl SwapMakerEngine {
         }
         let spread_mult = 10_000u128 + u128::from(self.config.min_spread_bps);
         let num = u128::from(amount_sats)
-            .checked_mul(u128::from(BITS_PER_CREDIT))
+            .checked_mul(BITS_PER_CREDIT)
             .and_then(|v| v.checked_mul(spread_mult))
             .ok_or("quote_xcr_to_ln arithmetic overflow")?;
         let den = u128::from(self.config.sats_per_xcr) * 10_000u128;
-        let xcr_bits_u128 = num.div_ceil(den);
-        let xcr_bits =
-            u64::try_from(xcr_bits_u128).map_err(|_| "quoted XCR amount overflows u64")?;
+        let xcr_bits = num.div_ceil(den);
         if xcr_bits == 0 {
             return Err("quoted XCR amount rounded to zero");
         }
@@ -981,11 +1007,12 @@ impl SwapMakerEngine {
             return Err("quote exceeds remaining swap-maker XCR inventory");
         }
         let spread_mult = 10_000u128 + u128::from(self.config.min_spread_bps);
-        let num = u128::from(amount_xcr.bits())
+        let num = amount_xcr
+            .bits()
             .checked_mul(u128::from(self.config.sats_per_xcr))
             .and_then(|v| v.checked_mul(spread_mult))
             .ok_or("quote_ln_to_xcr arithmetic overflow")?;
-        let den = u128::from(BITS_PER_CREDIT) * 10_000u128;
+        let den = BITS_PER_CREDIT * 10_000u128;
         let sats_u128 = num.div_ceil(den);
         let sats_in = u64::try_from(sats_u128).map_err(|_| "quoted sats amount overflows u64")?;
         if sats_in == 0 {
@@ -1039,9 +1066,8 @@ impl SwapMakerEngine {
             .quote_xcr_to_ln(amount_sats)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let mut seed = load_wallet_seed(wallet_path)?;
-        let maker_address = xcr_sdk::account_keypair(&seed).address();
-        xcr_sdk::wipe_bytes(&mut seed);
+        let seed = load_wallet_seed_zeroizing(wallet_path)?;
+        let maker_address = xcr_sdk::account_keypair(seed.as_bytes()).address();
 
         let htlc_resp = rpc_call(
             self.config.node_addr,
@@ -1322,7 +1348,21 @@ enum ParsedHttpReq {
     BadRequest(&'static str),
 }
 
-fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq> {
+fn apply_remaining_read_timeout(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP request read deadline exceeded",
+        ));
+    }
+    stream.set_read_timeout(Some(remaining))
+}
+
+fn read_bounded_http_request(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> io::Result<ParsedHttpReq> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -1332,6 +1372,7 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq
         if buf.len() >= MAX_SWAP_HTTP_HEADER_BYTES {
             return Ok(ParsedHttpReq::PayloadTooLarge);
         }
+        apply_remaining_read_timeout(stream, deadline)?;
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Ok(ParsedHttpReq::BadRequest("truncated HTTP request headers"));
@@ -1356,7 +1397,7 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq
     let method = method_raw.to_owned();
     let target = target_raw.to_owned();
 
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("transfer-encoding") {
@@ -1365,7 +1406,14 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq
                 ));
             }
             if name.trim().eq_ignore_ascii_case("content-length") {
-                let Ok(parsed_len) = val.trim().parse::<usize>() else {
+                if content_len.is_some() {
+                    return Ok(ParsedHttpReq::BadRequest("duplicate Content-Length header"));
+                }
+                let trimmed = val.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Ok(ParsedHttpReq::BadRequest("invalid Content-Length"));
+                }
+                let Ok(parsed_len) = trimmed.parse::<usize>() else {
                     return Ok(ParsedHttpReq::BadRequest("invalid Content-Length"));
                 };
                 if parsed_len > MAX_SWAP_HTTP_BODY_BYTES {
@@ -1385,11 +1433,12 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq
                     }
                     return Ok(ParsedHttpReq::PayloadTooLarge);
                 }
-                content_len = parsed_len;
+                content_len = Some(parsed_len);
             }
         }
     }
 
+    let content_len = content_len.unwrap_or(0);
     let body_start = header_end + 4;
     let already_have = buf.len().saturating_sub(body_start);
     if already_have > MAX_SWAP_HTTP_BODY_BYTES {
@@ -1398,6 +1447,7 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq
     while buf.len() - body_start < content_len {
         let remaining = content_len - (buf.len() - body_start);
         let to_read = remaining.min(chunk.len());
+        apply_remaining_read_timeout(stream, deadline)?;
         let n = stream.read(&mut chunk[..to_read])?;
         if n == 0 {
             return Ok(ParsedHttpReq::BadRequest("truncated HTTP request body"));
@@ -1410,8 +1460,8 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> io::Result<ParsedHttpReq
     };
 
     Ok(ParsedHttpReq::Ok {
-        method: method.to_owned(),
-        target: target.to_owned(),
+        method,
+        target,
         body: body_str.to_owned(),
     })
 }
@@ -1432,7 +1482,9 @@ fn write_json_http_response(
 
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(url_decode(v));
         }
@@ -1455,41 +1507,20 @@ fn format_quote_json(q: &SwapQuote, remaining_inventory: Amount) -> String {
     )
 }
 
-fn handle_swap_http_connection(
-    mut stream: TcpStream,
+fn dispatch_swap_http_request(
+    method: &str,
+    target: &str,
+    body: &str,
     wallet_path: &WalletFile,
     engine: &mut SwapMakerEngine,
     backend: &mut dyn LightningSwapBackend,
-) -> io::Result<()> {
-    stream.set_read_timeout(Some(SWAP_HTTP_IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(SWAP_HTTP_IO_TIMEOUT))?;
-
-    let (method, target, body) = match read_bounded_http_request(&mut stream)? {
-        ParsedHttpReq::Ok {
-            method,
-            target,
-            body,
-        } => (method, target, body),
-        ParsedHttpReq::PayloadTooLarge => {
-            return write_json_http_response(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                "{\"ok\":false,\"error\":\"request exceeded 8 KiB limit\"}",
-            );
-        }
-        ParsedHttpReq::BadRequest(msg) => {
-            let err_json = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
-            return write_json_http_response(&mut stream, 400, "Bad Request", &err_json);
-        }
-    };
-
+) -> (u16, &'static str, String) {
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
-        None => (target.as_str(), ""),
+        None => (target, ""),
     };
 
-    match (method.as_str(), path) {
+    match (method, path) {
         ("GET", "/quote") => {
             let dir = query_param(query, "dir").unwrap_or_default();
             let quote_res = match dir.as_str() {
@@ -1500,7 +1531,7 @@ fn handle_swap_http_connection(
                 },
                 "ln_to_xcr" => {
                     let amt_opt = query_param(query, "xcr_bits")
-                        .and_then(|v| v.parse::<u64>().ok())
+                        .and_then(|v| v.parse::<u128>().ok())
                         .map(Amount::from_bits)
                         .or_else(|| query_param(query, "xcr").and_then(|v| parse_decimal_xcr(&v)));
                     match amt_opt {
@@ -1511,39 +1542,40 @@ fn handle_swap_http_connection(
                 _ => Err("`dir` must be `xcr_to_ln` or `ln_to_xcr`"),
             };
             match quote_res {
-                Ok(q) => {
-                    let json = format_quote_json(&q, engine.remaining_inventory_xcr());
-                    write_json_http_response(&mut stream, 200, "OK", &json)
-                }
-                Err(msg) => {
-                    let err_json = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
-                    write_json_http_response(&mut stream, 400, "Bad Request", &err_json)
-                }
+                Ok(q) => (
+                    200,
+                    "OK",
+                    format_quote_json(&q, engine.remaining_inventory_xcr()),
+                ),
+                Err(msg) => (
+                    400,
+                    "Bad Request",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg)),
+                ),
             }
         }
         ("POST", "/settle-xcr-to-ln") => {
-            let Some(escrow_hex) = json_string_field(&body, "escrow_id") else {
-                return write_json_http_response(
-                    &mut stream,
+            let Some(escrow_hex) = json_string_field(body, "escrow_id") else {
+                return (
                     400,
                     "Bad Request",
-                    "{\"ok\":false,\"error\":\"missing escrow_id string field\"}",
+                    String::from("{\"ok\":false,\"error\":\"missing escrow_id string field\"}"),
                 );
             };
             let Some(escrow_bytes) = decode_hex32_cli(&escrow_hex) else {
-                return write_json_http_response(
-                    &mut stream,
+                return (
                     400,
                     "Bad Request",
-                    "{\"ok\":false,\"error\":\"escrow_id must be 64 hexadecimal characters\"}",
+                    String::from(
+                        "{\"ok\":false,\"error\":\"escrow_id must be 64 hexadecimal characters\"}",
+                    ),
                 );
             };
-            let Some(bolt11) = json_string_field(&body, "bolt11") else {
-                return write_json_http_response(
-                    &mut stream,
+            let Some(bolt11) = json_string_field(body, "bolt11") else {
+                return (
                     400,
                     "Bad Request",
-                    "{\"ok\":false,\"error\":\"missing bolt11 string field\"}",
+                    String::from("{\"ok\":false,\"error\":\"missing bolt11 string field\"}"),
                 );
             };
             let escrow_id = Hash32::from_bytes(escrow_bytes);
@@ -1564,27 +1596,152 @@ fn handle_swap_http_connection(
                         settled.claimed_xcr.bits(),
                         settled.claimed_xcr.to_decimal_string(),
                     );
-                    write_json_http_response(&mut stream, 200, "OK", &json)
+                    (200, "OK", json)
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let err_json = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg));
-                    write_json_http_response(&mut stream, 400, "Bad Request", &err_json)
+                    (
+                        400,
+                        "Bad Request",
+                        format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+                    )
                 }
             }
         }
-        _ => write_json_http_response(
-            &mut stream,
+        _ => (
             404,
             "Not Found",
-            "{\"ok\":false,\"error\":\"route not found\"}",
+            String::from("{\"ok\":false,\"error\":\"route not found\"}"),
         ),
+    }
+}
+
+struct SwapHttpWork {
+    method: String,
+    target: String,
+    body: String,
+    reply_tx: mpsc::SyncSender<(u16, &'static str, String)>,
+}
+
+struct WorkerSlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_worker_slot(active: &AtomicUsize) -> Option<WorkerSlotGuard<'_>> {
+    loop {
+        let cur = active.load(Ordering::Acquire);
+        if cur >= MAX_SWAP_HTTP_WORKERS {
+            return None;
+        }
+        if active
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(WorkerSlotGuard(active));
+        }
+    }
+}
+
+struct SwapHttpRateLimiter {
+    entries: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl SwapHttpRateLimiter {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if self.entries.len() >= SWAP_HTTP_RATE_LIMIT_MAX_IPS {
+            self.entries.retain(|_, (start, _)| {
+                now.saturating_duration_since(*start) < SWAP_HTTP_RATE_LIMIT_WINDOW
+            });
+            if self.entries.len() >= SWAP_HTTP_RATE_LIMIT_MAX_IPS {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| *k);
+                if let Some(k) = oldest {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        let entry = self.entries.entry(ip).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= SWAP_HTTP_RATE_LIMIT_WINDOW {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < SWAP_HTTP_RATE_LIMIT_MAX_REQS_PER_IP {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn handle_swap_http_worker(mut stream: TcpStream, work_tx: mpsc::Sender<SwapHttpWork>) {
+    let deadline = Instant::now() + SWAP_HTTP_IO_TIMEOUT;
+    if stream
+        .set_write_timeout(Some(SWAP_HTTP_IO_TIMEOUT))
+        .is_err()
+    {
+        return;
+    }
+    let parsed = match read_bounded_http_request(&mut stream, deadline) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    match parsed {
+        ParsedHttpReq::Ok {
+            method,
+            target,
+            body,
+        } => {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if work_tx
+                .send(SwapHttpWork {
+                    method,
+                    target,
+                    body,
+                    reply_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+            if let Ok((status, reason, json)) = reply_rx.recv() {
+                let _ = write_json_http_response(&mut stream, status, reason, &json);
+            }
+        }
+        ParsedHttpReq::PayloadTooLarge => {
+            let _ = write_json_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "{\"ok\":false,\"error\":\"request exceeded 8 KiB limit\"}",
+            );
+        }
+        ParsedHttpReq::BadRequest(msg) => {
+            let err_json = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
+            let _ = write_json_http_response(&mut stream, 400, "Bad Request", &err_json);
+        }
     }
 }
 
 /// Serves swap-maker HTTP/1.1 JSON requests on an already-bound [`TcpListener`] until
 /// `max_requests` have been handled (or indefinitely when `None`), returning the number of
 /// processed connections.
+///
+/// Incoming TCP connections are read concurrently across a bounded worker pool (up to
+/// [`MAX_SWAP_HTTP_WORKERS`] = `16` threads) with strict per-connection read/write deadlines and
+/// per-IP rate limiting so a single slow TCP client can never stall quotes or settlements (`M4`).
 pub fn serve_swap_maker_http_listener(
     listener: &TcpListener,
     wallet_path: &WalletFile,
@@ -1599,16 +1756,75 @@ pub fn serve_swap_maker_http_listener(
     if max_requests == Some(0) {
         return Ok(0);
     }
-    let mut handled = 0usize;
-    for incoming in listener.incoming() {
-        let stream = incoming?;
-        let _ = handle_swap_http_connection(stream, wallet_path, engine, backend);
-        handled += 1;
-        if max_requests.is_some_and(|limit| handled >= limit) {
-            break;
+
+    let active_workers = AtomicUsize::new(0);
+    let active_ref = &active_workers;
+    let (work_tx, work_rx) = mpsc::channel::<SwapHttpWork>();
+
+    let accept_res: io::Result<usize> = std::thread::scope(|scope| {
+        let accept_handle = scope.spawn(move || -> io::Result<usize> {
+            let mut limiter = SwapHttpRateLimiter::new();
+            let mut handled = 0usize;
+            for incoming in listener.incoming() {
+                let mut stream = match incoming {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                handled += 1;
+                let peer_ip = stream
+                    .peer_addr()
+                    .map(|sa| sa.ip())
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                if !limiter.allow(peer_ip, Instant::now()) {
+                    let _ = stream.set_write_timeout(Some(SWAP_HTTP_REJECT_WRITE_TIMEOUT));
+                    let _ = write_json_http_response(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        "{\"ok\":false,\"error\":\"rate limit exceeded\"}",
+                    );
+                } else if let Some(slot) = try_acquire_worker_slot(active_ref) {
+                    let tx = work_tx.clone();
+                    scope.spawn(move || {
+                        let _slot = slot;
+                        handle_swap_http_worker(stream, tx);
+                    });
+                } else {
+                    let _ = stream.set_write_timeout(Some(SWAP_HTTP_REJECT_WRITE_TIMEOUT));
+                    let _ = write_json_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "{\"ok\":false,\"error\":\"swap responder busy; retry shortly\"}",
+                    );
+                }
+                if max_requests.is_some_and(|limit| handled >= limit) {
+                    break;
+                }
+            }
+            drop(work_tx);
+            Ok(handled)
+        });
+
+        while let Ok(work) = work_rx.recv() {
+            let reply = dispatch_swap_http_request(
+                &work.method,
+                &work.target,
+                &work.body,
+                wallet_path,
+                engine,
+                backend,
+            );
+            let _ = work.reply_tx.send(reply);
         }
-    }
-    Ok(handled)
+
+        accept_handle
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    });
+
+    accept_res
 }
 
 /// Binds `bind_addr` and runs the lightweight HTTP/1.1 JSON swap-maker responder supporting
@@ -1646,7 +1862,7 @@ pub fn run_swap_maker_responder(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallet_file::save_wallet_seed;
+    use crate::wallet_file::{load_wallet_seed, save_wallet_seed};
     use std::fs;
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
     use xcr_sdk::http_client::http_request;
@@ -1686,10 +1902,13 @@ mod tests {
         };
         let mut engine = SwapMakerEngine::new(cfg);
 
-        // 100,000 sats @ 1,000 sats/XCR = 100 XCR mid; +50 bps => 100.500000 XCR
+        // 100,000 sats @ 1,000 sats/XCR = 100 XCR mid; +50 bps => 100.5 XCR
         let q1 = engine.quote_xcr_to_ln(100_000).unwrap();
         assert_eq!(q1.direction, SwapDirection::XcrToLn);
-        assert_eq!(q1.amount_xcr, Amount::from_bits(100_500_000));
+        assert_eq!(
+            q1.amount_xcr,
+            Amount::from_bits(100 * BITS_PER_CREDIT + BITS_PER_CREDIT / 2)
+        );
         assert_eq!(q1.amount_sats, 100_000);
         assert_eq!(q1.min_bolt11_expiry_secs, 1_020);
 
@@ -1898,7 +2117,7 @@ mod tests {
                                 escrow_id,
                                 xcr_primitives::Address::from_bytes([0x33; 32]),
                                 maker_addr,
-                                Amount::from_bits(25_125_000), // 25.125 XCR == 25k sats @ 1000 + 50 bps
+                                Amount::from_bits(25 * BITS_PER_CREDIT + BITS_PER_CREDIT / 8), // 25.125 XCR == 25k sats @ 1000 + 50 bps
                                 payment_hash,
                                 now_unix + 600, // >= now_unix + 120
                                 HtlcView::OPEN,
@@ -1918,7 +2137,7 @@ mod tests {
                         NodeRpcResponse::ContractReceipt {
                             accepted: true,
                             contract_id: escrow_id,
-                            amount: Amount::from_bits(25_125_000),
+                            amount: Amount::from_bits(25 * BITS_PER_CREDIT + BITS_PER_CREDIT / 8),
                             new_state_root: Hash32([0x91; 32]),
                             message: String::from("claimed HTLC"),
                         }
@@ -1947,7 +2166,10 @@ mod tests {
             .unwrap();
         assert_eq!(settlement.preimage, real_preimage);
         assert_eq!(settlement.paid_sats, 25_000);
-        assert_eq!(settlement.claimed_xcr, Amount::from_bits(25_125_000));
+        assert_eq!(
+            settlement.claimed_xcr,
+            Amount::from_bits(25 * BITS_PER_CREDIT + BITS_PER_CREDIT / 8)
+        );
 
         good_lnd_thread.join().unwrap();
         node_thread.join().unwrap();
@@ -1990,7 +2212,7 @@ mod tests {
             .unwrap()
         });
 
-        // 1. GET /quote?dir=xcr_to_ln&sats=100000 -> 100.500000 XCR (100500000 bits)
+        // 1. GET /quote?dir=xcr_to_ln&sats=100000 -> 100.500000000000 XCR
         let (st1, body1) = http_request(
             "GET",
             &format!("http://{addr}/quote?dir=xcr_to_ln&sats=100000"),
@@ -2002,13 +2224,14 @@ mod tests {
         assert_eq!(json_bool_field(&body1, "ok"), Some(true));
         assert_eq!(
             json_string_field(&body1, "amount_xcr").as_deref(),
-            Some("100.500000")
+            Some("100.500000000000")
         );
 
-        // 2. GET /quote?dir=ln_to_xcr&xcr_bits=50000000 -> 50,250 sats
+        // 2. GET /quote?dir=ln_to_xcr&xcr_bits=50*BITS_PER_CREDIT -> 50,250 sats
+        let fifty_xcr_bits = 50 * BITS_PER_CREDIT;
         let (st2, body2) = http_request(
             "GET",
-            &format!("http://{addr}/quote?dir=ln_to_xcr&xcr_bits=50000000"),
+            &format!("http://{addr}/quote?dir=ln_to_xcr&xcr_bits={fifty_xcr_bits}"),
             None,
             Duration::from_secs(3),
         )
@@ -2172,6 +2395,106 @@ mod tests {
         assert_eq!(parsed_inv.expiry_secs, 1_200); // 900 + 300 >= 900 + 120
 
         node_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_http_hardening_rejects_duplicate_content_length_parses_flag_params_and_is_non_blocking()
+    {
+        // 1. query_param skips valueless flags instead of aborting early (M4):
+        assert_eq!(
+            query_param("debug&dir=xcr_to_ln&sats=100000", "dir").as_deref(),
+            Some("xcr_to_ln")
+        );
+        assert_eq!(
+            query_param("flag1&flag2&sats=42000", "sats").as_deref(),
+            Some("42000")
+        );
+
+        // 2. LndRestBackend rejects non-loopback cleartext HTTP endpoints (H10):
+        let remote_err = LndRestBackend::new(
+            "http://lnd.example:8080",
+            "deadbeef",
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(remote_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_swap_m4_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("maker.wallet"));
+        save_wallet_seed(&wallet, &xcr_sdk::new_master_seed()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wallet_bg = wallet.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut engine = SwapMakerEngine::new(SwapMakerConfig {
+                max_per_swap_xcr: Amount::from_credits(250).unwrap(),
+                max_total_inventory_xcr: Amount::from_credits(2_000).unwrap(),
+                min_spread_bps: 50,
+                sats_per_xcr: 1_000,
+                htlc_timelock_secs: 900,
+                node_addr: "127.0.0.1:9400".parse().unwrap(),
+            });
+            let mut backend = LoopbackSelfCustodyLnBackend::new([0x78; 32]);
+            serve_swap_maker_http_listener(
+                &listener,
+                &wallet_bg,
+                &mut engine,
+                &mut backend,
+                Some(3),
+            )
+            .unwrap()
+        });
+
+        // 3. Duplicate Content-Length header MUST be rejected with 400 Bad Request (M4):
+        let mut dup_stream = TcpStream::connect(addr).unwrap();
+        dup_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        dup_stream
+            .write_all(
+                b"POST /settle-xcr-to-ln HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+        let mut dup_resp = String::new();
+        dup_stream.read_to_string(&mut dup_resp).unwrap();
+        assert!(
+            dup_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request for duplicate Content-Length, got: {dup_resp}"
+        );
+        assert!(
+            dup_resp.contains("duplicate Content-Length"),
+            "unexpected duplicate Content-Length response: {dup_resp}"
+        );
+
+        // 4. Slow TCP client holding a socket open MUST NOT block a concurrent GET /quote (M4):
+        let slow_client = TcpStream::connect(addr).unwrap();
+        let started = Instant::now();
+        let (st, body) = http_request(
+            "GET",
+            &format!("http://{addr}/quote?verbose&dir=xcr_to_ln&sats=100000"),
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(json_bool_field(&body, "ok"), Some(true));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow TCP client blocked concurrent /quote request ({:?})",
+            started.elapsed()
+        );
+        drop(slow_client);
+
+        assert_eq!(server.join().unwrap(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

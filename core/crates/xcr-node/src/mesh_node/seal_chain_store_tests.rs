@@ -59,6 +59,7 @@ fn link_after(chain: &ChainDomain, prev: Option<&SealLink>, epoch: u64) -> SealL
         next_epoch_seed: Hash32::from_bytes([epoch as u8 + 1; 32]),
         next_committee_root: Hash32::from_bytes([2; 32]),
         endurance_after: Amount::ZERO,
+        ..SealHeader::default()
     };
     let id = xcr_epoch_kernel::seal::seal_header_id(chain, &header);
     SealLink {

@@ -44,11 +44,11 @@ use std::time::Duration;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::stealth::scan_unspent_stealth_candidates;
 use crate::transfers::resolve_recipient_destination;
-use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 use xcr_consensus::{plain_wire_value_commitment, tx_signing_digest};
 use xcr_crypto::{
-    StealthKeypair, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash,
-    one_time_address_for, os_random_32, seal_stealth_memo, verify_stealth_claim, zeroize_bytes,
+    StealthClaim, StealthKeypair, StealthMetaAddress, derive_stealth_output_with_memo_key,
+    domain_hash, os_random_32, seal_stealth_memo, verify_stealth_claim, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{
@@ -58,9 +58,10 @@ use xcr_primitives::{
 };
 use xcr_sdk::{EncryptedActivityLog, KIND_FEE_OR_OTHER};
 
-/// Announcement tuple `(one_time_address, ephemeral_pub, view_tag, encrypted_memo, kem_ciphertext)`
-/// published via [`NodeRpcRequest::AnnounceStealthOutputV2`] after fast-path finality.
-pub type PreparedStealthAnnouncement = (Address, [u8; 32], u8, Vec<u8>, Vec<u8>);
+/// Announcement tuple `(one_time_address, ephemeral_pub, view_tag, encrypted_memo, kem_ciphertext, janus_tag, out_ciphertext)`
+/// published after fast-path finality.
+#[allow(clippy::type_complexity)]
+pub type PreparedStealthAnnouncement = (Address, [u8; 32], u8, Vec<u8>, Vec<u8>, [u8; 16], Vec<u8>);
 
 /// One recipient entry in a multi-recipient 1-RTT [`cli_send_batch_fast_transfer`] call (`IFR-12`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,16 +96,29 @@ fn publish_stealth_announcements(
     node_addr: SocketAddr,
     announcements: Vec<PreparedStealthAnnouncement>,
 ) {
-    for (one_time_address, ephemeral_pub, view_tag, encrypted_memo, kem_ciphertext) in announcements
+    for (
+        one_time_address,
+        ephemeral_pub,
+        view_tag,
+        encrypted_memo,
+        kem_ciphertext,
+        janus_tag,
+        out_ciphertext,
+    ) in announcements
     {
+        let out = xcr_crypto::StealthOutput {
+            one_time_address,
+            ephemeral_pub,
+            view_tag,
+            kem_ciphertext,
+            janus_tag,
+            out_ciphertext,
+        };
         let _ = rpc_call(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV2 {
-                one_time_address,
-                ephemeral_pub,
-                view_tag,
+            &NodeRpcRequest::AnnounceStealthOutputV3 {
+                output_bytes: out.to_bytes(),
                 encrypted_memo,
-                kem_ciphertext,
             },
             Duration::from_millis(2_500),
         );
@@ -195,20 +209,22 @@ pub fn build_signed_batch_fast_transfer(
             stealth_out.view_tag,
             encrypted_memo,
             stealth_out.kem_ciphertext,
+            stealth_out.janus_tag,
+            stealth_out.out_ciphertext,
         ));
     }
 
-    let provisional = Transaction {
-        id: Hash32::ZERO,
-        kind: TransactionKind::BatchFastTransfer {
+    let provisional = Transaction::new(
+        Hash32::ZERO,
+        TransactionKind::BatchFastTransfer {
             from,
             outputs: outputs.clone(),
             fee: Amount::ZERO,
             nonce,
             expires_epoch,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     let min_fee_bits = provisional.required_min_fee_bits(MIN_BASE_FEE_BITS);
     let fee = match fee_override {
         Some(f) if f.bits() < min_fee_bits => {
@@ -239,11 +255,7 @@ pub fn build_signed_batch_fast_transfer(
     };
     let tx_id = tx_signing_digest(chain, &kind);
     let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
-    let tx = Transaction {
-        id: tx_id,
-        kind,
-        signature_bytes,
-    };
+    let tx = Transaction::new(tx_id, kind, signature_bytes);
     let value_commitment = plain_wire_value_commitment(&tx.id);
     Ok((tx, value_commitment, announcements))
 }
@@ -258,10 +270,10 @@ pub fn cli_send_batch_fast_transfer(
     fee_override: Option<Amount>,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let master = load_wallet_seed(wallet_path)?;
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     send_batch_fast_transfer_inner(
-        &master,
-        Some(wallet_path.path()),
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
         items,
         expiry_horizon_epochs,
         fee_override,
@@ -429,11 +441,7 @@ pub fn build_signed_cancel_pending_nonce(
     };
     let tx_id = tx_signing_digest(chain, &kind);
     let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
-    let tx = Transaction {
-        id: tx_id,
-        kind,
-        signature_bytes,
-    };
+    let tx = Transaction::new(tx_id, kind, signature_bytes);
     debug_assert!(tx.is_nonce_cancel());
     tx
 }
@@ -445,8 +453,13 @@ pub fn cli_cancel_pending_nonce(
     fee_override: Option<Amount>,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let master = load_wallet_seed(wallet_path)?;
-    cancel_pending_nonce_inner(&master, Some(wallet_path.path()), fee_override, node_addr)
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    cancel_pending_nonce_inner(
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        fee_override,
+        node_addr,
+    )
 }
 
 /// In-memory seed variant of [`cli_cancel_pending_nonce`].
@@ -539,8 +552,6 @@ fn cancel_pending_nonce_inner(
 pub fn verify_direct_stealth_transfer_signature(chain: &ChainDomain, tx: &Transaction) -> bool {
     let TransactionKind::DirectStealthTransfer {
         input_one_time_address,
-        spend_pub,
-        stealth_tweak,
         outputs,
         ..
     } = &tx.kind
@@ -553,14 +564,10 @@ pub fn verify_direct_stealth_transfer_signature(chain: &ChainDomain, tx: &Transa
     if tx.id != tx_signing_digest(chain, &tx.kind) {
         return false;
     }
-    verify_stealth_claim(
-        chain,
-        input_one_time_address,
-        &Address(tx.id.0),
-        spend_pub,
-        stealth_tweak,
-        &tx.signature_bytes,
-    )
+    let Some(claim) = StealthClaim::from_bytes(&tx.signature_bytes) else {
+        return false;
+    };
+    verify_stealth_claim(chain, input_one_time_address, &Address(tx.id.0), &claim)
 }
 
 /// Builds a signed 1-RTT `DirectStealthTransfer` (`StealthUtxo -> StealthUtxo`, zero public
@@ -598,7 +605,18 @@ pub fn build_signed_direct_stealth_transfer(
 
     let sender_meta = sender_stealth_kp.meta_address();
     let spend_pub = sender_meta.spend_pub;
-    if one_time_address_for(&spend_pub, &stealth_tweak) != input_one_time_address {
+    let claim_check = xcr_sdk::ColdClaimRequest::new(
+        Address::ZERO,
+        vec![xcr_sdk::ColdClaim {
+            one_time_address: input_one_time_address,
+            stealth_tweak,
+            amount: input_amount,
+        }],
+    )
+    .and_then(|req| {
+        xcr_sdk::ColdClaimReplyCollector::new(*chain, req, sender_meta.spend_schnorr_pk)
+    });
+    if claim_check.is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "stealth_tweak and sender StealthKeypair do not match input_one_time_address",
@@ -692,6 +710,8 @@ pub fn build_signed_direct_stealth_transfer(
         pay_out.view_tag,
         pay_enc_memo,
         pay_out.kem_ciphertext,
+        pay_out.janus_tag,
+        pay_out.out_ciphertext,
     ));
 
     if !change_amount.is_zero() {
@@ -723,6 +743,8 @@ pub fn build_signed_direct_stealth_transfer(
             chg_out.view_tag,
             chg_enc_memo,
             chg_out.kem_ciphertext,
+            chg_out.janus_tag,
+            chg_out.out_ciphertext,
         ));
     }
 
@@ -736,13 +758,15 @@ pub fn build_signed_direct_stealth_transfer(
         expires_epoch,
     };
     let tx_id = tx_signing_digest(chain, &kind);
-    let signature_bytes =
-        sender_stealth_kp.sign_claim(chain, &input_one_time_address, &Address(tx_id.0));
-    let tx = Transaction {
-        id: tx_id,
-        kind,
-        signature_bytes,
-    };
+    let signature_bytes = sender_stealth_kp
+        .sign_claim(
+            chain,
+            &input_one_time_address,
+            &Address(tx_id.0),
+            &stealth_tweak,
+        )
+        .to_bytes();
+    let tx = Transaction::new(tx_id, kind, signature_bytes);
     debug_assert_eq!(
         tx.checked_output_sum().and_then(|s| s.checked_add(fee)),
         Some(input_amount)
@@ -762,10 +786,10 @@ pub fn cli_send_direct_stealth_transfer(
     expiry_horizon_epochs: Option<u64>,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let master = load_wallet_seed(wallet_path)?;
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     send_direct_stealth_transfer_inner(
-        &master,
-        Some(wallet_path.path()),
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
         recipient_str,
         amount,
         memo,
@@ -959,6 +983,8 @@ mod tests {
             one_time_address: ann1_again[0].0,
             ephemeral_pub: ann1_again[0].1,
             view_tag: ann1_again[0].2,
+            janus_tag: ann1_again[0].5,
+            out_ciphertext: ann1_again[0].6.clone(),
             kem_ciphertext: ann1_again[0].4.clone(),
         };
         let (_, again_memo_key) = r0_kp
@@ -999,7 +1025,7 @@ mod tests {
             .map(|(i, kp)| {
                 (
                     kp.meta_address(),
-                    Amount::from_bits(10_000 * (i as u64 + 1)),
+                    Amount::from_bits(10_000 * (i as u128 + 1)),
                     format!("payroll slot #{i}"),
                 )
             })
@@ -1014,8 +1040,9 @@ mod tests {
             None,
         )
         .expect("8-recipient batch builds");
-        assert_eq!(tx8.fee(), Amount::from_bits(45));
-        assert_eq!(tx8.required_min_fee_bits(MIN_BASE_FEE_BITS), 45);
+        let expected_fee_8 = MIN_BASE_FEE_BITS + 7 * MIN_BASE_FEE_BITS.div_ceil(2);
+        assert_eq!(tx8.fee(), Amount::from_bits(expected_fee_8));
+        assert_eq!(tx8.required_min_fee_bits(MIN_BASE_FEE_BITS), expected_fee_8);
         assert_eq!(tx8.expires_epoch(), Some(EpochId(500)));
         assert_eq!(
             tx8.checked_output_sum(),
@@ -1027,11 +1054,15 @@ mod tests {
         let unique_addrs: BTreeSet<Address> = ann8.iter().map(|a| a.0).collect();
         assert_eq!(unique_addrs.len(), MAX_BATCH_FAST_OUTPUTS);
         for (i, kp) in recipient_kps.iter().enumerate() {
-            for (j, (ot_addr, eph_pub, view_tag, enc_memo, kem_ct)) in ann8.iter().enumerate() {
+            for (j, (ot_addr, eph_pub, view_tag, enc_memo, kem_ct, janus_tag, out_ct)) in
+                ann8.iter().enumerate()
+            {
                 let candidate = StealthOutput {
                     one_time_address: *ot_addr,
                     ephemeral_pub: *eph_pub,
                     view_tag: *view_tag,
+                    janus_tag: *janus_tag,
+                    out_ciphertext: out_ct.clone(),
                     kem_ciphertext: kem_ct.clone(),
                 };
                 if i == j {
@@ -1080,7 +1111,7 @@ mod tests {
                 1,
                 EpochId(50),
                 &resolved_8,
-                Some(Amount::from_bits(44)),
+                Some(Amount::from_bits(expected_fee_8 - 1)),
             )
             .is_err()
         );
@@ -1110,14 +1141,10 @@ mod tests {
         ));
 
         // Custom higher priority fee is preserved; sub-2x fee is clamped up to 2x minimum:
-        let tx_high = build_signed_cancel_pending_nonce(
-            &chain,
-            &seed,
-            12,
-            EpochId(95),
-            Some(Amount::from_bits(50)),
-        );
-        assert_eq!(tx_high.fee(), Amount::from_bits(50));
+        let high_fee = Amount::from_bits(5 * MIN_BASE_FEE_BITS);
+        let tx_high =
+            build_signed_cancel_pending_nonce(&chain, &seed, 12, EpochId(95), Some(high_fee));
+        assert_eq!(tx_high.fee(), high_fee);
         let tx_clamped = build_signed_cancel_pending_nonce(
             &chain,
             &seed,
@@ -1155,15 +1182,16 @@ mod tests {
                 .expect("derive incoming stealth UTXO");
         assert_eq!(alice_stealth.scan_and_open(&in_out), Some(in_tweak));
 
-        // 1. Exact spend (`input = 5,010 bits`, `pay = 5,000 bits`, `fee = 10 bits`, `1` output):
+        // 1. Exact spend (`fee = MIN_BASE_FEE_BITS`, `1` output):
+        let base = MIN_BASE_FEE_BITS;
         let (tx_exact, vc_exact, ann_exact) = build_signed_direct_stealth_transfer(
             &chain,
             &alice_stealth,
             in_out.one_time_address,
-            Amount::from_bits(5_010),
+            Amount::from_bits(501 * base),
             in_tweak,
             &bob_stealth.meta_address(),
-            Amount::from_bits(5_000),
+            Amount::from_bits(500 * base),
             "exact private payment",
             EpochId(220),
             None,
@@ -1173,10 +1201,10 @@ mod tests {
 
         assert!(tx_exact.is_single_owner_fast_path());
         assert!(!tx_exact.is_nonce_cancel());
-        assert_eq!(tx_exact.fee(), Amount::from_bits(10));
+        assert_eq!(tx_exact.fee(), Amount::from_bits(base));
         assert_eq!(
             tx_exact.checked_output_sum(),
-            Some(Amount::from_bits(5_000))
+            Some(Amount::from_bits(500 * base))
         );
         assert_eq!(ann_exact.len(), 1);
         assert!(verify_direct_stealth_transfer_signature(&chain, &tx_exact));
@@ -1197,10 +1225,10 @@ mod tests {
                 &chain,
                 &stranger_stealth,
                 in_out.one_time_address,
-                Amount::from_bits(5_010),
+                Amount::from_bits(501 * base),
                 in_tweak,
                 &bob_stealth.meta_address(),
-                Amount::from_bits(5_000),
+                Amount::from_bits(500 * base),
                 "",
                 EpochId(220),
                 None,
@@ -1214,6 +1242,8 @@ mod tests {
             one_time_address: ann_exact[0].0,
             ephemeral_pub: ann_exact[0].1,
             view_tag: ann_exact[0].2,
+            janus_tag: ann_exact[0].5,
+            out_ciphertext: ann_exact[0].6.clone(),
             kem_ciphertext: ann_exact[0].4.clone(),
         };
         let (_, bob_memo_key) = bob_stealth
@@ -1233,16 +1263,19 @@ mod tests {
         assert_eq!(enc_exact.len(), req_exact.encoded_size_hint());
         assert_eq!(NodeRpcRequest::decode(&enc_exact), Some(req_exact));
 
-        // 2. Change spend (`input = 10,000 bits`, `pay = 3,500 bits`, `fee = 15 bits`,
-        //    `change = 6,485 bits` back to Alice -> `2` outputs):
+        // 2. Change spend (`2` outputs, `fee = 1.5 * base`):
+        let two_fee = base + base / 2;
+        let chg_input = 1_000 * base;
+        let chg_pay = 350 * base;
+        let chg_expected = chg_input - chg_pay - two_fee;
         let (tx_chg, vc_chg, ann_chg) = build_signed_direct_stealth_transfer(
             &chain,
             &alice_stealth,
             in_out.one_time_address,
-            Amount::from_bits(10_000),
+            Amount::from_bits(chg_input),
             in_tweak,
             &bob_stealth.meta_address(),
-            Amount::from_bits(3_500),
+            Amount::from_bits(chg_pay),
             "dinner share",
             EpochId(240),
             None,
@@ -1250,17 +1283,20 @@ mod tests {
         )
         .expect("2-output change direct stealth spend");
 
-        assert_eq!(tx_chg.fee(), Amount::from_bits(15));
-        assert_eq!(tx_chg.required_min_fee_bits(MIN_BASE_FEE_BITS), 15);
-        assert_eq!(tx_chg.checked_output_sum(), Some(Amount::from_bits(9_985)));
+        assert_eq!(tx_chg.fee(), Amount::from_bits(two_fee));
+        assert_eq!(tx_chg.required_min_fee_bits(MIN_BASE_FEE_BITS), two_fee);
+        assert_eq!(
+            tx_chg.checked_output_sum(),
+            Some(Amount::from_bits(chg_pay + chg_expected))
+        );
         assert_eq!(ann_chg.len(), 2);
         assert_ne!(ann_chg[0].0, ann_chg[1].0);
         assert!(verify_direct_stealth_transfer_signature(&chain, &tx_chg));
 
         if let TransactionKind::DirectStealthTransfer { outputs, .. } = &tx_chg.kind {
             assert_eq!(outputs.len(), 2);
-            assert_eq!(outputs[0].amount, Amount::from_bits(3_500));
-            assert_eq!(outputs[1].amount, Amount::from_bits(6_485));
+            assert_eq!(outputs[0].amount, Amount::from_bits(chg_pay));
+            assert_eq!(outputs[1].amount, Amount::from_bits(chg_expected));
         } else {
             panic!("expected DirectStealthTransfer");
         }
@@ -1270,12 +1306,16 @@ mod tests {
             one_time_address: ann_chg[0].0,
             ephemeral_pub: ann_chg[0].1,
             view_tag: ann_chg[0].2,
+            janus_tag: ann_chg[0].5,
+            out_ciphertext: ann_chg[0].6.clone(),
             kem_ciphertext: ann_chg[0].4.clone(),
         };
         let out1_cand = StealthOutput {
             one_time_address: ann_chg[1].0,
             ephemeral_pub: ann_chg[1].1,
             view_tag: ann_chg[1].2,
+            janus_tag: ann_chg[1].5,
+            out_ciphertext: ann_chg[1].6.clone(),
             kem_ciphertext: ann_chg[1].4.clone(),
         };
         assert!(
@@ -1296,9 +1336,22 @@ mod tests {
         let (change_tweak, _) = alice_stealth
             .scan_and_open_with_memo_key(&out1_cand)
             .expect("Alice recovers stealth change output for chained spend");
-        assert_eq!(
-            one_time_address_for(&alice_stealth.meta_address().spend_pub, &change_tweak),
-            ann_chg[1].0
+        let chg_req = xcr_sdk::ColdClaimRequest::new(
+            Address::ZERO,
+            vec![xcr_sdk::ColdClaim {
+                one_time_address: ann_chg[1].0,
+                stealth_tweak: change_tweak,
+                amount: Amount::from_bits(chg_expected),
+            }],
+        )
+        .unwrap();
+        assert!(
+            xcr_sdk::ColdClaimReplyCollector::new(
+                chain,
+                chg_req,
+                alice_stealth.meta_address().spend_schnorr_pk,
+            )
+            .is_ok()
         );
 
         let req_chg = NodeRpcRequest::SubmitBulletproofFastPay {
@@ -1321,7 +1374,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wallet = WalletFile::new(dir.join("alice.wallet"));
         crate::save_wallet_seed(&wallet, &xcr_sdk::new_master_seed()).unwrap();
-        let wallet_net_seed = load_wallet_seed(&wallet).unwrap();
+        let wallet_net_seed = crate::wallet_file::load_wallet_seed(&wallet).unwrap();
         let alice_stealth = xcr_sdk::stealth_keypair(&wallet_net_seed);
         let bob_stealth = xcr_sdk::stealth_keypair(&[0x91; 32]);
         let carol_stealth = xcr_sdk::stealth_keypair(&[0x92; 32]);
@@ -1373,35 +1426,46 @@ mod tests {
                         nonce: 7,
                         daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
                     },
-                    NodeRpcRequest::GetStealthOutputsV2 => {
-                        let mut records = vec![
+                    NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
+                        let records = [
                             (
                                 u_large.one_time_address,
-                                Amount::from_bits(9_000),
+                                Amount::from_bits(900 * MIN_BASE_FEE_BITS),
                                 u_large.ephemeral_pub,
                                 u_large.view_tag,
                                 Vec::new(),
                                 u_large.kem_ciphertext.clone(),
+                                u_large.janus_tag,
+                                u_large.out_ciphertext.clone(),
                             ),
                             (
                                 u_small.one_time_address,
-                                Amount::from_bits(400),
+                                Amount::from_bits(40 * MIN_BASE_FEE_BITS),
                                 u_small.ephemeral_pub,
                                 u_small.view_tag,
                                 Vec::new(),
                                 u_small.kem_ciphertext.clone(),
+                                u_small.janus_tag,
+                                u_small.out_ciphertext.clone(),
                             ),
                             (
                                 u_best.one_time_address,
-                                Amount::from_bits(1_500),
+                                Amount::from_bits(150 * MIN_BASE_FEE_BITS),
                                 u_best.ephemeral_pub,
                                 u_best.view_tag,
                                 Vec::new(),
                                 u_best.kem_ciphertext.clone(),
+                                u_best.janus_tag,
+                                u_best.out_ciphertext.clone(),
                             ),
                         ];
-                        records.sort_by_key(|r| r.0.0);
-                        NodeRpcResponse::StealthOutputsV2 { outputs: records }
+                        let start = (from_seq as usize).min(records.len());
+                        NodeRpcResponse::StealthOutputsSince {
+                            outputs: records[start..].to_vec(),
+                            next_seq: records.len() as u64,
+                            total_seq: records.len() as u64,
+                            has_more: false,
+                        }
                     }
                     NodeRpcRequest::SubmitBulletproofFastPay {
                         tx,
@@ -1438,7 +1502,7 @@ mod tests {
                             message: "accepted".to_owned(),
                         }
                     }
-                    NodeRpcRequest::AnnounceStealthOutputV2 { .. } => {
+                    NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
                         announced_count += 1;
                         NodeRpcResponse::AckStealthAnnounce
                     }
@@ -1485,7 +1549,7 @@ mod tests {
         let direct_resp = cli_send_direct_stealth_transfer(
             &wallet,
             &bob_stealth.meta_address().to_uri(),
-            Amount::from_bits(1_000),
+            Amount::from_bits(100 * MIN_BASE_FEE_BITS),
             "stealth-to-stealth",
             Some(20),
             node_addr,

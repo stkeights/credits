@@ -252,7 +252,9 @@ pub fn claim_ids_in(text: &str) -> Vec<(usize, String)> {
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
                 .unwrap_or(tail.len());
             let id = tail[..end].trim_end_matches('-');
-            out.push((n + 1, id.to_owned()));
+            if id.starts_with("CLAIM-") {
+                out.push((n + 1, id.to_owned()));
+            }
             rest = &tail[end.max(6)..];
         }
     }
@@ -764,7 +766,7 @@ fn tagged_tests(root: &Path, problems: &mut Vec<String>, ledger: &Ledger) {
                 problems.push(format!("{rel}:{line_no}: `{id}` is not in {LEDGER_PATH}"));
                 continue;
             };
-            // If the mention is in the header of a function, that function must be listed.
+            // If the mention is in the header of a `#[test]` function, that test must be listed.
             let mut i = line_no - 1;
             if !is_header_line(lines[i]) {
                 continue;
@@ -773,6 +775,9 @@ fn tagged_tests(root: &Path, problems: &mut Vec<String>, ledger: &Ledger) {
                 i += 1;
             }
             if let Some(name) = lines.get(i).and_then(|l| fn_name(l))
+                && header_above(&lines, i)
+                    .lines()
+                    .any(|l| matches!(l.trim(), "#[test]" | "#[cfg_attr(test, test)]"))
                 && !claim
                     .tests
                     .iter()
@@ -944,6 +949,15 @@ mod tests {
                 (1, "CLAIM-A-01".to_owned()),
                 (1, "CLAIM-B-02".to_owned()),
                 (2, "CLAIM-C-03".to_owned())
+            ]
+        );
+        // Wildcard prefixes like `CLAIM-*` describe the ID syntax rather than citing a claim,
+        // while malformed or unknown concrete IDs (`CLAIM-PRIV`, `CLAIM-SAFE-77`) are still caught.
+        assert_eq!(
+            claim_ids_in("citing unknown `CLAIM-*` IDs or `CLAIM-SAFE-77` and `CLAIM-PRIV`"),
+            vec![
+                (1, "CLAIM-SAFE-77".to_owned()),
+                (1, "CLAIM-PRIV".to_owned()),
             ]
         );
     }

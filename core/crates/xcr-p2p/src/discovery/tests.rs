@@ -248,42 +248,46 @@ fn two_packet_udp_hole_punch_coordinator_connects_cone_nat_peers_and_refuses_sym
     let mut ep_home_a = DatagramEndpoint::bind_loopback(0x1111, timeout).unwrap();
     let mut ep_home_b = DatagramEndpoint::bind_loopback(0x2222, timeout).unwrap();
 
-    let peer_a = PeerDescriptor {
-        address: Address::from_bytes([0x0a; 32]),
-        static_x25519: [0xaa; 32],
-        socket_addr: "192.168.1.10:9400".parse().unwrap(),
-    };
-    let peer_b = PeerDescriptor {
-        address: Address::from_bytes([0x0b; 32]),
-        static_x25519: [0xbb; 32],
-        socket_addr: "10.0.0.20:9400".parse().unwrap(),
-    };
-    let peer_sym = PeerDescriptor {
-        address: Address::from_bytes([0x0c; 32]),
-        static_x25519: [0xcc; 32],
-        socket_addr: "10.0.0.30:9400".parse().unwrap(),
-    };
+    let peer_a = PeerDescriptor::new(
+        Address::from_bytes([0x0a; 32]),
+        [0xaa; 32],
+        "192.168.1.10:9400".parse().unwrap(),
+    );
+    let peer_b = PeerDescriptor::new(
+        Address::from_bytes([0x0b; 32]),
+        [0xbb; 32],
+        "10.0.0.20:9400".parse().unwrap(),
+    );
+    let peer_sym = PeerDescriptor::new(
+        Address::from_bytes([0x0c; 32]),
+        [0xcc; 32],
+        "10.0.0.30:9400".parse().unwrap(),
+    );
 
-    // Classify home routers via `NatDetector` STUN-style observations from two public peers:
+    // Classify home routers via `NatDetector` STUN-style quorum observations from 3 distinct /16 peers:
     let r1: SocketAddr = "198.51.100.1:9501".parse().unwrap();
-    let r2: SocketAddr = "198.51.100.2:9501".parse().unwrap();
+    let r2: SocketAddr = "203.0.113.2:9501".parse().unwrap();
+    let r3: SocketAddr = "192.0.2.3:9501".parse().unwrap();
 
     let mut det_a = NatDetector::new(peer_a.socket_addr);
     det_a.record_observation(r1, ep_home_a.local_addr());
     det_a.record_observation(r2, ep_home_a.local_addr());
+    det_a.record_observation(r3, ep_home_a.local_addr());
 
     let mut det_b = NatDetector::new(peer_b.socket_addr);
     det_b.record_observation(r1, ep_home_b.local_addr());
     det_b.record_observation(r2, ep_home_b.local_addr());
+    det_b.record_observation(r3, ep_home_b.local_addr());
 
     let mut det_sym = NatDetector::new(peer_sym.socket_addr);
     det_sym.record_observation(r1, "203.0.113.55:40001".parse().unwrap());
     det_sym.record_observation(r2, "203.0.113.55:40999".parse().unwrap());
+    det_sym.record_observation(r3, "203.0.113.55:41555".parse().unwrap());
 
     let mut relay = HolePunchRelay::new();
-    relay.register_from_detector(peer_a, &det_a);
-    relay.register_from_detector(peer_b, &det_b);
-    relay.register_from_detector(peer_sym, &det_sym);
+    relay.register_from_detector(peer_a.clone(), &det_a);
+    relay.register_from_detector(peer_b.clone(), &det_b);
+    relay.register_from_detector(peer_sym.clone(), &det_sym);
 
     // Symmetric NAT cannot be direct-punched -> coordinator returns `None` so EdgeRelay is used:
     assert!(
@@ -421,22 +425,22 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
 
     // 2. `HolePunchRelay` caps `peers <= 4_096` and refuses non-public external mappings.
     let mut relay = HolePunchRelay::new();
-    let bad_peer_a = PeerDescriptor {
-        address: Address::from_bytes([0xf1; 32]),
-        static_x25519: [1; 32],
-        socket_addr: "192.168.1.2:9400".parse().unwrap(),
-    };
-    let bad_peer_b = PeerDescriptor {
-        address: Address::from_bytes([0xf2; 32]),
-        static_x25519: [2; 32],
-        socket_addr: "192.168.1.3:9400".parse().unwrap(),
-    };
+    let bad_peer_a = PeerDescriptor::new(
+        Address::from_bytes([0xf1; 32]),
+        [1; 32],
+        "192.168.1.2:9400".parse().unwrap(),
+    );
+    let bad_peer_b = PeerDescriptor::new(
+        Address::from_bytes([0xf2; 32]),
+        [2; 32],
+        "192.168.1.3:9400".parse().unwrap(),
+    );
     relay.register_peer(
-        bad_peer_a,
+        bad_peer_a.clone(),
         NatTopology::PublicDirect("100.64.0.10:9501".parse().unwrap()),
     );
     relay.register_peer(
-        bad_peer_b,
+        bad_peer_b.clone(),
         NatTopology::PublicDirect("8.8.8.8:9501".parse().unwrap()),
     );
     assert!(
@@ -448,12 +452,9 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
     for i in 0..(HolePunchRelay::MAX_PEERS + 128) {
         let mut id = [0u8; 32];
         id[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        let desc = PeerDescriptor {
-            address: Address::from_bytes(id),
-            static_x25519: [0x33; 32],
-            socket_addr: "8.8.4.4:9501".parse().unwrap(),
-        };
-        relay.register_peer(desc, NatTopology::PublicDirect(desc.socket_addr));
+        let sock = "8.8.4.4:9501".parse().unwrap();
+        let desc = PeerDescriptor::new(Address::from_bytes(id), [0x33; 32], sock);
+        relay.register_peer(desc, NatTopology::PublicDirect(sock));
     }
     assert_eq!(relay.peer_count(), HolePunchRelay::MAX_PEERS);
 

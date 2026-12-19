@@ -33,47 +33,16 @@
 // ============================================================================================== //
 
 //! **Asynchronous Delay-Tolerant Locality Bridge Commits** (`docs/LONG_TERM_SUSTAINABILITY.md` #7).
+//!
+//! Frozen pure locality-bridge commit type and conservation/nullifier logic live in
+//! `xcr_wire_protocol::alt_wire` and are re-exported here.
 
-use xcr_crypto::domain_hash;
-use xcr_primitives::{Amount, EpochId, Hash32};
-
-/// Asynchronous conservation-checked locality bridge bundle between two latency-isolated meshes
-/// (e.g. Earth <-> Lunar / Mars habitats or severed continents, `docs/LONG_TERM_SUSTAINABILITY.md` #7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalityBridgeCommit {
-    pub source_zone_id: u32,
-    pub target_zone_id: u32,
-    pub source_epoch: EpochId,
-    pub burned_on_source: Amount,
-    pub claimable_on_target: Amount,
-    pub stark_state_root: Hash32,
-}
-
-impl LocalityBridgeCommit {
-    pub fn is_conservation_valid(&self) -> bool {
-        self.source_zone_id != self.target_zone_id
-            && !self.burned_on_source.is_zero()
-            && self.burned_on_source == self.claimable_on_target
-            && self.stark_state_root != Hash32::ZERO
-    }
-
-    pub fn bridge_nullifier(&self) -> Hash32 {
-        domain_hash(
-            "XCR.NET.LOCALITY_BRIDGE_NULLIFIER.V1",
-            &[
-                &self.source_zone_id.to_le_bytes(),
-                &self.target_zone_id.to_le_bytes(),
-                &self.source_epoch.0.to_le_bytes(),
-                &self.burned_on_source.bits().to_le_bytes(),
-                self.stark_state_root.as_bytes(),
-            ],
-        )
-    }
-}
+pub use xcr_wire_protocol::alt_wire::LocalityBridgeCommit;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_primitives::{Amount, EpochId, Hash32};
 
     #[test]
     fn locality_bridge_commit_enforces_conservation() {

@@ -33,8 +33,16 @@
 // ============================================================================================== //
 
 //! Which RPC requests are contract operations or queries, and running one against the ledger.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure contract-request classification (`is_contract_request`,
+//!   `is_contract_query`, `is_contract_operation`) delegates to
+//!   `xcr_state_transition::epoch_ordering`; this module retains local executor dispatch.
 
 use super::*;
+#[cfg(test)]
+pub(super) use xcr_state_transition::epoch_ordering::is_contract_operation;
+pub(super) use xcr_state_transition::epoch_ordering::{is_contract_query, is_contract_request};
 
 /// Runs a contract request with whichever handler takes it: vaults and legacy plans, the
 /// quantum-safe pool, or the general contracts. Returns the answer, whether anything changed,
@@ -46,7 +54,7 @@ pub(super) fn run_contract_request(
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
     active_epoch: EpochId,
     rules_now: &ProtocolRules,
@@ -130,144 +138,4 @@ pub(super) fn run_contract_request(
         now_unix,
     )?;
     Ok((resp, mutated, Vec::new()))
-}
-
-/// Whether `req` is a contract request: a contract operation or a query about contracts.
-pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::RegisterAccount { .. }
-            | NodeRpcRequest::ClaimStealthUtxo { .. }
-            | NodeRpcRequest::LockHtlc { .. }
-            | NodeRpcRequest::ClaimHtlc { .. }
-            | NodeRpcRequest::RefundHtlc { .. }
-            | NodeRpcRequest::GetHtlcs
-            | NodeRpcRequest::GetHtlcById { .. }
-            | NodeRpcRequest::OpenPayChannel { .. }
-            | NodeRpcRequest::ClosePayChannel { .. }
-            | NodeRpcRequest::ClosePayChannelSubBit { .. }
-            | NodeRpcRequest::ReclaimPayChannel { .. }
-            | NodeRpcRequest::GetPayChannels
-            | NodeRpcRequest::CashOrCancelCheck { .. }
-            | NodeRpcRequest::CashOrCancelMeteredCheck { .. }
-            | NodeRpcRequest::PostSwapOffer { .. }
-            | NodeRpcRequest::GetSwapOffers
-            | NodeRpcRequest::LockScriptVault { .. }
-            | NodeRpcRequest::SpendScriptVault { .. }
-            | NodeRpcRequest::ExecuteLimitedKey { .. }
-            | NodeRpcRequest::IssueToken { .. }
-            | NodeRpcRequest::SendToken { .. }
-            | NodeRpcRequest::GetTokenBalances { .. }
-            | NodeRpcRequest::CreateGroupPledge { .. }
-            | NodeRpcRequest::JoinGroupPledge { .. }
-            | NodeRpcRequest::FinalizeGroupPledge { .. }
-            | NodeRpcRequest::CreateMilestonePledge { .. }
-            | NodeRpcRequest::VetoGroupPledge { .. }
-            | NodeRpcRequest::GetMilestonePledge { .. }
-            | NodeRpcRequest::ListMilestonePledges { .. }
-            | NodeRpcRequest::GetCheckStatus { .. }
-            | NodeRpcRequest::GetSupplyAndContractsSummary
-            | NodeRpcRequest::PlaceOrder { .. }
-            | NodeRpcRequest::CancelOrder { .. }
-            | NodeRpcRequest::ConvertingPayment { .. }
-            | NodeRpcRequest::TokenFeeTransfer { .. }
-            | NodeRpcRequest::GetOrderBook { .. }
-            | NodeRpcRequest::RegisterOrTransferHandle { .. }
-            | NodeRpcRequest::ResolveHandle { .. }
-            | NodeRpcRequest::ReleaseHandle { .. }
-            | NodeRpcRequest::ParallelLanePay { .. }
-            | NodeRpcRequest::ParallelLanePayV2 { .. }
-            | NodeRpcRequest::LaneAdvance { .. }
-            | NodeRpcRequest::GetDeedsAndEndorsements { .. }
-            | NodeRpcRequest::LookupDeedOrEndorsement { .. }
-            | NodeRpcRequest::GetDepositFilter { .. }
-            | NodeRpcRequest::ExecuteBundle { .. }
-            | NodeRpcRequest::IssueOrTransferDeed { .. }
-            | NodeRpcRequest::IssueOrRevokeEndorsement { .. }
-            | NodeRpcRequest::PollAction { .. }
-            | NodeRpcRequest::SetDepositFilter { .. }
-            | NodeRpcRequest::GetPollSummary
-            | NodeRpcRequest::PqPoolTransact { .. }
-            | NodeRpcRequest::GetPqPoolNotes { .. }
-            | NodeRpcRequest::CheckPqNullifiers { .. }
-            | NodeRpcRequest::PoolLiquidity { .. }
-            | NodeRpcRequest::BestPriceSwap { .. }
-            | NodeRpcRequest::GetPoolsAndPrices
-            | NodeRpcRequest::SubmitPriceReport { .. }
-            | NodeRpcRequest::LocalCurrencyPayment { .. }
-            | NodeRpcRequest::FreeDailyTransfer { .. }
-            | NodeRpcRequest::CreateHeldPayment { .. }
-            | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
-            | NodeRpcRequest::CreateDrop { .. }
-            | NodeRpcRequest::ClaimDrop { .. }
-            | NodeRpcRequest::ReclaimDrop { .. }
-            | NodeRpcRequest::BurnWithReceipt { .. }
-            | NodeRpcRequest::BindOrUseRestrictedKey { .. }
-            | NodeRpcRequest::BindTradeKey { .. }
-            | NodeRpcRequest::GetRestrictedKey { .. }
-            | NodeRpcRequest::OpenOfflineAllowance { .. }
-            | NodeRpcRequest::ClaimOfflinePayment { .. }
-            | NodeRpcRequest::CloseOfflineAllowance { .. }
-            | NodeRpcRequest::RegisterGuardianKey(_)
-            | NodeRpcRequest::GetGuardianKey { .. }
-            | NodeRpcRequest::AdjustLimitedKey(_)
-            | NodeRpcRequest::GetFamilyAccount { .. }
-            | NodeRpcRequest::CreateCancellableSend { .. }
-            | NodeRpcRequest::CancelCancellableSend { .. }
-            | NodeRpcRequest::RegisterCopilot { .. }
-            | NodeRpcRequest::CopilotCancelSend { .. }
-            | NodeRpcRequest::VaultDeposit(_)
-            | NodeRpcRequest::VaultQueueWithdrawal(_)
-            | NodeRpcRequest::VaultEmergencyCancel(_)
-            | NodeRpcRequest::GetVaultState { .. }
-            | NodeRpcRequest::SetLegacySplitPolicy(_)
-            | NodeRpcRequest::ProofOfLife(_)
-            | NodeRpcRequest::CancelLegacyClaim(_)
-            | NodeRpcRequest::GetFinalizedLegacies { .. }
-            | NodeRpcRequest::GetOwnLegacyStatus(_)
-            | NodeRpcRequest::RotateAccountKey(_)
-            | NodeRpcRequest::RegisterEscapeKey(_)
-            | NodeRpcRequest::GetKeyRecord { .. }
-            | NodeRpcRequest::CreateRecurringMandate { .. }
-            | NodeRpcRequest::PullRecurringMandate { .. }
-            | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
-            | NodeRpcRequest::GetRecurringMandates { .. }
-    )
-}
-
-/// Whether `req` is a contract request that only reads.
-pub(super) fn is_contract_query(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::GetHtlcs
-            | NodeRpcRequest::GetHtlcById { .. }
-            | NodeRpcRequest::GetPayChannels
-            | NodeRpcRequest::GetSwapOffers
-            | NodeRpcRequest::GetTokenBalances { .. }
-            | NodeRpcRequest::GetSupplyAndContractsSummary
-            | NodeRpcRequest::GetMilestonePledge { .. }
-            | NodeRpcRequest::ListMilestonePledges { .. }
-            | NodeRpcRequest::GetCheckStatus { .. }
-            | NodeRpcRequest::GetRestrictedKey { .. }
-            | NodeRpcRequest::GetOrderBook { .. }
-            | NodeRpcRequest::ResolveHandle { .. }
-            | NodeRpcRequest::GetDeedsAndEndorsements { .. }
-            | NodeRpcRequest::LookupDeedOrEndorsement { .. }
-            | NodeRpcRequest::GetDepositFilter { .. }
-            | NodeRpcRequest::GetPollSummary
-            | NodeRpcRequest::GetPqPoolNotes { .. }
-            | NodeRpcRequest::CheckPqNullifiers { .. }
-            | NodeRpcRequest::GetPoolsAndPrices
-            | NodeRpcRequest::GetGuardianKey { .. }
-            | NodeRpcRequest::GetFamilyAccount { .. }
-            | NodeRpcRequest::GetKeyRecord { .. }
-            | NodeRpcRequest::GetRecurringMandates { .. }
-    ) || crate::vault::is_vault_read_rpc(req)
-        || crate::inheritance::is_legacy_read_rpc(req)
-}
-
-/// Whether `req` is a contract operation: a request that changes contract state, which only a
-/// seal may run.
-pub(super) fn is_contract_operation(req: &NodeRpcRequest) -> bool {
-    is_contract_request(req) && !is_contract_query(req)
 }

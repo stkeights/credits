@@ -98,8 +98,8 @@ fn tax_export_reads_the_encrypted_history() {
     );
     let (csv, rows) = cli_tax_export(&WalletFile::new(&wallet), None).unwrap();
     assert_eq!(rows, 2);
-    assert!(csv.contains(",sent,out,-2.000000,tx_1,\"rent, March\"\r\n"));
-    assert!(csv.contains(",received,in,1.500000,address:00,\r\n"));
+    assert!(csv.contains(",sent,out,-2.000000000000,tx_1,\"rent, March\"\r\n"));
+    assert!(csv.contains(",received,in,1.500000000000,address:00,\r\n"));
 
     let (_, rows) = cli_tax_export(&WalletFile::new(&wallet), Some(1999)).unwrap();
     assert_eq!(rows, 0);

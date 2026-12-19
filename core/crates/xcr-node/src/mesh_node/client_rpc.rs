@@ -36,20 +36,33 @@
 
 use super::*;
 
-/// The answer to the retired wallet-mining requests (`GetMiningJob`, `SubmitEarnOnlyShare`).
-pub(super) const NO_WALLET_MINING: &str =
-    "phones and wallets don't mine: mining is only for nodes (Credits Desktop or xcr-console)";
-
-pub(super) fn send_rpc_reply(
+pub(super) fn send_rpc_reply_limited(
     endpoint: &mut DatagramEndpoint,
+    limiter: &mut RpcRateLimiter,
     peer: SocketAddr,
     response: &NodeRpcResponse,
 ) -> io::Result<u64> {
     let payload = response.encode();
+    let strict_loopback = endpoint.admin_received_on_loopback(peer);
+    if !limiter.allow_response_bytes(peer, payload.len(), Instant::now(), strict_loopback) {
+        return Ok(0);
+    }
     endpoint.send_1rtt_raw(peer, ChannelTag::ClientRpcResponse, &payload)
 }
 
 impl NodeState {
+    pub(super) fn send_rpc_reply_budgeted(
+        &mut self,
+        peer: SocketAddr,
+        response: &NodeRpcResponse,
+    ) -> io::Result<u64> {
+        send_rpc_reply_limited(
+            &mut self.endpoint,
+            &mut self.rpc_rate_limiter,
+            peer,
+            response,
+        )
+    }
     /// Runs a contract request against the ledger at `now_unix` and returns the answer and
     /// whether anything changed. For an operation, `now_unix` is the time of the seal that
     /// lists it.
@@ -58,10 +71,8 @@ impl NodeState {
         req: &NodeRpcRequest,
         now_unix: u64,
     ) -> io::Result<(NodeRpcResponse, bool)> {
-        let mut rules_now = *self.rules.rules_at(self.active_epoch);
-        if rules_now.elastic_fee_rooms {
-            rules_now.min_base_fee_bits = 1;
-        }
+        let rules_now =
+            xcr_state_transition::sealed_execution_rules(self.rules.rules_at(self.active_epoch));
         let (resp, mutated, new_anns) = run_contract_request(
             &self.chain,
             req,
@@ -79,12 +90,17 @@ impl NodeState {
         if mutated
             && let NodeRpcRequest::ClaimStealthUtxo {
                 one_time_address, ..
+            }
+            | NodeRpcRequest::ClaimStealthUtxoV3 {
+                one_time_address, ..
             } = req
             && !self.ledger.stealth_utxos.contains_key(one_time_address)
         {
             self.stealth_announcements.remove(one_time_address);
             self.stealth_extra_candidates.remove(one_time_address);
             self.stealth_memos.remove(one_time_address);
+            self.stealth_v3_meta
+                .retain(|(addr, _), _| addr != one_time_address);
         }
         for (addr, (eph, vt, kem_ct)) in new_anns {
             broadcast_reliable(
@@ -106,9 +122,18 @@ impl NodeState {
     /// A request from a wallet or other client.
     pub(super) fn on_client_rpc(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         {
+            // C-5: Strictly require a loopback-bound socket AND loopback source for loopback
+            // privilege, and enforce per-IP + per-subnet RPC request-rate limits on every
+            // non-strict-loopback caller (even after return-routability cookie verification).
+            let strict_loopback = self.endpoint.admin_received_on_loopback(src);
+            if !self
+                .rpc_rate_limiter
+                .allow_request(src, Instant::now(), strict_loopback)
+            {
+                return Ok(Flow::Continue);
+            }
             let Some(outer_req) = NodeRpcRequest::decode(&frame.payload) else {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::Error("malformed RPC request".to_owned()),
                 );
@@ -117,11 +142,9 @@ impl NodeState {
             let (admin_verified, cookie_verified, req) = match outer_req {
                 NodeRpcRequest::WithAdminToken { token, inner } => (
                     // The token is compared only when this socket is bound to a loopback
-                    // address. That is the proof, available on this path, that the datagram
-                    // was received on a loopback interface. A source in 127.0.0.0/8 is not
-                    // that proof: it can be written on a packet that arrived elsewhere.
-                    self.admin_received_on_loopback()
-                        && xcr_crypto::ct_eq_slice(&token, self.admin_token.as_bytes()),
+                    // address and the packet came from loopback. A source in 127.0.0.0/8 on
+                    // a wildcard bind is NOT proof of loopback arrival (`C-5`).
+                    strict_loopback && xcr_crypto::ct_eq_slice(&token, self.admin_token.as_bytes()),
                     false,
                     *inner,
                 ),
@@ -134,29 +157,17 @@ impl NodeState {
                 }
                 other => (false, false, other),
             };
-            // C-4: Strict allowlist for cookie-free non-loopback RPCs. Only tiny fixed-size
-            // status/account/telemetry probes are permitted without a return-routability cookie;
-            // ALL contract operations (which preflight-clone the ledger), `ClaimStealthUtxo`,
-            // `GetPoolSpendStatus`, `LookupStealthAddress` (always, even on loopback, because a
-            // miss fans out to peers), and all other queries/mutations require a valid cookie.
-            let needs_cookie = matches!(req, NodeRpcRequest::LookupStealthAddress { .. })
-                || (!src.ip().is_loopback()
-                    && !matches!(
-                        &req,
-                        NodeRpcRequest::GetStatus
-                            | NodeRpcRequest::GetAccount { .. }
-                            | NodeRpcRequest::GetNetworkTelemetry
-                            | NodeRpcRequest::GetWorkCreditRate
-                            | NodeRpcRequest::GetStateCommitment
-                            | NodeRpcRequest::GetFeeMarket
-                    ));
+            // C-4 / C-5: Every non-strict-loopback RPC (and `LookupStealthAddress` even on
+            // loopback, because a miss fans out to peers) requires a verified return-routability
+            // cookie. Wave-A `xcr-p2p` caps unverified pre-auth RPC responses to `<= 1x` wire
+            // bytes (with slack only for `RetryWithCookie`), so even small status/account probes
+            // must complete the 48-byte cookie challenge on public / wildcard binds.
+            let needs_cookie =
+                matches!(req, NodeRpcRequest::LookupStealthAddress { .. }) || !strict_loopback;
             if needs_cookie && !cookie_verified {
                 let cookie = self.endpoint.cookie_for(src);
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
-                    src,
-                    &NodeRpcResponse::RetryWithCookie { cookie },
-                );
+                let _ =
+                    self.send_rpc_reply_budgeted(src, &NodeRpcResponse::RetryWithCookie { cookie });
                 return Ok(Flow::Continue);
             }
             match req {
@@ -169,21 +180,12 @@ impl NodeState {
                         state_root: self.ledger.state_merkle_root(),
                         validator_address: self.local_address,
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 req @ NodeRpcRequest::GetNetworkTelemetry => {
                     return self.rpc_get_network_telemetry(src, req);
                 }
                 NodeRpcRequest::GetPeers { limit } => return self.rpc_get_peers(src, limit),
-                // Phones don't mine: only a node's own shares count, so no node hands out work
-                // or takes it from a wallet. The tags stay reserved.
-                NodeRpcRequest::GetMiningJob | NodeRpcRequest::SubmitEarnOnlyShare { .. } => {
-                    let _ = send_rpc_reply(
-                        &mut self.endpoint,
-                        src,
-                        &NodeRpcResponse::Error(NO_WALLET_MINING.to_owned()),
-                    );
-                }
                 req @ NodeRpcRequest::RegisterAccount { .. } => {
                     return self.rpc_register_account(src, req);
                 }
@@ -201,21 +203,17 @@ impl NodeState {
                 }
                 NodeRpcRequest::GetLightAccountProof { address } => {
                     let resp = build_light_account_proof(&self.ledger, &address);
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 req @ NodeRpcRequest::ShutdownDaemon => {
                     return self.rpc_shutdown_daemon(src, admin_verified, req);
-                }
-                req @ NodeRpcRequest::UnlockMainnetGenesis { .. } => {
-                    return self.rpc_unlock_mainnet_genesis(src, admin_verified, req);
                 }
                 req @ NodeRpcRequest::UnlockGenesisWithHeaders { .. } => {
                     return self.rpc_unlock_genesis_with_headers(src, admin_verified, req);
                 }
                 NodeRpcRequest::SeedNodeReleaseChunk(wire) => {
-                    if !self.admin_received_on_loopback() || !admin_verified {
-                        let _ = send_rpc_reply(
-                            &mut self.endpoint,
+                    if !strict_loopback || !admin_verified {
+                        let _ = self.send_rpc_reply_budgeted(
                             src,
                             &NodeRpcResponse::ContractReceipt {
                                 accepted: false,
@@ -252,8 +250,7 @@ impl NodeState {
                             }
                             Err(why) => (false, why),
                         };
-                        let _ = send_rpc_reply(
-                            &mut self.endpoint,
+                        let _ = self.send_rpc_reply_budgeted(
                             src,
                             &NodeRpcResponse::ContractReceipt {
                                 accepted,
@@ -298,7 +295,7 @@ impl NodeState {
                             message: why,
                         },
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetNodeUpdateStatus => {
                     let peer_hellos: Vec<(u16, u16, u64)> =
@@ -308,11 +305,8 @@ impl NodeState {
                         &self.rules,
                         &peer_hellos,
                     );
-                    let _ = send_rpc_reply(
-                        &mut self.endpoint,
-                        src,
-                        &NodeRpcResponse::NodeUpdateStatus(status),
-                    );
+                    let _ = self
+                        .send_rpc_reply_budgeted(src, &NodeRpcResponse::NodeUpdateStatus(status));
                 }
                 req @ NodeRpcRequest::AnnounceStealthOutput { .. } => {
                     return self.rpc_announce_stealth_output(src, req);
@@ -322,6 +316,9 @@ impl NodeState {
                 }
                 req @ NodeRpcRequest::AnnounceStealthOutputV2 { .. } => {
                     return self.rpc_announce_stealth_output_v2(src, req);
+                }
+                req @ NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
+                    return self.rpc_announce_stealth_output_v3(src, req);
                 }
                 req @ NodeRpcRequest::PublishStealthAddress { .. } => {
                     return self.rpc_publish_stealth_address(src, req);
@@ -333,9 +330,19 @@ impl NodeState {
                 | NodeRpcRequest::GetStealthOutputsAfter { .. }) => {
                     return self.rpc_get_stealth_outputs_v2(src, req);
                 }
+                req @ (NodeRpcRequest::GetStealthOutputsV3
+                | NodeRpcRequest::GetStealthOutputsV3After { .. }) => {
+                    return self.rpc_get_stealth_outputs_v3(src, req);
+                }
+                req @ NodeRpcRequest::GetStealthOutputsSince { .. } => {
+                    return self.rpc_get_stealth_outputs_since(src, req);
+                }
+                req @ NodeRpcRequest::GetPqPoolCompactHeaders { .. } => {
+                    return self.rpc_get_pq_pool_compact_headers(src, req);
+                }
                 NodeRpcRequest::InspectQuery { query } => {
                     let resp = crate::handle_inspect_query(&self.ledger, self.active_epoch, &query);
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::ListOfflineAllowances { owner } => {
                     let ids = xcr_state_transition::offline_allowance::allowances_of(
@@ -343,18 +350,18 @@ impl NodeState {
                         &owner,
                     );
                     let resp = xcr_state_transition::offline_allowance::states(&self.ledger, &ids);
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetOfflineAllowances { allowance_ids } => {
                     let resp = xcr_state_transition::offline_allowance::states(
                         &self.ledger,
                         &allowance_ids,
                     );
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetLimitedKeyStates { session_ids } => {
                     let resp = crate::contracts::limited_key_states(&self.ledger, &session_ids);
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetContractReceipt { op_id } => {
                     self.rpc_contract_receipt(src, op_id);
@@ -366,7 +373,7 @@ impl NodeState {
                         self.rules.rules_at(self.active_epoch),
                         crate::cancellable_sends::unix_now_secs(),
                     );
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetCopilot { owner } => {
                     let resp = crate::cosigner_cancel::copilot_status_reply(
@@ -375,7 +382,7 @@ impl NodeState {
                         self.rules.rules_at(self.active_epoch),
                         crate::cancellable_sends::unix_now_secs(),
                     );
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetWorkCreditRate => {
                     let resp = NodeRpcResponse::WorkCreditRate {
@@ -384,7 +391,7 @@ impl NodeState {
                         last_verified_work: self.ledger.last_epoch_verified_work,
                         last_distributed_bits: self.ledger.last_epoch_distributed_bits,
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetStateCommitment => {
                     let width = self
@@ -395,7 +402,7 @@ impl NodeState {
                         epoch: self.active_epoch,
                         commitment_bytes: self.ledger.state_commitment(width).to_bytes(),
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetFeeMarket => {
                     let r = self.rules.rules_at(self.active_epoch);
@@ -406,13 +413,13 @@ impl NodeState {
                         contract_min_fee_bits: self.contract_min_fee_bits(),
                         pool_min_fee_bits: self.pool_room_min_fee_bits(),
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetTransportLocators { node } => {
                     let resp = NodeRpcResponse::TransportLocators {
                         records: self.alt_transports.get_locators_bytes(node),
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::SubmitLocalityBridgeCommit {
                     source_zone_id,
@@ -423,7 +430,7 @@ impl NodeState {
                     stark_state_root,
                     target_locator_bytes,
                 } => {
-                    if !self.admin_received_on_loopback() || !admin_verified {
+                    if !strict_loopback || !admin_verified {
                         let resp = NodeRpcResponse::LocalityBridgeStatus {
                             accepted: false,
                             nullifier: Hash32::ZERO,
@@ -431,7 +438,7 @@ impl NodeState {
                             delivered_count: self.alt_transports.delivered_bridge_count(),
                             message: "SubmitLocalityBridgeCommit requires loopback and valid admin.cookie".to_owned(),
                         };
-                        let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                        let _ = self.send_rpc_reply_budgeted(src, &resp);
                         return Ok(Flow::Continue);
                     }
                     let commit = xcr_p2p::LocalityBridgeCommit {
@@ -452,7 +459,7 @@ impl NodeState {
                         delivered_count,
                         message,
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
                 NodeRpcRequest::GetLocalityBridgeStatus { nullifier } => {
                     let (accepted, nullifier, pending_outbox, delivered_count, message) =
@@ -464,14 +471,14 @@ impl NodeState {
                         delivered_count,
                         message,
                     };
-                    let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
                 }
-                req @ NodeRpcRequest::ClaimStealthUtxo { .. } => {
+                req @ (NodeRpcRequest::ClaimStealthUtxo { .. }
+                | NodeRpcRequest::ClaimStealthUtxoV3 { .. }) => {
                     return self.rpc_claim_stealth_utxo(src, req);
                 }
                 NodeRpcRequest::WithCookie { .. } | NodeRpcRequest::WithAdminToken { .. } => {
-                    let _ = send_rpc_reply(
-                        &mut self.endpoint,
+                    let _ = self.send_rpc_reply_budgeted(
                         src,
                         &NodeRpcResponse::Error(
                             "nested WithCookie or WithAdminToken is not allowed".to_owned(),
@@ -512,7 +519,7 @@ impl NodeState {
                 active_miners,
                 peers_seen_24h: self.peers_seen.len() as u32,
             };
-            let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+            let _ = self.send_rpc_reply_budgeted(src, &resp);
         }
         Ok(Flow::Continue)
     }
@@ -555,7 +562,7 @@ impl NodeState {
             asker_public.then_some(PEERS_PER_RANGE),
             &xcr_crypto::os_random_32(),
         );
-        let _ = send_rpc_reply(&mut self.endpoint, src, &NodeRpcResponse::Peers { peers });
+        let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::Peers { peers });
         Ok(Flow::Continue)
     }
 
@@ -568,8 +575,7 @@ impl NodeState {
         req: NodeRpcRequest,
     ) -> io::Result<Flow> {
         if self.standby_locked {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::Error(format!(
                     "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
@@ -577,9 +583,10 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        if !src.ip().is_loopback() && !account_registration_allowed(src.ip(), Instant::now()) {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+        if !self.endpoint.admin_received_on_loopback(src)
+            && !account_registration_allowed(src.ip(), Instant::now())
+        {
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::Error(
                     "too many Pocket registrations from this IP; try again in a minute".to_owned(),
@@ -613,7 +620,7 @@ impl NodeState {
                     daily_limit: Amount::ZERO,
                 },
             };
-            let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+            let _ = self.send_rpc_reply_budgeted(src, &resp);
         }
         Ok(Flow::Continue)
     }
@@ -628,9 +635,8 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if !self.admin_received_on_loopback() || !admin_verified {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+            if !self.endpoint.admin_received_on_loopback(src) || !admin_verified {
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::Error(
                         "shutdown RPC requires loopback and valid admin.cookie".to_owned(),
@@ -652,7 +658,7 @@ impl NodeState {
                 &self.committee,
                 &self.validator_bundles,
             ));
-            let _ = send_rpc_reply(&mut self.endpoint, src, &NodeRpcResponse::AckShutdown);
+            let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::AckShutdown);
             Ok(Flow::Stop)
         }
     }
@@ -666,8 +672,7 @@ impl NodeState {
         req: NodeRpcRequest,
     ) -> io::Result<Flow> {
         if !is_contract_request(&req) {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::Error("this node does not handle that request".to_owned()),
             );
@@ -676,12 +681,11 @@ impl NodeState {
         if is_contract_query(&req) {
             let query_unix = current_unix_secs().max(self.consensus_clock.current_mtp_unix);
             let (resp, _) = self.execute_unified_contract_rpc(&req, query_unix)?;
-            let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+            let _ = self.send_rpc_reply_budgeted(src, &resp);
             return Ok(Flow::Continue);
         }
         if self.standby_locked {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::ContractReceipt {
                     accepted: false,
@@ -698,16 +702,10 @@ impl NodeState {
         }
         self.submit_contract_op(src, &req)
     }
-
-    /// `true` when the datagram socket is bound to a loopback address, so every datagram it
-    /// receives arrived on a loopback interface. A wildcard or other bind can also receive a
-    /// datagram whose source address merely looks like loopback.
-    fn admin_received_on_loopback(&self) -> bool {
-        admin_bind_is_loopback(self.endpoint.local_addr())
-    }
 }
 
 /// Whether `bind` is a loopback interface address (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn admin_bind_is_loopback(bind: SocketAddr) -> bool {
     match bind.ip() {
         std::net::IpAddr::V4(ip) => ip.is_loopback(),
@@ -719,7 +717,7 @@ pub(super) fn admin_bind_is_loopback(bind: SocketAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::admin_bind_is_loopback;
+    use super::*;
 
     #[test]
     fn admin_bind_accepts_only_a_loopback_interface() {
@@ -746,5 +744,62 @@ mod tests {
                 "{bind} does not prove the datagram arrived on loopback"
             );
         }
+    }
+
+    #[test]
+    fn wildcard_bind_denies_loopback_privilege_and_enforces_rpc_rate_and_bandwidth_caps() {
+        let wildcard_ep = DatagramEndpoint::bind(
+            "0.0.0.0:0".parse().unwrap(),
+            0x7270_0101,
+            Duration::from_millis(2),
+        )
+        .expect("bind wildcard endpoint");
+        let loopback_ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7270_0102,
+            Duration::from_millis(2),
+        )
+        .expect("bind loopback endpoint");
+
+        let lo_src: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        let ext_src: SocketAddr = "203.0.113.9:55555".parse().unwrap();
+
+        // C-5: A wildcard bind MUST NEVER treat a loopback source IP as strict loopback.
+        assert!(!wildcard_ep.admin_received_on_loopback(lo_src));
+        assert!(!wildcard_ep.admin_received_on_loopback(ext_src));
+        assert!(loopback_ep.admin_received_on_loopback(lo_src));
+        assert!(!loopback_ep.admin_received_on_loopback(ext_src));
+
+        // C-5: Request-rate and response-bandwidth limits apply when `strict_loopback == false`
+        // (even for a `127.0.0.1` source on a wildcard bind!), preventing verified-cookie
+        // amplification floods.
+        let now = Instant::now();
+        let mut limiter = RpcRateLimiter::default();
+        let strict_wildcard = wildcard_ep.admin_received_on_loopback(lo_src);
+        assert!(!strict_wildcard);
+        for _ in 0..RPC_IP_REQ_BURST {
+            assert!(limiter.allow_request(lo_src, now, strict_wildcard));
+        }
+        assert!(
+            !limiter.allow_request(lo_src, now, strict_wildcard),
+            "request past RPC_IP_REQ_BURST must be rejected on wildcard bind"
+        );
+
+        assert!(limiter.allow_response_bytes(
+            lo_src,
+            RPC_IP_BYTES_BURST as usize,
+            now,
+            strict_wildcard
+        ));
+        assert!(
+            !limiter.allow_response_bytes(lo_src, 1, now, strict_wildcard),
+            "response bandwidth past RPC_IP_BYTES_BURST must be dropped on wildcard bind"
+        );
+
+        // Strict loopback (loopback socket + loopback source) remains exempt for local operators.
+        let strict_lo = loopback_ep.admin_received_on_loopback(lo_src);
+        assert!(strict_lo);
+        assert!(limiter.allow_request(lo_src, now, strict_lo));
+        assert!(limiter.allow_response_bytes(lo_src, 1_000_000, now, strict_lo));
     }
 }

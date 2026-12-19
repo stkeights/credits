@@ -63,8 +63,8 @@ fn main() -> ExitCode {
                 if let Some(last) = rows.last() {
                     println!(
                         "{name}: {years} years, {} XCR circulating, {} XCR in the pool",
-                        last.circulating_bits / 1_000_000,
-                        last.pool_bits / 1_000_000
+                        last.circulating_bits / xcr_primitives::BITS_PER_CREDIT,
+                        last.pool_bits / xcr_primitives::BITS_PER_CREDIT
                     );
                 } else {
                     println!("{name}: {years} years (0 simulated rows)");

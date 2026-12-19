@@ -54,8 +54,11 @@ pub fn receipt_book_path(dir: &Path, seed: &[u8; 32], network: &str) -> PathBuf 
 }
 
 pub fn load_travel_profile(dir: &Path, seed: &[u8; 32]) -> Option<TravelRuleParty> {
-    let raw = fs::read(travel_profile_path(dir, seed)).ok()?;
-    party_from_bytes(&open_for_wallet(seed, TRAVEL_PROFILE_PURPOSE, &raw)?)
+    let raw = xcr_sdk::owner_only::read_owner_only_file(&travel_profile_path(dir, seed)).ok()?;
+    let mut plain = open_for_wallet(seed, TRAVEL_PROFILE_PURPOSE, &raw)?;
+    let party = party_from_bytes(&plain);
+    xcr_sdk::zeroize_vec(&mut plain);
+    party
 }
 
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -112,45 +115,89 @@ pub struct ReceiptBook {
 }
 
 impl ReceiptBook {
-    pub fn load(path: &Path, seed: &[u8; 32]) -> Self {
-        let Ok(raw) = fs::read(path) else {
-            return Self::default();
+    /// Returns the persistent OS advisory-lock sidecar path for `path` (`<path>.lock`).
+    pub fn lock_path(path: &Path) -> PathBuf {
+        let mut lock_os = path.as_os_str().to_owned();
+        lock_os.push(".lock");
+        PathBuf::from(lock_os)
+    }
+
+    /// Acquires an exclusive OS lock on `<path>.lock` to serialize concurrent read-modify-write
+    /// updates to the receipt book (`H12`). Hold the returned `File` until after `save()` completes.
+    pub fn lock_file(path: &Path) -> io::Result<fs::File> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            xcr_sdk::owner_only::create_owner_only_dir(parent)?;
+        }
+        let lock = xcr_sdk::owner_only::open_or_create_lock_file(&Self::lock_path(path))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    /// Loads an encrypted receipt book from `path`.
+    ///
+    /// Returns an empty book ONLY when `path` does not exist (`ErrorKind::NotFound`). All read,
+    /// permission, decryption, and record-corruption errors are propagated so a damaged or
+    /// locked receipt book is NEVER silently overwritten with an empty book (`H12`).
+    pub fn load(path: &Path, seed: &[u8; 32]) -> io::Result<Self> {
+        let raw = match xcr_sdk::owner_only::read_owner_only_file(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
         };
-        let Some(plain) = open_for_wallet(seed, RECEIPT_BOOK_PURPOSE, &raw) else {
-            return Self::default();
+        let Some(mut plain) = open_for_wallet(seed, RECEIPT_BOOK_PURPOSE, &raw) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "couldn't decrypt receipt book (wrong wallet key or corrupted file)",
+            ));
         };
         let mut records = Vec::new();
         let mut pos = 0usize;
-        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
-            let s = plain.get(*pos..pos.checked_add(n)?)?;
-            *pos += n;
-            Some(s)
-        };
-        while pos < plain.len() {
-            let Some(rec) = (|| {
-                let n = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-                let receipt = PaymentReceipt::from_bytes(take(&mut pos, n)?).ok()?;
-                let received_unix = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
-                let confirmed = take(&mut pos, 1)?[0] == 1;
-                let refunded =
-                    Amount::from_bits(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
-                let refund_tx = match take(&mut pos, 1)?[0] {
-                    1 => Some(Hash32(take(&mut pos, 32)?.try_into().ok()?)),
-                    _ => None,
-                };
-                Some(ReceiptRecord {
-                    receipt,
-                    received_unix,
-                    confirmed,
-                    refunded,
-                    refund_tx,
-                })
-            })() else {
-                break;
+        let parse_res: Result<(), io::Error> = (|| {
+            let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+                let s = plain.get(*pos..pos.checked_add(n)?)?;
+                *pos += n;
+                Some(s)
             };
-            records.push(rec);
-        }
-        Self { records }
+            while pos < plain.len() {
+                let Some(rec) = (|| {
+                    let n = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+                    let receipt = PaymentReceipt::from_bytes(take(&mut pos, n)?).ok()?;
+                    let received_unix = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+                    let confirmed_byte = take(&mut pos, 1)?[0];
+                    if confirmed_byte > 1 {
+                        return None;
+                    }
+                    let confirmed = confirmed_byte == 1;
+                    let refunded = Amount::from_bits(u128::from_le_bytes(
+                        take(&mut pos, 16)?.try_into().ok()?,
+                    ));
+                    let refund_tx = match take(&mut pos, 1)?[0] {
+                        0 => None,
+                        1 => Some(Hash32(take(&mut pos, 32)?.try_into().ok()?)),
+                        _ => return None,
+                    };
+                    Some(ReceiptRecord {
+                        receipt,
+                        received_unix,
+                        confirmed,
+                        refunded,
+                        refund_tx,
+                    })
+                })() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "receipt book contains a truncated or corrupted record",
+                    ));
+                };
+                records.push(rec);
+            }
+            Ok(())
+        })();
+        xcr_sdk::zeroize_vec(&mut plain);
+        parse_res?;
+        Ok(Self { records })
     }
 
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
@@ -170,12 +217,10 @@ impl ReceiptBook {
                 None => plain.push(0),
             }
         }
-        let sealed = seal_for_wallet(
-            seed,
-            RECEIPT_BOOK_PURPOSE,
-            &plain,
-            xcr_crypto::os_random_32(),
-        );
+        let mut seal_entropy = xcr_crypto::os_random_32();
+        let sealed = seal_for_wallet(seed, RECEIPT_BOOK_PURPOSE, &plain, seal_entropy);
+        xcr_sdk::wipe_bytes(&mut seal_entropy);
+        xcr_sdk::zeroize_vec(&mut plain);
         write_private(path, &sealed)
     }
 

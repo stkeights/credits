@@ -39,6 +39,10 @@
 //! (`DelayTolerantBundle`) transports configured in `<data_dir>/alt_transports.txt`, together with
 //! a bounded peer locator directory (512 peers) and crash-safe persistent bridge nullifier log
 //! (`<data_dir>/dtn_bridge_nullifiers.bin`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - Pure frozen `XBN1` bridge nullifier persistence codec delegates to `xcr_state::disk_formats`;
+//!   local transport drivers, socket/spool I/O, and locator book orchestration remain here.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -60,24 +64,20 @@ use xcr_p2p::rpc::{
 };
 use xcr_p2p::{LocalityBridgeCommit, MultiTransportPeerRecord, TransportLocator};
 use xcr_primitives::{Address, Hash32};
+pub use xcr_state::disk_formats::DTN_BRIDGE_NULLIFIERS_FILE;
+use xcr_state::disk_formats::{
+    BRIDGE_NULLIFIER_KIND_DELIVERED, BRIDGE_NULLIFIER_KIND_SUBMITTED, MAX_BRIDGE_NULLIFIERS,
+    decode_bridge_nullifiers, encode_bridge_nullifiers,
+};
 
 /// Optional per-node configuration file listing alternative transport drivers.
 pub const ALT_TRANSPORTS_CONFIG_FILE: &str = "alt_transports.txt";
-/// Crash-safe persistent store of submitted and delivered [`LocalityBridgeCommit`] nullifiers.
-pub const DTN_BRIDGE_NULLIFIERS_FILE: &str = "dtn_bridge_nullifiers.bin";
 /// Maximum peer records retained in the multi-transport locator book (excluding self).
 pub const MAX_LOCATOR_BOOK_PEERS: usize = 512;
 /// Maximum raw relayed payloads retained in memory for diagnostics/tests.
 pub const MAX_RECORDED_ALT_PAYLOADS: usize = 256;
-/// Maximum nullifiers retained in `dtn_bridge_nullifiers.bin`.
-const MAX_BRIDGE_NULLIFIERS: usize = 16_384;
 /// Cadence for periodic peer locator announcements over configured Overlay/LoRa/BLE links.
 const ALT_LOCATOR_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
-
-const NULLIFIER_STORE_MAGIC: [u8; 4] = *b"XBN1";
-const NULLIFIER_RECORD_LEN: usize = 33;
-const NULLIFIER_KIND_SUBMITTED: u8 = 1;
-const NULLIFIER_KIND_DELIVERED: u8 = 2;
 
 /// Authenticated event drained by [`AltTransportManager::poll_inbound`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,7 +446,7 @@ impl AltTransportManager {
     pub fn delivered_bridge_count(&self) -> u32 {
         self.bridge_nullifiers
             .values()
-            .filter(|&&k| k == NULLIFIER_KIND_DELIVERED)
+            .filter(|&&k| k == BRIDGE_NULLIFIER_KIND_DELIVERED)
             .count() as u32
     }
 
@@ -610,7 +610,7 @@ impl AltTransportManager {
                     }
                     // Durably persist nullifier BEFORE accepting so a crash can never cause replay!
                     if self
-                        .record_nullifier_durably(nullifier, NULLIFIER_KIND_DELIVERED)
+                        .record_nullifier_durably(nullifier, BRIDGE_NULLIFIER_KIND_DELIVERED)
                         .is_err()
                     {
                         continue;
@@ -700,7 +700,8 @@ impl AltTransportManager {
             );
         }
 
-        if let Err(err) = self.record_nullifier_durably(nullifier, NULLIFIER_KIND_SUBMITTED) {
+        if let Err(err) = self.record_nullifier_durably(nullifier, BRIDGE_NULLIFIER_KIND_SUBMITTED)
+        {
             return (
                 false,
                 nullifier,
@@ -809,14 +810,14 @@ impl AltTransportManager {
         let pending_outbox = self.pending_outbox_count();
         let delivered_count = self.delivered_bridge_count();
         match self.bridge_nullifiers.get(&nullifier).copied() {
-            Some(NULLIFIER_KIND_DELIVERED) => (
+            Some(BRIDGE_NULLIFIER_KIND_DELIVERED) => (
                 true,
                 nullifier,
                 pending_outbox,
                 delivered_count,
                 truncate_status_msg("delivered"),
             ),
-            Some(NULLIFIER_KIND_SUBMITTED) => (
+            Some(BRIDGE_NULLIFIER_KIND_SUBMITTED) => (
                 true,
                 nullifier,
                 pending_outbox,
@@ -910,7 +911,7 @@ impl AltTransportManager {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let encoded = encode_nullifiers(&self.bridge_nullifiers);
+        let encoded = encode_bridge_nullifiers(&self.bridge_nullifiers);
         if let Err(err) = replace_file_durably(&path, &encoded) {
             match previous {
                 Some(old) => {
@@ -937,41 +938,11 @@ fn truncate_status_msg(msg: &str) -> String {
     msg[..end].to_owned()
 }
 
-fn encode_nullifiers(map: &BTreeMap<Hash32, u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + map.len() * NULLIFIER_RECORD_LEN);
-    out.extend_from_slice(&NULLIFIER_STORE_MAGIC);
-    out.extend_from_slice(&(map.len() as u32).to_le_bytes());
-    for (hash, &kind) in map {
-        out.extend_from_slice(hash.as_bytes());
-        out.push(kind);
-    }
-    out
-}
-
 fn load_nullifiers(path: &Path) -> BTreeMap<Hash32, u8> {
-    let mut map = BTreeMap::new();
-    let Ok(raw) = fs::read(path) else {
-        return map;
-    };
-    if raw.len() < 8 || raw[..4] != NULLIFIER_STORE_MAGIC {
-        return map;
-    }
-    let count = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-    if count > MAX_BRIDGE_NULLIFIERS || raw.len() != 8 + count * NULLIFIER_RECORD_LEN {
-        return map;
-    }
-    let mut pos = 8usize;
-    for _ in 0..count {
-        let Ok(bytes) = raw[pos..pos + 32].try_into() else {
-            break;
-        };
-        let kind = raw[pos + 32];
-        if kind == NULLIFIER_KIND_SUBMITTED || kind == NULLIFIER_KIND_DELIVERED {
-            map.insert(Hash32::from_bytes(bytes), kind);
-        }
-        pos += NULLIFIER_RECORD_LEN;
-    }
-    map
+    fs::read(path)
+        .ok()
+        .and_then(|raw| decode_bridge_nullifiers(&raw))
+        .unwrap_or_default()
 }
 
 #[inline]

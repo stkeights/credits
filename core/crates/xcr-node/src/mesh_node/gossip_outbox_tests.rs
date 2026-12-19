@@ -100,3 +100,81 @@ fn reliable_gossip_round_trips_and_refuses_nesting() {
     };
     assert_eq!(P2pMessage::decode(&ok.encode()), Some(ok));
 }
+
+#[test]
+fn epidemic_gossip_bounds_fanout_and_per_peer_outbox_prevents_saturation() {
+    let now = Instant::now();
+    let mut sessions = BTreeMap::new();
+    for i in 0..64u16 {
+        let addr: SocketAddr = format!("127.0.0.1:{}", 20_000 + i).parse().unwrap();
+        sessions.insert(
+            addr,
+            EstablishedPeer {
+                address: Address::from_bytes([i as u8; 32]),
+                static_x25519: [i as u8; 32],
+                cipher: SessionCipher::new(Hash32::ZERO, [1u8; 32], [2u8; 32]),
+                last_heard: now,
+                hello: Some((1, 1, 1)),
+                hello_sent: true,
+                hello_sent_at: now,
+                since: now,
+                outbound: i % 2 == 0,
+            },
+        );
+    }
+
+    let exclude: SocketAddr = "127.0.0.1:20000".parse().unwrap();
+    let mut cursor = 0usize;
+    let mut covered = BTreeSet::new();
+    for _ in 0..6 {
+        let targets = select_epidemic_targets(
+            &sessions,
+            Some(exclude),
+            EPIDEMIC_GOSSIP_FANOUT,
+            &mut cursor,
+        );
+        assert_eq!(
+            targets.len(),
+            EPIDEMIC_GOSSIP_FANOUT,
+            "wide mesh must cap eager fanout to EPIDEMIC_GOSSIP_FANOUT"
+        );
+        assert!(!targets.contains(&exclude));
+        covered.extend(targets);
+    }
+    assert_eq!(
+        covered.len(),
+        63,
+        "rotating epidemic cursor must cover every eligible session over 6 batches"
+    );
+
+    // Per-peer cap (`MAX_PENDING_GOSSIP_PER_PEER = 32`) keeps one stalled peer from saturating
+    // the global outbox and evicting healthy peers' entries.
+    let slow_peer: SocketAddr = "127.0.0.1:21001".parse().unwrap();
+    let healthy_peer: SocketAddr = "127.0.0.1:21002".parse().unwrap();
+    let mut outbox = GossipOutbox::new(1);
+    let payload = Arc::new(vec![1u8; 64]);
+    for i in 0..10u64 {
+        outbox.track(
+            healthy_peer,
+            Arc::clone(&payload),
+            now + Duration::from_millis(i),
+        );
+    }
+    for i in 0..100u64 {
+        outbox.track(
+            slow_peer,
+            Arc::clone(&payload),
+            now + Duration::from_millis(100 + i),
+        );
+    }
+    let slow_count = outbox
+        .pending
+        .range((slow_peer, 0)..=(slow_peer, u64::MAX))
+        .count();
+    let healthy_count = outbox
+        .pending
+        .range((healthy_peer, 0)..=(healthy_peer, u64::MAX))
+        .count();
+    assert_eq!(slow_count, MAX_PENDING_GOSSIP_PER_PEER);
+    assert_eq!(healthy_count, 10);
+}

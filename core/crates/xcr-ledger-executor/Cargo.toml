@@ -11,12 +11,17 @@ description = "The node's ledger: accounts, contracts, pools, vaults, and the ot
 xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-p2p = { path = "../xcr-p2p" }
+xcr-secrets = { path = "../xcr-secrets" }
 xcr-wal-store = { path = "../xcr-wal-store" }
 xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

@@ -33,35 +33,31 @@
 // ============================================================================================== //
 
 //! Checking the shares of an epoch seal and applying a verified seal to the ledger.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure epoch settlement WAL planning, reward upserts, signal/holder
+//!   tallies, and daily cold-Account archival planning delegate to
+//!   `xcr_epoch_kernel::seal_apply_plan`; this module retains local WAL persistence, share-DAG
+//!   rollover, and checkpoint compaction orchestration.
 
 use super::*;
 
 pub(crate) use xcr_epoch_kernel::seal::VerifiedSeal;
 use xcr_epoch_kernel::seal::{
-    RelaySealContext, SealOutcome, SupplyBeforeSeal, seal_outcome_with_relay_context,
+    RelaySealContext, SealHeaderContext, SupplyBeforeSeal, seal_header_v2_with_relay_context,
 };
+use xcr_epoch_kernel::seal_apply_plan;
 
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
 /// ([`SupplyBeforeSeal`]).
 pub(crate) fn supply_before_seal(ledger: &PersistentLedger) -> SupplyBeforeSeal {
-    SupplyBeforeSeal {
-        circulating: ledger.circulating_supply,
-        burned: ledger.total_burned,
-        archived_bits: ledger.archived_total_bits,
-        trailing_fee_ems_bits: ledger.trailing_fee_ems_bits,
-        unreplenished_archived_bits: ledger.unreplenished_archived_bits,
-        work_per_credit_micros_ema: ledger.work_per_credit_micros_ema,
-        forwarding_phi_before: ledger
-            .forwarding_phi_bytes
-            .and_then(|b| xcr_ponc::ForwardingPhi::from_bytes(&b))
-            .unwrap_or_else(xcr_ponc::ForwardingPhi::genesis),
-    }
+    seal_apply_plan::supply_before_seal(ledger)
 }
 
 /// Miners with prior settled PoNC rewards in `ledger.miner_balances`, used for 3-cohort
 /// Sybil warm-up gating (`SR-03`).
 pub(crate) fn proven_miners_of(ledger: &PersistentLedger) -> BTreeSet<Address> {
-    ledger.miner_balances.keys().copied().collect()
+    seal_apply_plan::proven_miners_of(ledger)
 }
 
 /// Checks every share of a seal for `sealing_epoch` (`xcr_epoch_kernel::seal::verify_seal_shares`).
@@ -117,7 +113,7 @@ pub(super) fn apply_epoch_seal(
     active_epoch_seed: &mut Hash32,
     share_dag: &mut EpochShareDag,
     share_meta: &mut BTreeMap<Address, (PublicKey, PublicKey)>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     endurance_pool: &mut SecurityEndurancePool,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
@@ -164,12 +160,7 @@ pub(super) fn apply_epoch_seal(
 pub(crate) fn seal_compute_by_author(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
 ) -> Vec<(Address, u64)> {
-    let mut by_author: BTreeMap<Address, u64> = BTreeMap::new();
-    for (share, _, _) in sealed_shares {
-        let w = by_author.entry(share.author).or_default();
-        *w = w.saturating_add(share.verified_weight);
-    }
-    by_author.into_iter().filter(|(_, w)| *w > 0).collect()
+    seal_apply_plan::seal_compute_by_author(sealed_shares)
 }
 
 /// Drops contracts that closed long enough before the seal of `sealed_epoch`, and now and then
@@ -179,7 +170,10 @@ pub(crate) fn tidy_ledger_after_seal(
     sealed_epoch: EpochId,
     seal_time_unix: u64,
 ) {
-    let _ = ledger.prune_closed_contracts(seal_time_unix, 3_600);
+    let _ = ledger.prune_closed_contracts(
+        seal_time_unix,
+        seal_apply_plan::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
+    );
     if sealed_epoch.0 > 0 && sealed_epoch.0.is_multiple_of(50) {
         let _ = ledger.compact_checkpoint();
     }
@@ -204,7 +198,7 @@ pub(crate) fn apply_verified_seal(
     active_epoch_seed: &mut Hash32,
     share_dag: &mut EpochShareDag,
     share_meta: &mut BTreeMap<Address, (PublicKey, PublicKey)>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     endurance_pool: &mut SecurityEndurancePool,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
@@ -257,7 +251,7 @@ pub(crate) fn apply_verified_seal_with_relay(
     active_epoch_seed: &mut Hash32,
     share_dag: &mut EpochShareDag,
     share_meta: &mut BTreeMap<Address, (PublicKey, PublicKey)>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     endurance_pool: &mut SecurityEndurancePool,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
@@ -267,185 +261,138 @@ pub(crate) fn apply_verified_seal_with_relay(
     epoch_started_at: &mut Instant,
     has_mined_current_epoch: &mut bool,
 ) -> io::Result<()> {
-    // What the seal leads to, exactly as the validators computed it before voting: its id
-    // commits to the next committee, the next seed and the Endurance Pool.
+    // What the seal leads to, computed through the exact same `seal_header_v2_with_relay_context`
+    // entrypoint used by `header_of` so header construction and seal application never diverge
+    // (`Boundary Audit P0.3`).
     let proven_miners = proven_miners_of(ledger);
-    let SealOutcome {
-        settlement,
-        next_committee,
-        next_epoch_seed,
-        endurance_after,
-        trailing_fee_ems_after_bits,
-        unreplenished_archived_after_bits,
-        uses_supply_line_body_v2,
-        work_per_credit_micros_after,
-        epoch_verified_work,
-        epoch_distributed_bits,
-        state_commitment_width,
-        forwarding_phi_after,
-        relay_payout_total_bits,
-    } = seal_outcome_with_relay_context(
+    let header_ctx = SealHeaderContext {
+        chain: rules.network().chain_domain(),
+        shard_id: 0,
         rules,
-        sealing_epoch,
-        active_epoch_seed,
-        settled_fees,
+        epoch: sealing_epoch,
+        epoch_seed: *active_epoch_seed,
+        prev_seal_id: Hash32::ZERO,
+        state_root: Hash32::ZERO,
+        prev_cumulative_ponc_work: 0,
+        endurance_before: *endurance_pool,
         supply,
+        current_committee: committee.as_ref(),
+        proven_miners: Some(&proven_miners),
+    };
+    let (_applied_header, outcome) = seal_header_v2_with_relay_context(
+        &header_ctx,
+        seal_time_unix,
+        &[],
+        reserves,
+        settled_fees,
+        sealed_shares,
         verified,
-        *endurance_pool,
-        committee.as_ref(),
-        Some(&proven_miners),
         relay_context,
     );
-    let _ = (state_commitment_width, relay_payout_total_bits);
-    // The money rules (`docs/UPGRADES.md` §12): a settlement that would mint more than its
-    // epoch's emission, mint twice for one epoch or, on Mainnet, take supply above the
-    // schedule stops the node before anything is written.
-    xcr_epoch_kernel::money::check_settlement_mint(
-        rules.network(),
-        xcr_epoch_kernel::money::IssuedBefore {
-            issued_bits: ledger.circulating_supply.bits() as u128
-                + ledger.total_burned.bits() as u128,
-            latest_epoch: ledger.latest_epoch,
-        },
+    let batch_records = seal_apply_plan::build_seal_wal_records(
+        rules,
+        ledger,
         sealing_epoch,
-        settlement.minted_emission,
+        settled_fees,
+        sealed_shares,
+        verified,
+        &outcome,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    *endurance_pool = endurance_after;
-    let reward_pks = &verified.reward_pks;
-    *unsettled_fee_bits = unsettled_fee_bits.saturating_sub(settled_fees.bits() as i64);
-
-    let mut batch_records = Vec::with_capacity(1 + settlement.payouts.len());
-    let payouts_vec: Vec<(Address, Amount)> = settlement
-        .payouts
-        .iter()
-        .map(|&(a, amt, _)| (a, amt))
-        .collect();
-    // Without a supply floor every fee's burn was taken when the ledger charged it, and
-    // `settled_fees` is what the fees left unburned: the payouts and the Endurance Pool receive
-    // it in full and nothing more burns. With one, the seal takes the burn here, unless supply
-    // was below the floor (`seal_outcome`).
-    batch_records.push(WalRecord::RecordEpochSettlement {
-        epoch: sealing_epoch,
-        minted_emission: settlement.minted_emission,
-        worker_fees: settlement.worker_fee_pool,
-        burned_fees: settlement.burned_fees,
-        payouts: payouts_vec,
-    });
-    // On a network that records the release handover, the seal's compute and fees go into the
-    // ledger, which retires the release keys once the Phase 2 thresholds are met
-    // (`xcr_state::release_handover`).
-    if rules.rules_at(sealing_epoch).records_release_handover {
-        batch_records.push(WalRecord::RecordSealCompute {
-            epoch: sealing_epoch,
-            settled_fees,
-            authors: seal_compute_by_author(sealed_shares),
-        });
-    }
-
-    if uses_supply_line_body_v2 {
-        batch_records.push(WalRecord::SetTrailingFeeEms {
-            trailing_fee_ems_bits: trailing_fee_ems_after_bits,
-            unreplenished_archived_bits: unreplenished_archived_after_bits,
-        });
-    }
-    if rules.rules_at(sealing_epoch).records_work_rate && work_per_credit_micros_after > 0 {
-        batch_records.push(WalRecord::SetWorkRate {
-            work_per_credit_micros_ema: work_per_credit_micros_after,
-            last_verified_work: epoch_verified_work,
-            last_distributed_bits: epoch_distributed_bits,
-        });
-    }
-    if rules.rules_at(sealing_epoch).edge_relay_rewards {
-        batch_records.push(WalRecord::SetForwardingPhi {
-            phi_bytes: forwarding_phi_after.to_bytes(),
-        });
-    }
-    // Auto-credit each miner's reward account. Two miners may name one reward key; both
-    // payouts land in that account. Each credit builds on the last, and a credit that does
-    // not fit rejects the seal, so one upsert cannot replace another and drop its coins.
-    batch_records.extend(reward_upserts(ledger, &settlement.payouts, reward_pks)?);
-    // The signalling tally is part of the same batch as the seal it counts, and only once a
-    // window has begun (`docs/UPGRADES.md` §9). A release with no signalled deployment writes
-    // nothing here, so its state root is unchanged.
-    xcr_epoch_kernel::seal::record_seal_signals(rules, sealing_epoch, sealed_shares);
-    if let Some(record) = signal_tally_record(rules, ledger) {
-        batch_records.push(record);
-    }
-    if let Some(record) = holder_tally_record(rules, ledger) {
-        batch_records.push(record);
-    }
-    ledger.append_batch(batch_records)?;
-    *last_seal_shares = sealed_shares.to_vec();
-    if let Some(dir) = data_dir {
-        save_last_seal_shares(dir, sealing_epoch, seal_time_unix, sealed_shares);
-    }
+    *endurance_pool = outcome.endurance_after;
+    let settled_i128 = i128::try_from(settled_fees.bits()).unwrap_or(i128::MAX);
+    *unsettled_fee_bits = unsettled_fee_bits.saturating_sub(settled_i128);
 
     let next_epoch = EpochId(sealing_epoch.0 + 1);
-    let reserved: BTreeSet<Address> = reserves
-        .account_nonce_pins
-        .iter()
-        .map(|(account, _)| *account)
-        .collect();
-    crate::inheritance::advance_legacy_policies_at_epoch(
-        &rules.network().chain_domain(),
-        rules.rules_at(sealing_epoch),
-        ledger,
-        stealth_announcements,
-        data_dir,
-        next_epoch,
-        &reserved,
-    )?;
-    crate::exchange::release_abandoned_handles_at_epoch(
-        rules.rules_at(sealing_epoch),
-        ledger,
-        next_epoch.0,
+    let reserved = seal_apply_plan::reserved_accounts_from_reserves(reserves);
+    let mut batch_records_opt = Some(batch_records);
+    let mut archival_plan_opt = None;
+    let hygiene_ctx = xcr_epoch_kernel::SealApplyContext {
+        sealing_epoch,
         seal_time_unix,
-    )?;
-    // Daily automatic cold-Account archival (`SR-09`, `SR-07`, `SR-14`) & superseded fast-tx ID
-    // pruning (`SR-15`): compacts 25-year inactive Accounts and 30-day empty Accounts out of hot
-    // RAM into a 32-byte `ArchiveRoot`, records any archived balance for bounded `O` relief, and
-    // bounds non-nullifier `finalized_txs` to `MAX_RECENT_FAST_TX_IDS`.
-    let r_sealing = rules.rules_at(sealing_epoch);
-    let archive_dormancy = r_sealing.state_hygiene.account_archive_dormancy_epochs;
-    let empty_archival = r_sealing.state_hygiene.empty_account_archival_epochs;
-    if next_epoch.0.is_multiple_of(1_440) {
-        if archive_dormancy > 0 || empty_archival > 0 {
-            let candidates = ledger.dormant_archivable_accounts_with_empty_window(
+    };
+    // Canonical post-settlement hygiene order (`Boundary Audit P0.3` / `POST_SEAL_HYGIENE_ORDER`).
+    xcr_epoch_kernel::run_post_seal_hygiene_order(hygiene_ctx, |step, _ctx| match step {
+        xcr_epoch_kernel::PostSealHygieneStep::AppendSettlementBatch => {
+            if let Some(records) = batch_records_opt.take() {
+                ledger.append_batch(records)?;
+            }
+            *last_seal_shares = sealed_shares.to_vec();
+            if let Some(dir) = data_dir {
+                save_last_seal_shares(dir, sealing_epoch, seal_time_unix, sealed_shares);
+            }
+            Ok(())
+        }
+        xcr_epoch_kernel::PostSealHygieneStep::AdvanceLegacyPolicies => {
+            crate::inheritance::advance_legacy_policies_at_epoch(
+                &rules.network().chain_domain(),
+                rules.rules_at(sealing_epoch),
+                ledger,
+                stealth_announcements,
+                data_dir,
+                next_epoch,
+                &reserved,
+            )
+        }
+        xcr_epoch_kernel::PostSealHygieneStep::ReleaseAbandonedHandles => {
+            crate::exchange::release_abandoned_handles_at_epoch(
+                rules.rules_at(sealing_epoch),
+                ledger,
                 next_epoch.0,
                 seal_time_unix,
-                archive_dormancy,
-                empty_archival,
-                512,
+            )
+            .map(|_| ())
+        }
+        xcr_epoch_kernel::PostSealHygieneStep::DailyArchivalSweep => {
+            // Daily cold-Account archival (`DAILY_ARCHIVAL_INTERVAL_EPOCHS`,
+            // `DAILY_ARCHIVAL_BATCH_SIZE`, `SR-09` / `SR-07` / `SR-14`).
+            let plan = seal_apply_plan::build_daily_archival_plan(
+                rules.rules_at(sealing_epoch),
+                ledger,
+                next_epoch,
+                seal_time_unix,
                 &reserved,
             );
-            if !candidates.is_empty() {
-                let newly_archived_bits: u64 = candidates
-                    .iter()
-                    .filter_map(|a| ledger.accounts.get(a))
-                    .fold(0u64, |acc, sp| acc.saturating_add(sp.state.balance.bits()));
-                if let Ok(Some((archive_rec, _))) =
-                    ledger.archive_plan(&candidates, next_epoch, true)
-                {
-                    ledger.append_nosync(archive_rec)?;
-                    if r_sealing.supply_line && newly_archived_bits > 0 {
-                        ledger.append_nosync(WalRecord::SetTrailingFeeEms {
-                            trailing_fee_ems_bits: ledger.trailing_fee_ems_bits,
-                            unreplenished_archived_bits: ledger
-                                .unreplenished_archived_bits
-                                .saturating_add(newly_archived_bits),
-                        })?;
-                    }
-                }
+            debug_assert!(
+                !next_epoch
+                    .0
+                    .is_multiple_of(xcr_epoch_kernel::DAILY_ARCHIVAL_INTERVAL_EPOCHS)
+                    || plan.wal_records.len() <= xcr_epoch_kernel::DAILY_ARCHIVAL_BATCH_SIZE * 2
+            );
+            for rec in &plan.wal_records {
+                ledger.append_nosync(rec.clone())?;
             }
+            archival_plan_opt = Some(plan);
+            Ok(())
         }
-        ledger.prune_superseded_fast_tx_ids(xcr_state::archival::MAX_RECENT_FAST_TX_IDS);
-    }
+        xcr_epoch_kernel::PostSealHygieneStep::PruneSupersededFastTxIds => {
+            if let Some(keep) = archival_plan_opt
+                .as_ref()
+                .and_then(|p| p.prune_fast_tx_ids_keep)
+            {
+                ledger.prune_superseded_fast_tx_ids(keep);
+            }
+            Ok(())
+        }
+        xcr_epoch_kernel::PostSealHygieneStep::RecordSealPoolAnchor => {
+            if rules.rules_at(next_epoch).fast_pool_spends {
+                record_seal_anchor(ledger)?;
+            }
+            Ok(())
+        }
+        xcr_epoch_kernel::PostSealHygieneStep::PruneClosedContracts => {
+            let _ = ledger.prune_closed_contracts(
+                seal_time_unix,
+                xcr_epoch_kernel::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
+            );
+            Ok(())
+        }
+    })?;
     ledger.flush_wal()?;
 
-    *committee = Some(next_committee);
+    *committee = Some(outcome.next_committee);
     *active_epoch = next_epoch;
-    *active_epoch_seed = next_epoch_seed;
+    *active_epoch_seed = outcome.next_epoch_seed;
     *share_dag =
         new_share_dag_with_history(rules, *active_epoch, *active_epoch_seed, last_seal_shares);
     share_meta.clear();
@@ -460,155 +407,20 @@ pub(crate) fn apply_verified_seal_with_relay(
 /// Two authors may name the same reward key. The upserts are built before the batch is
 /// applied, so each one has to carry the balance after every earlier payout to that
 /// account. A credit that would overflow the balance rejects the seal.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn reward_upserts(
     ledger: &PersistentLedger,
     payouts: &[(Address, Amount, u64)],
     reward_pks: &BTreeMap<Address, PublicKey>,
 ) -> io::Result<Vec<WalRecord>> {
-    let mut credited: BTreeMap<Address, (PublicKey, xcr_primitives::AccountState)> =
-        BTreeMap::new();
-    for &(validator_addr, reward_amt, _) in payouts {
-        if reward_amt.is_zero() {
-            continue;
-        }
-        let Some(&rew_pk) = reward_pks.get(&validator_addr) else {
-            continue;
-        };
-        let rew_addr = rew_pk.to_address();
-        // The reward address is the hash of the reward key, but an account that changed
-        // its key answers to its key record's key: crediting never puts the first key back
-        // (`docs/KEY_ROTATION_PLAN.md` §4, problem 6).
-        let active_key = ledger
-            .key_records
-            .get(&rew_addr)
-            .map_or(rew_pk, |record| record.active_pubkey);
-        let entry = credited.entry(rew_addr).or_insert_with(|| {
-            let state = ledger.accounts.get(&rew_addr).map_or_else(
-                || {
-                    xcr_primitives::AccountState::new(
-                        Amount::ZERO,
-                        xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
-                    )
-                },
-                |sp| sp.state.clone(),
-            );
-            (active_key, state)
-        });
-        entry.1.credit(reward_amt).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a reward does not fit in its pocket",
-            )
-        })?;
-    }
-    Ok(credited
-        .into_iter()
-        .map(|(address, (public_key, state))| WalRecord::UpsertAccount {
-            address,
-            public_key,
-            state,
-        })
-        .collect())
-}
-
-/// The tally record this seal should append, if the tally changed and a signalling window has
-/// begun. `None` leaves the ledger, and so the state root, as it was.
-pub(super) fn signal_tally_record(
-    rules: &RuleSchedule,
-    ledger: &PersistentLedger,
-) -> Option<WalRecord> {
-    if !rules.has_signalled_deployment() {
-        return None;
-    }
-    let (last, rows) = rules.signal_tally_snapshot();
-    let next = xcr_wal_store::SignalTallyState {
-        last_epoch: last,
-        rows: rows
-            .iter()
-            .map(|row| {
-                (
-                    row.version,
-                    row.yes_weight,
-                    row.total_weight,
-                    row.locked_at.map(|epoch| epoch.0),
-                    row.failed_bps,
-                )
-            })
-            .collect(),
-    };
-    (next != ledger.signal_tally && !next.is_empty()).then(|| next.to_record())
+    seal_apply_plan::reward_upserts(ledger, payouts, reward_pks)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Copies the tally the ledger restored from its log into the rule schedule, so a restart or a
 /// catch-up counts the same compute the seals already counted.
 pub(super) fn install_persisted_signal_tally(rules: &mut RuleSchedule, ledger: &PersistentLedger) {
-    let rows: Vec<xcr_consensus::SignalTallyRow> = ledger
-        .signal_tally
-        .rows
-        .iter()
-        .map(|&(version, yes_weight, total_weight, locked, failed_bps)| {
-            xcr_consensus::SignalTallyRow {
-                version,
-                yes_weight,
-                total_weight,
-                locked_at: locked.map(EpochId),
-                failed_bps,
-            }
-        })
-        .collect();
-    rules.install_signal_tally(ledger.signal_tally.last_epoch, &rows);
-    install_persisted_holder_tally(rules, ledger);
-}
-
-/// The holder-consent tally record this seal should append when sealed signals changed it.
-pub(super) fn holder_tally_record(
-    rules: &RuleSchedule,
-    ledger: &PersistentLedger,
-) -> Option<WalRecord> {
-    let snap = rules.holder_tally_snapshot();
-    if snap.is_empty() {
-        return None;
-    }
-    let mut rows = Vec::with_capacity(snap.len());
-    let mut nullifiers = Vec::new();
-    for row in &snap {
-        rows.push((
-            row.version,
-            row.yes_weight,
-            row.no_weight,
-            row.pool_value_at_snapshot,
-        ));
-        for nf in &row.nullifiers {
-            nullifiers.push((row.version, Hash32::from_bytes(*nf)));
-        }
-    }
-    let next = xcr_wal_store::HolderTallyState { rows, nullifiers };
-    (next != ledger.holder_tally && !next.is_empty()).then(|| next.to_record())
-}
-
-/// Restores holder tallies from the ledger after restart or catch-up.
-pub(super) fn install_persisted_holder_tally(rules: &mut RuleSchedule, ledger: &PersistentLedger) {
-    use std::collections::BTreeMap;
-    let mut by_version: BTreeMap<u16, xcr_consensus::HolderTallyRow> = BTreeMap::new();
-    for &(version, yes, no, pool) in &ledger.holder_tally.rows {
-        by_version.insert(
-            version,
-            xcr_consensus::HolderTallyRow {
-                version,
-                yes_weight: yes,
-                no_weight: no,
-                pool_value_at_snapshot: pool,
-                nullifiers: Vec::new(),
-            },
-        );
-    }
-    for &(version, nf) in &ledger.holder_tally.nullifiers {
-        if let Some(row) = by_version.get_mut(&version) {
-            row.nullifiers.push(*nf.as_bytes());
-        }
-    }
-    let rows: Vec<_> = by_version.into_values().collect();
-    rules.install_holder_tally(&rows);
+    seal_apply_plan::install_persisted_signal_tally(rules, ledger);
 }
 
 #[cfg(test)]

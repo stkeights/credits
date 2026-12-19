@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli burn-xcr` and `xcr-cli burn-token`.
 pub(crate) fn cmd_burn_xcr(opts: &CliOpts) {
@@ -67,7 +67,8 @@ pub(crate) fn cmd_burn_xcr(opts: &CliOpts) {
         let amt_u64 = if is_asset {
             asset_supply
         } else {
-            resolved_amount().bits()
+            u64::try_from(resolved_amount().bits())
+                .unwrap_or_else(|_| fail("amount exceeds u64 bit limit"))
         };
         match cli_burn_with_receipt(
             &wallet_path,
@@ -84,11 +85,11 @@ pub(crate) fn cmd_burn_xcr(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Burn receipt   : {accepted} ({message})");
+                println!("Burn receipt   : {accepted} ({})", clean_term(&message));
                 println!("Burn Receipt ID: {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("{cmd} failed: {e}")),
         }
     }

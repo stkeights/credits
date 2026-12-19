@@ -37,7 +37,7 @@
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 pub(crate) fn cmd_vault_deposit(opts: &CliOpts) {
     let amount = opts.amount_override.unwrap_or_else(|| {
@@ -56,12 +56,15 @@ pub(crate) fn cmd_vault_deposit(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Safety Vault Deposit : {accepted} ({message})");
+            println!(
+                "Safety Vault Deposit : {accepted} ({})",
+                clean_term(&message)
+            );
             println!("Amount               : {}", amount.format_symbolic());
             println!("Tx ID                : {contract_id}");
             println!("State Root           : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("vault-deposit failed: {e}")),
     }
 }
@@ -83,11 +86,14 @@ pub(crate) fn cmd_vault_withdraw(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Safety Vault Withdrawal Queued : {accepted} ({message})");
+            println!(
+                "Safety Vault Withdrawal Queued : {accepted} ({})",
+                clean_term(&message)
+            );
             println!("Tx ID                          : {contract_id}");
             println!("State Root                     : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("vault-withdraw failed: {e}")),
     }
 }
@@ -107,11 +113,14 @@ pub(crate) fn cmd_vault_cancel(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Safety Vault Emergency Cancel : {accepted} ({message})");
+            println!(
+                "Safety Vault Emergency Cancel : {accepted} ({})",
+                clean_term(&message)
+            );
             println!("Tx ID                         : {contract_id}");
             println!("State Root                    : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("vault-cancel failed: {e}")),
     }
 }

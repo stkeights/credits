@@ -40,7 +40,7 @@
 use std::time::Duration;
 
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_testnet::{Config, LinkConditions, Testnet, recipient, wait_for};
 use xcr_wallet::pq_wallet::{
     cli_pool_audit, cli_pool_keys, cli_pool_received, wait_pool_spend_settled,
@@ -51,7 +51,7 @@ use xcr_wallet::private_default::{AutoShield, PayChoice, PayRoute, cli_pay};
 /// holds.
 const WAIT: Duration = Duration::from_secs(90);
 
-fn xcr(credits: u64) -> Amount {
+fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).unwrap()
 }
 
@@ -74,14 +74,10 @@ fn payments_confirm_across_the_network() {
     net.wait_for_balance(&alice_addr, xcr(20), &all, WAIT);
 
     // She pays through node 5. The committee's votes make it final, and every node applies it.
+    let amount = Amount::from_chips(750).unwrap();
+    let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
     let receipt = net
-        .pay(
-            &alice,
-            &recipient("shop"),
-            Amount::from_chips(750).unwrap(),
-            Amount::from_bits(1_000),
-            5,
-        )
+        .pay(&alice, &recipient("shop"), amount, fee, 5)
         .expect("node 5 answers the payment");
     let NodeRpcResponse::FastPayReceipt {
         accepted, message, ..
@@ -90,19 +86,16 @@ fn payments_confirm_across_the_network() {
         panic!("expected a payment receipt, got {receipt:?}");
     };
     assert!(accepted, "the payment was refused: {message}");
-    let left = Amount::from_bits(20_000_000 - 7_500_000 - 1_000);
+    let left = xcr(20)
+        .checked_sub(amount)
+        .and_then(|b| b.checked_sub(fee))
+        .unwrap();
     net.wait_for_balance(&alice_addr, left, &all, WAIT);
     let agreed = net.wait_for_agreement(&all, WAIT);
     assert_eq!(agreed.finalized_tx_count, 1);
 
     // More than she holds is refused, through any node, and changes nothing anywhere.
-    let refused = net.pay(
-        &alice,
-        &recipient("shop"),
-        xcr(13),
-        Amount::from_bits(1_000),
-        6,
-    );
+    let refused = net.pay(&alice, &recipient("shop"), xcr(13), fee, 6);
     assert!(
         !matches!(
             refused,
@@ -157,9 +150,18 @@ fn epochs_seal_and_every_miner_is_paid() {
         );
         total = total.saturating_add(balance);
     }
-    assert_eq!(
-        total, status.circulating_supply,
-        "the miners hold exactly what was minted"
+    // Integer-division remainders (< all.len() bits per epoch) route into the
+    // SecurityEndurancePool, so miners hold circulating_supply minus that bounded dust.
+    let remainder = status
+        .circulating_supply
+        .checked_sub(total)
+        .expect("miners cannot hold more than circulating_supply");
+    let max_remainder_bits = u128::from(status.epoch.0).saturating_mul(all.len() as u128);
+    assert!(
+        remainder.bits() <= max_remainder_bits,
+        "miners hold {total:?} vs circulating_supply {:?} (remainder {} > {max_remainder_bits})",
+        status.circulating_supply,
+        remainder.bits()
     );
 }
 
@@ -177,14 +179,9 @@ fn a_crashed_node_rejoins_through_catch_up_sync() {
     net.kill(4);
     let others: Vec<usize> = net.running();
     let crashed_at = net.status(0).unwrap().epoch.0;
+    let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
     let receipt = net
-        .pay(
-            &alice,
-            &recipient("rent"),
-            xcr(5),
-            Amount::from_bits(1_000),
-            0,
-        )
+        .pay(&alice, &recipient("rent"), xcr(5), fee, 0)
         .expect("node 0 answers the payment");
     assert!(
         matches!(
@@ -202,7 +199,7 @@ fn a_crashed_node_rejoins_through_catch_up_sync() {
     assert_eq!(agreed.finalized_tx_count, 1);
     assert_eq!(
         net.balance(&alice_addr, 4),
-        Some(Amount::from_bits(15_000_000 - 1_000))
+        Some(xcr(15).checked_sub(fee).unwrap())
     );
     // It follows the network from here on.
     net.wait_for_sealed_epochs(&all, 2, WAIT);
@@ -262,7 +259,7 @@ fn an_ordinary_payment_is_private_by_default_and_final_in_one_round_trip() {
     let net = Testnet::start(config);
     let all = net.all();
     net.wait_for_agreement(&all, WAIT);
-    let fee = Amount::from_bits(500);
+    let fee = Amount::from_bits(50 * MIN_BASE_FEE_BITS);
     let node = net.addr(3);
 
     let (alice, alice_addr) = net.new_wallet("alice", [0x5a; 32], 1);
@@ -419,7 +416,7 @@ fn twenty_nodes_over_lossy_links_keep_one_state() {
                 &alice,
                 &recipient("nightly"),
                 xcr(1),
-                Amount::from_bits(1_000),
+                Amount::from_bits(100 * MIN_BASE_FEE_BITS),
                 11,
             )
             .expect("node 11 answers");
@@ -461,7 +458,7 @@ fn five_nodes_over_lossy_links_pay_restart_and_agree() {
 
     net.kill(3);
     let amount = xcr(1);
-    let fee = Amount::from_bits(1_000);
+    let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
     let left = xcr(20)
         .checked_sub(amount)
         .and_then(|balance| balance.checked_sub(fee))
@@ -584,8 +581,9 @@ fn submit_and_await_contract_op(
 /// identical state roots.
 #[test]
 fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
-    let mut config = Config::new("relay-rewards", 5).with_edge_relay_rewards(true);
-    config.epoch_ms = 2_000;
+    let relay_active = xcr_ponc::edge_relay_accepted();
+    let mut config = Config::new("relay-rewards", 5).with_edge_relay_rewards(relay_active);
+    config.epoch_ms = 3_000;
     let net = Testnet::start(config);
     let all = net.all();
     net.wait_for_sealed_epochs(&all, 1, WAIT);
@@ -599,8 +597,10 @@ fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
 
     // Send real payments coordinated across multiple nodes over two epochs so nodes collect
     // verified `RelayAckReceipt`s from >= 2 distinct eligible committee receivers and publish
-    // `EdgeRelay` commitment shares + `RelayReceiptBundle`s.
-    let fee = Amount::from_bits(1_000);
+    // `EdgeRelay` commitment shares + `RelayReceiptBundle`s. Wait for a fresh epoch boundary
+    // first so each round's payments, acks, and bundle gossip land cleanly before the seal.
+    net.wait_for_sealed_epochs(&all, 1, WAIT);
+    let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
     for (round, via_a, via_b) in [(0u8, 0usize, 2usize), (1u8, 3usize, 4usize)] {
         let r1 = net
             .pay(
@@ -661,61 +661,66 @@ fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
     let mut total_cpu_bits: u128 = 0;
     for &i in &all {
         let ledger = open_wal_snapshot(&net, i, "claim_mine_02");
-        let phi_bytes = ledger
-            .forwarding_phi_bytes
-            .expect("SetForwardingPhi persisted in WAL");
-        let phi = xcr_ponc::ForwardingPhi::from_bytes(&phi_bytes)
-            .expect("canonical 36-byte ForwardingPhi");
-        assert!(
-            phi.phi_bps <= xcr_ponc::PHI_HARD_CAP_BPS,
-            "phi exceeded 50% hard cap: {}",
-            phi.phi_bps
-        );
-        assert!(
-            phi.phi_bps >= phi.floor_bps && phi.phi_bps <= phi.ceiling_bps,
-            "phi out of [floor, ceiling]: {phi:?}"
-        );
-        assert!(
-            phi.day_epochs > 0,
-            "ForwardingPhi never observed a sealed epoch on node {i}: {phi:?}"
-        );
-        if let Some(prev) = expected_phi {
-            assert_eq!(
-                phi, prev,
-                "node {i} diverged on persisted ForwardingPhi state"
+        if relay_active {
+            let phi_bytes = ledger
+                .forwarding_phi_bytes
+                .expect("SetForwardingPhi persisted in WAL");
+            let phi = xcr_ponc::ForwardingPhi::from_bytes(&phi_bytes)
+                .expect("canonical 36-byte ForwardingPhi");
+            assert!(
+                phi.phi_bps <= xcr_ponc::PHI_HARD_CAP_BPS,
+                "phi exceeded 50% hard cap: {}",
+                phi.phi_bps
             );
+            assert!(
+                phi.phi_bps >= phi.floor_bps && phi.phi_bps <= phi.ceiling_bps,
+                "phi out of [floor, ceiling]: {phi:?}"
+            );
+            assert!(
+                phi.day_epochs > 0,
+                "ForwardingPhi never observed a sealed epoch on node {i}: {phi:?}"
+            );
+            if let Some(prev) = expected_phi {
+                assert_eq!(
+                    phi, prev,
+                    "node {i} diverged on persisted ForwardingPhi state"
+                );
+            } else {
+                expected_phi = Some(phi);
+            }
         } else {
-            expected_phi = Some(phi);
+            assert!(
+                ledger.forwarding_phi_bytes.is_none(),
+                "ForwardingPhi must remain unset while EDGE_RELAY_ACTIVATED is false"
+            );
         }
 
         if i == 0 {
             for addr in &node_wallet_addrs {
                 if let Some(earned) = ledger.miner_balances.get(addr) {
-                    total_relay_bits = total_relay_bits.saturating_add(u128::from(earned.bits()));
+                    total_relay_bits = total_relay_bits.saturating_add(earned.bits());
                 }
             }
             for addr in &node_val_addrs {
                 if let Some(earned) = ledger.miner_balances.get(addr) {
-                    total_cpu_bits = total_cpu_bits.saturating_add(u128::from(earned.bits()));
+                    total_cpu_bits = total_cpu_bits.saturating_add(earned.bits());
                 }
             }
             // Bit conservation: every bit in accounts + stealth outputs comes strictly from
             // circulating supply (epoch emissions & fees) plus the two 20 XCR devnet starting
             // grants (`alice` + `bob`), with zero unauthorized minting.
-            let devnet_grants_bits = u128::from(xcr(40).bits());
+            let devnet_grants_bits = xcr(40).bits();
             let accounts_sum: u128 = ledger
                 .accounts
                 .values()
-                .map(|sp| u128::from(sp.state.balance.bits()))
+                .map(|sp| sp.state.balance.bits())
                 .sum();
-            let stealth_sum: u128 = ledger
-                .stealth_utxos
-                .values()
-                .map(|a| u128::from(a.bits()))
-                .sum();
+            let stealth_sum: u128 = ledger.stealth_utxos.values().map(|a| a.bits()).sum();
             let total_held = accounts_sum.saturating_add(stealth_sum);
-            let max_allowed =
-                u128::from(ledger.circulating_supply.bits()).saturating_add(devnet_grants_bits);
+            let max_allowed = ledger
+                .circulating_supply
+                .bits()
+                .saturating_add(devnet_grants_bits);
             assert!(
                 total_held <= max_allowed,
                 "balances exceed circulating supply + devnet grants: held={total_held} max={max_allowed} (circ={})",
@@ -724,21 +729,28 @@ fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
         }
     }
     let total_mining_bits = total_cpu_bits.saturating_add(total_relay_bits);
-    assert!(
-        total_relay_bits > 0,
-        "expected verified forwarding payouts > 0 across relay nodes, got 0 (cpu={total_cpu_bits})"
-    );
-    assert!(
-        total_relay_bits.saturating_mul(2) <= total_mining_bits,
-        "forwarding rewards exceeded 50% hard cap: relay={total_relay_bits} total={total_mining_bits}"
-    );
-    let phi = expected_phi.expect("phi observed");
-    let phi_ceiling_share =
-        total_mining_bits.saturating_mul(u128::from(phi.ceiling_bps)) / 10_000 + 10_000; // small rounding margin across epochs
-    assert!(
-        total_relay_bits <= phi_ceiling_share,
-        "forwarding rewards exceeded thermostat ceiling: relay={total_relay_bits} cap={phi_ceiling_share}"
-    );
+    if relay_active {
+        assert!(
+            total_relay_bits > 0,
+            "expected verified forwarding payouts > 0 across relay nodes, got 0 (cpu={total_cpu_bits})"
+        );
+        assert!(
+            total_relay_bits.saturating_mul(2) <= total_mining_bits,
+            "forwarding rewards exceeded 50% hard cap: relay={total_relay_bits} total={total_mining_bits}"
+        );
+        let phi = expected_phi.expect("phi observed");
+        let phi_ceiling_share =
+            total_mining_bits.saturating_mul(u128::from(phi.ceiling_bps)) / 10_000 + 10_000; // small rounding margin across epochs
+        assert!(
+            total_relay_bits <= phi_ceiling_share,
+            "forwarding rewards exceeded thermostat ceiling: relay={total_relay_bits} cap={phi_ceiling_share}"
+        );
+    } else {
+        assert_eq!(
+            total_relay_bits, 0,
+            "forwarding rewards must stay 0 while EDGE_RELAY_ACTIVATED is false"
+        );
+    }
 }
 
 /// Proves CLAIM-CONS-01: seven nodes running quorum-certified three-round BFT DAG ordering
@@ -760,7 +772,7 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
     net.wait_for_agreement(&all, WAIT);
 
     let chain = xcr_testnet::NETWORK.chain_domain();
-    let fee = Amount::from_bits(1_000);
+    let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
 
     // Open three funded accounts: liquidity provider + two competing swap traders.
     let lp = net.open_account([0xd1; 32], xcr(20), 0);
@@ -783,7 +795,7 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
             issuer: issue.issuer,
             issuer_pubkey: issue.issuer_pubkey,
             ticker: issue.ticker,
-            total_supply: issue.total_supply,
+            total_supply: u64::try_from(issue.total_supply).expect("supply fits u64"),
             decimals: issue.decimals,
             fee: issue.fee,
             salt: issue.salt,
@@ -838,13 +850,14 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
     // 3. Submit two competing shared-state swaps touching the exact same pool to DIFFERENT nodes
     //    in opposing order under network jitter, right after an epoch seal so both enter the same
     //    epoch's BFT DAG waves.
+    let swap_in = xcr(2).bits();
     let (ta_addr, ta_pk, ta_tx_id, ta_sig) =
         xcr_contracts::smart_order_router::sign_best_price_swap(
             &chain,
             &trader_a.seed,
             &asset_id,
             true,
-            xcr(2).bits(),
+            swap_in,
             1,
             fee,
             [0x33; 16],
@@ -856,7 +869,7 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
         trader_pubkey: ta_pk,
         asset_id,
         is_buy_asset: true,
-        amount_in_bits_or_units: xcr(2).bits(),
+        amount_in_bits_or_units: swap_in,
         min_out_units_or_bits: 1,
         fee,
         salt: [0x33; 16],
@@ -869,7 +882,7 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
             &trader_b.seed,
             &asset_id,
             true,
-            xcr(2).bits(),
+            swap_in,
             1,
             fee,
             [0x44; 16],
@@ -881,7 +894,7 @@ fn bft_dag_orders_shared_contract_state_with_quorum_certificates() {
         trader_pubkey: tb_pk,
         asset_id,
         is_buy_asset: true,
-        amount_in_bits_or_units: xcr(2).bits(),
+        amount_in_bits_or_units: swap_in,
         min_out_units_or_bits: 1,
         fee,
         salt: [0x44; 16],

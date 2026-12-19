@@ -50,7 +50,7 @@ pub use xcr_state_transition::polls::POLLS_NOT_ON_THIS_NETWORK;
 pub fn execute_polls_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     execute_polls_rpc_with_rules(
         &crate::test_chain(),
@@ -65,7 +65,7 @@ pub fn execute_polls_rpc_with_rules(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     let now_unix = std::time::SystemTime::now()
@@ -79,7 +79,7 @@ pub fn execute_polls_rpc_at(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {

@@ -32,13 +32,19 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! The HTTPS fallback for a release binary that no peer serves: `curl` runs on a worker thread
-//! and hands the bytes back over a channel, so the node's event loop, which also runs
-//! consensus, never waits on a download. What comes back is checked against the signed
-//! manifest (length, SHA-256, chunk root) like any swarm download before it is staged.
+//! The HTTPS fallback for a release binary that no peer serves: pre-resolves DNS to reject every
+//! private, loopback, link-local, metadata, and NAT64 address, pins the verified IP via
+//! `--resolve host:port:ip`, runs `curl` on a worker thread with `-q --noproxy '*' --proto =https
+//! --max-redirs 0`, and stream-reads stdout under a hard byte limit so chunked transfer-encoding
+//! responses can never exhaust disk or RAM (WAL Audit H-4).
+//!
+//! What comes back is checked against the signed manifest (length, SHA-256, chunk root) like any
+//! swarm download before it is staged.
 
 use std::ffi::OsString;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -46,8 +52,9 @@ use super::*;
 
 /// The longest one fallback download may take.
 const HTTPS_FETCH_MAX_SECS: &str = "30";
+const HTTPS_FETCH_TIMEOUT: Duration = Duration::from_secs(35);
 
-fn ipv4_is_non_public(ip: &Ipv4Addr) -> bool {
+pub(super) fn ipv4_is_non_public(ip: &Ipv4Addr) -> bool {
     let o = ip.octets();
     ip.is_loopback()
         || ip.is_private()
@@ -55,82 +62,111 @@ fn ipv4_is_non_public(ip: &Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        // 0.0.0.0/8 "this network"
         || o[0] == 0
         // RFC 6598 Carrier-Grade NAT 100.64.0.0/10
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        // RFC 6890 IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // RFC 2544 benchmarking 198.18.0.0/15
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        // Reserved / future use 240.0.0.0/4
+        || o[0] >= 240
 }
 
-fn ipv6_is_non_public(ip: &Ipv6Addr) -> bool {
+pub(super) fn ipv6_is_non_public(ip: &Ipv6Addr) -> bool {
     let seg = ip.segments();
     if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
         return ipv4_is_non_public(&v4);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215).
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2] <= 1) {
+        return true;
+    }
+    // SIIT IPv4-translated ::ffff:0:0:0/96 (RFC 2765).
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
+        return true;
+    }
+    // 6to4 2002::/16 (RFC 3056): reject any embedded non-public IPv4 (or tunnelled loopback/meta).
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        if ipv4_is_non_public(&embedded) {
+            return true;
+        }
+    }
+    // Teredo 2001::/32 (RFC 4380) and Discard-Only 100::/64 (RFC 6666).
+    if (seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+    {
+        return true;
     }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         // fe80::/10 link-local
         || (seg[0] & 0xffc0) == 0xfe80
-        // fc00::/7 unique-local
+        // fc00::/7 unique-local (includes AWS IMDSv2 IPv6 fd00:ec2::254)
         || (seg[0] & 0xfe00) == 0xfc00
 }
 
-fn port_is_valid(port: &str) -> bool {
-    !port.is_empty()
-        && port.len() <= 5
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p > 0)
+/// Returns `true` iff `ip` is a globally routable public address (not private, loopback,
+/// link-local, cloud metadata, CGNAT, ULA, NAT64, multicast, or unspecified).
+pub(super) fn ip_is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !ipv4_is_non_public(&v4),
+        IpAddr::V6(v6) => !ipv6_is_non_public(&v6),
+    }
 }
 
-/// Whether the node may fetch `url`: `https://` over a public host, with no spaces, control
-/// characters, userinfo, globbing exploits, loopback (`localhost`, `127.0.0.0/8`, `[::1]`),
-/// `.local` mDNS names, RFC1918 private addresses (`10/8`, `172.16/12`, `192.168/16`), or
-/// link-local / cloud-metadata addresses (`169.254/16`, `[fe80::/10]`).
-pub(super) fn https_url_is_acceptable(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
+fn parse_valid_port(port: &str) -> Option<u16> {
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let p = port.parse::<u16>().ok()?;
+    (p > 0).then_some(p)
+}
+
+/// Parses an acceptable `https://` URL into `(host_without_brackets, port)`.
+pub(super) fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("https://")?;
     if rest.is_empty()
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
         || rest.contains('\\')
     {
-        return false;
+        return None;
     }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') {
-        return false;
+        return None;
     }
 
     if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ip6_str, after_close)) = after_open.split_once(']') else {
-            return false;
-        };
+        let (ip6_str, after_close) = after_open.split_once(']')?;
         if ip6_str.is_empty() || ip6_str.contains('%') {
-            return false;
+            return None;
         }
-        if !after_close.is_empty() {
-            let Some(port) = after_close.strip_prefix(':') else {
-                return false;
-            };
-            if !port_is_valid(port) {
-                return false;
-            }
-        }
-        let Ok(ip6) = ip6_str.parse::<Ipv6Addr>() else {
-            return false;
+        let port = if after_close.is_empty() {
+            443
+        } else {
+            parse_valid_port(after_close.strip_prefix(':')?)?
         };
-        return !ipv6_is_non_public(&ip6);
+        let ip6 = ip6_str.parse::<Ipv6Addr>().ok()?;
+        if ipv6_is_non_public(&ip6) {
+            return None;
+        }
+        return Some((ip6.to_string(), port));
     }
 
-    let (host, port_opt) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, parse_valid_port(p)?),
+        None => (authority, 443),
     };
-    if let Some(port) = port_opt
-        && !port_is_valid(port)
-    {
-        return false;
-    }
     if host.is_empty()
         || host.starts_with('.')
         || host.ends_with('.')
@@ -139,7 +175,7 @@ pub(super) fn https_url_is_acceptable(url: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
-        return false;
+        return None;
     }
 
     let lower = host.to_ascii_lowercase();
@@ -148,8 +184,10 @@ pub(super) fn https_url_is_acceptable(url: &str) -> bool {
         || lower.ends_with(".localhost")
         || lower == "local"
         || lower.ends_with(".local")
+        || lower == "internal"
+        || lower.ends_with(".internal")
     {
-        return false;
+        return None;
     }
 
     let last_label = lower.rsplit('.').next().unwrap_or("");
@@ -159,21 +197,78 @@ pub(super) fn https_url_is_acceptable(url: &str) -> bool {
         .is_some_and(|b| b.is_ascii_digit())
     {
         // Numeric TLD implies an IPv4 literal (rejecting octal/hex/short-form IPv4 tricks).
-        let Ok(ip4) = lower.parse::<Ipv4Addr>() else {
-            return false;
-        };
+        let ip4 = lower.parse::<Ipv4Addr>().ok()?;
         if lower
             .split('.')
             .any(|seg| seg.len() > 1 && seg.starts_with('0'))
         {
-            return false;
+            return None;
         }
-        return !ipv4_is_non_public(&ip4);
+        if ipv4_is_non_public(&ip4) {
+            return None;
+        }
+        return Some((ip4.to_string(), port));
     }
     if let Ok(ip4) = lower.parse::<Ipv4Addr>() {
-        return !ipv4_is_non_public(&ip4);
+        if ipv4_is_non_public(&ip4) {
+            return None;
+        }
+        return Some((ip4.to_string(), port));
     }
-    true
+    Some((lower, port))
+}
+
+/// Whether the node may fetch `url`: `https://` over a public host, with no spaces, control
+/// characters, userinfo, globbing exploits, loopback (`localhost`, `127.0.0.0/8`, `[::1]`),
+/// `.local`/`.internal` names, RFC1918 private addresses, NAT64 (`64:ff9b::/96`), or
+/// link-local / cloud-metadata addresses (`169.254/16`, `[fe80::/10]`, `[fd00::/8]`).
+pub(super) fn https_url_is_acceptable(url: &str) -> bool {
+    parse_https_host_port(url).is_some()
+}
+
+/// Pre-resolves `url`'s host using `resolver` and verifies that **every** returned IP is public.
+/// Returns `(host, port, pinned_ip)` so `curl` can be pinned with `--resolve host:port:ip`
+/// without any DNS-rebinding TOCTOU window (WAL Audit H-4).
+pub(super) fn resolve_and_pin_public_ip_with<F>(
+    url: &str,
+    resolver: F,
+) -> Result<(String, u16, IpAddr), String>
+where
+    F: FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+{
+    let (host, port) = parse_https_host_port(url)
+        .ok_or_else(|| "refused unacceptable HTTPS fallback URL".to_owned())?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !ip_is_public(ip) {
+            return Err(format!("refused non-public HTTPS target IP {ip}"));
+        }
+        return Ok((host, port, ip));
+    }
+    let addrs = resolver(&host, port)
+        .map_err(|e| format!("DNS resolution failed for HTTPS fallback host {host}: {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!("DNS returned no addresses for {host}"));
+    }
+    for sa in &addrs {
+        if !ip_is_public(sa.ip()) {
+            return Err(format!(
+                "refused HTTPS fallback host {host}: resolved to non-public IP {}",
+                sa.ip()
+            ));
+        }
+    }
+    Ok((host, port, addrs[0].ip()))
+}
+
+fn system_dns_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    (host, port).to_socket_addrs().map(Iterator::collect)
+}
+
+pub(super) fn format_curl_resolve_arg(host: &str, port: u16, ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
+        IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
+    }
 }
 
 /// One fallback download running on its worker thread.
@@ -182,20 +277,19 @@ pub(super) struct HttpsFetch {
 }
 
 impl HttpsFetch {
-    /// Starts fetching `url` (at most `max_bytes`) into `tmp` with `curl` (the program named by
-    /// `curl`) on a new thread. Returns at once.
+    /// Starts fetching `url` (at most `max_bytes`, streamed directly from `curl` stdout under a
+    /// hard byte cap) on a new thread. Returns at once.
     pub(super) fn start(
         curl: OsString,
         url: String,
-        tmp: PathBuf,
         max_bytes: u64,
+        pinned_ip_override: Option<IpAddr>,
     ) -> io::Result<Self> {
         let (tx, result) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("xcr-update-https".to_owned())
             .spawn(move || {
-                let out = fetch(&curl, &url, &tmp, max_bytes);
-                let _ = fs::remove_file(&tmp);
+                let out = fetch(&curl, &url, max_bytes, pinned_ip_override);
                 let _ = tx.send(out);
             })?;
         Ok(Self { result })
@@ -212,7 +306,13 @@ impl HttpsFetch {
     }
 }
 
-pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 11] = [
+/// Hardened curl flags: `-q` MUST be first so `~/.curlrc` cannot override security flags;
+/// `--noproxy '*'` disables proxy env vars; `--proto =https` & `--max-redirs 0` forbid scheme
+/// downgrades and SSRF redirects.
+pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 14] = [
+    "-q",
+    "--noproxy",
+    "*",
     "--proto",
     "=https",
     "--proto-redir",
@@ -226,30 +326,80 @@ pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 11] = [
     HTTPS_FETCH_MAX_SECS,
 ];
 
-fn fetch(curl: &OsString, url: &str, tmp: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    if !https_url_is_acceptable(url) {
-        return Err("refused unacceptable HTTPS fallback URL".to_owned());
-    }
-    crate::binary_swap::ensure_not_symlink(tmp)
-        .map_err(|e| format!("refused unsafe download temp path: {e}"))?;
-    let status = Command::new(curl)
+fn fetch(
+    curl: &OsString,
+    url: &str,
+    max_bytes: u64,
+    pinned_ip_override: Option<IpAddr>,
+) -> Result<Vec<u8>, String> {
+    let (host, port, pinned_ip) = match pinned_ip_override {
+        Some(ip) => resolve_and_pin_public_ip_with(url, |_, p| Ok(vec![SocketAddr::new(ip, p)]))?,
+        None => resolve_and_pin_public_ip_with(url, system_dns_resolve)?,
+    };
+    let resolve_arg = format_curl_resolve_arg(&host, port, pinned_ip);
+
+    let mut command = Command::new(curl);
+    command
         .args(CURL_SAFE_HTTPS_FLAGS)
         .arg("--max-filesize")
         .arg(max_bytes.to_string())
-        .arg("-o")
-        .arg(tmp)
+        .arg("--resolve")
+        .arg(&resolve_arg)
         .arg("--")
         .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("could not run curl: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "curl had no stdout".to_owned())?;
+
+    // Hard streaming byte limit: stops chunked transfer-encoding responses from exhausting disk
+    // or RAM even when no `Content-Length` header is sent (`WAL Audit H-4`).
+    let hard_cap = max_bytes.saturating_add(1);
+    let mut bytes = Vec::with_capacity((max_bytes as usize).min(1024 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    let started = Instant::now();
+    loop {
+        if started.elapsed() >= HTTPS_FETCH_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("HTTPS fallback download timed out".to_owned());
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = hard_cap.saturating_sub(bytes.len() as u64) as usize;
+                let take = n.min(remaining);
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() as u64 > max_bytes {
+                    drop(stdout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the download is larger than the signed binary".to_owned());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("read HTTPS stream: {e}"));
+            }
+        }
+    }
+    drop(stdout);
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for curl: {e}"))?;
     if !status.success() {
         return Err(format!("curl failed: {status}"));
     }
-    let bytes =
-        crate::binary_swap::read_regular_bytes(tmp).map_err(|e| format!("read download: {e}"))?;
     if bytes.len() as u64 > max_bytes {
         return Err("the download is larger than the signed binary".to_owned());
     }

@@ -61,7 +61,7 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_MILESTONE_PLEDGES_DAEMON_DATADIR";
-const FEE: u64 = MIN_BASE_FEE_BITS;
+const FEE: u128 = MIN_BASE_FEE_BITS * 12;
 
 struct DaemonGuard {
     child: Option<Child>,
@@ -117,7 +117,7 @@ fn spawn_daemon(data_dir: &Path) -> DaemonGuard {
     }
 }
 
-fn balance(addr: Address, node: SocketAddr) -> u64 {
+fn balance(addr: Address, node: SocketAddr) -> u128 {
     match rpc_call(
         node,
         &NodeRpcRequest::GetAccount { address: addr },
@@ -137,7 +137,7 @@ fn balance(addr: Address, node: SocketAddr) -> u64 {
 /// Waits, for at most `secs` seconds, until `addr` holds exactly `want`. A release or a refund
 /// is paid by a seal, so it may land a moment after an operation's own receipt, or only when
 /// its time has come.
-fn wait_for_balance(addr: Address, node: SocketAddr, want: u64, secs: u64, what: &str) {
+fn wait_for_balance(addr: Address, node: SocketAddr, want: u128, secs: u64, what: &str) {
     let start = Instant::now();
     loop {
         let have = balance(addr, node);

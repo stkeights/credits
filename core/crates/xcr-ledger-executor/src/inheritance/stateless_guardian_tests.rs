@@ -52,7 +52,7 @@ struct Fixture {
     ledger: PersistentLedger,
     owner: Keypair,
     guardian: StatelessGuardianKey,
-    fees: i64,
+    fees: i128,
 }
 
 /// An owner with 1,000 XCR in its Account and a registered stateless guardian key.
@@ -68,7 +68,7 @@ fn fixture(tag: &str) -> Fixture {
     let minted = Amount::from_credits(1_000).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: EpochId(0),
+            epoch: EpochId(1),
             minted_emission: minted,
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -297,6 +297,7 @@ fn a_stateless_guardian_key_vetoes_a_legacy_claim_and_a_wrong_key_or_replay_does
     let owner = f.owner.address();
     let heir = Address::from_bytes([0x77; 32]);
     let policy = LegacySplitPolicy {
+        version: xcr_primitives::LEGACY_POLICY_VERSION_V1,
         owner,
         allocations: vec![build_direct_legacy_allocation(heir, 10_000).unwrap()],
         inactivity_epochs: 5,

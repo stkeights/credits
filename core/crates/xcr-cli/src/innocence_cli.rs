@@ -59,17 +59,18 @@ use std::path::PathBuf;
 
 use xcr_cli::WalletFile;
 use xcr_cli::pq_wallet::{cli_pool_accept_innocent, cli_pool_carry_forward, cli_pool_pay_innocent};
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{hex_decode_array, hex_encode, parse_decimal_xcr};
 use xcr_stark_circuits::association_set_proof::CleanSet;
 use xcr_stark_circuits::pool::digest_bytes;
 
+use crate::clean_term_multiline;
 use crate::passphrase_input::PassphraseInput;
 
 const COMMANDS: [&str; 3] = ["pool-pay-clean", "pool-accept-clean", "pool-carry-forward"];
 
 /// The pool's fee, as the other pool commands pay it.
-const POOL_FEE_BITS: u64 = 500;
+const POOL_FEE_BITS: u128 = MIN_BASE_FEE_BITS;
 
 /// Runs one of this file's commands and returns the exit code, or `None` for other commands.
 pub fn main_command(args: &[String]) -> Option<i32> {
@@ -80,7 +81,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
     let opts = match Opts::parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             eprintln!("Commands: {}", COMMANDS.join(", "));
             return Some(2);
         }
@@ -94,7 +95,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
     Some(match res {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             1
         }
     })
@@ -244,7 +245,7 @@ fn accept(o: &Opts) -> Result<(), String> {
     }
     let notes = cli_pool_accept_innocent(&o.wallet()?, &o.payment()?, &roots, o.node())
         .map_err(|e| e.to_string())?;
-    let total: u64 = notes.iter().map(|n| n.value).sum();
+    let total: u128 = notes.iter().map(|n| u128::from(n.value)).sum();
     println!(
         "Accepted: {} received, every note it spent proven clean.",
         Amount::from_bits(total).format_symbolic()

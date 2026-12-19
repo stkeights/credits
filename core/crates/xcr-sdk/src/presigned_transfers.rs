@@ -77,17 +77,14 @@ impl PresignedTransfer {
     }
 
     pub fn to_uri(&self) -> String {
-        let mut raw = [0u8; 84];
-        raw[0..32].copy_from_slice(self.sender.as_bytes());
-        raw[32..64].copy_from_slice(self.recipient.as_bytes());
-        raw[64..68].copy_from_slice(&self.lane_id.to_le_bytes());
-        raw[68..76].copy_from_slice(&self.lane_seq.to_le_bytes());
-        // Pack amount (u64? 84 bytes -> 64+4+8 = 76; let's use 92 bytes for full u64 amount + u64 fee!)
-        let mut full = [0u8; 92];
-        full[0..76].copy_from_slice(&raw[0..76]);
-        full[76..84].copy_from_slice(&self.amount.bits().to_le_bytes());
-        full[84..92].copy_from_slice(&self.fee.bits().to_le_bytes());
-        let mut s = String::with_capacity(Self::PREFIX.len() + 184);
+        let mut full = [0u8; 108];
+        full[0..32].copy_from_slice(self.sender.as_bytes());
+        full[32..64].copy_from_slice(self.recipient.as_bytes());
+        full[64..68].copy_from_slice(&self.lane_id.to_le_bytes());
+        full[68..76].copy_from_slice(&self.lane_seq.to_le_bytes());
+        full[76..92].copy_from_slice(&self.amount.bits().to_le_bytes());
+        full[92..108].copy_from_slice(&self.fee.bits().to_le_bytes());
+        let mut s = String::with_capacity(Self::PREFIX.len() + 216);
         s.push_str(Self::PREFIX);
         hex_encode_into(&mut s, &full);
         s
@@ -95,14 +92,14 @@ impl PresignedTransfer {
 
     pub fn from_uri(uri: &str) -> Option<Self> {
         let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
-        let full = hex_decode_array::<92>(hex_part)?;
+        let full = hex_decode_array::<108>(hex_part)?;
         Some(Self {
             sender: Address::from_bytes(full[0..32].try_into().ok()?),
             recipient: Address::from_bytes(full[32..64].try_into().ok()?),
             lane_id: u32::from_le_bytes(full[64..68].try_into().ok()?),
             lane_seq: u64::from_le_bytes(full[68..76].try_into().ok()?),
-            amount: Amount::from_bits(u64::from_le_bytes(full[76..84].try_into().ok()?)),
-            fee: Amount::from_bits(u64::from_le_bytes(full[84..92].try_into().ok()?)),
+            amount: Amount::from_bits(u128::from_le_bytes(full[76..92].try_into().ok()?)),
+            fee: Amount::from_bits(u128::from_le_bytes(full[92..108].try_into().ok()?)),
         })
     }
 
@@ -199,7 +196,7 @@ pub struct PresignedTransferV2 {
 impl PresignedTransferV2 {
     pub const PREFIX: &'static str = "xcrpresigned2_";
     /// Bytes of the encoded transfer.
-    pub const RAW_LEN: usize = 100;
+    pub const RAW_LEN: usize = 116;
 
     pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
         parallel_lane_pay_v2_digest(
@@ -225,9 +222,9 @@ impl PresignedTransferV2 {
         raw[32..64].copy_from_slice(self.recipient.as_bytes());
         raw[64..68].copy_from_slice(&self.lane_id.to_le_bytes());
         raw[68..76].copy_from_slice(&self.lane_seq.to_le_bytes());
-        raw[76..84].copy_from_slice(&self.amount.bits().to_le_bytes());
-        raw[84..92].copy_from_slice(&self.fee.bits().to_le_bytes());
-        raw[92..100].copy_from_slice(&self.not_before_unix.to_le_bytes());
+        raw[76..92].copy_from_slice(&self.amount.bits().to_le_bytes());
+        raw[92..108].copy_from_slice(&self.fee.bits().to_le_bytes());
+        raw[108..116].copy_from_slice(&self.not_before_unix.to_le_bytes());
         let mut s = String::with_capacity(Self::PREFIX.len() + 2 * Self::RAW_LEN);
         s.push_str(Self::PREFIX);
         hex_encode_into(&mut s, &raw);
@@ -242,9 +239,9 @@ impl PresignedTransferV2 {
             recipient: Address::from_bytes(raw[32..64].try_into().ok()?),
             lane_id: u32::from_le_bytes(raw[64..68].try_into().ok()?),
             lane_seq: u64::from_le_bytes(raw[68..76].try_into().ok()?),
-            amount: Amount::from_bits(u64::from_le_bytes(raw[76..84].try_into().ok()?)),
-            fee: Amount::from_bits(u64::from_le_bytes(raw[84..92].try_into().ok()?)),
-            not_before_unix: u64::from_le_bytes(raw[92..100].try_into().ok()?),
+            amount: Amount::from_bits(u128::from_le_bytes(raw[76..92].try_into().ok()?)),
+            fee: Amount::from_bits(u128::from_le_bytes(raw[92..108].try_into().ok()?)),
+            not_before_unix: u64::from_le_bytes(raw[108..116].try_into().ok()?),
         })
     }
 

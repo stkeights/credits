@@ -40,7 +40,6 @@
 //! talk to a node), stores the updated view back and shows the returned message. Anything that
 //! moves money has already been through the app's review sheet before it reaches [`run`].
 
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -48,7 +47,7 @@ use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{MAX_LIMITED_KEY_QUERY, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::http_client::{json_bool_field, json_string_field};
 use xcr_sdk::merchant_checkout::{FeeCoverRequest, LocalCurrencyInvoice, PayButton, fee_cover_url};
 use xcr_sdk::presigned_transfers::SignedPresignedTransfer;

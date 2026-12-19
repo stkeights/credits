@@ -213,7 +213,7 @@ impl SubscriptionBook {
         let mut mandates = Vec::with_capacity(count);
         for _ in 0..count {
             let id = take_u64(&pt, &mut pos)?;
-            let amount = Amount::from_bits(take_u64(&pt, &mut pos)?);
+            let amount = Amount::from_bits(take_u128(&pt, &mut pos)?);
             let interval_secs = take_u64(&pt, &mut pos)?;
             let next_due_unix = take_u64(&pt, &mut pos)?;
             let completed_cycles = take_u32(&pt, &mut pos)?;
@@ -252,6 +252,12 @@ fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let s = bytes.get(*pos..*pos + 8)?;
     *pos += 8;
     Some(u64::from_le_bytes(s.try_into().ok()?))
+}
+
+fn take_u128(bytes: &[u8], pos: &mut usize) -> Option<u128> {
+    let s = bytes.get(*pos..*pos + 16)?;
+    *pos += 16;
+    Some(u128::from_le_bytes(s.try_into().ok()?))
 }
 
 fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {

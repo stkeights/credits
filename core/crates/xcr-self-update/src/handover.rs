@@ -34,31 +34,34 @@
 
 //! Who may publish the releases this node installs (`docs/UPGRADES.md` §11).
 //!
-//! The release keys decide when an update can be sent, in both phases. A release must be
-//! signed by the head of the release authority chain: the authority this build pinned, followed
-//! through every replacement policy the previous one signed ([`ReleaseAuthorityChain`]).
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: `AnnounceNodeRelease` `format=` routing, authority-chain tracking,
+//!   and miner-signal gating enforce upgrade eligibility across mixed node versions; breaking
+//!   edits stall rollouts. Pure frozen `format=` document classification, side-document routing,
+//!   and installability verification delegate to `xcr_wire_protocol::{update_abi, release_wire}`.
 //!
-//! A node installs that update only when the Phase 2 rules hold, and those rules apply in
-//! Phase 1 as well. Miners holding 85% of the window's compute must have signalled for its
-//! reproducible build ([`ReleaseBuildSignal`]), it must have stayed above 85% for the grace
-//! period, and it must still be there when it installs. The shadow run is a separate check,
-//! made before the binary is swapped.
-//!
-//! The ledger records the epoch the Phase 2 thresholds are met
-//! (`xcr_state::release_handover`). The updater takes that epoch from the ledger after every
-//! seal, at startup and after a catch-up sync. That record does not take the keys off the
-//! decision to send an update. At every seal the node measures the compute the seals of the
-//! last 30 days credit to each author ([`SealedComputeWindow`]): build signals count at those
-//! weights.
-//!
-//! Replacement policies and build signals travel between nodes in `AnnounceNodeRelease`, like
-//! a manifest: the text's `format=` line says which it is.
+//! Installability checks delegate to [`xcr_wire_protocol::release_wire::verify_release_installable`]:
+//! - On Mainnet, enforces the **Frozen Mainnet Protocol Invariant** (`protocol_version ==
+//!   max_known_version()` and immutable `RuleSchedule` with zero `PauseModule` entries).
+//! - In Phase 2 (`ReleaseAuthorityPhase::Network { .. }`), ALWAYS requires a full compute window
+//!   and `>= 85%` compute supermajority plus continuous grace period (never fails open on an
+//!   empty compute window).
+//! - Stores miner build signals in one bounded compact log file per tracked digest
+//!   (`releases/signals/<digest>.log`, capped at `MAX_TRACKED_RELEASE_BUILDS` files and
+//!   `MAX_SIGNERS_PER_RELEASE_DIGEST` records per digest) instead of creating per-signer files
+//!   (WAL Audit C-10).
+
+use std::io::{Read, Write};
 
 use super::*;
-use xcr_release::{
-    NODE_RELEASE_MANIFEST_FORMAT, RELEASE_POLICY_ROTATION_FORMAT, RELEASE_SIGNAL_FORMAT,
-    ReleaseBuildSignal, ReleasePolicyRotation, verify_release_authority_at_epoch,
+use xcr_release::{ReleaseBuildSignal, ReleasePolicyRotation, verify_release_authority_at_epoch};
+use xcr_wire_protocol::release_wire::{
+    MAX_RELEASE_SIGNAL_BYTES, MAX_SIGNERS_PER_RELEASE_DIGEST, MAX_TRACKED_RELEASE_BUILDS,
+    ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
+    check_frozen_mainnet_release, verify_release_installable,
 };
+pub use xcr_wire_protocol::update_abi::is_release_side_document;
+use xcr_wire_protocol::update_abi::{ReleaseDocumentKind, classify_release_document};
 
 /// The replacement policies this node accepted, in order.
 const AUTHORITY_CHAIN_FILE: &str = "authority_chain.txt";
@@ -68,40 +71,12 @@ const HANDOVER_FILE: &str = "handover.txt";
 const COMPUTE_WINDOW_FILE: &str = "compute_window.txt";
 /// The compute window's open bucket and last epoch, rewritten at every seal.
 const COMPUTE_WINDOW_OPEN_FILE: &str = "compute_window_open.txt";
-/// Build signals, one file each, under a folder per signed digest.
-const SIGNALS_DIR: &str = "signals";
-
-/// What kind of release document a text is, by its `format=` line.
-enum ReleaseDocument {
-    Manifest,
-    Rotation,
-    Signal,
-    Unknown,
-}
-
-fn document_kind(text: &str) -> ReleaseDocument {
-    let format = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .and_then(|l| l.strip_prefix("format="))
-        .map(str::trim);
-    match format {
-        Some(NODE_RELEASE_MANIFEST_FORMAT) => ReleaseDocument::Manifest,
-        Some(RELEASE_POLICY_ROTATION_FORMAT) => ReleaseDocument::Rotation,
-        Some(RELEASE_SIGNAL_FORMAT) => ReleaseDocument::Signal,
-        _ => ReleaseDocument::Unknown,
-    }
-}
-
-/// `true` for a replacement release policy or a build signal: a release document that is not a
-/// manifest and comes without a binary.
-pub fn is_release_side_document(text: &str) -> bool {
-    matches!(
-        document_kind(text),
-        ReleaseDocument::Rotation | ReleaseDocument::Signal
-    )
-}
+/// Compact per-digest signal logs (`<digest>.log`), capped at `MAX_TRACKED_RELEASE_BUILDS` files.
+pub(super) const SIGNALS_DIR: &str = "signals";
+/// Magic header for each compact signal log (`XCRSIG01`).
+const SIGNAL_LOG_MAGIC: &[u8; 8] = b"XCRSIG01";
+/// Maximum byte size of a single digest's compact signal log (`64 MiB`).
+const MAX_SIGNAL_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 impl NodeSwarmUpdater {
     /// Uses `rules` for the compute window and the grace period instead of the 30 days of §3,
@@ -110,6 +85,7 @@ impl NodeSwarmUpdater {
         self.handover_rules = rules;
         self.compute_window = self.load_compute_window();
         self.reload_signals();
+        self.prune_stale_backed_since();
         self
     }
 
@@ -150,11 +126,11 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
-        match document_kind(text) {
-            ReleaseDocument::Manifest => self.ingest_manifest(text, active_epoch),
-            ReleaseDocument::Rotation => self.ingest_policy_rotation(text, active_epoch),
-            ReleaseDocument::Signal => self.ingest_build_signal(text),
-            ReleaseDocument::Unknown => Err("unknown release document".to_owned()),
+        match classify_release_document(text) {
+            ReleaseDocumentKind::Manifest => self.ingest_manifest(text, active_epoch),
+            ReleaseDocumentKind::Rotation => self.ingest_policy_rotation(text, active_epoch),
+            ReleaseDocumentKind::Signal => self.ingest_build_signal(text),
+            ReleaseDocumentKind::Unknown => Err("unknown release document".to_owned()),
         }
     }
 
@@ -185,9 +161,15 @@ impl NodeSwarmUpdater {
         Ok(added)
     }
 
+    fn signal_log_path(&self, digest: &Hash32) -> PathBuf {
+        self.releases_dir()
+            .join(SIGNALS_DIR)
+            .join(format!("{}.log", digest.to_hex()))
+    }
+
     /// Takes a miner's signal for a reproducible build. Counted only if the signer has compute
-    /// in this node's window. Signals are kept in both phases, so a build can be backed the
-    /// moment the keys retire.
+    /// in this node's window. Signals are stored in one bounded compact log file per tracked
+    /// digest (`releases/signals/<digest>.log`) rather than one file per signer (WAL Audit C-10).
     pub fn ingest_build_signal(&mut self, text: &str) -> Result<bool, String> {
         let signal = ReleaseBuildSignal::from_text(text)
             .ok_or_else(|| "malformed build signal".to_owned())?;
@@ -199,18 +181,20 @@ impl NodeSwarmUpdater {
             .map_err(|why| format!("refused build signal: {why:?}"))?;
         let signals_dir = self.releases_dir().join(SIGNALS_DIR);
         if let Some(gone) = evicted {
+            self.persisted_signal_counts.remove(&gone);
+            let _ = fs::remove_file(signals_dir.join(format!("{}.log", gone.to_hex())));
             let _ = fs::remove_dir_all(signals_dir.join(gone.to_hex()));
         }
         if added {
-            let dir = signals_dir.join(signal.signed_digest().to_hex());
-            let _ = fs::create_dir_all(&dir);
-            let _ = fs::write(
-                dir.join(format!(
-                    "{}.txt",
-                    Hash32(signal.signer_address().0).to_hex()
-                )),
-                signal.to_text(),
-            );
+            let digest = signal.signed_digest();
+            let log_path = self.signal_log_path(&digest);
+            let count = self.persisted_signal_counts.entry(digest).or_insert(0);
+            if *count < MAX_SIGNERS_PER_RELEASE_DIGEST {
+                let _ = fs::create_dir_all(&signals_dir);
+                if append_compact_signal(&log_path, &signal.to_text()).is_ok() {
+                    *count += 1;
+                }
+            }
             self.refresh_backing(self.compute_window.last_epoch().unwrap_or(0));
         }
         Ok(added)
@@ -223,14 +207,19 @@ impl NodeSwarmUpdater {
         }
     }
 
-    /// Whether the current release authority has signed this update.
-    ///
-    /// `last_custodian_activity_epoch` is a counter in this node's own `handover.txt`. It is not
-    /// a ledger record of custodian silence, so it is ignored here. [`NodeReleaseManifest::verify_signatures`]
-    /// under the current authority stays required (including the founder-key sunset applied by
-    /// [`verify_release_authority_at_epoch`]).
+    /// Whether `manifest` is authorized by the current release authority at `epoch` AND conforms
+    /// to the **Frozen Mainnet Protocol Invariant** (`check_frozen_mainnet_release`) on Mainnet.
     pub(super) fn release_authorized(&self, manifest: &NodeReleaseManifest, epoch: u64) -> bool {
         let authority = self.chain.head();
+        if self.safeguards.network == NetworkProfile::Mainnet && !authority.is_mainnet_ready() {
+            return false;
+        }
+        let canonical_rules = RuleSchedule::for_network(self.safeguards.network);
+        if check_frozen_mainnet_release(self.safeguards.network, manifest, &canonical_rules, None)
+            .is_err()
+        {
+            return false;
+        }
         manifest.verify_signatures(authority)
             && verify_release_authority_at_epoch(
                 epoch,
@@ -241,31 +230,48 @@ impl NodeSwarmUpdater {
             )
     }
 
-    /// Whether `manifest` may replace the running binary at `epoch`.
+    /// Evaluates the single authoritative protocol installability gate
+    /// ([`verify_release_installable`]) for `manifest` at `epoch` under `rules` (WAL Audit C-9,
+    /// Boundary Audit P2.4).
     ///
-    /// Unanimous `n`-of-`n` threshold emergency patches (`SR-13`) backed by `>= 85%` compute may
-    /// install after [`xcr_release::EMERGENCY_PATCH_GRACE_EPOCHS`] (`24h`) instead of waiting the
-    /// standard 30-day grace period, while still passing constitution and shadow-run verification.
-    pub(super) fn release_installable(&self, manifest: &NodeReleaseManifest, epoch: u64) -> bool {
-        if !self.release_authorized(manifest, epoch) {
-            return false;
-        }
-        if !self.compute_window.requires_supermajority() {
-            return true;
-        }
+    /// - Enforces Mainnet pinned authority + Frozen Mainnet Protocol Invariant (`protocol_version
+    ///   == rules.max_known_version()` and immutable `RuleSchedule` with zero `PauseModule`).
+    /// - Enforces founder-key sunset + dual classical & PQ/threshold signatures.
+    /// - In Phase 2 (`ReleaseAuthorityPhase::Network { .. }`) OR on a broad compute window,
+    ///   ALWAYS requires a full compute window + `>= 85%` compute supermajority + continuous
+    ///   grace period (closing the empty-window fail-open bypass!).
+    pub(super) fn check_release_installable(
+        &self,
+        manifest: &NodeReleaseManifest,
+        epoch: u64,
+        rules: &RuleSchedule,
+    ) -> Result<ReleaseInstallVerdict, ReleaseInstallRefused> {
         let build_hash = manifest.reproducible_build_hash();
-        let required_grace = if manifest.verify_unanimous_threshold_signatures(self.chain.head()) {
-            self.handover_rules
-                .grace_epochs
-                .min(xcr_release::EMERGENCY_PATCH_GRACE_EPOCHS)
-        } else {
-            self.handover_rules.grace_epochs
+        let ctx = ReleaseInstallContext {
+            network: self.safeguards.network,
+            current_epoch: EpochId(epoch),
+            authority: self.chain.head(),
+            phase: self.phase,
+            handover_rules: self.handover_rules,
+            compute_window: &self.compute_window,
+            signals: &self.signals,
+            backed_since_epoch: self.backed_since.get(&build_hash).copied().map(EpochId),
+            current_rules: rules,
+            candidate_rules: None,
+            candidate_rule_entries: None,
         };
-        self.build_backed(&build_hash)
-            && self
-                .backed_since
-                .get(&build_hash)
-                .is_some_and(|since| epoch >= since.saturating_add(required_grace))
+        verify_release_installable(manifest, &ctx)
+    }
+
+    /// Boolean convenience wrapper around [`Self::check_release_installable`].
+    pub(super) fn release_installable(
+        &self,
+        manifest: &NodeReleaseManifest,
+        epoch: u64,
+        rules: &RuleSchedule,
+    ) -> bool {
+        self.check_release_installable(manifest, epoch, rules)
+            .is_ok()
     }
 
     /// 85% of the window's compute signalled for `build_hash`, measured over a whole window.
@@ -332,7 +338,7 @@ impl NodeSwarmUpdater {
     }
 
     /// Notes when each build first reached 85%, in both phases. Forgets builds that fell
-    /// below it, so their grace period starts again, and takes the manifests of backed builds.
+    /// below it, so their grace period starts again.
     fn refresh_backing(&mut self, epoch: u64) {
         let before = self.backed_since.clone();
         let backed: BTreeSet<Hash32> = self
@@ -344,6 +350,32 @@ impl NodeSwarmUpdater {
         self.backed_since.retain(|b, _| backed.contains(b));
         for b in &backed {
             self.backed_since.entry(*b).or_insert(epoch);
+        }
+        if self.backed_since != before {
+            self.save_handover_state();
+        }
+    }
+
+    /// Drops stale `backed_since` entries after reload (WAL Audit M-2):
+    /// - If no compute window exists on disk, no build can claim prior backing.
+    /// - Entries dated past `compute_window.last_epoch()` are impossible/stale.
+    /// - When the window is full, any build not currently backed by reloaded signals is pruned.
+    fn prune_stale_backed_since(&mut self) {
+        let before = self.backed_since.clone();
+        match self.compute_window.last_epoch() {
+            None => self.backed_since.clear(),
+            Some(last_epoch) => {
+                self.backed_since.retain(|_, since| *since <= last_epoch);
+                if self.compute_window.covers_full_window() {
+                    let backed: BTreeSet<Hash32> = self
+                        .backed_since
+                        .keys()
+                        .copied()
+                        .filter(|b| self.build_backed(b))
+                        .collect();
+                    self.backed_since.retain(|b, _| backed.contains(b));
+                }
+            }
         }
         if self.backed_since != before {
             self.save_handover_state();
@@ -367,26 +399,33 @@ impl NodeSwarmUpdater {
         for (b, since) in &self.backed_since {
             text.push_str(&format!("backed={} {since}\n", b.to_hex()));
         }
+        let path = self.releases_dir().join(HANDOVER_FILE);
         if text.is_empty() {
+            // WAL Audit M-2: Remove stale `handover.txt` when all entries clear so old `backed=`
+            // lines cannot resurrect on restart.
+            if crate::binary_swap::ensure_not_symlink(&path).is_ok() {
+                let _ = fs::remove_file(&path);
+            }
             return;
         }
         let dir = self.releases_dir();
         let _ = fs::create_dir_all(&dir);
-        let _ = durable_write(&dir.join(HANDOVER_FILE), &text);
+        let _ = durable_write(&path, &text);
     }
 
-    /// Reads the chain of replacement policies, the handover and the compute window from
-    /// `<data_dir>/releases`. The chain is checked again from the pinned authority. Once the
-    /// handover file names an epoch the keys stay retired, whatever else the files say.
+    /// Reads the handover state, compute window, signals, and replacement-policy chain from
+    /// `<data_dir>/releases`. Rebuilds `self.chain` with [`ReleaseAuthorityChain::rebuild_at_epoch`]
+    /// AFTER loading epoch state (WAL Audit C-9, M-2). Once the handover file names an epoch (or
+    /// contains unrecognized content), the keys stay retired (fail-closed to Phase 2).
     pub(super) fn load_release_authority_state(&mut self) {
         let dir = self.releases_dir();
-        if let Ok(text) = fs::read_to_string(dir.join(AUTHORITY_CHAIN_FILE)) {
-            self.chain = ReleaseAuthorityChain::rebuild(
-                *self.chain.root(),
-                ReleaseAuthorityChain::parse_stored(&text),
-            );
-        }
-        if let Ok(text) = fs::read_to_string(dir.join(HANDOVER_FILE)) {
+        self.backed_since.clear();
+        self.last_custodian_activity_epoch = 0;
+
+        let handover_path = dir.join(HANDOVER_FILE);
+        if crate::binary_swap::ensure_not_symlink(&handover_path).is_ok()
+            && let Ok(text) = fs::read_to_string(&handover_path)
+        {
             let mut saw_phase_marker = false;
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("keys_retired_at_epoch=") {
@@ -422,23 +461,90 @@ impl NodeSwarmUpdater {
                 };
             }
         }
+
         self.compute_window = self.load_compute_window();
         self.reload_signals();
+        self.prune_stale_backed_since();
+
+        let phase_epoch = match self.phase {
+            ReleaseAuthorityPhase::Keyholders => 0,
+            ReleaseAuthorityPhase::Network {
+                keys_retired_at_epoch,
+            } => keys_retired_at_epoch,
+        };
+        let current_epoch = self
+            .compute_window
+            .last_epoch()
+            .unwrap_or(0)
+            .max(self.last_custodian_activity_epoch)
+            .max(phase_epoch);
+
+        let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
+        if crate::binary_swap::ensure_not_symlink(&chain_path).is_ok()
+            && let Ok(text) = fs::read_to_string(&chain_path)
+        {
+            self.chain = ReleaseAuthorityChain::rebuild_at_epoch(
+                *self.chain.root(),
+                ReleaseAuthorityChain::parse_stored(&text),
+                EpochId(current_epoch),
+            );
+        }
     }
 
-    /// Counts the stored build signals again against the current window.
+    /// Counts the stored build signals again against the current compute window from the compact
+    /// per-digest logs (`releases/signals/<digest>.log`, plus read-only legacy fallback for
+    /// upgrades, strictly bounded to `MAX_TRACKED_RELEASE_BUILDS` digests and
+    /// `MAX_SIGNERS_PER_RELEASE_DIGEST` records per digest).
     fn reload_signals(&mut self) {
         self.signals = ReleaseSignalTally::default();
+        self.persisted_signal_counts.clear();
         let weights = self.compute_window.weights();
-        let Ok(digests) = fs::read_dir(self.releases_dir().join(SIGNALS_DIR)) else {
+        let Ok(entries) = fs::read_dir(self.releases_dir().join(SIGNALS_DIR)) else {
             return;
         };
-        for digest_dir in digests.flatten() {
-            let Ok(files) = fs::read_dir(digest_dir.path()) else {
+        let mut log_files: Vec<PathBuf> = Vec::new();
+        let mut legacy_dirs: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            for file in files.flatten() {
-                if let Ok(text) = fs::read_to_string(file.path())
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("log")
+            {
+                log_files.push(path);
+            } else if meta.file_type().is_dir() {
+                legacy_dirs.push(path);
+            }
+        }
+        log_files.sort();
+        for log_path in log_files.into_iter().take(MAX_TRACKED_RELEASE_BUILDS) {
+            if let Ok(records) = read_compact_signal_log(&log_path) {
+                for text in records {
+                    if let Some(signal) = ReleaseBuildSignal::from_text(&text) {
+                        let digest = signal.signed_digest();
+                        if self.signals.add(&signal, &weights, &mut None) == Ok(true) {
+                            *self.persisted_signal_counts.entry(digest).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Read-only bounded support for legacy per-file directories from older node builds.
+        legacy_dirs.sort();
+        for digest_dir in legacy_dirs.into_iter().take(MAX_TRACKED_RELEASE_BUILDS) {
+            let Ok(files) = fs::read_dir(&digest_dir) else {
+                continue;
+            };
+            for file in files.flatten().take(MAX_SIGNERS_PER_RELEASE_DIGEST) {
+                let path = file.path();
+                if crate::binary_swap::ensure_not_symlink(&path).is_err() {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(&path)
                     && let Some(signal) = ReleaseBuildSignal::from_text(&text)
                 {
                     let _ = self.signals.add(&signal, &weights, &mut None);
@@ -446,6 +552,96 @@ impl NodeSwarmUpdater {
             }
         }
     }
+}
+
+/// Appends one length-prefixed signal text to a compact `XCRSIG01` log file, refusing symlinks
+/// and capping total file size at [`MAX_SIGNAL_LOG_BYTES`].
+fn append_compact_signal(path: &Path, signal_text: &str) -> io::Result<()> {
+    let payload = signal_text.as_bytes();
+    if payload.len() > MAX_RELEASE_SIGNAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "release signal exceeds MAX_RELEASE_SIGNAL_BYTES",
+        ));
+    }
+    crate::binary_swap::ensure_not_symlink(path)?;
+    let existing_len = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m.len(),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "signal log path is not a regular file",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let need_header = existing_len == 0;
+    let added_bytes = (if need_header {
+        SIGNAL_LOG_MAGIC.len()
+    } else {
+        0
+    }) + 4
+        + payload.len();
+    if existing_len.saturating_add(added_bytes as u64) > MAX_SIGNAL_LOG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "compact signal log exceeded size cap",
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    let mut frame = Vec::with_capacity(added_bytes);
+    if need_header {
+        frame.extend_from_slice(SIGNAL_LOG_MAGIC);
+    }
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    file.write_all(&frame)
+}
+
+/// Reads up to [`MAX_SIGNERS_PER_RELEASE_DIGEST`] framed signal texts from a compact `XCRSIG01`
+/// log file, stopping cleanly on any trailing torn record.
+fn read_compact_signal_log(path: &Path) -> io::Result<Vec<String>> {
+    crate::binary_swap::ensure_not_symlink(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() || meta.len() > MAX_SIGNAL_LOG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "signal log invalid or exceeds size cap",
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() || &magic != SIGNAL_LOG_MAGIC {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut len_buf = [0u8; 4];
+    while out.len() < MAX_SIGNERS_PER_RELEASE_DIGEST {
+        if file.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_RELEASE_SIGNAL_BYTES {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if file.read_exact(&mut payload).is_err() {
+            break;
+        }
+        if let Ok(text) = String::from_utf8(payload) {
+            out.push(text);
+        }
+    }
+    Ok(out)
 }
 
 /// Writes `text` to `path` through a synced unique temporary file, refusing symlinks, so a crash

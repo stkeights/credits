@@ -200,7 +200,7 @@ fn nodes_peer_over_ipv6_and_dial_no_unreachable_address() {
             .map(|s| s.parse().expect("seed address"))
             .collect();
         run_mesh_peer(MeshPeerConfig {
-            network: xcr_node::NetworkProfile::TestnetBeta,
+            network: xcr_node::NetworkProfile::LocalDevnet,
             bind_addr: env::var(ENV_BIND).unwrap().parse().unwrap(),
             data_dir: PathBuf::from(dir),
             seed_peers,
@@ -310,18 +310,25 @@ fn dual_stack_bridge_connects_ipv4_only_and_ipv6_only_peers() {
 
     // End-to-end mesh bridging through D: all 3 nodes mine, gossip shares across E <-> D <-> A,
     // seal past Epoch 0, and converge on an identical non-zero state root at epoch >= 1.
-    wait_until(
-        "E (IPv4), D (dual-stack), and A (IPv6) to converge on identical state root at epoch >= 1",
-        60,
-        || {
-            let (Some((ee, er)), Some((de, dr)), Some((ae, ar))) =
-                (status_of(&e), status_of(&d), status_of(&a))
-            else {
-                return false;
-            };
-            ee.0 >= 1 && ee == de && de == ae && er == dr && dr == ar && er != Hash32::ZERO
-        },
-    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let cur = (status_of(&e), status_of(&d), status_of(&a));
+        if let (Some((ee, er)), Some((de, dr)), Some((ae, ar))) = cur
+            && ee.0 >= 1
+            && ee == de
+            && de == ae
+            && er == dr
+            && dr == ar
+            && er != Hash32::ZERO
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for E (IPv4), D (dual-stack), and A (IPv6) to converge on identical state root at epoch >= 1; last_seen={cur:?}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
 
     // Family isolation holds even after DHT peer introductions from D:
     // E (IPv4-only) sees D over IPv4 and never dials A (IPv6);

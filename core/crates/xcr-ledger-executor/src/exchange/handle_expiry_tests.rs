@@ -116,7 +116,7 @@ fn run(
     rules: &ProtocolRules,
     now: u64,
 ) -> (bool, bool, String) {
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let (resp, mutated) =
         execute_exchange_rpc_at(&crate::test_chain(), req, ledger, &mut fees, rules, now).unwrap();
     let NodeRpcResponse::ContractReceipt {
@@ -147,7 +147,7 @@ fn register(seed: &[u8; 32], handle: &str) -> NodeRpcRequest {
 }
 
 fn transfer(seed: &[u8; 32], handle: &str, to: Address, uri: &str, salt: u8) -> NodeRpcRequest {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let (name, actor, pk, tx_id, signature_bytes) = sign_handle_transfer(
         &crate::test_chain(),
         seed,
@@ -173,7 +173,7 @@ fn transfer(seed: &[u8; 32], handle: &str, to: Address, uri: &str, salt: u8) -> 
 }
 
 fn release(seed: &[u8; 32], handle: &str, salt: u8) -> NodeRpcRequest {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let (name, owner, owner_pubkey, tx_id, signature_bytes) =
         sign_handle_release(&crate::test_chain(), seed, handle, fee, [salt; 16]).unwrap();
     NodeRpcRequest::ReleaseHandle {
@@ -189,7 +189,7 @@ fn release(seed: &[u8; 32], handle: &str, salt: u8) -> NodeRpcRequest {
 
 /// `(owner, owner_since_epoch)` of `handle` as the node's lookup reply gives it, if registered.
 fn resolve(ledger: &mut PersistentLedger, handle: &str) -> Option<(Address, u64)> {
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let (resp, _) = execute_exchange_rpc(
         &NodeRpcRequest::ResolveHandle {
             name: handle.to_owned(),
@@ -303,7 +303,7 @@ fn a_funded_dormant_wallet_keeps_its_handle_and_an_empty_one_frees_it_after_five
 #[test]
 fn an_empty_wallet_with_recent_signed_activity_keeps_its_handle() {
     let reg_fee = registration_fee_for_handle("bobby");
-    let base_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let base_fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let (mut ledger, dir) = ledger_with(
         "recent",
         &[
@@ -382,7 +382,7 @@ fn an_empty_wallet_with_recent_signed_activity_keeps_its_handle() {
     assert!(ok, "{msg}");
     assert_eq!(
         resolve(&mut ledger, "@bobby.xcr"),
-        Some((alice.address(), after_activity + 10))
+        Some((alice.address(), after_activity))
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -452,7 +452,7 @@ fn an_owner_can_release_its_handle_and_nobody_else_can() {
     assert_eq!(
         ledger.accounts[&addr(&ALICE)].state.balance,
         before
-            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
+            .checked_sub(Amount::from_bits(32 * MIN_BASE_FEE_BITS))
             .unwrap()
     );
     assert!(ledger.total_live_accounted_bits() <= accounted);

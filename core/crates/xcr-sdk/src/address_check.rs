@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn a_known_recipient_matches_in_any_form() {
         let hex = format!("9f2c41aa0b7e{}", "00".repeat(26));
-        let addr = xcr_crypto::parse_payable_address(&hex).unwrap();
+        let addr = xcr_crypto::parse_raw_hex_unchecksummed(&hex).unwrap();
         let labeled = xcr_crypto::format_payable_address(&addr);
         let known = [contact(&labeled, "Maya")];
         for to in [labeled.as_str(), hex.as_str(), &hex.to_ascii_uppercase()] {

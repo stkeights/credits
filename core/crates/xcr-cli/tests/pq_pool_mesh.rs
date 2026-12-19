@@ -57,11 +57,11 @@ use xcr_cli::{
 };
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_primitives::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const ENV_DIR: &str = "XCR_TEST_PQ_MESH_DATADIR";
 const ENV_SEED: &str = "XCR_TEST_PQ_MESH_SEED";
-const FEE: u64 = 500;
+const FEE: u128 = MIN_BASE_FEE_BITS;
 
 struct Peer {
     child: Option<Child>,
@@ -146,11 +146,11 @@ fn past_genesis(node: SocketAddr) -> bool {
 }
 
 /// `(notes, pool balance, root)` as a peer reports its pool.
-fn pool_state(node: SocketAddr) -> Option<(u32, u64, [u8; 32])> {
+fn pool_state(node: SocketAddr) -> Option<(u64, u128, [u8; 32])> {
     match rpc_call(
         node,
         &NodeRpcRequest::GetPqPoolNotes {
-            start_index: u32::MAX,
+            start_index: u64::MAX,
         },
         Duration::from_secs(2),
     )
@@ -166,7 +166,7 @@ fn pool_state(node: SocketAddr) -> Option<(u32, u64, [u8; 32])> {
     }
 }
 
-fn account(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account(wallet: &Path, node: SocketAddr) -> Option<u128> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
         NodeRpcResponse::AccountInfo {
             found: true,
@@ -187,17 +187,17 @@ fn accepted(resp: NodeRpcResponse) {
     );
 }
 
-fn credits(n: u64) -> Amount {
+fn credits(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 #[test]
 fn quantum_safe_pool_across_a_mesh() {
     // The wallet signs for the network the peers run: a node refuses anything signed for another.
-    xcr_cli::set_cli_network(xcr_node::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_node::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(ENV_DIR) {
         run_mesh_peer(MeshPeerConfig {
-            network: xcr_node::NetworkProfile::TestnetBeta,
+            network: xcr_node::NetworkProfile::LocalDevnet,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: PathBuf::from(dir),
             seed_peers: env::var(ENV_SEED)
@@ -363,7 +363,7 @@ fn quantum_safe_pool_across_a_mesh() {
         cli_pool_send(
             &bob,
             &alice_address,
-            Amount::from_bits(200_000),
+            Amount::from_chips(20).unwrap(),
             "",
             fee,
             p4.addr,

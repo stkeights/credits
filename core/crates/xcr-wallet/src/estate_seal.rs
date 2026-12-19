@@ -50,12 +50,11 @@
 //! they still cannot move anything.
 
 use crate::wallet_file::WalletFile;
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use xcr_crypto::{domain_hash, os_random_32};
+use xcr_crypto::{domain_hash, os_random_32, zeroize_bytes};
 use xcr_p2p::{LegacyOwnerStatusWire, NodeRpcResponse};
 use xcr_primitives::{Address, Amount};
 use xcr_sdk::estate_seal::{
@@ -64,8 +63,8 @@ use xcr_sdk::estate_seal::{
 use xcr_stark_circuits::pool::LegacySweepKey;
 
 use crate::inheritance::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
-use crate::load_wallet_seed;
 use crate::pq_wallet::pool_spending_key;
+use crate::wallet_file::load_wallet_seed_zeroizing;
 
 fn refused(e: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
@@ -80,12 +79,14 @@ pub fn split_estate_seal_with_seed(
     letter: &str,
     entropy: &[u8; 32],
 ) -> io::Result<Vec<EstateCard>> {
-    let kit = EstateKit {
+    let mut kit = EstateKit {
         owner: xcr_sdk::account_keypair(seed).address(),
         legacy_key: pool_spending_key(seed).legacy_sweep_key().to_bytes(),
         letter: letter.trim().to_owned(),
     };
-    split_estate_kit(&kit, threshold, total_cards, entropy).map_err(refused)
+    let res = split_estate_kit(&kit, threshold, total_cards, entropy).map_err(refused);
+    xcr_sdk::zeroize_vec(&mut kit.legacy_key);
+    res
 }
 
 /// Splits the wallet's estate kit into guardian cards with fresh randomness. Returns the
@@ -96,10 +97,15 @@ pub fn cli_estate_seal_split(
     total_cards: u8,
     letter: &str,
 ) -> io::Result<(Address, Vec<EstateCard>)> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let entropy = domain_hash("XCR.WALLET.ESTATE_SEAL.ENTROPY.V1", &[&os_random_32()]).0;
-    let cards = split_estate_seal_with_seed(&seed, threshold, total_cards, letter, &entropy)?;
-    Ok((xcr_sdk::account_keypair(&seed).address(), cards))
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let mut os_ent = os_random_32();
+    let mut entropy = domain_hash("XCR.WALLET.ESTATE_SEAL.ENTROPY.V1", &[&os_ent]).0;
+    zeroize_bytes(&mut os_ent);
+    let cards =
+        split_estate_seal_with_seed(seed.as_bytes(), threshold, total_cards, letter, &entropy);
+    zeroize_bytes(&mut entropy);
+    let cards = cards?;
+    Ok((xcr_sdk::account_keypair(seed.as_bytes()).address(), cards))
 }
 
 /// File name of one card: `estate-<estate id>-card-<i>-of-<n>.txt`.
@@ -112,14 +118,15 @@ pub fn estate_card_file_name(card: &EstateCard) -> String {
     )
 }
 
-/// Writes each card as its own printable file in `dir` (created if missing), so each can be
-/// handed to its guardian by itself. Returns the paths, in card order.
+/// Writes each card as its own printable file in `dir` (created if missing) with owner-only
+/// permissions (`0o600` / user-only ACL), so each can be handed to its guardian by itself.
+/// Returns the paths, in card order.
 pub fn write_estate_card_files(dir: &Path, cards: &[EstateCard]) -> io::Result<Vec<PathBuf>> {
-    fs::create_dir_all(dir)?;
+    xcr_sdk::owner_only::create_owner_only_dir(dir)?;
     let mut paths = Vec::with_capacity(cards.len());
     for card in cards {
         let path = dir.join(estate_card_file_name(card));
-        fs::write(&path, card.format_guardian_card())?;
+        xcr_sdk::owner_only::write_owner_only_file(&path, card.format_guardian_card().as_bytes())?;
         paths.push(path);
     }
     Ok(paths)
@@ -132,10 +139,17 @@ pub fn read_estate_cards_argument(arg: &str) -> io::Result<Vec<EstateCard>> {
     let mut text = String::new();
     for item in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match item.strip_prefix('@') {
-            Some(path) => text.push_str(
-                &fs::read_to_string(path)
-                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?,
-            ),
+            Some(path) => {
+                let raw = xcr_sdk::owner_only::read_owner_only_file(Path::new(path))
+                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+                let s = String::from_utf8(raw).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{path}: invalid UTF-8 in estate card file"),
+                    )
+                })?;
+                text.push_str(&s);
+            }
             None => text.push_str(item),
         }
         text.push('\n');
@@ -296,6 +310,7 @@ pub fn claim_estate_seal(cards: &[EstateCard], node: SocketAddr) -> io::Result<E
 mod tests {
     use super::*;
     use crate::pq_wallet::export_legacy_sweep_key_with_seed;
+    use std::fs;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -344,6 +359,10 @@ mod tests {
         let paths = write_estate_card_files(&dir.join("cards"), &cards).unwrap();
         assert_eq!(paths.len(), 3);
         assert!(
+            paths.iter().all(|p| xcr_sdk::owner_only::is_owner_only(p)),
+            "estate guardian share cards must be owner-only files"
+        );
+        assert!(
             paths[1]
                 .file_name()
                 .unwrap()
@@ -371,7 +390,7 @@ mod tests {
         let at = text.rfind("xcrpart1_").unwrap() + 40;
         let was = text.as_bytes()[at];
         text.replace_range(at..at + 1, if was == b'A' { "B" } else { "A" });
-        fs::write(&paths[1], text).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&paths[1], text.as_bytes()).unwrap();
         let err = read_estate_cards_argument(&format!("@{}", paths[1].display())).unwrap_err();
         assert!(err.to_string().contains("checksum"), "{err}");
         let _ = fs::remove_dir_all(&dir);

@@ -43,7 +43,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 const HOW_IT_SETTLES: &str = "Nobody has to close it. The network pays the first tranche when the goal is met, pays each later tranche at its time, and refunds everyone if the goal is missed by the deadline. Backers holding more than half of what was pledged can veto: what has not been released then goes back to all backers in proportion to what each pledged.";
 
@@ -86,7 +86,7 @@ pub(crate) fn cmd_milestone_pledge_create(opts: &CliOpts) {
                 ..
             },
         )) => {
-            println!("GroupPledge Open  : {accepted} ({message})");
+            println!("GroupPledge Open  : {accepted} ({})", clean_term(&message));
             println!("GroupPledge ID    : {id}");
             println!("Goal              : {}", goal.format_symbolic());
             println!("Deadline (unix)   : {deadline}");
@@ -106,7 +106,7 @@ pub(crate) fn cmd_milestone_pledge_create(opts: &CliOpts) {
             println!("WAL State Root : {new_state_root}");
             println!("{HOW_IT_SETTLES}");
         }
-        Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("milestone-pledge-create failed: {e}")),
     }
 }
@@ -124,7 +124,7 @@ pub(crate) fn cmd_milestone_pledge_show(opts: &CliOpts) {
         Err(e) => fail(&format!("milestone-pledge-show failed: {e}")),
     };
     println!("GroupPledge ID    : {}", view.id);
-    println!("Title             : {}", view.title);
+    println!("Title             : {}", clean_term(&view.title));
     println!("Status            : {}", view.outcome.label());
     println!("Beneficiary       : {}", view.beneficiary);
     println!("Goal              : {}", view.goal.format_symbolic());
@@ -209,7 +209,7 @@ pub(crate) fn cmd_milestone_pledge_list(opts: &CliOpts) {
         println!(
             "GroupPledge ID    : {} {} [{}] ({})",
             p.id,
-            p.title,
+            clean_term(&p.title),
             p.outcome.label(),
             roles.join(", ")
         );
@@ -255,14 +255,14 @@ fn veto_or_withdraw(opts: &CliOpts, withdraw: bool) {
             } else {
                 "Veto Recorded     "
             };
-            println!("{label}: {accepted} ({message})");
+            println!("{label}: {accepted} ({})", clean_term(&message));
             println!("GroupPledge ID    : {contract_id}");
             if amount > Amount::ZERO {
                 println!("Refunded To Backers: {}", amount.format_symbolic());
             }
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("{name} failed: {e}")),
     }
 }

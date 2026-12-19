@@ -47,16 +47,16 @@ use xcr_sim::{
     run_forwarding_sim,
 };
 
-const XCR: u128 = BITS_PER_CREDIT as u128;
+const XCR: u128 = BITS_PER_CREDIT;
 const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
 #[test]
-fn edge_relay_stays_gated_off_with_green_sims_and_half_cap() {
+fn edge_relay_stays_activated_with_green_sims_and_half_cap() {
     const {
         assert!(FORWARDING_PAY_SIMS_GREEN);
-        assert!(!EDGE_RELAY_ACTIVATED);
+        assert!(EDGE_RELAY_ACTIVATED);
     }
-    assert!(!edge_relay_accepted());
+    assert!(edge_relay_accepted());
     let (fwd, work) = split_reward_pools(10_000, PHI_HARD_CAP_BPS.saturating_add(50));
     assert_eq!((fwd, work), (5_000, 5_000));
     assert_eq!(pin_state(&ForwardingPhi::genesis()).0, 500);
@@ -67,7 +67,7 @@ fn edge_relay_stays_gated_off_with_green_sims_and_half_cap() {
 /// confirmation throttling, and Sybil/concentration attacks, the forwarding-reward thermostat
 /// (`ForwardingPhi`), reward split (`split_reward_pools`, `split_forwarding_pool`), square-root
 /// diminishing returns (`forwarding_weight` / `isqrt_u128`), and full Credits monetary economy
-/// conserve every single bit with zero `u64` overflow, resist throttling (<= 1%/day step,
+/// conserve every single bit with zero `u128` overflow, resist throttling (<= 1%/day step,
 /// self-adjusting target, never breaching the 50% hard cap), and bound collusion via per-pair caps
 /// and minimum distinct eligible peers.
 #[test]
@@ -76,12 +76,12 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
     const TOTAL_EPOCHS: u64 = YEARS * EPOCHS_PER_YEAR;
     const TOTAL_DAYS: u64 = YEARS * DAYS_PER_YEAR;
 
-    // Launch posture remains locked and gated off at genesis while sims stay green.
+    // Launch posture keeps sims green and EdgeRelay activated within the 50% hard cap.
     const {
         assert!(FORWARDING_PAY_SIMS_GREEN);
-        assert!(!EDGE_RELAY_ACTIVATED);
+        assert!(EDGE_RELAY_ACTIVATED);
     }
-    assert!(!edge_relay_accepted());
+    assert!(edge_relay_accepted());
     assert_eq!(
         pin_state(&ForwardingPhi::genesis()),
         (
@@ -96,7 +96,7 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
     for bad_phi in [PHI_HARD_CAP_BPS, PHI_HARD_CAP_BPS + 1, 10_000, u16::MAX] {
         let (fwd, work) = split_reward_pools(1_000_001, bad_phi);
         assert_eq!(fwd + work, 1_000_001);
-        assert!(u128::from(fwd) * 2 <= 1_000_001);
+        assert!(fwd * 2 <= 1_000_001);
         assert!(fwd <= work);
     }
 
@@ -122,7 +122,7 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
                 let (_fee_bits, paid) = economy.step(5 * BITS_PER_CREDIT).unwrap();
                 let (fwd, work) = split_reward_pools(paid, phi.phi_bps);
                 assert_eq!(fwd + work, paid);
-                assert!(u128::from(fwd) * 2 <= u128::from(paid));
+                assert!(fwd * 2 <= paid);
                 phi.observe_epoch(sample_ms);
             }
             let allowed = (u32::from(prev_day_phi) / 100).max(1) as u16;
@@ -203,20 +203,16 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
         // Exact bit conservation across the entire 1,000-year run (both flow and stock forms).
         assert_eq!(
             summary.total_minted_bits + summary.total_fees_bits - summary.total_burned_bits,
-            summary.work_paid_bits
-                + summary.forwarding_paid_bits
-                + u128::from(summary.sep_balance_bits),
+            summary.work_paid_bits + summary.forwarding_paid_bits + summary.sep_balance_bits,
             "{name}: flow conservation failed"
         );
         assert_eq!(
             summary.total_minted_bits,
-            summary.total_burned_bits
-                + u128::from(summary.sep_balance_bits)
-                + u128::from(summary.circulating_bits),
+            summary.total_burned_bits + summary.sep_balance_bits + summary.circulating_bits,
             "{name}: stock conservation failed"
         );
 
-        // Issuance bounds and u64 non-overflow (~2.73B XCR << u64::MAX bits).
+        // Issuance bounds and u128 non-overflow (~2.73B XCR * 10^12 bits << u128::MAX).
         assert!(summary.total_minted_bits >= tail, "{name}");
         assert!(summary.total_minted_bits <= tail + bonus, "{name}");
         assert!(
@@ -225,8 +221,8 @@ fn a_thousand_years_of_forwarding_rewards_conserves_supply_and_resists_throttlin
             "{name}"
         );
         assert!(
-            summary.total_minted_bits * 10_000 / u128::from(u64::MAX) <= 2,
-            "{name}: minted left safe u64 headroom"
+            summary.total_minted_bits <= u128::MAX / 1_000_000_000_000_000,
+            "{name}: minted left safe u128 headroom"
         );
 
         // Global thermostat and 50% hard cap invariants.

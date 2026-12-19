@@ -34,200 +34,24 @@
 
 //! The authentication key and the release key every app, node and installer trusts.
 //!
-//! An updated version is accepted only when **both** of these check out:
+//! Frozen pure logic lives in `xcr_wire_protocol::release_wire`; this module re-exports it for
+//! `xcr-core` callers.
 //!
-//! 1. an authorisation key from the pinned authentication key, and
-//! 2. authorisation keys from the keyholders who made the release key: a `k`-of-`n`
-//!    [`MultisigPolicy`] of authentication keys, or one authentication key where a single key
-//!    is still allowed.
-//!
-//! The release key is never optional and is never taken from the updated version being checked. An
-//! updated version names the key it was made under, and the node compares that name with the release
-//! key it already holds. Otherwise someone who can make an authorisation key from the
-//! authentication key could drop the keyholders' authorisation keys, or swap in their own.
-//!
-//! The pinned values live here, in one place, so the desktop app, the node and the command line
-//! can't drift apart.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Pinned classical and post-quantum release authority keys and
+//!   dual-signature rules are compiled into deployed binaries; breaking edits sever trust in future releases.
 
-use xcr_crypto::{
-    EdwardsPoint, MAX_MULTISIG_SIGNATURE_BYTES, MultisigPolicy, PublicKey, Signature,
-    SignatureScheme, schnorr_verify,
+pub use xcr_wire_protocol::release_wire::{
+    MAX_RELEASE_POLICY_THRESHOLD, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
+    OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseAuthority,
 };
-use xcr_primitives::Hash32;
-
-use crate::desktop_update::{derive_hybrid_release_keypair, derive_release_signing_keypair};
-use xcr_codec::hex::{hex_decode_array, hex_encode};
-
-/// The Curve25519 half of the launch key from `xcr-operator-keys launch-key` (64 hex).
-pub const OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX: &str =
-    "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
-
-/// The quantum-safe half of the same `xcr-operator-keys launch-key` line (66 hex). Empty
-/// until that half is copied here. A later `k`-of-`n` release key starts with `05`.
-pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX: &str = "";
-
-/// Most signatures a `k`-of-`n` release policy may require. A manifest for an updated version of
-/// the node travels between nodes in one packet together with a chunk of the binary, and six
-/// member signatures are what fits.
-pub const MAX_RELEASE_POLICY_THRESHOLD: usize = 6;
-
-/// The pair of keys an updated version must be signed with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReleaseAuthority {
-    classical_pubkey: [u8; 32],
-    quantum_safe_key: PublicKey,
-}
-
-impl ReleaseAuthority {
-    /// `None` unless `classical_pubkey` is a valid curve point and `quantum_safe_key` is a hybrid
-    /// key or a multisig of hybrid keys.
-    pub fn new(classical_pubkey: [u8; 32], quantum_safe_key: PublicKey) -> Option<Self> {
-        (EdwardsPoint::from_bytes(&classical_pubkey).is_some()
-            && quantum_safe_key.scheme.is_quantum_safe_account())
-        .then_some(Self {
-            classical_pubkey,
-            quantum_safe_key,
-        })
-    }
-
-    /// The authority compiled into this build. An empty release-key field keeps the launch
-    /// key and leaves the quantum-safe half absent.
-    pub fn official() -> Self {
-        if let Some(authority) = Self::from_hex(
-            OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
-            OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
-        ) {
-            return authority;
-        }
-        let classical_pubkey = hex_decode_array::<32>(OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX)
-            .expect("the launch key is 64 hex");
-        Self::new(
-            classical_pubkey,
-            PublicKey {
-                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
-                merkle_root: Hash32([0u8; 32]),
-            },
-        )
-        .expect("the launch key is a curve point")
-    }
-
-    /// The authority of a single signer holding `master_seed`.
-    pub fn single_signer(master_seed: &[u8; 32]) -> Self {
-        let (_, classical_pubkey) = derive_release_signing_keypair(master_seed);
-        let (keypair, _) = derive_hybrid_release_keypair(master_seed);
-        Self {
-            classical_pubkey,
-            quantum_safe_key: keypair.public_key(),
-        }
-    }
-
-    /// The authority of a `k`-of-`n` policy, with `classical_pubkey` for the classical signature.
-    /// `None` if the policy asks for more than [`MAX_RELEASE_POLICY_THRESHOLD`] signatures.
-    pub fn threshold(classical_pubkey: [u8; 32], policy: &MultisigPolicy) -> Option<Self> {
-        if usize::from(policy.threshold()) > MAX_RELEASE_POLICY_THRESHOLD {
-            return None;
-        }
-        Self::new(classical_pubkey, policy.account_public_key())
-    }
-
-    /// Parses the two pinned values: 64 hex for the classical key, 66 hex for the quantum-safe
-    /// key (scheme byte, then commitment).
-    pub fn from_hex(classical_pubkey_hex: &str, authority_key_hex: &str) -> Option<Self> {
-        let classical_pubkey = hex_decode_array::<32>(classical_pubkey_hex.trim())?;
-        let raw = hex_decode_array::<33>(authority_key_hex.trim())?;
-        let quantum_safe_key = PublicKey {
-            scheme: SignatureScheme::from_u8(raw[0])?,
-            merkle_root: Hash32(raw[1..].try_into().ok()?),
-        };
-        Self::new(classical_pubkey, quantum_safe_key)
-    }
-
-    #[inline]
-    pub const fn classical_pubkey(&self) -> &[u8; 32] {
-        &self.classical_pubkey
-    }
-
-    #[inline]
-    pub const fn quantum_safe_key(&self) -> &PublicKey {
-        &self.quantum_safe_key
-    }
-
-    /// The 32-byte commitment of the quantum-safe key, which signed digests bind to.
-    #[inline]
-    pub const fn commitment(&self) -> &[u8; 32] {
-        &self.quantum_safe_key.merkle_root.0
-    }
-
-    /// `true` when the quantum-safe key is a `k`-of-`n` policy.
-    #[inline]
-    pub fn is_threshold(&self) -> bool {
-        self.quantum_safe_key.scheme == SignatureScheme::HybridMultisig
-    }
-
-    /// `true` once a real quantum-safe key is pinned: the all-zero commitment is the placeholder
-    /// that stands in until the key ceremony (`docs/KEY_CEREMONY.md`).
-    #[inline]
-    pub fn is_pinned(&self) -> bool {
-        self.commitment() != &[0u8; 32]
-    }
-
-    /// `true` when Mainnet may trust this authority.
-    ///
-    /// A single pinned launch key is enough to launch and to send updates. The all-zero
-    /// placeholder is not. Once new keyholders are added, the compiled authority is a `k`-of-`n`
-    /// policy: a signature from the old launch key alone no longer verifies, because the
-    /// signature's scheme and commitment must be this policy's.
-    #[inline]
-    pub fn is_mainnet_ready(&self) -> bool {
-        self.is_pinned()
-    }
-
-    pub fn classical_pubkey_hex(&self) -> String {
-        hex_encode(&self.classical_pubkey)
-    }
-
-    /// The quantum-safe key as pinned in [`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`]. Empty when
-    /// that field is empty.
-    pub fn authority_key_hex(&self) -> String {
-        if self.commitment() == &[0u8; 32] {
-            return String::new();
-        }
-        let mut raw = [0u8; 33];
-        raw[0] = self.quantum_safe_key.scheme as u8;
-        raw[1..].copy_from_slice(self.commitment());
-        hex_encode(&raw)
-    }
-
-    /// Checks the classical signature over `message`.
-    pub fn verify_classical(&self, message: &[u8], sig64: &[u8; 64]) -> bool {
-        schnorr_verify(&self.classical_pubkey, message, sig64)
-    }
-
-    /// Checks an encoded quantum-safe signature over `message`. The signature must carry its own
-    /// key material (a hybrid key bundle, or the policy and member bundles), and that material
-    /// must hash to this authority's commitment.
-    pub fn verify_quantum_safe(&self, message: &[u8], signature: &[u8]) -> bool {
-        if signature.len() > MAX_MULTISIG_SIGNATURE_BYTES
-            || signature.first() != Some(&(self.quantum_safe_key.scheme as u8))
-        {
-            return false;
-        }
-        let Some(sig) = Signature::from_bytes(signature) else {
-            return false;
-        };
-        if let Signature::Multisig { policy, .. } = &sig
-            && usize::from(policy.threshold()) > MAX_RELEASE_POLICY_THRESHOLD
-        {
-            return false;
-        }
-        self.quantum_safe_key.verify(message, &sig)
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_crypto::Keypair;
+    use crate::desktop_update::derive_release_signing_keypair;
+    use xcr_crypto::{Keypair, MultisigPolicy, PublicKey, SignatureScheme};
+    use xcr_primitives::Hash32;
 
     fn member(seed: u8) -> Keypair {
         Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [seed; 32])

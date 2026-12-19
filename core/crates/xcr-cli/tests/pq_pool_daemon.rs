@@ -51,10 +51,10 @@ use xcr_cli::pq_wallet::{
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_node::run_node_daemon;
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_PQ_POOL_DAEMON_DATADIR";
-const FEE: u64 = 500;
+const FEE: u128 = MIN_BASE_FEE_BITS;
 
 struct DaemonGuard {
     child: Option<Child>,
@@ -125,14 +125,14 @@ fn accepted(resp: NodeRpcResponse) -> String {
     }
 }
 
-fn account_balance(wallet: &Path, node: SocketAddr) -> u64 {
+fn account_balance(wallet: &Path, node: SocketAddr) -> u128 {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::AccountInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),
     }
 }
 
-fn credits(n: u64) -> Amount {
+fn credits(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -264,24 +264,17 @@ fn quantum_safe_pool_on_a_real_daemon() {
         let node = d.addr;
         assert_eq!(cli_pool_scan(&bob, node).unwrap().unspent_value(), bob_left);
         let (alice_address, _, _) = cli_pool_keys(&alice).unwrap();
+        let small = Amount::from_chips(40).unwrap();
         accepted(
             wait_receipt_settled(
-                cli_pool_send(
-                    &bob,
-                    &alice_address,
-                    Amount::from_bits(400_000),
-                    "",
-                    fee,
-                    node,
-                )
-                .unwrap(),
+                cli_pool_send(&bob, &alice_address, small, "", fee, node).unwrap(),
                 node,
             )
             .unwrap(),
         );
         assert_eq!(
             cli_pool_scan(&bob, node).unwrap().unspent_value(),
-            bob_left - 400_000 - FEE
+            bob_left - small.bits() - FEE
         );
         cli_shutdown_daemon(node).unwrap();
         d.wait_clean_exit();

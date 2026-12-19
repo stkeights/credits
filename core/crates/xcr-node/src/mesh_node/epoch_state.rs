@@ -33,11 +33,18 @@
 // ============================================================================================== //
 
 //! The epoch state snapshot file: what a node saves so a restart resumes the same epoch.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `XCREPST1` `epoch_state.bin` envelope header/MAC framing
+//!   delegates to `xcr_state::disk_formats`; this module retains background writer thread and
+//!   atomic file replacement orchestration.
 
 use super::*;
-
-pub(super) const EPOCH_STATE_FILE: &str = "epoch_state.bin";
-pub(super) const EPOCH_STATE_MAGIC: [u8; 8] = *b"XCREPST1";
+pub(super) use xcr_state::disk_formats::EPOCH_STATE_FILE;
+use xcr_state::disk_formats::{
+    EpochStateHeader, decode_epoch_state_envelope, encode_epoch_state_header_into,
+    finalize_epoch_state_envelope,
+};
 
 /// The node state that the write-ahead log doesn't hold: the active epoch's seed and
 /// committee, the Security Endurance Pool and the fees waiting for the next payout.
@@ -50,7 +57,7 @@ pub(super) struct EpochStateSnapshot {
     pub(super) active_epoch: EpochId,
     pub(super) active_epoch_seed: Hash32,
     pub(super) endurance_balance: Amount,
-    pub(super) unsettled_fee_bits: i64,
+    pub(super) unsettled_fee_bits: i128,
     pub(super) members: Vec<QuorumMember>,
     pub(super) bundles: Vec<HybridKeyBundle>,
 }
@@ -60,7 +67,7 @@ impl EpochStateSnapshot {
         active_epoch: EpochId,
         active_epoch_seed: Hash32,
         endurance_pool: &SecurityEndurancePool,
-        unsettled_fee_bits: i64,
+        unsettled_fee_bits: i128,
         committee: &Option<QuorumCommittee>,
         validator_bundles: &BTreeMap<Address, HybridKeyBundle>,
     ) -> Self {
@@ -85,11 +92,21 @@ impl EpochStateSnapshot {
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(96 + self.bundles.len() * 2_048);
-        out.extend_from_slice(&EPOCH_STATE_MAGIC);
-        out.extend_from_slice(&self.active_epoch.0.to_le_bytes());
-        out.extend_from_slice(self.active_epoch_seed.as_bytes());
-        out.extend_from_slice(&self.endurance_balance.bits().to_le_bytes());
-        out.extend_from_slice(&self.unsettled_fee_bits.to_le_bytes());
+        encode_epoch_state_header_into(
+            &EpochStateHeader {
+                active_epoch: self.active_epoch,
+                active_epoch_seed: self.active_epoch_seed,
+                endurance_balance: self.endurance_balance,
+                unsettled_fee_bits: i64::try_from(self.unsettled_fee_bits).unwrap_or(
+                    if self.unsettled_fee_bits < 0 {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    },
+                ),
+            },
+            &mut out,
+        );
         out.extend_from_slice(&(self.members.len() as u32).to_le_bytes());
         for m in &self.members {
             SyncItem::CommitteeMember {
@@ -103,29 +120,15 @@ impl EpochStateSnapshot {
         for b in &self.bundles {
             SyncItem::ValidatorKeyBundle(b.clone()).encode_into(&mut out);
         }
-        let check = domain_hash("XCR.NODE.EPOCH_STATE.V1", &[&out]);
-        out.extend_from_slice(check.as_bytes());
+        finalize_epoch_state_envelope(&mut out);
         out
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
-        let (body, check) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-        if domain_hash("XCR.NODE.EPOCH_STATE.V1", &[body]).as_bytes() != check
-            || body.get(..8)? != EPOCH_STATE_MAGIC
-        {
-            return None;
-        }
-        let mut pos = 8;
-        let mut take = |n: usize| -> Option<&[u8]> {
-            let s = body.get(pos..pos + n)?;
-            pos += n;
-            Some(s)
-        };
-        let active_epoch = EpochId(u64::from_le_bytes(take(8)?.try_into().ok()?));
-        let active_epoch_seed = Hash32::from_bytes(take(32)?.try_into().ok()?);
-        let endurance_balance = Amount::from_bits(u64::from_le_bytes(take(8)?.try_into().ok()?));
-        let unsettled_fee_bits = i64::from_le_bytes(take(8)?.try_into().ok()?);
-        let member_count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let (hdr, tail) = decode_epoch_state_envelope(bytes)?;
+        let mut pos = 0usize;
+        let member_count = u32::from_le_bytes(tail.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
         if member_count > COMMITTEE_DECODE_BOUND {
             return None;
         }
@@ -135,7 +138,7 @@ impl EpochStateSnapshot {
                 address,
                 public_key,
                 weight,
-            } = SyncItem::decode_from(body, &mut pos)?
+            } = SyncItem::decode_from(tail, &mut pos)?
             else {
                 return None;
             };
@@ -146,23 +149,23 @@ impl EpochStateSnapshot {
                 wan_rtt_ms: 165,
             });
         }
-        let bundle_count = u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        let bundle_count = u32::from_le_bytes(tail.get(pos..pos + 4)?.try_into().ok()?) as usize;
         pos += 4;
         if bundle_count > COMMITTEE_DECODE_BOUND {
             return None;
         }
         let mut bundles = Vec::with_capacity(bundle_count);
         for _ in 0..bundle_count {
-            let SyncItem::ValidatorKeyBundle(b) = SyncItem::decode_from(body, &mut pos)? else {
+            let SyncItem::ValidatorKeyBundle(b) = SyncItem::decode_from(tail, &mut pos)? else {
                 return None;
             };
             bundles.push(b);
         }
-        (pos == body.len()).then_some(Self {
-            active_epoch,
-            active_epoch_seed,
-            endurance_balance,
-            unsettled_fee_bits,
+        (pos == tail.len()).then_some(Self {
+            active_epoch: hdr.active_epoch,
+            active_epoch_seed: hdr.active_epoch_seed,
+            endurance_balance: hdr.endurance_balance,
+            unsettled_fee_bits: i128::from(hdr.unsettled_fee_bits),
             members,
             bundles,
         })

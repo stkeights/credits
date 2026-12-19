@@ -83,6 +83,7 @@ fn certify_and_seal_epoch(
         Amount::ZERO,
         &shares,
         &verified,
+        None,
     );
     let seal_id = seal_header_id(&node.chain, &header);
 

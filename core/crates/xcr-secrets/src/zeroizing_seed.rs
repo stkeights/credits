@@ -33,26 +33,8 @@
 // ============================================================================================== //
 
 //! A 32-byte secret that is wiped from memory when it is dropped.
+//!
+//! Frozen pure logic lives in `xcr_crypto::zeroize`; this module re-exports it for `xcr-core`
+//! callers.
 
-/// Wrapper around a 32-byte master seed that scrubs its bytes from RAM on `Drop`, with volatile
-/// writes and a compiler fence ([`crate::wipe`]). It has no `Debug`, so it cannot be printed.
-#[derive(Clone)]
-pub struct ZeroizingSeed([u8; 32]);
-
-impl ZeroizingSeed {
-    #[inline]
-    pub const fn new(seed: [u8; 32]) -> Self {
-        Self(seed)
-    }
-
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizingSeed {
-    fn drop(&mut self) {
-        crate::wipe::wipe_bytes(&mut self.0);
-    }
-}
+pub use xcr_crypto::ZeroizingSeed;

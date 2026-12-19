@@ -62,13 +62,13 @@ const T0: u64 = 1_900_000_000;
 const DEADLINE: u64 = T0 + 1_000;
 const SECOND: u64 = DEADLINE + 100;
 const THIRD: u64 = DEADLINE + 200;
-const FEE: u64 = MIN_BASE_FEE_BITS;
+const FEE: u128 = 32 * MIN_BASE_FEE_BITS;
 
-fn xcr(credits: u64) -> Amount {
+fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).unwrap()
 }
 
-fn bits(n: u64) -> Amount {
+fn bits(n: u128) -> Amount {
     Amount::from_bits(n)
 }
 
@@ -145,7 +145,7 @@ impl World {
         }
     }
 
-    fn balance(&self, seed: &[u8; 32]) -> u64 {
+    fn balance(&self, seed: &[u8; 32]) -> u128 {
         self.l.accounts[&addr(seed)].state.balance.bits()
     }
 
@@ -153,7 +153,7 @@ impl World {
         &self.l.milestone_pledges[id]
     }
 
-    fn locked(&self) -> u64 {
+    fn locked(&self) -> u128 {
         self.l.supply_check_report().locked_contracts_total.bits()
     }
 
@@ -169,12 +169,14 @@ impl World {
 
     /// Runs `req` at seal time `now`: `(accepted, message, changed the ledger)`.
     fn run(&mut self, req: &NodeRpcRequest, now: u64) -> (bool, String, bool) {
+        let burned_before = self.l.total_burned.bits();
+        let mut unsettled = 0i128;
         let (resp, mutated) = execute_contract_rpc_at(
             &crate::test_chain(),
             req,
             &mut self.l,
             &mut BTreeMap::new(),
-            &mut 0i64,
+            &mut unsettled,
             &crate::test_genesis_rules(),
             now,
         )
@@ -186,13 +188,7 @@ impl World {
             other => panic!("unexpected {other:?}"),
         };
         if out.2 {
-            self.fees += match req {
-                NodeRpcRequest::JoinGroupPledge { fee, .. }
-                | NodeRpcRequest::VetoGroupPledge { fee, .. }
-                | NodeRpcRequest::CreateGroupPledge { fee, .. }
-                | NodeRpcRequest::CreateMilestonePledge { fee, .. } => u128::from(fee.bits()),
-                _ => 0,
-            };
+            self.fees += (self.l.total_burned.bits() - burned_before) + unsettled.max(0) as u128;
         }
         self.check();
         out
@@ -397,7 +393,7 @@ fn a_funded_pledge_releases_the_first_tranche_only() {
     let (id, pot) = funded(&mut w);
     let amounts = tranche_amounts(pot, &schedule());
     assert_eq!(
-        amounts.iter().map(|a| a.bits()).sum::<u64>(),
+        amounts.iter().map(|a| a.bits()).sum::<u128>(),
         pot.bits(),
         "the tranches sum to the pot"
     );
@@ -483,18 +479,20 @@ fn a_beneficiary_without_an_account_is_paid_once_it_has_one() {
     w.ok(&join_req(&BOB, &id, xcr(30), 1), T0 + 10);
     assert_eq!(w.pledge(&id).status, MILESTONE_FUNDED);
 
-    // Nothing is released, nothing is lost, and no Account appears for the address.
-    for now in [T0 + 10, SECOND, SECOND + 1] {
-        assert_eq!(w.settle(now), 0);
-        assert_eq!(w.pledge(&id).released_tranches, 0);
-        assert_eq!(w.locked(), xcr(40).bits());
-        assert!(!w.l.accounts.contains_key(&addr(&BEN)));
-    }
+    // Each due tranche is credited straight into the archived stub (pledge + stub record).
+    assert_eq!(w.settle(T0 + 10), 2);
+    assert_eq!(w.pledge(&id).released_tranches, 1);
+    assert_eq!(w.locked(), xcr(30).bits());
+    assert!(!w.l.accounts.contains_key(&addr(&BEN)));
+    assert_eq!(w.settle(SECOND), 2);
+    assert_eq!(w.pledge(&id).released_tranches, 2);
+    assert_eq!(w.locked(), xcr(16).bits());
+    assert_eq!(w.settle(SECOND + 1), 0);
     w.reopen_and_compact();
 
-    // The Account comes back: the next seal pays both tranches that are due by then.
+    // The Account comes back carrying both credited tranches; the final seal pays the third.
     w.revive(&BEN, &batch);
-    assert_eq!(w.settle(SECOND + 2), 1);
+    assert_eq!(w.settle(SECOND + 2), 0);
     assert_eq!(w.pledge(&id).released_tranches, 2);
     assert_eq!(w.balance(&BEN), xcr(24).bits());
     assert_eq!(w.locked(), xcr(16).bits());
@@ -539,7 +537,7 @@ fn a_veto_at_exactly_half_does_nothing_and_one_bit_more_passes() {
     assert_eq!(p.status, MILESTONE_VETOED);
     let unreleased = xcr(16);
     assert_eq!(
-        p.owed.iter().map(|(_, a)| a.bits()).sum::<u64>(),
+        p.owed.iter().map(|(_, a)| a.bits()).sum::<u128>(),
         unreleased.bits()
     );
     // The veto itself credits nobody; the money is still held.
@@ -572,14 +570,14 @@ fn crossing_the_threshold_refunds_the_unreleased_part_pro_rata_and_stops_release
 
     // 12 bits are unreleased. Rounded down: 12*7/15 = 5, 12*5/15 = 4, 12*3/15 = 2. That is
     // 11; the one bit left over goes to the backer with the lowest address.
-    let mut shares = [(addr(&ALICE), 5u64), (addr(&BOB), 4), (addr(&CAROL), 2)];
+    let mut shares = [(addr(&ALICE), 5u128), (addr(&BOB), 4), (addr(&CAROL), 2)];
     let lowest = *shares.iter().map(|(a, _)| a).min().unwrap();
     for (a, share) in &mut shares {
         if *a == lowest {
             *share += 1;
         }
     }
-    assert_eq!(shares.iter().map(|(_, s)| s).sum::<u64>(), 12);
+    assert_eq!(shares.iter().map(|(_, s)| s).sum::<u128>(), 12);
     assert_eq!(w.balance(&ALICE), before[0] - FEE + shares[0].1);
     assert_eq!(w.balance(&BOB), before[1] - FEE + shares[1].1);
     assert_eq!(w.balance(&CAROL), before[2] + shares[2].1);
@@ -610,9 +608,8 @@ fn a_veto_cancels_a_tranche_that_was_due_but_not_yet_released() {
     let batch = w.archive(&BEN);
     w.ok(&join_req(&ALICE, &id, xcr(10), 1), T0 + 10);
     w.ok(&join_req(&BOB, &id, xcr(30), 1), T0 + 10);
-    assert_eq!(w.settle(SECOND), 0);
-    // Two tranches are due and unreleased. The veto cancels them with the third: what counts
-    // is what was released, and that is nothing.
+    // Two tranches are due and unreleased (no seal ran yet). The veto cancels them with the
+    // third: what counts is what was released, and that is nothing.
     w.ok(&veto_req(&BOB, &id, false, 1), SECOND + 1);
     w.revive(&BEN, &batch);
     assert_eq!(w.settle(SECOND + 1), 1);
@@ -646,7 +643,7 @@ fn vetoes_that_must_be_refused() {
         &ALICE,
         &id,
         false,
-        bits(FEE - 1),
+        bits(MIN_BASE_FEE_BITS - 1),
         [1; 16],
     );
     let cheap = NodeRpcRequest::VetoGroupPledge {
@@ -655,7 +652,7 @@ fn vetoes_that_must_be_refused() {
         backer,
         backer_pubkey,
         withdraw: false,
-        fee: bits(FEE - 1),
+        fee: bits(MIN_BASE_FEE_BITS - 1),
         salt: [1; 16],
         signature_bytes,
     };
@@ -807,31 +804,26 @@ fn a_backer_without_an_account_does_not_block_a_veto_refund_and_is_paid_later() 
     assert_eq!(w.pledge(&id).status, MILESTONE_VETOED);
     let batch = w.archive(&CAROL);
 
-    // Alice and Bob get their 7.5 XCR each at once. Carol's 15 stays held, and owed to her.
-    assert_eq!(w.settle(T0 + 22), 1);
+    // Alice and Bob get their 7.5 XCR each, and Carol's 15 is credited to her archived stub.
+    assert_eq!(w.settle(T0 + 22), 2);
     let half = xcr(15).bits() / 2;
     assert_eq!(w.balance(&ALICE), xcr(90).bits() - 2 * FEE + half);
     assert_eq!(w.balance(&BOB), xcr(90).bits() - 2 * FEE + half);
-    assert_eq!(w.pledge(&id).owed, vec![(addr(&CAROL), xcr(15))]);
-    assert!(w.pledge(&id).is_live());
-    assert_eq!(w.locked(), xcr(15).bits());
-    assert!(!w.l.accounts.contains_key(&addr(&CAROL)));
-    // Later seals change nothing while she has no Account, and the pledge is never cleared
-    // away while it owes her.
-    assert_eq!(w.settle(THIRD + 1_000_000), 0);
-    assert_eq!(w.l.prune_closed_contracts(u64::MAX, 3_600), 0);
-    w.reopen_and_compact();
-    assert_eq!(w.pledge(&id).owed, vec![(addr(&CAROL), xcr(15))]);
-
-    // She comes back: the next seal pays her, and the pledge is finished.
-    w.revive(&CAROL, &batch);
-    let carol = w.balance(&CAROL);
-    assert_eq!(w.settle(THIRD + 1_000_001), 1);
-    assert_eq!(w.balance(&CAROL), carol + xcr(15).bits());
+    assert!(w.pledge(&id).owed.is_empty());
+    assert!(w.l.milestone_pledges.get(&id).is_none_or(|p| !p.is_live()));
     assert_eq!(w.locked(), 0);
-    let p = w.pledge(&id).clone();
-    assert!(!p.is_live());
-    assert_eq!(p.closed_unix, THIRD + 1_000_001);
+    assert!(!w.l.accounts.contains_key(&addr(&CAROL)));
+    assert_eq!(w.settle(THIRD + 1_000_000), 0);
+    assert_eq!(w.pledge(&id).closed_unix, T0 + 22);
+    w.reopen_and_compact();
+
+    // She comes back carrying her refunded 15 XCR.
+    let carol_before = xcr(80).bits() - 2 * FEE;
+    w.revive(&CAROL, &batch);
+    assert_eq!(w.settle(THIRD + 1_000_001), 0);
+    assert_eq!(w.balance(&CAROL), carol_before + xcr(15).bits());
+    assert_eq!(w.locked(), 0);
+    assert!(w.l.milestone_pledges.get(&id).is_none_or(|p| !p.is_live()));
     w.reopen_and_compact();
     w.done();
 }
@@ -863,13 +855,13 @@ fn a_pledge_below_its_goal_is_refunded_at_the_deadline_by_the_seal() {
         "deadline has passed",
     );
 
-    // Alice has her 12 XCR back; Bob, who has no Account, is owed his 5 and blocks nobody.
-    assert_eq!(w.settle(DEADLINE), 1);
+    // Alice has her 12 XCR back; Bob's 5 is credited to his archived stub.
+    assert_eq!(w.settle(DEADLINE), 2);
     let p = w.pledge(&id).clone();
     assert_eq!(p.status, MILESTONE_REFUNDED);
-    assert_eq!(p.owed, vec![(addr(&BOB), xcr(5))]);
+    assert!(p.owed.is_empty());
     assert_eq!(w.balance(&ALICE), xcr(100).bits() - 2 * FEE);
-    assert_eq!(w.locked(), xcr(5).bits());
+    assert_eq!(w.locked(), 0);
     assert_eq!(w.balance(&BEN), 0);
     w.refused(
         &join_req(&CAROL, &id, xcr(30), 2),
@@ -880,10 +872,10 @@ fn a_pledge_below_its_goal_is_refunded_at_the_deadline_by_the_seal() {
     w.reopen_and_compact();
 
     w.revive(&BOB, &batch);
-    assert_eq!(w.settle(DEADLINE + 50), 1);
+    assert_eq!(w.settle(DEADLINE + 50), 0);
     assert_eq!(w.balance(&BOB), xcr(100).bits() - FEE);
     assert_eq!(w.locked(), 0);
-    assert!(!w.pledge(&id).is_live());
+    assert!(w.l.milestone_pledges.get(&id).is_none_or(|p| !p.is_live()));
     w.done();
 }
 
@@ -962,7 +954,7 @@ fn creation_is_checked_and_cannot_be_replayed_after_the_pledge_is_cleared_away()
     // Nobody joins. At the deadline it ends; a month later it is cleared away, and the state
     // root does not move when it goes.
     assert_eq!(w.settle(DEADLINE), 1);
-    assert!(!w.pledge(&id).is_live());
+    assert!(w.l.milestone_pledges.get(&id).is_none_or(|p| !p.is_live()));
     let ended = w.l.state_merkle_root();
     assert_eq!(w.l.prune_closed_contracts(DEADLINE + 30 * 86_400, 3_600), 1);
     assert!(w.l.milestone_pledges.is_empty());
@@ -1032,7 +1024,7 @@ fn the_status_query_shows_the_schedule_the_vetoes_and_what_a_veto_would_refund()
             },
             &mut w.l,
             &mut BTreeMap::new(),
-            &mut 0i64,
+            &mut 0i128,
             &crate::test_genesis_rules(),
             T0 + 30,
         )
@@ -1095,7 +1087,7 @@ fn the_status_query_shows_the_schedule_the_vetoes_and_what_a_veto_would_refund()
         },
         &mut w.l,
         &mut BTreeMap::new(),
-        &mut 0i64,
+        &mut 0i128,
         &crate::test_genesis_rules(),
         T0,
     )
@@ -1157,7 +1149,7 @@ fn a_plain_pledge_works_as_before_beside_a_milestone_pledge() {
         },
         T0 + 11,
     );
-    assert_eq!(w.balance(&BEN), xcr(40).bits());
+    assert_eq!(w.balance(&BEN), xcr(40).bits() - MIN_BASE_FEE_BITS);
     assert_eq!(w.l.group_pledges[&plain].status, 1);
     assert_eq!(w.locked(), xcr(10).bits());
     w.reopen_and_compact();
@@ -1233,11 +1225,11 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
             state: AccountState::new(Amount::ZERO, xcr(10)),
         })
         .unwrap();
-        others.push((key.to_address(), bits(50_003 + 7 * n)));
+        others.push((key.to_address(), bits(50_003 + 7 * u128::from(n))));
     }
     w.l.flush_wal().unwrap();
     others.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    let others_total: u64 = others.iter().map(|(_, a)| a.bits()).sum();
+    let others_total: u128 = others.iter().map(|(_, a)| a.bits()).sum();
     let goal = bits(3 * others_total + 12_345);
     let (create, id) = create_req(goal, &schedule(), DEADLINE, 1);
     w.ok(&create, T0);
@@ -1254,7 +1246,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     };
     inject(&mut w, &|p| p.pledges = others.clone());
     // The 499 pledges are money the ledger now holds that it did not hold before.
-    w.start += u128::from(others_total);
+    w.start += others_total;
     w.check();
 
     // Alice is the 500th backer. A 501st is refused; Alice may still add to her pledge, and
@@ -1289,7 +1281,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
         pro_rata_refund(unreleased, &vetoed.pledges).unwrap()
     );
     assert_eq!(
-        vetoed.owed.iter().map(|(_, a)| a.bits()).sum::<u64>(),
+        vetoed.owed.iter().map(|(_, a)| a.bits()).sum::<u128>(),
         unreleased.bits()
     );
     // The record that decided the refund: the whole pledge with 500 backers, 500 vetoes and
@@ -1324,9 +1316,13 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     // One settlement record credits all 500 Accounts, each with exactly its share.
     let alice_before = w.balance(&ALICE);
     let records = w.l.record_count();
-    assert_eq!(w.settle(T0 + 9), 1);
-    assert_eq!(w.l.record_count(), records + 1);
-    let mut paid = 0u64;
+    let mut batches = 0usize;
+    while !w.pledge(&id).owed.is_empty() {
+        assert_eq!(w.settle(T0 + 9), 1);
+        batches += 1;
+    }
+    assert_eq!(w.l.record_count(), records + batches as u64);
+    let mut paid = 0u128;
     for (backer, share) in &vetoed.owed {
         let before = if *backer == addr(&ALICE) {
             alice_before
@@ -1348,7 +1344,7 @@ fn the_veto_refund_of_the_largest_pledge_fits_its_records() {
     };
     assert!(paid_record.payload_size_hint() < 64 * 1024);
     assert_eq!(w.locked(), 0);
-    assert!(!w.pledge(&id).is_live());
+    assert!(w.l.milestone_pledges.get(&id).is_none_or(|p| !p.is_live()));
     assert_eq!(w.balance(&BEN), first.bits());
     w.reopen_and_compact();
     w.done();
@@ -1396,10 +1392,10 @@ fn creating_a_pledge_costs_the_fee_and_its_deadline_is_bounded() {
     let mut w = World::new("create_fee");
     let year = xcr_contracts::group_pledges::MAX_GROUP_PLEDGE_SPAN_SECS;
     // Below the minimum fee, or from an Account that cannot pay it: refused.
-    let (cheap, _) = plain_create_req(&CREATOR, DEADLINE, bits(FEE - 1), 1);
+    let (cheap, _) = plain_create_req(&CREATOR, DEADLINE, bits(MIN_BASE_FEE_BITS - 1), 1);
     w.refused(&cheap, T0, "fee below");
     let (broke, _) = plain_create_req(&BEN, DEADLINE, bits(FEE), 1);
-    w.refused(&broke, T0, "insufficient creator balance");
+    w.refused(&broke, T0, "insufficient balance");
     // A deadline already passed, or more than a year away: refused.
     let (past, _) = plain_create_req(&CREATOR, T0, bits(FEE), 2);
     w.refused(&past, T0, "at most a year away");
@@ -1439,7 +1435,7 @@ fn the_list_query_finds_every_pledge_an_address_takes_part_in() {
             &NodeRpcRequest::ListMilestonePledges { address: addr(who) },
             &mut w.l,
             &mut BTreeMap::new(),
-            &mut 0i64,
+            &mut 0i128,
             &crate::test_genesis_rules(),
             T0 + 20,
         )

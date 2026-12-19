@@ -24,6 +24,6 @@ fn the_genesis_minimum_base_fee_stays_above_one_bit() {
     let genesis = schedule.rules_at(EpochId(0));
     assert_eq!(genesis.min_base_fee_bits, MIN_BASE_FEE_BITS);
     const {
-        assert!(MIN_BASE_FEE_BITS > FEE_FLOOR_MIN_BITS);
+        assert!(MIN_BASE_FEE_BITS > FEE_FLOOR_MIN_BITS as u128);
     }
 }

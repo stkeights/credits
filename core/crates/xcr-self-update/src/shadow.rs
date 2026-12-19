@@ -36,6 +36,13 @@
 //! the money-rule check runs beside the running node on the node's own live ledger before it may
 //! install.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: The `--shadow-replay` CLI flags and `shadow_checkpoint_line`
+//!   stdout format are parsed live by older parent nodes vetting staged binaries; breaking this ABI
+//!   blocks upgrades. Pure frozen CLI flags, checkpoint formatting/parsing, heartbeat formatting,
+//!   and required-seal calculations now delegate to `xcr_wire_protocol::update_abi` in
+//!   `xcr-protocol`.
+//!
 //! The release runs as `<bin> --shadow-replay <wal> --network <name> --from-epoch <epoch>`, in
 //! its own process. It replays the node's write-ahead log read-only, follows it as payments and
 //! seals arrive, and just before each seal it prints a checkpoint: the ledger's state root and
@@ -51,22 +58,20 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use xcr_wal_store::{LedgerState, WalFollower, WalRecord};
+use xcr_wire_protocol::update_abi::{
+    SHADOW_ALIVE_LINE, SHADOW_FAILED_PREFIX, SHADOW_FROM_EPOCH_FLAG,
+    SHADOW_MONEY_RULE_BROKEN_PREFIX, SHADOW_NETWORK_FLAG, SHADOW_REPLAY_FLAG, SHADOW_SILENCE_SECS,
+    ShadowCheckpointLine, format_shadow_alive, format_shadow_checkpoint, parse_shadow_checkpoint,
+};
 
-/// Seals that must agree in a row for a release to pass (one day).
-pub const SHADOW_SEALS: u64 = 1_440;
-/// The fewest seals a release with a required-by epoch shadows.
-pub const MIN_SHADOW_SEALS: u64 = 60;
+pub use xcr_wire_protocol::update_abi::{MIN_SHADOW_SEALS, SHADOW_SEALS, required_shadow_seals};
+
 /// A shadow that says nothing for this long is rejected.
-pub const SHADOW_SILENCE: Duration = Duration::from_secs(600);
+pub const SHADOW_SILENCE: Duration = Duration::from_secs(SHADOW_SILENCE_SECS);
 /// How often a shadow says it is still working while it has no checkpoint to report.
 const ALIVE_EVERY: Duration = Duration::from_secs(30);
 /// How often a shadow looks for new records.
 const POLL_EVERY: Duration = Duration::from_millis(250);
-
-const CHECKPOINT: &str = "SHADOW_CHECKPOINT";
-const ALIVE: &str = "SHADOW_ALIVE";
-const BROKEN: &str = "SHADOW_MONEY_RULE_BROKEN";
-const FAILED: &str = "SHADOW_FAILED";
 
 /// Reads at most one `\n`-terminated line from `reader`, capping memory to `max_bytes` so a
 /// buggy or adversarial child process emitting gigabytes without newlines cannot OOM the node.
@@ -107,26 +112,16 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Option<Str
 /// totals. Contracts are covered by the root; their locked total is left out because pruning
 /// closed contracts changes it outside the log.
 pub fn shadow_checkpoint_line(epoch: u64, state: &LedgerState) -> String {
-    format!(
-        "{CHECKPOINT} v1 epoch={epoch} root={} circulating={} burned={} pool={} pockets={} \
-         stealth={} archived={}",
-        state.state_merkle_root().to_hex(),
-        state.circulating_supply.bits(),
-        state.total_burned.bits(),
-        state.pq_pool_balance.bits(),
-        state.accounts_total_bits,
-        state.stealth_utxos_total_bits,
-        state.archived_total_bits,
-    )
-}
-
-/// How many agreeing seals a release must shadow: [`SHADOW_SEALS`], or with a required-by epoch
-/// half the epochs left before it, between [`MIN_SHADOW_SEALS`] and [`SHADOW_SEALS`].
-pub fn required_shadow_seals(required_by_epoch: Option<u64>, active_epoch: u64) -> u64 {
-    match required_by_epoch {
-        None => SHADOW_SEALS,
-        Some(by) => (by.saturating_sub(active_epoch) / 2).clamp(MIN_SHADOW_SEALS, SHADOW_SEALS),
-    }
+    format_shadow_checkpoint(&ShadowCheckpointLine {
+        epoch,
+        state_root: state.state_merkle_root(),
+        circulating_bits: state.circulating_supply.bits(),
+        burned_bits: state.total_burned.bits(),
+        pool_bits: state.pq_pool_balance.bits(),
+        pockets_bits: state.accounts_total_bits,
+        stealth_bits: state.stealth_utxos_total_bits,
+        archived_bits: state.archived_total_bits,
+    })
 }
 
 /// Checks a record against the money rules as the shadow replays it.
@@ -134,6 +129,7 @@ fn money_rule_broken(
     network: NetworkProfile,
     record: &WalRecord,
     state: &LedgerState,
+    settled_any: bool,
 ) -> Option<String> {
     match record {
         WalRecord::RecordEpochSettlement {
@@ -142,9 +138,12 @@ fn money_rule_broken(
             ..
         } => {
             let before = xcr_epoch_kernel::money::IssuedBefore {
-                issued_bits: u128::from(state.circulating_supply.bits())
-                    + u128::from(state.total_burned.bits()),
+                issued_bits: state
+                    .circulating_supply
+                    .bits()
+                    .saturating_add(state.total_burned.bits()),
                 latest_epoch: state.latest_epoch,
+                settled_any,
             };
             // On an empty ledger the first settlement restates a compacted or synced log.
             let checked = if before.is_empty() {
@@ -174,11 +173,20 @@ pub fn run_shadow_replay(wal: &Path, network: NetworkProfile, from_epoch: u64) -
     let mut follower = WalFollower::new(wal);
     let mut stdout = io::stdout();
     let mut last_said = Instant::now();
+    let mut settled_any = false;
     loop {
         let mut lines: Vec<String> = Vec::new();
-        let polled = follower.poll(|_, record, state| {
-            if let Some(why) = money_rule_broken(network, record, state) {
-                return Err(io::Error::other(format!("{BROKEN} {why}")));
+        let polled = follower.poll(|seq, record, state| {
+            if seq == 1 {
+                settled_any = false;
+            }
+            if let Some(why) = money_rule_broken(network, record, state, settled_any) {
+                return Err(io::Error::other(format!(
+                    "{SHADOW_MONEY_RULE_BROKEN_PREFIX} {why}"
+                )));
+            }
+            if matches!(record, WalRecord::RecordEpochSettlement { .. }) {
+                settled_any = true;
             }
             if let WalRecord::OpenSeal { epoch, .. } = record
                 && epoch.0 >= from_epoch
@@ -189,14 +197,14 @@ pub fn run_shadow_replay(wal: &Path, network: NetworkProfile, from_epoch: u64) -
         });
         if let Err(e) = &polled {
             let msg = e.to_string();
-            lines.push(if msg.starts_with(BROKEN) {
+            lines.push(if msg.starts_with(SHADOW_MONEY_RULE_BROKEN_PREFIX) {
                 msg
             } else {
-                format!("{FAILED} {msg}")
+                format!("{SHADOW_FAILED_PREFIX} {msg}")
             });
         }
         if lines.is_empty() && last_said.elapsed() >= ALIVE_EVERY {
-            lines.push(format!("{ALIVE} {}", follower.next_seq()));
+            lines.push(format_shadow_alive(follower.next_seq()));
         }
         for line in &lines {
             // The node stopped reading: nothing left to do.
@@ -224,11 +232,11 @@ pub fn shadow_replay_command(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--network" if i + 1 < args.len() => {
+            SHADOW_NETWORK_FLAG if i + 1 < args.len() => {
                 network = network_from_name(&args[i + 1]);
                 i += 1;
             }
-            "--from-epoch" if i + 1 < args.len() => {
+            SHADOW_FROM_EPOCH_FLAG if i + 1 < args.len() => {
                 from_epoch = args[i + 1].parse::<u64>().ok();
                 i += 1;
             }
@@ -306,11 +314,11 @@ impl ShadowRun {
         required: u64,
     ) -> io::Result<Self> {
         let args = [
-            "--shadow-replay".to_owned(),
+            SHADOW_REPLAY_FLAG.to_owned(),
             wal.display().to_string(),
-            "--network".to_owned(),
+            SHADOW_NETWORK_FLAG.to_owned(),
             network_name(network).to_owned(),
-            "--from-epoch".to_owned(),
+            SHADOW_FROM_EPOCH_FLAG.to_owned(),
             from_epoch.to_string(),
         ];
         // Below the node in priority where the system has `nice`.
@@ -462,22 +470,20 @@ impl ShadowRun {
     }
 
     fn take_line(&mut self, line: &str) -> Option<ShadowVerdict> {
-        if line.starts_with(BROKEN) || line.starts_with(FAILED) {
+        if line.starts_with(SHADOW_MONEY_RULE_BROKEN_PREFIX)
+            || line.starts_with(SHADOW_FAILED_PREFIX)
+        {
             return Some(self.reject(line.to_owned()));
         }
-        if line.starts_with(ALIVE) {
+        if line.starts_with(SHADOW_ALIVE_LINE) {
             return None;
         }
-        if !line.starts_with(CHECKPOINT) {
+        let Some(parsed) = parse_shadow_checkpoint(line) else {
             return Some(self.reject(format!(
                 "the shadow run said something other than a checkpoint: {line}"
             )));
-        }
-        let epoch = line
-            .strip_prefix(CHECKPOINT)?
-            .split(' ')
-            .find_map(|w| w.strip_prefix("epoch="))
-            .and_then(|e| e.parse::<u64>().ok())?;
+        };
+        let epoch = parsed.epoch;
         // A later seal must not erase an earlier one that was never compared. The release
         // chooses what it prints, and 1,440 seals have to agree in a row (UPGRADES.md §12):
         // skipping a seal this node recorded, then matching a later one, would drop the
@@ -540,7 +546,7 @@ mod tests {
 
     fn line(epoch: u64, circulating: u64) -> String {
         let mut state = LedgerState::new();
-        state.circulating_supply = Amount::from_bits(circulating);
+        state.circulating_supply = Amount::from_bits(u128::from(circulating));
         shadow_checkpoint_line(epoch, &state)
     }
 
@@ -588,7 +594,10 @@ mod tests {
 
         // A money rule the release finds broken in the log rejects it too.
         let (mut broken, tx) = run(3);
-        tx.send(format!("{BROKEN} money rule broken")).unwrap();
+        tx.send(format!(
+            "{SHADOW_MONEY_RULE_BROKEN_PREFIX} money rule broken"
+        ))
+        .unwrap();
         assert!(matches!(broken.poll(), ShadowVerdict::Rejected(_)));
 
         // So does a shadow that stops.
@@ -627,7 +636,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let wal = dir.join("credit.wal");
         let mut node = xcr_wal_store::PersistentLedger::open(&wal).unwrap();
-        let settle = |epoch: u64, minted: u64| WalRecord::RecordEpochSettlement {
+        let settle = |epoch: u64, minted: u128| WalRecord::RecordEpochSettlement {
             epoch: EpochId(epoch),
             minted_emission: Amount::from_bits(minted),
             worker_fees: Amount::ZERO,
@@ -645,9 +654,19 @@ mod tests {
 
         let mut follower = WalFollower::new(&wal);
         let mut seen = Vec::new();
+        let mut settled_any = false;
         follower
-            .poll(|_, record, state| {
-                assert!(money_rule_broken(NetworkProfile::Mainnet, record, state).is_none());
+            .poll(|seq, record, state| {
+                if seq == 1 {
+                    settled_any = false;
+                }
+                assert!(
+                    money_rule_broken(NetworkProfile::Mainnet, record, state, settled_any)
+                        .is_none()
+                );
+                if matches!(record, WalRecord::RecordEpochSettlement { .. }) {
+                    settled_any = true;
+                }
                 if let WalRecord::OpenSeal { epoch, .. } = record {
                     seen.push(shadow_checkpoint_line(epoch.0, state));
                 }
@@ -659,7 +678,13 @@ mod tests {
         // Two epochs' emission in one settlement is a broken money rule on every network.
         let greedy = settle(2, 2 * emission);
         assert!(
-            money_rule_broken(NetworkProfile::LocalDevnet, &greedy, follower.state()).is_some()
+            money_rule_broken(
+                NetworkProfile::LocalDevnet,
+                &greedy,
+                follower.state(),
+                settled_any
+            )
+            .is_some()
         );
         let _ = fs::remove_dir_all(&dir);
     }

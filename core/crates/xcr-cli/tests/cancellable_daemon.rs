@@ -147,16 +147,16 @@ fn balance(addr: Address, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(MIN_BASE_FEE_BITS * 12)
 }
 
 fn sum(a: Amount, b: Amount) -> u128 {
-    a.bits() as u128 + b.bits() as u128
+    a.bits() + b.bits()
 }
 
 /// Sends `amount` from Alice to Bob with a `window`-second cancel window.
@@ -277,7 +277,7 @@ fn cancellable_sends_on_a_real_daemon() {
     // --- 2. After the window: the cancel is refused, and the send settles to Bob. ---
     let (a1, b1) = (balance(alice, node), balance(bob, node));
     let (id, until) = send(&alice_seed, bob, xcr(7), 3, node);
-    wait_until(until);
+    wait_until(until + 1);
     let why = receipt_message(cancel_send_with_seed(&alice_seed, &id, node)).unwrap_err();
     assert!(why.contains("window has ended"), "{why}");
     assert_eq!(
@@ -303,20 +303,20 @@ fn cancellable_sends_on_a_real_daemon() {
     );
     assert_eq!(
         sum(balance(alice, node), balance(bob, node)),
-        total - fee().bits() as u128
+        total - fee().bits()
     );
 
     let total = sum(balance(alice, node), balance(bob, node));
     let b3 = balance(bob, node);
     let (id, until) = send(&alice_seed, bob, xcr(5), 3, node);
     assert_eq!(
-        race(alice_seed, id, alice, until, node),
+        race(alice_seed, id, alice, until + 1, node),
         CancellableStatus::Settled
     );
     assert_eq!(balance(bob, node), b3.checked_add(xcr(5)).unwrap());
     assert_eq!(
         sum(balance(alice, node), balance(bob, node)),
-        total - fee().bits() as u128
+        total - fee().bits()
     );
 
     // --- 4. Restart while pending: one send stays cancellable, one settles while it's down. ---

@@ -141,7 +141,7 @@ impl NodeState {
         self.rules.rules_at(self.active_epoch).fast_pool_spends
     }
 
-    fn pool_min_fee(&self) -> u64 {
+    fn pool_min_fee(&self) -> u128 {
         self.pool_room_min_fee_bits()
     }
 
@@ -154,7 +154,7 @@ impl NodeState {
     }
 
     fn is_pool_source_quarantined(&mut self, src: SocketAddr) -> bool {
-        if src.ip().is_loopback() {
+        if self.endpoint.admin_received_on_loopback(src) {
             return false;
         }
         let key = rate_limit_ip_key(src.ip());
@@ -163,11 +163,11 @@ impl NodeState {
         self.pool_bad_proof_sources.contains_key(&key)
     }
 
-    fn count_inflight_pool_jobs_for_ip(&self, ip: std::net::IpAddr) -> usize {
-        if ip.is_loopback() {
+    fn count_inflight_pool_jobs_for_source(&self, src: SocketAddr) -> usize {
+        if self.endpoint.admin_received_on_loopback(src) {
             return 0;
         }
-        let key = rate_limit_ip_key(ip);
+        let key = rate_limit_ip_key(src.ip());
         self.in_flight_pool_spends
             .values()
             .filter(|p| p.source_ips.contains(&key))
@@ -186,7 +186,7 @@ impl NodeState {
                 false,
                 "this node is busy: send again shortly",
             );
-            let _ = send_rpc_reply(&mut self.endpoint, src, &answer);
+            let _ = self.send_rpc_reply_budgeted(src, &answer);
             return Ok(());
         }
         self.next_vote_req_id = self.next_vote_req_id.wrapping_add(1);
@@ -203,9 +203,7 @@ impl NodeState {
                 started_at: Instant::now(),
             },
         );
-        broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+        self.broadcast_to_committee(
             None,
             &P2pMessage::PoolSpendVoteRequest {
                 request_id,
@@ -224,10 +222,11 @@ impl NodeState {
             };
             if !proof_ok {
                 let now = Instant::now();
+                let local_lo_only = self.endpoint.is_local_loopback_only();
                 self.pool_bad_proof_sources
                     .retain(|_, since| since.elapsed() < BAD_POOL_PROOF_QUARANTINE);
                 for ip in pending.source_ips {
-                    if !ip.is_loopback() {
+                    if !local_lo_only || !ip.is_loopback() {
                         let key = rate_limit_ip_key(ip);
                         if !self.pool_bad_proof_sources.contains_key(&key)
                             && self.pool_bad_proof_sources.len() >= 4_096
@@ -244,7 +243,7 @@ impl NodeState {
                 }
                 for client in pending.rpc_clients {
                     let answer = pool_receipt(&self.ledger, spend_id, false, "invalid spend proof");
-                    let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                    let _ = self.send_rpc_reply_budgeted(client, &answer);
                 }
                 continue;
             }
@@ -264,7 +263,7 @@ impl NodeState {
             if let Err(why) = state_ok {
                 for client in pending.rpc_clients {
                     let answer = pool_receipt(&self.ledger, spend.id, false, why);
-                    let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                    let _ = self.send_rpc_reply_budgeted(client, &answer);
                 }
                 continue;
             }
@@ -278,15 +277,13 @@ impl NodeState {
                         false,
                         "this node is busy: send again shortly",
                     );
-                    let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                    let _ = self.send_rpc_reply_budgeted(client, &answer);
                 }
                 continue;
             }
             if !pending.p2p_waiters.is_empty() {
                 let exclude = pending.p2p_waiters.first().map(|(peer, _)| *peer);
-                broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                self.broadcast_to_committee(
                     exclude,
                     &P2pMessage::PoolSpendVoteRequest {
                         request_id: 0,
@@ -317,7 +314,7 @@ impl NodeState {
     pub(super) fn rpc_pool_spend(&mut self, src: SocketAddr, tx_bytes: &[u8]) -> io::Result<Flow> {
         let reply = |node: &mut Self, id: Hash32, ok: bool, msg: &str| {
             let answer = pool_receipt(&node.ledger, id, ok, msg);
-            let _ = send_rpc_reply(&mut node.endpoint, src, &answer);
+            let _ = node.send_rpc_reply_budgeted(src, &answer);
         };
         if self.is_pool_source_quarantined(src) {
             reply(
@@ -385,7 +382,7 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         if self.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
-            || self.count_inflight_pool_jobs_for_ip(src.ip()) >= MAX_POOL_VERIFY_PER_IP
+            || self.count_inflight_pool_jobs_for_source(src) >= MAX_POOL_VERIFY_PER_IP
         {
             reply(
                 self,
@@ -544,7 +541,7 @@ impl NodeState {
                 true,
                 "private payment final: certified by the committee; it settles at the next seal",
             );
-            let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+            let _ = self.send_rpc_reply_budgeted(client, &answer);
         }
     }
 
@@ -601,7 +598,7 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             if self.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
-                || self.count_inflight_pool_jobs_for_ip(src.ip()) >= MAX_POOL_VERIFY_PER_IP
+                || self.count_inflight_pool_jobs_for_source(src) >= MAX_POOL_VERIFY_PER_IP
             {
                 return Ok(Flow::Continue);
             }
@@ -700,16 +697,23 @@ impl NodeState {
         let P2pMessage::RequestSealPoolSpends { digest } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
         if let Some(list) = self.pool_book.lists.get(&digest) {
-            let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+            let reply = P2pMessage::SealPoolSpends {
+                spends: list.spends.clone(),
+                releases: list.releases.clone(),
+            };
+            if self.p2p_request_budget.allow_response_bytes(
                 src,
-                &P2pMessage::SealPoolSpends {
-                    spends: list.spends.clone(),
-                    releases: list.releases.clone(),
-                },
-            );
+                reply.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+            }
         }
         Ok(Flow::Continue)
     }
@@ -723,12 +727,24 @@ impl NodeState {
         let P2pMessage::RequestPoolSpends { ids } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
         for id in ids.into_iter().take(MAX_REQUESTED_POOL_SPENDS) {
             if let Some((spend, _)) = self.pool_book.held.get(&id) {
                 let message = P2pMessage::PoolSpendVoteRequest {
                     request_id: 0,
                     tx_bytes: spend.bytes.clone(),
                 };
+                if !self.p2p_request_budget.allow_response_bytes(
+                    src,
+                    message.encoded_size_hint(),
+                    false,
+                    now,
+                ) {
+                    break;
+                }
                 let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &message);
             }
             if let Some(certificate) = self.pool_book.certs.get(&id) {
@@ -736,6 +752,14 @@ impl NodeState {
                     tx_id: id,
                     certificate: certificate.clone(),
                 };
+                if !self.p2p_request_budget.allow_response_bytes(
+                    src,
+                    message.encoded_size_hint(),
+                    false,
+                    now,
+                ) {
+                    break;
+                }
                 let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &message);
             }
         }
@@ -785,27 +809,33 @@ impl NodeState {
         from: Option<SocketAddr>,
     ) -> Option<SealVerdict> {
         let epoch = self.active_epoch;
-        if !self.rules.rules_at(epoch).fast_pool_spends {
-            return reserves.pool.is_some().then_some(SealVerdict::Invalid);
-        }
+        let enabled = self.rules.rules_at(epoch).fast_pool_spends;
+        let list = reserves
+            .pool
+            .and_then(|named| self.pool_book.lists.get(&named.digest));
         // `NODE-02`: Do NOT call `pool_book.begin_seal(epoch)` here before `judge_seal` and
         // canonical `SealReserves` succeed; `begin_seal` runs only once the proposal is proven valid!
-        let Some(list) = self.seal_pool_list(reserves) else {
-            if let Some(named) = reserves.pool {
-                self.request_seal_pool_list(named.digest, from);
+        match xcr_state_transition::pool_spends::judge_seal_pool_spends(
+            enabled,
+            reserves,
+            list,
+            self.pool_book.votes_epoch,
+            &self.pool_book.my_votes,
+            epoch,
+            &self.ledger.pq_pool_fast,
+            |id| self.pool_book.held.get(id).map(|(spend, _)| spend),
+            |id| self.pool_book.certs.get(id),
+        ) {
+            xcr_state_transition::pool_spends::SealPoolSpendVerdict::Fine => None,
+            xcr_state_transition::pool_spends::SealPoolSpendVerdict::MissingList(digest) => {
+                self.request_seal_pool_list(digest, from);
+                Some(SealVerdict::AwaitingOps)
             }
-            return Some(SealVerdict::AwaitingOps);
-        };
-        match self
-            .pool_book
-            .judge_list(epoch, &list, &self.ledger.pq_pool_fast)
-        {
-            ListVerdict::Fine => None,
-            ListVerdict::Missing(ids) => {
+            xcr_state_transition::pool_spends::SealPoolSpendVerdict::MissingSpends(ids) => {
                 self.request_pool_spends(&ids, from);
                 Some(SealVerdict::AwaitingOps)
             }
-            ListVerdict::Refused(why) => {
+            xcr_state_transition::pool_spends::SealPoolSpendVerdict::Refused(why) => {
                 eprintln!("[pool] refusing a seal for epoch {}: {why}", epoch.0);
                 // Pass on the spends this member voted for, so the next proposer lists them.
                 let mine: Vec<Vec<u8>> = self
@@ -837,10 +867,7 @@ impl NodeState {
         epoch: EpochId,
         reserves: &SealReserves,
     ) -> io::Result<()> {
-        let mut rules = *self.rules.rules_at(epoch);
-        if rules.elastic_fee_rooms {
-            rules.min_base_fee_bits = 1;
-        }
+        let rules = xcr_state_transition::sealed_execution_rules(self.rules.rules_at(epoch));
         if !rules.fast_pool_spends {
             return Ok(());
         }
@@ -873,14 +900,6 @@ impl NodeState {
         Ok(())
     }
 
-    /// After a seal: the next anchor, and what the book no longer needs.
-    pub(super) fn after_seal_pool_spends(&mut self, sealed: EpochId) -> io::Result<()> {
-        if self.rules.rules_at(EpochId(sealed.0 + 1)).fast_pool_spends {
-            record_seal_anchor(&mut self.ledger)?;
-        }
-        Ok(())
-    }
-
     /// Tidies up once a seal is applied: votes collected for the epoch it closed can no longer
     /// form a certificate, so their wallets are told to send again.
     pub(super) fn tidy_pool_spends(&mut self, sealed: EpochId) {
@@ -903,7 +922,7 @@ impl NodeState {
                     "not certified before the seal: send the same transaction again"
                 };
                 let answer = pool_receipt(&self.ledger, pending.spend_id, settled, msg);
-                let _ = send_rpc_reply(&mut self.endpoint, client, &answer);
+                let _ = self.send_rpc_reply_budgeted(client, &answer);
             }
         }
     }
@@ -937,6 +956,77 @@ impl NodeState {
             epoch,
             notes,
         };
-        let _ = send_rpc_reply(&mut self.endpoint, src, &answer);
+        let _ = self.send_rpc_reply_budgeted(src, &answer);
+    }
+
+    /// Compact 35-byte shielded scan headers query (`tag 245` -> `tag 148`), returning up to
+    /// [`xcr_p2p::rpc::MAX_COMPACT_HEADERS_PER_REPLY`] (`4,096`) `(view_tag, eph_pk, shard_hint)`
+    /// tuples starting at `start_index`, optionally filtered by `shard_hint`.
+    pub(super) fn rpc_get_pq_pool_compact_headers(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::GetPqPoolCompactHeaders {
+            start_index,
+            shard_hint,
+            limit,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let resp = self.build_pq_pool_compact_headers_response(start_index, shard_hint, limit);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn build_pq_pool_compact_headers_response(
+        &self,
+        start_index: u64,
+        shard_hint: Option<u16>,
+        limit: u16,
+    ) -> NodeRpcResponse {
+        pq_pool_compact_headers_response(&self.ledger.pq_pool_notes, start_index, shard_hint, limit)
+    }
+}
+
+pub(super) fn pq_pool_compact_headers_response(
+    pq_pool_notes: &[Vec<u8>],
+    start_index: u64,
+    shard_hint: Option<u16>,
+    limit: u16,
+) -> NodeRpcResponse {
+    let total_notes = pq_pool_notes.len() as u64;
+    let max_page = xcr_p2p::rpc::MAX_COMPACT_HEADERS_PER_REPLY;
+    let req_limit = if limit == 0 {
+        max_page
+    } else {
+        usize::from(limit).min(max_page)
+    };
+    let start = usize::try_from(start_index)
+        .unwrap_or(usize::MAX)
+        .min(pq_pool_notes.len());
+    let end = start.saturating_add(req_limit).min(pq_pool_notes.len());
+    let mut headers = Vec::with_capacity(end.saturating_sub(start));
+    for raw in &pq_pool_notes[start..end] {
+        let Some(note) = xcr_stark_circuits::pool_tx::note_from_bytes(raw) else {
+            if shard_hint.is_none() {
+                headers.push((0u8, [0u8; 32], 0u16));
+            }
+            continue;
+        };
+        let note_shard = u16::from_le_bytes([note.scan_hint[0], note.scan_hint[1]]);
+        if let Some(expected_shard) = shard_hint
+            && note_shard != expected_shard
+        {
+            continue;
+        }
+        let eph_pk = note.ephemeral_x25519.unwrap_or([0u8; 32]);
+        headers.push((note.view_tag, eph_pk, note_shard));
+    }
+    NodeRpcResponse::PqPoolCompactHeaders {
+        total_notes,
+        start_index,
+        headers,
     }
 }

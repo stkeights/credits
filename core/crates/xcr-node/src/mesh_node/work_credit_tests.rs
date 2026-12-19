@@ -95,6 +95,7 @@ fn seal_with_shares(
         Amount::ZERO,
         &shares,
         &verified,
+        None,
     );
     let seal_id = seal_header_id(&node.chain, &header);
     let proof = if epoch == EpochId(0) {

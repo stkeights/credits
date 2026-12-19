@@ -460,6 +460,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
                 &h32(1),
                 &addr(2),
                 Amount::from_bits(1021),
+                Amount::from_bits(1028),
                 &[164u8; 16],
             ),
         ),
@@ -530,6 +531,7 @@ fn vectors_for(chain: ChainDomain) -> Vec<(&'static str, Hash32)> {
                 &addr(2),
                 "stealth_uri-3",
                 Amount::from_bits(1028),
+                &[164u8; 16],
             ),
         ),
         (

@@ -34,6 +34,10 @@
 
 //! Zero-Dependency **Headless Linux GPU Compute Bridge (`xcr-gpu-sys`)**.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local headless OpenCL compute bridge and worker-process plumbing; safe to
+//!   optimize locally provided the SHA-256 folding kernel keeps `[CONSENSUS-FROZEN]` bit-for-bit parity with `xcr_ponc::execute_zk_fold_from_context`.
+//!
 //! - **Zero external `crates.io` dependencies.**
 //! - **Strict `unsafe` boundary:** Encapsulates dynamic runtime loading (`dlopen` / `dlsym` of
 //!   `libOpenCL.so.1` across NVIDIA CUDA, AMD ROCm, and Intel headless Linux servers) inside this

@@ -115,19 +115,24 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "revival checks a never-rotated leaf; a rotated one is checked against its key record",
     ),
     (
-        "xcr-node/src/mesh_node/seal_apply.rs",
-        "let rew_addr = rew_pk.to_address();",
-        "a reward address is the hash of the reward key; the credit keeps a key record's key",
-    ),
-    (
-        "xcr-node/src/mesh_node/identity.rs",
+        "xcr-state/src/disk_formats.rs",
         "let owner_addr = self.owner_pubkey.to_address();",
         "local pay_to.policy file signature is self-contained and verified against owner_pubkey on disk before ledger load",
     ),
     (
-        "xcr-node/src/mesh_node/identity.rs",
+        "xcr-state/src/disk_formats.rs",
         "xcr_contracts::handles::verify_handle_sig(",
         "verifies self-contained hybrid signature of local pay_to.policy against owner_pubkey",
+    ),
+    (
+        "xcr-state/src/undo.rs",
+        "let del = pk.to_address();",
+        "records undo entry for a delegated key stored under its own hash",
+    ),
+    (
+        "xcr-state/src/undo.rs",
+        "let del = key.proxy_pubkey.to_address();",
+        "records undo entry for a delegated trade key stored under its own hash",
     ),
     (
         "xcr-node/src/mesh_node/identity.rs",
@@ -150,11 +155,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "an EdgeRelay share's author address is derived from its share public key, not an account spend authorization",
     ),
     (
-        "xcr-node/src/mesh_node/seal_chain_store.rs",
-        ".to_address()",
-        "a validator's key bundle names its node identity (`bundle_address`)",
-    ),
-    (
         "xcr-node/src/mesh_node/startup.rs",
         ".to_address();",
         "a validator's key bundle names its node identity",
@@ -168,6 +168,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "xcr-state-transition/src/session_keys.rs",
         "|| !actor_pubkey.verify(expected_spend.as_bytes(), &actor_sig)",
         "a limited key's spend: the session key is delegated and compared with the grant",
+    ),
+    (
+        "xcr-state/src/light_client.rs",
+        "if pk.to_address() != *addr || directory.insert(*addr, (pk, *w)).is_some() {",
+        "validates a committee directory entry's validator node identity, not an account spend key",
     ),
 ];
 

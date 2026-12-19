@@ -165,18 +165,20 @@ impl NodeState {
                 false,
                 min_fee_bits,
                 self.active_epoch,
-                self.seal.last_seal_time_unix / 86_400,
+                xcr_state_transition::day_index(self.seal.last_seal_time_unix),
                 self.payment_guards.frozen_in(self.active_epoch),
                 self.payment_guards.frozen_stealth_in(self.active_epoch),
             )
             .is_ok()
             {
-                self.vote_queue.push(QueuedVote {
-                    reply_to: None,
-                    request_id,
-                    tx_id: tx.id,
-                });
-                self.vote_queue_since.get_or_insert_with(Instant::now);
+                let _ = self.push_vote_queue(
+                    QueuedVote {
+                        reply_to: None,
+                        request_id,
+                        tx_id: tx.id,
+                    },
+                    Instant::now(),
+                );
             }
         }
 
@@ -228,6 +230,17 @@ impl NodeState {
         for addr in silent {
             self.sessions.remove(&addr);
             self.endpoint.clear_peer_session(&addr);
+            const MAX_HELLO_BACKOFF: usize = 4_096;
+            if !self.hello_backoff.contains_key(&addr)
+                && self.hello_backoff.len() >= MAX_HELLO_BACKOFF
+                && let Some(oldest) = self
+                    .hello_backoff
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(&k, _)| k)
+            {
+                self.hello_backoff.remove(&oldest);
+            }
             self.hello_backoff.insert(addr, Instant::now());
         }
 
@@ -253,7 +266,7 @@ impl NodeState {
                     new_state_root: self.ledger.state_merkle_root(),
                     message: "timed out awaiting distributed P2P quorum".to_owned(),
                 };
-                let _ = send_rpc_reply(&mut self.endpoint, p.client_addr, &resp);
+                let _ = self.send_rpc_reply_budgeted(p.client_addr, &resp);
             }
         }
         Ok(())
@@ -284,7 +297,7 @@ impl NodeState {
                     new_state_root: self.ledger.state_merkle_root(),
                     message: PaymentRejection::Expired("transaction expired").to_string(),
                 };
-                let _ = send_rpc_reply(&mut self.endpoint, p.client_addr, &resp);
+                let _ = self.send_rpc_reply_budgeted(p.client_addr, &resp);
             }
         }
     }
@@ -370,6 +383,7 @@ impl NodeState {
                                 &mut self.non_equivocation_locks,
                                 &mut self.unsettled_fee_bits,
                                 &mut self.endpoint,
+                                &mut self.rpc_rate_limiter,
                                 &mut self.sessions,
                                 &self.rules,
                             )? {

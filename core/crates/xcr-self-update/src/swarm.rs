@@ -34,12 +34,98 @@
 
 //! The node's store of releases: the manifests it accepts and the downloads in progress.
 
+use std::net::IpAddr;
+use std::sync::mpsc::Receiver;
+
 use super::*;
+
+/// Hard upper bound on distinct build numbers whose binary artifacts remain cached in RAM and on
+/// disk (`WAL Audit C-10`). Enforced both on write and on startup reload.
+pub const MAX_CACHED_BUILDS: usize = 2;
+
+/// Maximum `32 KiB` chunks served to any single peer per second (`256 KiB/s`), preventing 800x
+/// amplification attacks (`WAL Audit C-10`).
+pub const MAX_CHUNKS_SERVED_PER_PEER_PER_SEC: u32 = 8;
+
+/// Maximum `32 KiB` chunks served globally across all peers per second (`2 MiB/s`, `WAL Audit C-10`).
+pub const MAX_CHUNKS_SERVED_GLOBAL_PER_SEC: u32 = 64;
+
+/// Maximum peer rate-limit buckets tracked concurrently so IP-spoofing floods cannot grow RAM.
+const MAX_TRACKED_CHUNK_PEERS: usize = 1_024;
+
+/// Sliding window duration for [`ChunkServeRateLimiter`].
+const CHUNK_SERVE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Per-peer and global rate limiter for [`NodeSwarmUpdater::serve_chunk`] (`WAL Audit C-10`).
+pub(super) struct ChunkServeRateLimiter {
+    global_window_start: Instant,
+    global_count: u32,
+    per_peer: BTreeMap<SocketAddr, (Instant, u32)>,
+}
+
+impl ChunkServeRateLimiter {
+    pub(super) fn new() -> Self {
+        Self {
+            global_window_start: Instant::now(),
+            global_count: 0,
+            per_peer: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` iff `peer` is allowed to fetch one chunk right now under both per-peer and
+    /// global caps.
+    pub(super) fn allow(&mut self, peer: SocketAddr, now: Instant) -> bool {
+        if now.duration_since(self.global_window_start) >= CHUNK_SERVE_WINDOW {
+            self.global_window_start = now;
+            self.global_count = 0;
+        }
+        if self.global_count >= MAX_CHUNKS_SERVED_GLOBAL_PER_SEC {
+            return false;
+        }
+        if !self.per_peer.contains_key(&peer) && self.per_peer.len() >= MAX_TRACKED_CHUNK_PEERS {
+            self.per_peer
+                .retain(|_, (started, _)| now.duration_since(*started) < CHUNK_SERVE_WINDOW);
+            if self.per_peer.len() >= MAX_TRACKED_CHUNK_PEERS {
+                return false;
+            }
+        }
+        let entry = self.per_peer.entry(peer).or_insert((now, 0));
+        if now.duration_since(entry.0) >= CHUNK_SERVE_WINDOW {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_CHUNKS_SERVED_PER_PEER_PER_SEC {
+            return false;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        self.global_count = self.global_count.saturating_add(1);
+        true
+    }
+}
 
 /// Cached, verified release artifact ready to seed `RequestReleaseChunk` queries to peers.
 pub(super) struct SeededArtifact {
     pub(super) bytes: Vec<u8>,
     pub(super) tree: BinaryChunkTree,
+}
+
+/// Result produced by the background pre-flight verification thread (`--self-check` +
+/// `--constitution-report`, `WAL Audit C-10`).
+pub(super) struct PreflightJobResult {
+    pub(super) build_number: u64,
+    pub(super) target: PlatformTarget,
+    pub(super) final_path: PathBuf,
+    pub(super) tmp_path: PathBuf,
+    pub(super) expected_sha256: [u8; 32],
+    pub(super) assembled: Vec<u8>,
+    pub(super) tree: BinaryChunkTree,
+    /// `Ok(first_new_rule_epoch)` if both `--self-check` and `--constitution-report` passed.
+    pub(super) outcome: Result<Option<u64>, String>,
+}
+
+/// Background pre-flight verification job currently running off the main consensus loop.
+pub(super) struct PendingPreflight {
+    pub(super) build_number: u64,
+    pub(super) receiver: Receiver<PreflightJobResult>,
 }
 
 /// Active multi-peer `32 KiB` chunk download for one target binary.
@@ -51,7 +137,11 @@ pub(super) struct ActiveSwarmDownload {
     /// Verified `(chunk_bytes, merkle_proof)` indexed by `chunk_index` — immediately relayable!
     pub(super) verified_chunks: BTreeMap<u32, (Vec<u8>, Vec<Hash32>)>,
     pub(super) in_flight: BTreeMap<u32, (SocketAddr, Instant)>,
-    pub(super) started_at: Instant,
+    /// Timestamp of download start or most recent newly verified chunk (for stall-aware HTTPS
+    /// fallback even after partial progress, `WAL Audit C-10`).
+    pub(super) last_progress_at: Instant,
+    /// Bad/stalled peers mapped to `(strikes, backoff_until)` so we rotate away from them.
+    pub(super) peer_penalties: BTreeMap<SocketAddr, (u32, Instant)>,
     pub(super) https_attempted: bool,
     /// The HTTPS fallback download, while it runs on its worker thread.
     pub(super) https_fetch: Option<https_fallback::HttpsFetch>,
@@ -79,6 +169,8 @@ pub struct NodeSwarmUpdater {
     pub(super) compute_window: SealedComputeWindow,
     /// Who signalled for which reproducible build.
     pub(super) signals: ReleaseSignalTally,
+    /// Number of signals persisted per tracked digest log (bounded by `MAX_SIGNERS_PER_RELEASE_DIGEST`).
+    pub(super) persisted_signal_counts: BTreeMap<Hash32, usize>,
     /// The epoch each build was first seen backed by 85% of compute, in both phases.
     pub(super) backed_since: BTreeMap<Hash32, u64>,
     /// Latest epoch at which a valid custodian-signed manifest or policy rotation was observed
@@ -90,7 +182,7 @@ pub struct NodeSwarmUpdater {
     pub(super) first_seen_epoch: BTreeMap<u64, u64>,
     /// Epoch count sealed since `first_seen_epoch` (proves consensus liveness before Waves 2/3!).
     pub(super) epochs_sealed_since_seen: BTreeMap<u64, u64>,
-    /// Complete verified binaries keyed by `(build_number, PlatformTarget)`.
+    /// Complete verified binaries keyed by `(build_number, PlatformTarget)` (capped at `MAX_CACHED_BUILDS`).
     pub(super) seeded_binaries: BTreeMap<(u64, PlatformTarget), SeededArtifact>,
     /// Builds for `PlatformTarget::current()` that passed both SHA-256 AND `--self-check`,
     /// mapped to their staged executable path on disk.
@@ -98,8 +190,14 @@ pub struct NodeSwarmUpdater {
     /// Builds that failed `--self-check` on this machine (never retried).
     pub(super) rejected_builds: BTreeSet<u64>,
     pub(super) active_download: Option<ActiveSwarmDownload>,
+    /// In-flight background pre-flight (`--self-check` + `--constitution-report`) worker job.
+    pub(super) pending_preflight: Option<PendingPreflight>,
+    /// Per-peer and global rate limiter for `serve_chunk` (`WAL Audit C-10`).
+    pub(super) chunk_serve_limiter: Mutex<ChunkServeRateLimiter>,
     /// The program run for the HTTPS fallback: `curl` (a test puts a stand-in here).
     pub(super) curl_program: std::ffi::OsString,
+    /// Test-only pinned IP override for mock `curl_program` against non-routable `.example` URLs.
+    pub(super) https_pinned_ip_override: Option<IpAddr>,
     /// Set when this updater refuses every release: a Mainnet build with no pinned `k`-of-`n`
     /// release authority ([`Self::open_refusing`]).
     pub(super) refuses_releases: bool,
@@ -139,6 +237,7 @@ impl NodeSwarmUpdater {
             phase: ReleaseAuthorityPhase::Keyholders,
             compute_window: SealedComputeWindow::new(ReleaseHandoverRules::PHASE2.window_epochs),
             signals: ReleaseSignalTally::default(),
+            persisted_signal_counts: BTreeMap::new(),
             backed_since: BTreeMap::new(),
             last_custodian_activity_epoch: 0,
             manifests: BTreeMap::new(),
@@ -148,7 +247,10 @@ impl NodeSwarmUpdater {
             staged_verified_exes: BTreeMap::new(),
             rejected_builds: BTreeSet::new(),
             active_download: None,
+            pending_preflight: None,
+            chunk_serve_limiter: Mutex::new(ChunkServeRateLimiter::new()),
             curl_program: "curl".into(),
+            https_pinned_ip_override: None,
             refuses_releases: false,
             safeguards: super::safeguards::Safeguards::new(),
         }
@@ -199,27 +301,74 @@ impl NodeSwarmUpdater {
         }
     }
 
-    /// Reloads any previously verified releases under `<data_dir>/releases/build-*` so a node that
-    /// just upgraded immediately seeds its binary to peers that are still catching up!
+    /// Enforces the hard [`MAX_CACHED_BUILDS`] (2-build) cap on cached release binaries in both
+    /// RAM (`seeded_binaries`, `staged_verified_exes`) and disk (`releases/build-<N>/xcr-console-*`),
+    /// while preserving `rejected.txt` markers so rejected builds are never re-accepted (`WAL Audit C-10`).
+    pub(super) fn enforce_cached_build_cap(&mut self) {
+        let mut cached_builds: BTreeSet<u64> =
+            self.seeded_binaries.keys().map(|(b, _)| *b).collect();
+        cached_builds.extend(self.staged_verified_exes.keys().copied());
+        if let Ok(entries) = fs::read_dir(self.releases_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(rest) = name.to_string_lossy().strip_prefix("build-")
+                    && let Ok(b) = rest.parse::<u64>()
+                    && !self.rejected_builds.contains(&b)
+                    && dir_contains_cached_binary(&entry.path())
+                {
+                    cached_builds.insert(b);
+                }
+            }
+        }
+        if cached_builds.len() <= MAX_CACHED_BUILDS {
+            return;
+        }
+        let Some(&min_keep_build) = cached_builds.iter().rev().nth(MAX_CACHED_BUILDS - 1) else {
+            return;
+        };
+        self.seeded_binaries
+            .retain(|(b, _), _| *b >= min_keep_build);
+        self.staged_verified_exes
+            .retain(|b, _| *b >= min_keep_build);
+        for &b in cached_builds.iter().filter(|&&b| b < min_keep_build) {
+            prune_cached_binaries_in_dir(&self.build_dir(b));
+        }
+    }
+
+    /// Reloads previously verified releases under `<data_dir>/releases/build-*`, strictly enforcing
+    /// [`MAX_CACHED_BUILDS`] (2 builds) BEFORE reading binary bytes into RAM so startup memory
+    /// stays bounded even if many historical builds exist on disk (`WAL Audit C-10`).
     pub(super) fn reload_persisted_releases(&mut self) {
         let Ok(entries) = fs::read_dir(self.releases_dir()) else {
             return;
         };
+        let epoch = self.compute_window.last_epoch().unwrap_or(0);
+        let mut valid_builds: BTreeMap<u64, (PathBuf, NodeReleaseManifest)> = BTreeMap::new();
         for entry in entries.flatten() {
             let dir = entry.path();
-            let Ok(manifest_txt) = fs::read_to_string(dir.join("manifest.txt")) else {
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let manifest_path = dir.join("manifest.txt");
+            if crate::binary_swap::ensure_not_symlink(&manifest_path).is_err() {
+                continue;
+            }
+            let Ok(manifest_txt) = fs::read_to_string(&manifest_path) else {
                 continue;
             };
             let Some(manifest) = NodeReleaseManifest::from_manifest_text(&manifest_txt) else {
                 continue;
             };
-            let epoch = self.compute_window.last_epoch().unwrap_or(0);
             if !self.release_authorized(&manifest, epoch) {
                 continue;
             }
             let b = manifest.build_number;
             if dir.join("rejected.txt").exists() {
                 self.rejected_builds.insert(b);
+                prune_cached_binaries_in_dir(&dir);
                 continue;
             }
             // Remove any leftover staging temp files from an interrupted pre-flight run.
@@ -230,24 +379,41 @@ impl NodeSwarmUpdater {
                     }
                 }
             }
-            for (&target, art) in &manifest.artifacts {
-                let bin_path = dir.join(Self::binary_file_name(target));
-                if let Ok(bytes) = crate::binary_swap::read_regular_bytes(&bin_path)
-                    && art.verify_complete_binary(&bytes)
-                    && let Some(tree) = BinaryChunkTree::build(&bytes)
-                {
-                    self.seeded_binaries
-                        .insert((b, target), SeededArtifact { bytes, tree });
-                    if self.mode != AutoUpdateMode::Off
-                        && Some(target) == PlatformTarget::current()
-                        && b > self.current_build
+            valid_builds.insert(b, (dir, manifest));
+        }
+
+        // Only load binary bytes for the top `MAX_CACHED_BUILDS` (2) builds that actually have
+        // verified binary files on disk, pruning older cached binaries immediately.
+        let mut loaded_binary_builds = 0usize;
+        for (b, (dir, manifest)) in valid_builds.into_iter().rev() {
+            if loaded_binary_builds < MAX_CACHED_BUILDS {
+                let mut loaded_any = false;
+                for (&target, art) in &manifest.artifacts {
+                    let bin_path = dir.join(Self::binary_file_name(target));
+                    if let Ok(bytes) = crate::binary_swap::read_regular_bytes(&bin_path)
+                        && art.verify_complete_binary(&bytes)
+                        && let Some(tree) = BinaryChunkTree::build(&bytes)
                     {
-                        self.staged_verified_exes.insert(b, bin_path);
+                        self.seeded_binaries
+                            .insert((b, target), SeededArtifact { bytes, tree });
+                        if self.mode != AutoUpdateMode::Off
+                            && Some(target) == PlatformTarget::current()
+                            && b > self.current_build
+                        {
+                            self.staged_verified_exes.insert(b, bin_path);
+                        }
+                        loaded_any = true;
                     }
                 }
+                if loaded_any {
+                    loaded_binary_builds += 1;
+                }
+            } else {
+                prune_cached_binaries_in_dir(&dir);
             }
             self.manifests.insert(b, manifest);
         }
+        self.enforce_cached_build_cap();
     }
 
     /// Returns the newest verified manifest text we hold (including our own build if seeded), so
@@ -289,6 +455,17 @@ impl NodeSwarmUpdater {
         let Some(manifest) = NodeReleaseManifest::from_manifest_text(manifest_text) else {
             return Err("malformed NodeReleaseManifest".to_owned());
         };
+        let canonical_rules = RuleSchedule::for_network(self.safeguards.network);
+        if let Err(refused) = xcr_wire_protocol::release_wire::check_frozen_mainnet_release(
+            self.safeguards.network,
+            &manifest,
+            &canonical_rules,
+            None,
+        ) {
+            return Err(format!(
+                "SECURITY ALERT: rejected NodeReleaseManifest violating frozen Mainnet protocol: {refused}"
+            ));
+        }
         if !self.release_authorized(&manifest, active_epoch) {
             return Err(
                 "SECURITY ALERT: rejected NodeReleaseManifest with invalid release signature"
@@ -321,18 +498,27 @@ impl NodeSwarmUpdater {
         if is_new {
             let dir = self.build_dir(build);
             let _ = fs::create_dir_all(&dir);
-            let _ = fs::write(dir.join("manifest.txt"), manifest.to_manifest_text());
+            let _ = crate::binary_swap::write_regular_file_atomically(
+                &dir.join("manifest.txt"),
+                manifest.to_manifest_text().as_bytes(),
+            );
             self.first_seen_epoch.insert(build, active_epoch);
             self.epochs_sealed_since_seen.insert(build, 0);
         }
         self.manifests.insert(build, manifest.clone());
 
         // Start a swarm download if this build is newer than ours, newer than any staged build,
-        // and carries an artifact for our compile-time OS/CPU target!
+        // not already running background preflight, not rejected, and carries an artifact for our
+        // compile-time OS/CPU target!
+        let preflight_active_for_build = self
+            .pending_preflight
+            .as_ref()
+            .is_some_and(|p| p.build_number == build);
         if self.mode != AutoUpdateMode::Off
             && build > self.current_build
             && !self.staged_verified_exes.contains_key(&build)
             && !self.rejected_builds.contains(&build)
+            && !preflight_active_for_build
             && let Some(my_target) = PlatformTarget::current()
             && let Some(art) = manifest.artifacts.get(&my_target).cloned()
             && self
@@ -342,6 +528,7 @@ impl NodeSwarmUpdater {
         {
             let total_chunks = art.total_chunks();
             if total_chunks > 0 {
+                let now = Instant::now();
                 self.active_download = Some(ActiveSwarmDownload {
                     build_number: build,
                     target: my_target,
@@ -349,7 +536,8 @@ impl NodeSwarmUpdater {
                     total_chunks,
                     verified_chunks: BTreeMap::new(),
                     in_flight: BTreeMap::new(),
-                    started_at: Instant::now(),
+                    last_progress_at: now,
+                    peer_penalties: BTreeMap::new(),
                     https_attempted: false,
                     https_fetch: None,
                     peer_cursor: 0,
@@ -357,5 +545,30 @@ impl NodeSwarmUpdater {
             }
         }
         Ok(is_new)
+    }
+}
+
+fn dir_contains_cached_binary(dir: &Path) -> bool {
+    let Ok(files) = fs::read_dir(dir) else {
+        return false;
+    };
+    files
+        .flatten()
+        .any(|f| f.file_name().to_string_lossy().starts_with("xcr-console-"))
+}
+
+fn prune_cached_binaries_in_dir(dir: &Path) {
+    let Ok(files) = fs::read_dir(dir) else {
+        return;
+    };
+    for f in files.flatten() {
+        let name = f.file_name();
+        let name_s = name.to_string_lossy();
+        let path = f.path();
+        if name_s.starts_with("xcr-console-") || name_s.starts_with(".staging.") {
+            let _ = fs::remove_file(&path);
+        } else if name_s.ends_with(".parts") {
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 }

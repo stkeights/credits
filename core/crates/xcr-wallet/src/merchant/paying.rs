@@ -79,6 +79,10 @@ pub struct ReceiptLink {
 pub fn read_receipt_link(to: &str) -> Result<ReceiptLink, String> {
     let t = to.trim();
     let parsed = parse_recipient(t).map_err(|e| e.to_string())?;
+    let post_to = receipt_url(t);
+    if let Some(ref url) = post_to {
+        xcr_sdk::http_client::require_https_for_non_loopback(url).map_err(|e| e.to_string())?;
+    }
     let (invoice, memo) = match PaymentRequestUri::parse(t) {
         Some(req) => (
             req.invoice.unwrap_or_default(),
@@ -91,7 +95,7 @@ pub fn read_receipt_link(to: &str) -> Result<ReceiptLink, String> {
         amount: parsed.amount,
         invoice,
         memo,
-        post_to: receipt_url(t),
+        post_to,
         wants_travel_rule: asks_travel_rule(t),
         vasp: link_vasp_name(t).unwrap_or_default(),
         public_account: matches!(parsed.recipient, Recipient::Account(_)),
@@ -166,10 +170,10 @@ pub fn pay_with_receipt(
         } else {
             format!("Refund: {}", link.invoice)
         };
-        Some(
-            ReturnAddress::new(&own, xcr_crypto::os_random_32(), &label)
-                .ok_or("Couldn't make a return address.")?,
-        )
+        let mut ra_entropy = xcr_crypto::os_random_32();
+        let ra = ReturnAddress::new(&own, ra_entropy, &label);
+        xcr_sdk::wipe_bytes(&mut ra_entropy);
+        Some(ra.ok_or("Couldn't make a return address.")?)
     } else {
         None
     };
@@ -188,9 +192,10 @@ pub fn pay_with_receipt(
         return_address,
     };
     let tx_id = receipt.id(&crate::cli_chain());
-    let code = receipt
-        .seal(&seal_to, xcr_crypto::os_random_32())
-        .map_err(|e| e.to_string())?;
+    let mut seal_entropy = xcr_crypto::os_random_32();
+    let code_res = receipt.seal(&seal_to, seal_entropy);
+    xcr_sdk::wipe_bytes(&mut seal_entropy);
+    let code = code_res.map_err(|e| e.to_string())?;
 
     let shown = amount.format_display();
     let Some(url) = link.post_to else {
@@ -202,6 +207,17 @@ pub fn pay_with_receipt(
             posted: false,
         });
     };
+    if let Err(e) = xcr_sdk::http_client::require_https_for_non_loopback(&url) {
+        return Ok(PaidWithReceipt {
+            message: format!(
+                "Paid {shown}, but refused to post receipt over insecure HTTP ({e}). Copy it and send it to them."
+            ),
+            tx_id,
+            amount,
+            receipt_code: code,
+            posted: false,
+        });
+    }
     match http_request("POST", &url, Some(&code), HTTP_TIMEOUT) {
         Ok((200, body)) if json_bool_field(&body, "accepted") == Some(true) => {
             Ok(PaidWithReceipt {
@@ -318,12 +334,14 @@ pub(super) fn submit_private(
         }
         Err(e) => return Err(net_err(&e)),
     };
-    let entropy = xcr_crypto::os_random_32();
+    let mut entropy = xcr_crypto::os_random_32();
     let gamma = Scalar::hash_from_parts("XCR.RECEIPT.BP_GAMMA.V1", &[&entropy]);
-    let bp_seed = domain_hash("XCR.RECEIPT.BP_SEED.V1", &[&entropy]).0;
-    let (v_commit, proof) = BulletproofRange64::prove(amount, gamma, 64, &bp_seed)
-        .ok_or("Couldn't make the payment's range proof.")?;
-    let commitment = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
+    let mut bp_seed = domain_hash("XCR.RECEIPT.BP_SEED.V1", &[&entropy]).0;
+    xcr_sdk::wipe_bytes(&mut entropy);
+    let bp_res = BulletproofRange64::prove(amount, gamma, 64, &bp_seed);
+    xcr_sdk::wipe_bytes(&mut bp_seed);
+    let (v_commit, proof) = bp_res.ok_or("Couldn't make the payment's range proof.")?;
+    let commitment = xcr_sdk::fast_transfer_commit_tag(&v_commit.to_bytes());
     let kind = TransactionKind::FastTransfer {
         from,
         to_stealth: output.one_time_address,
@@ -338,11 +356,7 @@ pub(super) fn submit_private(
     let resp = rpc_call(
         node,
         &NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction {
-                id,
-                kind,
-                signature_bytes: sig,
-            },
+            tx: Transaction::new(id, kind, sig),
             value_commitment: v_commit.to_bytes(),
             bulletproof_672: proof.to_bytes(),
         },
@@ -358,12 +372,9 @@ pub(super) fn submit_private(
     }
     let _ = rpc_call(
         node,
-        &NodeRpcRequest::AnnounceStealthOutputV2 {
-            one_time_address: output.one_time_address,
-            ephemeral_pub: output.ephemeral_pub,
-            view_tag: output.view_tag,
+        &NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: output.to_bytes(),
             encrypted_memo: sealed_memo,
-            kem_ciphertext: output.kem_ciphertext.clone(),
         },
         Duration::from_millis(2_500),
     );

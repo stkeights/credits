@@ -64,11 +64,7 @@ fn transfer(nonce: u64) -> Transaction {
         commitment: Hash32::from_bytes([0x33; 32]),
         innocence_nullifier: None,
     };
-    Transaction {
-        id: tx_signing_digest(CHAIN, &kind),
-        kind,
-        signature_bytes: Vec::new(),
-    }
+    Transaction::new(tx_signing_digest(CHAIN, &kind), kind, Vec::new())
 }
 
 fn certified(tx: &Transaction, comm: &QuorumCommittee, kps: &mut [Keypair]) -> CertifiedCommit {
@@ -334,11 +330,7 @@ fn expiring_commits_verify_against_certificate_epoch_on_later_peers_and_reject_l
         nonce: 0,
         expires_epoch: EpochId(5),
     };
-    let batch_tx = Transaction {
-        id: tx_signing_digest(CHAIN, &kind),
-        kind,
-        signature_bytes: Vec::new(),
-    };
+    let batch_tx = Transaction::new(tx_signing_digest(CHAIN, &kind), kind, Vec::new());
 
     // Certified in Epoch 5 (`<= expires_epoch = 5`), checked by a peer now at Epoch 7:
     let (comm_5, mut kps_5) = committee(5);

@@ -91,7 +91,7 @@ pub const CO_PILOT_SIDECAR: &str = "copilot";
 /// next to a funded private output, and collecting an output costs the base fee, so the carrier
 /// is one bit more than that: the receiver's wallet can collect it, which clears the note off
 /// the network.
-pub const NOTE_CARRIER_BITS: u64 = MIN_BASE_FEE_BITS + 1;
+pub const NOTE_CARRIER_BITS: u128 = MIN_BASE_FEE_BITS + 1;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -765,8 +765,14 @@ pub fn sync(
     node_addr: SocketAddr,
 ) -> io::Result<SyncReport> {
     let mut book = load_book(path, seed)?;
-    let (_, matches) =
-        crate::stealth::scan_and_claim_stealth_v2_inner(seed, wallet_path, node_addr, true, None)?;
+    let (_, _, matches) = crate::stealth::scan_and_claim_stealth_v2_inner(
+        seed,
+        wallet_path,
+        node_addr,
+        None,
+        true,
+        None,
+    )?;
     let mut memos: Vec<String> = matches.into_iter().filter_map(|m| m.4).collect();
     if let Some(wp) = wallet_path {
         memos.extend(
@@ -1015,7 +1021,7 @@ pub fn request_undo(
 mod tests {
     use super::*;
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
@@ -1029,7 +1035,7 @@ mod tests {
     fn on(threshold: u64) -> ShieldPolicy {
         ShieldPolicy {
             enabled: true,
-            threshold: xcr(threshold),
+            threshold: xcr(u128::from(threshold)),
             window_secs: 4 * 3_600,
         }
     }

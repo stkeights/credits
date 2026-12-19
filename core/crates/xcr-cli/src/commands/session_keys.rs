@@ -40,7 +40,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli limited-key-issue`.
 pub(crate) fn cmd_limited_key_issue(opts: &CliOpts) {
@@ -117,12 +117,12 @@ pub(crate) fn cmd_limited_key_pay(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Session Spend  : {accepted} ({message})");
+                println!("Session Spend  : {accepted} ({})", clean_term(&message));
                 println!("Spend ID       : {contract_id}");
                 println!("Paid Amount    : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("limited-key-pay failed: {e}")),
         }
     }
@@ -144,11 +144,11 @@ pub(crate) fn cmd_limited_key_revoke(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Session Revoked: {accepted} ({message})");
+            println!("Session Revoked: {accepted} ({})", clean_term(&message));
             println!("Session ID     : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("limited-key-revoke failed: {e}")),
     };
 }

@@ -161,9 +161,13 @@ pub const CASH_LINK_MAX_PIN_BYTES: usize = 128;
 /// can ever take it; the one-time account that made it can never reclaim it.
 pub const CASH_LINK_SWEEP_EXPIRY: u64 = u64::MAX;
 
+/// Bounded lifetime added past a link's own expiry when sweeping into the claimer's wallet so
+/// the sweep respects protocol contract expiry bounds while staying deterministic from the link.
+pub const CASH_LINK_SWEEP_GRACE_SECS: u64 = 365 * 24 * 60 * 60;
+
 /// Bytes of a link code before base64url: version, flags, rounds, secret, claim id, sender,
 /// amount, expiry, checksum.
-const CODE_LEN: usize = 1 + 1 + 1 + 32 + 32 + 32 + 8 + 8 + 4;
+const CODE_LEN: usize = 1 + 1 + 1 + 32 + 32 + 32 + 16 + 8 + 4;
 const FLAG_PIN_REQUIRED: u8 = 1;
 
 /// Why a cash link, its PIN or its parameters were refused.
@@ -474,7 +478,9 @@ impl CashLink {
         }
         let arr32 = |at: usize| -> [u8; 32] { body[at..at + 32].try_into().expect("32 bytes") };
         let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("8 bytes"));
-        let amount = Amount::from_bits(u64_at(99));
+        let u128_at =
+            |at: usize| u128::from_le_bytes(body[at..at + 16].try_into().expect("16 bytes"));
+        let amount = Amount::from_bits(u128_at(99));
         if amount.is_zero() {
             return Err(CashLinkError::Malformed);
         }
@@ -483,7 +489,7 @@ impl CashLink {
             claim_id: Hash32::from_bytes(arr32(35)),
             sender: Address::from_bytes(arr32(67)),
             amount,
-            expiry_unix: u64_at(107),
+            expiry_unix: u64_at(115),
             pin_required: flags & FLAG_PIN_REQUIRED != 0,
             kdf_rounds,
         })
@@ -642,6 +648,25 @@ pub fn sign_cash_link_sweep(
     balance: Amount,
     fee: Amount,
 ) -> Result<SignedCashLinkSweep, CashLinkError> {
+    sign_cash_link_sweep_with_expiry(
+        chain,
+        claim_seed,
+        destination,
+        balance,
+        fee,
+        CASH_LINK_SWEEP_EXPIRY,
+    )
+}
+
+/// Like [`sign_cash_link_sweep`], using an explicit bounded `expiry_unix`.
+pub fn sign_cash_link_sweep_with_expiry(
+    chain: &ChainDomain,
+    claim_seed: &ZeroizingSeed,
+    destination: &Address,
+    balance: Amount,
+    fee: Amount,
+    expiry_unix: u64,
+) -> Result<SignedCashLinkSweep, CashLinkError> {
     let amount = balance
         .checked_sub(fee)
         .filter(|a| !a.is_zero())
@@ -659,7 +684,7 @@ pub fn sign_cash_link_sweep(
             claim_seed.as_bytes(),
             destination,
             amount,
-            CASH_LINK_SWEEP_EXPIRY,
+            expiry_unix,
             fee,
             salt,
         )
@@ -670,7 +695,7 @@ pub fn sign_cash_link_sweep(
         one_time_pubkey,
         destination: *destination,
         amount,
-        expiry_unix: CASH_LINK_SWEEP_EXPIRY,
+        expiry_unix,
         fee,
         salt,
         signature_bytes,

@@ -48,7 +48,6 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -56,7 +55,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::ZeroizingSeed;
 use crate::owner_only::{
-    ensure_owner_only_dir, is_owner_only, read_owner_only_file, write_owner_only_file,
+    create_owner_only_dir, ensure_owner_only_dir, is_owner_only, read_owner_only_file,
+    read_owner_only_file_capped, write_owner_only_file,
 };
 
 /// File name written inside a node's `--data-dir`.
@@ -180,11 +180,22 @@ fn admin_token_for_port(dir_or_file: &Path, port: u16, require_port: bool) -> Op
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
     };
-    match fs::read_to_string(dir.join(BOUND_PORT_FILE)) {
-        Ok(text) if text.trim().parse::<u16>().ok() != Some(port) => return None,
-        Ok(_) => {}
-        Err(_) if require_port => return None,
-        Err(_) => {}
+    match read_owner_only_file_capped(&dir.join(BOUND_PORT_FILE), 64) {
+        Ok(raw) => {
+            let matches = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|text| text.trim().parse::<u16>().ok())
+                == Some(port);
+            if !matches {
+                return None;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if require_port {
+                return None;
+            }
+        }
+        Err(_) => return None,
     }
     read_admin_token(dir_or_file)
 }
@@ -194,7 +205,7 @@ fn admin_token_for_port(dir_or_file: &Path, port: u16, require_port: bool) -> Op
 /// file is created). An existing cookie that other users could read, or that is a link or not
 /// this user's, is replaced by a fresh one.
 pub fn load_or_create_admin_token(data_dir: &Path) -> io::Result<[u8; 32]> {
-    fs::create_dir_all(data_dir)?;
+    create_owner_only_dir(data_dir)?;
     let cookie_path = data_dir.join(ADMIN_COOKIE_FILE);
     if let Some(existing) = read_admin_token(&cookie_path) {
         return Ok(existing);
@@ -330,9 +341,18 @@ fn resolve_admin_token_inner(node_addr: SocketAddr, env_cookie: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    /// Serializes tests in this module that mutate the process-global `EXPLICIT_ADMIN_COOKIE_PATH`
+    /// or call `resolve_admin_token_for_node` (which reads it).
+    static TEST_GLOBAL_COOKIE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn create_reload_and_resolve_admin_token_roundtrip() {
+        let _guard = TEST_GLOBAL_COOKIE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_explicit_admin_cookie_path(None);
         let dir = env::temp_dir().join(format!("xcr_admin_cookie_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let t1 = load_or_create_admin_token(&dir).unwrap();
@@ -473,6 +493,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cookie_for_another_port_is_never_returned() {
+        let _guard = TEST_GLOBAL_COOKIE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_explicit_admin_cookie_path(None);
         let dir = scratch("port");
         let token = load_or_create_admin_token(&dir).unwrap();
         let cookie = dir.join(ADMIN_COOKIE_FILE);
@@ -480,7 +504,7 @@ mod tests {
         assert_eq!(admin_token_for_port(&dir, 9601, true), None);
         assert_eq!(admin_token_for_port(&dir, 9601, false), Some(token));
 
-        fs::write(dir.join(BOUND_PORT_FILE), "9601\n").unwrap();
+        write_owner_only_file(&dir.join(BOUND_PORT_FILE), b"9601\n").unwrap();
         assert_eq!(admin_token_for_port(&dir, 9601, true), Some(token));
         assert_eq!(admin_token_for_port(&cookie, 9601, false), Some(token));
         assert_eq!(admin_token_for_port(&dir, 9602, true), None);
@@ -544,6 +568,9 @@ mod tests {
 
     #[test]
     fn remote_socket_addresses_never_receive_admin_tokens() {
+        let _guard = TEST_GLOBAL_COOKIE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = env::temp_dir().join(format!("xcr_admin_remote_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let tok = load_or_create_admin_token(&dir).unwrap();
@@ -632,6 +659,38 @@ mod tests {
         write_runtime_cookie(&runtime, 9605, encode_hex_32(&fresh).as_bytes()).unwrap();
         assert!(is_owner_only(&runtime));
         assert_eq!(read_runtime_cookie(&runtime, 9605), Some(fresh));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_or_create_admin_token_secures_data_dir_and_rejects_unprotected_bound_port() {
+        let dir = env::temp_dir().join(format!(
+            "xcr_admin_cookie_h7_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let token = load_or_create_admin_token(&dir).unwrap();
+        assert!(is_owner_only(&dir));
+        assert!(is_owner_only(&dir.join(ADMIN_COOKIE_FILE)));
+
+        // A plain (non-owner-only) bound_port.txt is rejected even when require_port is false.
+        let bp = dir.join(BOUND_PORT_FILE);
+        fs::write(&bp, "9701\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bp, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(!is_owner_only(&bp));
+        assert_eq!(admin_token_for_port(&dir, 9701, false), None);
+        assert_eq!(admin_token_for_port(&dir, 9701, true), None);
+
+        // An owner-only bound_port.txt with matching port succeeds; mismatched port fails.
+        write_owner_only_file(&bp, b"9701\n").unwrap();
+        assert_eq!(admin_token_for_port(&dir, 9701, true), Some(token));
+        assert_eq!(admin_token_for_port(&dir, 9702, true), None);
+        assert_eq!(admin_token_for_port(&dir, 9702, false), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

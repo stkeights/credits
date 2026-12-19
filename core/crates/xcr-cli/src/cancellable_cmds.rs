@@ -42,7 +42,7 @@ use xcr_cli::community::parse_id;
 use xcr_cli::load_wallet_seed;
 use xcr_primitives::Amount;
 
-use super::{CliOpts, fail};
+use super::{CliOpts, clean_term, fail};
 
 /// `xcr-cli send-cancellable --to <address|@handle> --amount <XCR> [--window 10m|1h|24h]`.
 pub(crate) fn cmd_send_cancellable(opts: &CliOpts) {
@@ -74,7 +74,7 @@ pub(crate) fn cmd_send_cancellable(opts: &CliOpts) {
                 println!("To             : {}", recipient.short_hex());
                 println!("Cancel window  : {}", window_label(window));
                 println!("Send ID        : {}", signed.send_id);
-                println!("Node           : {message}");
+                println!("Node           : {}", clean_term(&message));
                 println!(
                     "To cancel      : xcr-cli cancel-send --send-id {}",
                     signed.send_id
@@ -93,7 +93,7 @@ pub(crate) fn cmd_cancel_send(opts: &CliOpts) {
     let send_id =
         parse_id(&opts.contract_id_hex, "--send-id").unwrap_or_else(|e| fail(&e.to_string()));
     match receipt_message(cancel_send_with_seed(&seed, &send_id, opts.node_addr)) {
-        Ok(message) => println!("Cancelled      : {message}"),
+        Ok(message) => println!("Cancelled      : {}", clean_term(&message)),
         Err(why) => fail(&format!("cancel-send refused: {why}")),
     }
 }
@@ -110,7 +110,7 @@ pub(crate) fn cmd_pending_sends(opts: &CliOpts) {
         println!("Nothing pending.");
     }
     for p in &pending {
-        println!("{}  {}", p.send_id, p.describe());
+        println!("{}  {}", p.send_id, clean_term(&p.describe()));
     }
     let book = CancellableBook::load(
         &xcr_cli::cli_sidecar_path(&opts.wallet_path, "cancellable"),

@@ -113,7 +113,7 @@ pub(super) fn quote_local_currency(
     let max_xcr = Amount::from_bits(
         xcr_due
             .bits()
-            .saturating_mul(100 + LOCAL_CURRENCY_SLIPPAGE_PERCENT)
+            .saturating_mul(100 + u128::from(LOCAL_CURRENCY_SLIPPAGE_PERCENT))
             .div_ceil(100),
     );
     Ok(LocalQuote {
@@ -141,17 +141,17 @@ pub(super) fn pay_local_currency(
         )
     })?;
     crate::recipient_shield::gate(
-        &seed,
+        seed.as_bytes(),
         &crate::recipient_shield::ShieldTo::both(&inv.recipient, recipient),
         max_xcr,
     )
     .map_err(|e| e.to_string())?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let salt = xcr_sdk::random_salt16("XCR.WALLET.LOCAL_CURRENCY.V1");
     let feed_id = inv.feed_id();
     let (payer, payer_pubkey, tx_id, signature_bytes) = xcr_sdk::sign_local_currency_payment(
         &crate::cli_chain(),
-        &seed,
+        seed.as_bytes(),
         &recipient,
         &feed_id,
         inv.fiat_cents,

@@ -41,11 +41,16 @@
 //! hash of the body. Opening the file reads records until the first torn or corrupt one, drops
 //! the rest and rewrites the file. Records are written as they come; a rewrite (to drop records
 //! no longer needed) goes to a temporary file that then replaces the old one.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - Pure frozen `SideLog` record framing and checksum validation delegate to
+//!   `xcr_state::disk_formats`; local filesystem I/O and durable rewrite orchestration remain here.
 
 use super::*;
-
-/// Longest record body accepted.
-const MAX_SIDE_RECORD_BYTES: usize = 1024 * 1024;
+use xcr_state::disk_formats::{
+    SIDE_LOG_MAX_RECORD_BYTES, decode_side_log_bytes, encode_side_log_file,
+    encode_side_log_frame_into,
+};
 
 /// An append-only file of records.
 pub(super) struct SideLog {
@@ -55,18 +60,6 @@ pub(super) struct SideLog {
     /// Records in the file now, live or not: the owner rewrites the file when too many of them
     /// are no longer needed.
     pub(super) records: usize,
-}
-
-fn check_of(domain: &str, body: &[u8]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&domain_hash(domain, &[body]).as_bytes()[..16]);
-    out
-}
-
-fn frame(domain: &str, body: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(body);
-    out.extend_from_slice(&check_of(domain, body));
 }
 
 impl SideLog {
@@ -83,30 +76,8 @@ impl SideLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let mut bodies = Vec::new();
-        let mut kept = 0;
-        if bytes.get(..magic.len()) == Some(&magic[..]) {
-            let mut pos = magic.len();
-            kept = pos;
-            while let Some(len) = bytes
-                .get(pos..pos + 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-                .filter(|len| *len <= MAX_SIDE_RECORD_BYTES)
-            {
-                let (Some(body), Some(check)) = (
-                    bytes.get(pos + 4..pos + 4 + len),
-                    bytes.get(pos + 4 + len..pos + 4 + len + 16),
-                ) else {
-                    break;
-                };
-                if check != check_of(domain, body) {
-                    break;
-                }
-                bodies.push(body.to_vec());
-                pos += 4 + len + 16;
-                kept = pos;
-            }
-        }
+        let (raw_bodies, kept) = decode_side_log_bytes(&bytes, magic, domain);
+        let bodies: Vec<Vec<u8>> = raw_bodies.into_iter().map(|b| b.to_vec()).collect();
         let mut log = Self {
             path,
             magic,
@@ -122,7 +93,7 @@ impl SideLog {
 
     /// Adds a record. A write that fails is dropped: the record is only lost on restart.
     pub(super) fn append(&mut self, body: &[u8]) {
-        if body.len() > MAX_SIDE_RECORD_BYTES {
+        if body.len() > SIDE_LOG_MAX_RECORD_BYTES {
             return;
         }
         let mut out = Vec::with_capacity(body.len() + 28);
@@ -134,7 +105,8 @@ impl SideLog {
                 if file.metadata()?.len() == 0 {
                     out.extend_from_slice(&self.magic);
                 }
-                frame(self.domain, body, &mut out);
+                encode_side_log_frame_into(self.domain, body, &mut out)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message()))?;
                 file.write_all(&out)
             });
         if written.is_ok() {
@@ -144,14 +116,12 @@ impl SideLog {
 
     /// Replaces the file with these records.
     pub(super) fn rewrite<'a>(&mut self, bodies: impl Iterator<Item = &'a [u8]>) {
-        let mut out = self.magic.to_vec();
-        let mut count = 0;
-        for body in bodies.filter(|b| b.len() <= MAX_SIDE_RECORD_BYTES) {
-            frame(self.domain, body, &mut out);
-            count += 1;
-        }
+        let kept: Vec<&'a [u8]> = bodies
+            .filter(|b| b.len() <= SIDE_LOG_MAX_RECORD_BYTES)
+            .collect();
+        let out = encode_side_log_file(self.magic, self.domain, kept.iter().copied());
         if xcr_durable_fs::replace_file_durably(&self.path, &out).is_ok() {
-            self.records = count;
+            self.records = kept.len();
         }
     }
 }

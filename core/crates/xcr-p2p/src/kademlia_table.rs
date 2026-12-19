@@ -36,11 +36,20 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use xcr_primitives::Address;
 
 /// Maximum peers retained per Kademlia prefix bucket (`k = 16`).
 pub const K_BUCKET_SIZE: usize = 16;
+
+/// Duration after which an unrefreshed contact in a full Kademlia bucket becomes stale and
+/// eligible for liveness eviction when a fresh contact arrives (`H-1`).
+pub const K_BUCKET_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// Consecutive failed liveness probes after which a bucket contact is marked unresponsive and
+/// immediately eligible for eviction when the bucket is full (`H-1`).
+pub const K_BUCKET_MAX_FAILURES: u32 = 3;
 
 pub use xcr_wire_protocol::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
 
@@ -66,11 +75,21 @@ pub fn bucket_index(local: &Address, remote: &Address) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Debug)]
+struct BucketEntry {
+    peer: PeerDescriptor,
+    last_seen: Instant,
+    failed_probes: u32,
+}
+
 /// Kademlia 256-bucket XOR routing table for decentralized peer discovery without central servers.
 #[derive(Clone, Debug)]
 pub struct KademliaRoutingTable {
     local_address: Address,
-    buckets: Vec<Vec<PeerDescriptor>>,
+    buckets: Vec<Vec<BucketEntry>>,
+    /// 256-bit occupancy bitmap (`word = bucket / 64`, `bit = bucket % 64`) enabling `O(K log K)`
+    /// XOR-nearest bucket traversal in [`Self::closest_peers`] without scanning empty buckets.
+    non_empty_buckets: [u64; 4],
 }
 
 /// Maximum public peers sharing the same IPv4 `/16` or IPv6 `/32` subnet in a single Kademlia bucket.
@@ -81,6 +100,7 @@ impl KademliaRoutingTable {
         Self {
             local_address,
             buckets: vec![Vec::new(); 256],
+            non_empty_buckets: [0u64; 4],
         }
     }
 
@@ -89,20 +109,36 @@ impl KademliaRoutingTable {
         self.local_address
     }
 
+    #[inline]
+    fn set_bucket_occupied(&mut self, idx: usize, occupied: bool) {
+        let word = idx / 64;
+        let bit = 1u64 << (idx % 64);
+        if occupied {
+            self.non_empty_buckets[word] |= bit;
+        } else {
+            self.non_empty_buckets[word] &= !bit;
+        }
+    }
+
     /// Looks up a known peer in its exact Kademlia XOR bucket in `O(1)` (`<= 16` entries).
     #[inline]
     pub fn get_peer(&self, addr: &Address) -> Option<PeerDescriptor> {
         let idx = bucket_index(&self.local_address, addr)?;
         self.buckets[idx]
             .iter()
-            .find(|p| &p.address == addr)
-            .copied()
+            .find(|e| &e.peer.address == addr)
+            .map(|e| e.peer.clone())
     }
 
-    /// Inserts or refreshes `peer` in its corresponding XOR distance bucket, enforcing per-bucket
-    /// subnet diversity (`<= 2` public peers per `/16` IPv4 or `/32` IPv6) while allowing unlimited
-    /// loopback/private addresses for local multi-node mesh tests.
-    pub fn upsert_peer(&mut self, mut peer: PeerDescriptor) -> bool {
+    /// Inserts or refreshes `peer` in its corresponding XOR distance bucket at `Instant::now()`,
+    /// enforcing per-bucket subnet diversity (`<= 2` public peers per `/16` IPv4 or `/32` IPv6)
+    /// and evicting the oldest unresponsive/stale contact if the bucket is full (`H-1`).
+    pub fn upsert_peer(&mut self, peer: PeerDescriptor) -> bool {
+        self.upsert_peer_at(peer, Instant::now())
+    }
+
+    /// Deterministic-clock version of [`Self::upsert_peer`] for liveness eviction and tests (`H-1`).
+    pub fn upsert_peer_at(&mut self, mut peer: PeerDescriptor, now: Instant) -> bool {
         peer.socket_addr = crate::transport::canonical_peer_addr(peer.socket_addr);
         if peer.socket_addr.port() == 0 || !is_routable_dht_ip(&peer.socket_addr.ip()) {
             return false;
@@ -110,67 +146,264 @@ impl KademliaRoutingTable {
         let Some(idx) = bucket_index(&self.local_address, &peer.address) else {
             return false; // Ignore self
         };
-        let bucket = &mut self.buckets[idx];
         let peer_ip = peer.socket_addr.ip();
         let public = is_public_ip(&peer_ip);
         let peer_range = network_range(&peer_ip);
 
-        if let Some(existing_pos) = bucket.iter().position(|p| p.address == peer.address) {
+        let bucket = &mut self.buckets[idx];
+        if let Some(existing_pos) = bucket.iter().position(|e| e.peer.address == peer.address) {
             if public {
                 let others_in_range = bucket
                     .iter()
                     .enumerate()
-                    .filter(|(i, p)| {
+                    .filter(|(i, e)| {
                         *i != existing_pos
-                            && is_public_ip(&p.socket_addr.ip())
-                            && network_range(&p.socket_addr.ip()) == peer_range
+                            && is_public_ip(&e.peer.socket_addr.ip())
+                            && network_range(&e.peer.socket_addr.ip()) == peer_range
                     })
                     .count();
                 if others_in_range >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
                     return false;
                 }
             }
-            bucket[existing_pos] = peer;
+            // Refresh and move to tail (most-recently-seen).
+            bucket.remove(existing_pos);
+            bucket.push(BucketEntry {
+                peer,
+                last_seen: now,
+                failed_probes: 0,
+            });
             return true;
         }
 
-        if bucket.len() >= K_BUCKET_SIZE {
-            return false;
-        }
-        if public {
-            let same_range_count = bucket
+        let same_range_count = if public {
+            bucket
                 .iter()
-                .filter(|p| {
-                    is_public_ip(&p.socket_addr.ip())
-                        && network_range(&p.socket_addr.ip()) == peer_range
+                .filter(|e| {
+                    is_public_ip(&e.peer.socket_addr.ip())
+                        && network_range(&e.peer.socket_addr.ip()) == peer_range
                 })
-                .count();
-            if same_range_count >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
+                .count()
+        } else {
+            0
+        };
+
+        if bucket.len() < K_BUCKET_SIZE {
+            if public && same_range_count >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
                 return false;
             }
+            bucket.push(BucketEntry {
+                peer,
+                last_seen: now,
+                failed_probes: 0,
+            });
+            self.set_bucket_occupied(idx, true);
+            return true;
         }
-        bucket.push(peer);
+
+        // Bucket is full: evict the oldest unresponsive (`failed_probes >= K_BUCKET_MAX_FAILURES`)
+        // or stale (`now - last_seen >= K_BUCKET_STALE_AFTER`) contact whose removal keeps the
+        // subnet diversity cap satisfied. Fresh, responsive long-lived contacts are preserved.
+        let can_replace = |entry: &BucketEntry| -> bool {
+            if !public || same_range_count < MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
+                return true;
+            }
+            is_public_ip(&entry.peer.socket_addr.ip())
+                && network_range(&entry.peer.socket_addr.ip()) == peer_range
+        };
+        let victim_pos = bucket
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.failed_probes >= K_BUCKET_MAX_FAILURES && can_replace(e))
+            .min_by_key(|(_, e)| (std::cmp::Reverse(e.failed_probes), e.last_seen))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                bucket
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        now.saturating_duration_since(e.last_seen) >= K_BUCKET_STALE_AFTER
+                            && can_replace(e)
+                    })
+                    .min_by_key(|(_, e)| e.last_seen)
+                    .map(|(i, _)| i)
+            });
+
+        let Some(victim_pos) = victim_pos else {
+            return false;
+        };
+        bucket.remove(victim_pos);
+        bucket.push(BucketEntry {
+            peer,
+            last_seen: now,
+            failed_probes: 0,
+        });
         true
     }
 
-    /// Returns up to `limit` known peers closest in XOR metric to `target`.
+    /// Marks `addr` as freshly responsive, resetting its failure counter and moving it to the
+    /// most-recently-seen tail of its bucket.
+    pub fn mark_peer_seen(&mut self, addr: &Address) -> bool {
+        self.mark_peer_seen_at(addr, Instant::now())
+    }
+
+    /// Deterministic-clock version of [`Self::mark_peer_seen`].
+    pub fn mark_peer_seen_at(&mut self, addr: &Address, now: Instant) -> bool {
+        let Some(idx) = bucket_index(&self.local_address, addr) else {
+            return false;
+        };
+        let bucket = &mut self.buckets[idx];
+        let Some(pos) = bucket.iter().position(|e| &e.peer.address == addr) else {
+            return false;
+        };
+        let mut entry = bucket.remove(pos);
+        entry.last_seen = now;
+        entry.failed_probes = 0;
+        bucket.push(entry);
+        true
+    }
+
+    /// Records a failed contact/liveness probe for `addr`. Returns `true` once the peer reaches
+    /// [`K_BUCKET_MAX_FAILURES`] and becomes eligible for immediate eviction on bucket pressure.
+    pub fn record_peer_failure(&mut self, addr: &Address) -> bool {
+        let Some(idx) = bucket_index(&self.local_address, addr) else {
+            return false;
+        };
+        let Some(entry) = self.buckets[idx]
+            .iter_mut()
+            .find(|e| &e.peer.address == addr)
+        else {
+            return false;
+        };
+        entry.failed_probes = entry.failed_probes.saturating_add(1);
+        entry.failed_probes >= K_BUCKET_MAX_FAILURES
+    }
+
+    /// Explicitly removes `addr` from its bucket.
+    pub fn remove_peer(&mut self, addr: &Address) -> bool {
+        let Some(idx) = bucket_index(&self.local_address, addr) else {
+            return false;
+        };
+        let bucket = &mut self.buckets[idx];
+        let Some(pos) = bucket.iter().position(|e| &e.peer.address == addr) else {
+            return false;
+        };
+        bucket.remove(pos);
+        if bucket.is_empty() {
+            self.set_bucket_occupied(idx, false);
+        }
+        true
+    }
+
+    /// Removes all stale or unresponsive contacts across non-empty buckets as of `now`.
+    pub fn prune_stale_at(&mut self, now: Instant) -> usize {
+        let mut removed = 0usize;
+        for w in 0..4 {
+            let mut mask = self.non_empty_buckets[w];
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = w * 64 + bit;
+                let before = self.buckets[idx].len();
+                self.buckets[idx].retain(|e| {
+                    e.failed_probes < K_BUCKET_MAX_FAILURES
+                        && now.saturating_duration_since(e.last_seen) < K_BUCKET_STALE_AFTER
+                });
+                let after = self.buckets[idx].len();
+                removed += before - after;
+                if after == 0 {
+                    self.set_bucket_occupied(idx, false);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Returns the least-recently-seen contact in `bucket_idx`, suitable for periodic liveness pings.
+    pub fn lru_peer_in_bucket(&self, bucket_idx: usize) -> Option<PeerDescriptor> {
+        self.buckets
+            .get(bucket_idx)?
+            .first()
+            .map(|e| e.peer.clone())
+    }
+
+    fn collect_bucket_closest(
+        &self,
+        bucket_idx: usize,
+        target: &Address,
+        limit: usize,
+        out: &mut Vec<PeerDescriptor>,
+    ) {
+        let bucket = &self.buckets[bucket_idx];
+        if bucket.is_empty() || out.len() >= limit {
+            return;
+        }
+        let mut local: Vec<PeerDescriptor> = bucket.iter().map(|e| e.peer.clone()).collect();
+        local.sort_unstable_by_key(|p| xor_distance(&p.address, target));
+        let take = (limit - out.len()).min(local.len());
+        out.extend(local.into_iter().take(take));
+    }
+
+    /// Returns up to `limit` known peers closest in XOR metric to `target` by traversing ONLY
+    /// the non-empty buckets in exact XOR-nearest order (`O(K log K + limit)` instead of scanning
+    /// and sorting the entire routing table, `H-1`).
     pub fn closest_peers(&self, target: &Address, limit: usize) -> Vec<PeerDescriptor> {
         if limit == 0 {
             return Vec::new();
         }
-        let mut all = self.all_peers();
-        if all.len() > limit {
-            all.select_nth_unstable_by_key(limit, |p| xor_distance(&p.address, target));
-            all.truncate(limit);
+        let d = xor_distance(&self.local_address, target);
+        let d_words = [
+            u64::from_be_bytes(d[24..32].try_into().expect("8 bytes")),
+            u64::from_be_bytes(d[16..24].try_into().expect("8 bytes")),
+            u64::from_be_bytes(d[8..16].try_into().expect("8 bytes")),
+            u64::from_be_bytes(d[0..8].try_into().expect("8 bytes")),
+        ];
+
+        let mut out = Vec::with_capacity(limit.min(self.peer_count()));
+
+        // Phase 1: non-empty buckets where bit `b` of `local ^ target` is `1`, from MSB (255) down
+        // to LSB (0). Every peer in an earlier bucket has strictly smaller `peer ^ target`.
+        for w in (0..4).rev() {
+            let mut mask = self.non_empty_buckets[w] & d_words[w];
+            while mask != 0 && out.len() < limit {
+                let bit = 63 - mask.leading_zeros() as usize;
+                mask &= !(1u64 << bit);
+                let bucket_idx = w * 64 + bit;
+                self.collect_bucket_closest(bucket_idx, target, limit, &mut out);
+            }
+            if out.len() >= limit {
+                return out;
+            }
         }
-        all.sort_unstable_by_key(|p| xor_distance(&p.address, target));
-        all
+
+        // Phase 2: non-empty buckets where bit `b` of `local ^ target` is `0`, from LSB (0) up to
+        // MSB (255). Every peer here has strictly smaller `peer ^ target` than any later bucket.
+        for w in 0..4 {
+            let mut mask = self.non_empty_buckets[w] & !d_words[w];
+            while mask != 0 && out.len() < limit {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let bucket_idx = w * 64 + bit;
+                self.collect_bucket_closest(bucket_idx, target, limit, &mut out);
+            }
+            if out.len() >= limit {
+                return out;
+            }
+        }
+
+        out
     }
 
     pub fn all_peers(&self) -> Vec<PeerDescriptor> {
         let mut out = Vec::with_capacity(self.peer_count());
-        for b in &self.buckets {
-            out.extend_from_slice(b);
+        for w in 0..4 {
+            let mut mask = self.non_empty_buckets[w];
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = w * 64 + bit;
+                out.extend(self.buckets[idx].iter().map(|e| e.peer.clone()));
+            }
         }
         out
     }
@@ -346,18 +579,18 @@ mod tests {
         let local = Address::from_bytes([0x00; 32]);
         let mut dht = KademliaRoutingTable::new(local);
 
-        let p_near = PeerDescriptor {
-            address: Address::from_bytes([0x01; 32]),
-            static_x25519: [1; 32],
-            socket_addr: "127.0.0.1:9001".parse().unwrap(),
-        };
-        let p_far = PeerDescriptor {
-            address: Address::from_bytes([0xff; 32]),
-            static_x25519: [2; 32],
-            socket_addr: "127.0.0.1:9002".parse().unwrap(),
-        };
-        assert!(dht.upsert_peer(p_far));
-        assert!(dht.upsert_peer(p_near));
+        let p_near = PeerDescriptor::new(
+            Address::from_bytes([0x01; 32]),
+            [1; 32],
+            "127.0.0.1:9001".parse().unwrap(),
+        );
+        let p_far = PeerDescriptor::new(
+            Address::from_bytes([0xff; 32]),
+            [2; 32],
+            "127.0.0.1:9002".parse().unwrap(),
+        );
+        assert!(dht.upsert_peer(p_far.clone()));
+        assert!(dht.upsert_peer(p_near.clone()));
 
         let closest = dht.closest_peers(&local, 2);
         assert_eq!(closest[0].address, p_near.address);
@@ -374,11 +607,11 @@ mod tests {
             let mut id = [0u8; 32];
             id[0] = 0x80;
             id[31] = i;
-            let peer = PeerDescriptor {
-                address: Address::from_bytes(id),
-                static_x25519: [i; 32],
-                socket_addr: SocketAddr::from(([203, 0, i, 10 + i], 9501)),
-            };
+            let peer = PeerDescriptor::new(
+                Address::from_bytes(id),
+                [i; 32],
+                SocketAddr::from(([203, 0, i, 10 + i], 9501)),
+            );
             if public_dht.upsert_peer(peer) {
                 accepted_in_same_slash16 += 1;
             }
@@ -395,11 +628,7 @@ mod tests {
             id[0] = 0xc0;
             id[31] = i;
             let addr: SocketAddr = format!("[2001:4860:{i}::1]:9501").parse().unwrap();
-            let peer = PeerDescriptor {
-                address: Address::from_bytes(id),
-                static_x25519: [0x50 + i; 32],
-                socket_addr: addr,
-            };
+            let peer = PeerDescriptor::new(Address::from_bytes(id), [0x50 + i; 32], addr);
             if public_dht.upsert_peer(peer) {
                 accepted_v6 += 1;
             }
@@ -409,15 +638,15 @@ mod tests {
 
         let mut diverse_peer_id = [0u8; 32];
         diverse_peer_id[0] = 0x90;
-        let diverse_peer = PeerDescriptor {
-            address: Address::from_bytes(diverse_peer_id),
-            static_x25519: [0xaa; 32],
-            socket_addr: "149.112.112.7:9501".parse().unwrap(),
-        };
-        assert!(public_dht.upsert_peer(diverse_peer));
+        let diverse_peer = PeerDescriptor::new(
+            Address::from_bytes(diverse_peer_id),
+            [0xaa; 32],
+            "149.112.112.7:9501".parse().unwrap(),
+        );
+        assert!(public_dht.upsert_peer(diverse_peer.clone()));
         let mut hijacked = diverse_peer;
         hijacked.socket_addr = "203.0.99.99:9501".parse().unwrap();
-        assert!(!public_dht.upsert_peer(hijacked));
+        assert!(!public_dht.upsert_peer(hijacked.clone()));
         hijacked.socket_addr = "[::ffff:203.0.88.88]:9501".parse().unwrap();
         assert!(!public_dht.upsert_peer(hijacked));
 
@@ -426,11 +655,11 @@ mod tests {
             let mut id = [0u8; 32];
             id[0] = 0x80;
             id[31] = i;
-            let peer = PeerDescriptor {
-                address: Address::from_bytes(id),
-                static_x25519: [i; 32],
-                socket_addr: SocketAddr::from(([127, 0, 0, 1], 19_000 + i as u16)),
-            };
+            let peer = PeerDescriptor::new(
+                Address::from_bytes(id),
+                [i; 32],
+                SocketAddr::from(([127, 0, 0, 1], 19_000 + i as u16)),
+            );
             assert!(loopback_dht.upsert_peer(peer));
         }
         assert_eq!(loopback_dht.peer_count(), K_BUCKET_SIZE);
@@ -495,7 +724,7 @@ mod tests {
             assert!(!is_public_ip(&local.parse().unwrap()), "{local}");
         }
         for public in [
-            "203.0.113.11",
+            "1.1.1.1",
             "8.8.8.8",
             "100.63.255.254",
             "100.128.0.1",
@@ -515,5 +744,128 @@ mod tests {
             network_range(&"::ffff:127.0.0.1".parse().unwrap()),
             [4, 127, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn kademlia_bucket_evicts_unresponsive_and_stale_contacts_when_full_h1() {
+        let local = Address::from_bytes([0x00; 32]);
+        let mut dht = KademliaRoutingTable::new(local);
+        let t0 = Instant::now();
+
+        // Fill bucket 255 (`id[0] = 0x80`) with K_BUCKET_SIZE = 16 fresh peers at t0.
+        let mut addrs = Vec::new();
+        for i in 0..K_BUCKET_SIZE as u8 {
+            let mut id = [0u8; 32];
+            id[0] = 0x80;
+            id[31] = i;
+            let a = Address::from_bytes(id);
+            addrs.push(a);
+            assert!(dht.upsert_peer_at(
+                PeerDescriptor::new(
+                    a,
+                    [i; 32],
+                    SocketAddr::from(([127, 0, 0, 1], 20_000 + i as u16))
+                ),
+                t0 + Duration::from_secs(u64::from(i)),
+            ));
+        }
+        assert_eq!(dht.peer_count(), K_BUCKET_SIZE);
+
+        // Fresh bucket rejects newcomer when all 16 contacts are healthy & recent.
+        let mut newcomer1_id = [0u8; 32];
+        newcomer1_id[0] = 0x80;
+        newcomer1_id[31] = 0xfe;
+        let newcomer1 = PeerDescriptor::new(
+            Address::from_bytes(newcomer1_id),
+            [0xfe; 32],
+            "127.0.0.1:21001".parse().unwrap(),
+        );
+        assert!(!dht.upsert_peer_at(newcomer1.clone(), t0 + Duration::from_secs(30)));
+
+        // Mark peer 5 unresponsive (`K_BUCKET_MAX_FAILURES` failures) -> newcomer1 evicts peer 5!
+        for _ in 0..K_BUCKET_MAX_FAILURES - 1 {
+            assert!(!dht.record_peer_failure(&addrs[5]));
+        }
+        assert!(dht.record_peer_failure(&addrs[5]));
+        assert!(dht.upsert_peer_at(newcomer1.clone(), t0 + Duration::from_secs(31)));
+        assert!(dht.get_peer(&addrs[5]).is_none());
+        assert_eq!(dht.get_peer(&newcomer1.address), Some(newcomer1));
+        assert_eq!(dht.peer_count(), K_BUCKET_SIZE);
+
+        // Advance time past `K_BUCKET_STALE_AFTER`: refresh peer 0, leaving peer 1 as oldest stale.
+        let t_stale = t0 + K_BUCKET_STALE_AFTER + Duration::from_secs(2);
+        assert!(dht.mark_peer_seen_at(&addrs[0], t_stale));
+        let mut newcomer2_id = [0u8; 32];
+        newcomer2_id[0] = 0x80;
+        newcomer2_id[31] = 0xfd;
+        let newcomer2 = PeerDescriptor::new(
+            Address::from_bytes(newcomer2_id),
+            [0xfd; 32],
+            "127.0.0.1:21002".parse().unwrap(),
+        );
+        assert!(dht.upsert_peer_at(newcomer2.clone(), t_stale));
+        assert!(dht.get_peer(&addrs[0]).is_some(), "refreshed peer 0 stays");
+        assert!(
+            dht.get_peer(&addrs[1]).is_none(),
+            "oldest stale peer 1 evicted"
+        );
+        assert_eq!(dht.get_peer(&newcomer2.address), Some(newcomer2));
+    }
+
+    #[test]
+    fn closest_peers_xor_bucket_traversal_matches_brute_force_across_random_targets_h1() {
+        let local = Address::from_bytes(xcr_crypto::domain_hash("TEST.KAD.LOCAL", &[b"0"]).0);
+        let mut dht = KademliaRoutingTable::new(local);
+
+        // Insert peers spread across 64 distinct buckets (4 peers per bucket = 256 peers)
+        // spanning low, mid, and high XOR bit positions, plus extra random hashes.
+        for i in 0..256u32 {
+            let mut id = local.0;
+            let bit = ((i as usize / 4) * 4) % 256;
+            let byte = 31 - (bit / 8);
+            id[byte] ^= 1u8 << (bit % 8);
+            // Flip lower bits below `bit` to make 4 distinct addresses inside the same bucket.
+            let sub = (i % 4) as u8;
+            if bit >= 2 {
+                let lo_bit = bit - 1;
+                let lo_byte = 31 - (lo_bit / 8);
+                if (sub & 1) != 0 {
+                    id[lo_byte] ^= 1u8 << (lo_bit % 8);
+                }
+                let lo_bit2 = bit - 2;
+                let lo_byte2 = 31 - (lo_bit2 / 8);
+                if (sub & 2) != 0 {
+                    id[lo_byte2] ^= 1u8 << (lo_bit2 % 8);
+                }
+            }
+            let addr = Address::from_bytes(id);
+            let sock = SocketAddr::from(([127, 0, 0, 1], 10_000 + i as u16));
+            let _ = dht.upsert_peer(PeerDescriptor::new(addr, [i as u8; 32], sock));
+        }
+        assert!(dht.peer_count() > 200);
+
+        let all = dht.all_peers();
+        for t in 0..40u32 {
+            let target = if t == 0 {
+                local
+            } else {
+                Address::from_bytes(
+                    xcr_crypto::domain_hash("TEST.KAD.TARGET", &[&t.to_le_bytes()]).0,
+                )
+            };
+            for limit in [1usize, 5, 16, 25, 64, 500] {
+                let fast = dht.closest_peers(&target, limit);
+                let mut brute = all.clone();
+                brute.sort_unstable_by_key(|p| xor_distance(&p.address, &target));
+                brute.truncate(limit);
+
+                let fast_ids: Vec<Address> = fast.iter().map(|p| p.address).collect();
+                let brute_ids: Vec<Address> = brute.iter().map(|p| p.address).collect();
+                assert_eq!(
+                    fast_ids, brute_ids,
+                    "closest_peers mismatch for target {t}, limit {limit}"
+                );
+            }
+        }
     }
 }

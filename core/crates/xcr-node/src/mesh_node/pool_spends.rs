@@ -35,6 +35,13 @@
 //! Private payments: shielded-pool spends confirmed by committee vote in one round trip and
 //! settled at the epoch seal (`docs/CONSENSUS_PONC.md` §4.3.1).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure shielded-pool vote digests, anchor checks, seal-list judging, and
+//!   seal-ordered settlement delegate to `xcr_state_transition::pool_spends`; this module retains
+//!   local spend/status caching and durable WAL/vote-file orchestration.
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `pool_spend_votes.bin` (`XCRPSV01`) encoding and decoding
+//!   delegate to `xcr_state::disk_formats`.
+//!
 //! A member locks a spend's nullifiers and votes for it; votes worth a quorum certify it, and
 //! it is final. The seal of the epoch must list every spend its committee voted for: a member
 //! prevotes only for a seal whose list names every spend it voted for itself, and votes for no
@@ -44,16 +51,18 @@
 
 use super::*;
 
-use xcr_p2p::{MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS, SealPoolSpendList};
-use xcr_stark_circuits::pool::{NoteFrontier, anchor_key, digest_bytes};
-use xcr_stark_circuits::pool_tx::{PoolTx, note_bytes};
-use xcr_wal_store::{PqPoolFastState, pq_nullifier_key};
+use xcr_p2p::{MAX_SEAL_POOL_SPENDS, SealPoolSpendList};
+use xcr_stark_circuits::pool_tx::note_bytes;
+pub(super) use xcr_state::disk_formats::POOL_SPEND_VOTES_FILE;
+use xcr_state::disk_formats::{decode_pool_spend_votes, encode_pool_spend_votes};
+#[cfg(test)]
+pub(crate) use xcr_state_transition::pool_spends::{ListVerdict, POOL_ANCHOR_WINDOW};
+pub(crate) use xcr_state_transition::pool_spends::{
+    PoolSpend, PoolSpendOutcomes, is_fast_spend, member_vote_cap, pool_spend_vote_digest,
+};
+#[cfg(test)]
+use xcr_wal_store::PqPoolFastState;
 
-/// Seals whose note-tree roots a pool spend may prove against.
-pub(crate) const POOL_ANCHOR_WINDOW: usize = 32;
-/// The file in which a member records its pool-spend votes before signing them.
-pub(super) const POOL_SPEND_VOTES_FILE: &str = "pool_spend_votes.bin";
-const POOL_SPEND_VOTES_MAGIC: [u8; 8] = *b"XCRPSV01";
 /// Request ids of pool-spend votes this node collects have this bit set, so a vote reply is
 /// never taken for a payment's.
 pub(super) const POOL_REQUEST_BIT: u64 = 1 << 63;
@@ -66,130 +75,30 @@ const MAX_KEPT_OUTPUTS: usize = 4_096;
 /// Most seal pool-spend lists a node keeps for the active epoch.
 const MAX_KEPT_LISTS: usize = 16;
 
-/// What a pool-spend vote signs: the spend's transaction id, bound to the network and its
-/// genesis under its own domain, so a pool-spend vote never counts as a payment vote.
-pub(crate) fn pool_spend_vote_digest(chain: &ChainDomain, tx_id: &Hash32) -> Hash32 {
-    xcr_crypto::chain_domain_hash("XCR.POOL.SPEND_VOTE.V1", chain, &[tx_id.as_bytes()])
-}
-
-/// Most pool spends one member votes for in an epoch: the union of every member's votes then
-/// always fits one seal's list.
-pub(crate) fn member_vote_cap(max_committee_members: usize) -> usize {
-    MAX_SEAL_POOL_SPENDS / max_committee_members.max(1)
-}
-
-/// Whether a pool transaction goes through the fast path: it spends notes, takes nothing from
-/// an Account (a deposit stays a contract operation) and is no estate sweep.
-pub(crate) fn is_fast_spend(tx: &PoolTx) -> bool {
-    !tx.nullifiers.is_empty() && tx.deposit.is_none() && tx.legacy_sweep.is_none()
-}
-
-/// A pool transaction the fast path takes, with its id and nullifier keys.
-#[derive(Clone, Debug)]
-pub(crate) struct PoolSpend {
-    pub(crate) tx: PoolTx,
-    /// The transaction's canonical bytes.
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) id: Hash32,
-    pub(crate) nullifiers: Vec<Hash32>,
-}
-
-impl PoolSpend {
-    /// Reads a pool spend, refusing one the fast path does not take or that names a nullifier
-    /// twice.
-    pub(crate) fn decode(chain: &ChainDomain, bytes: &[u8]) -> Option<Self> {
-        let tx = PoolTx::from_bytes(bytes)?;
-        if !is_fast_spend(&tx) {
-            return None;
-        }
-        let nullifiers: Vec<Hash32> = tx
-            .nullifiers
-            .iter()
-            .map(|nf| pq_nullifier_key(&digest_bytes(nf)))
-            .collect();
-        if nullifiers.len() == 2 && nullifiers[0] == nullifiers[1] {
-            return None;
-        }
-        Some(Self {
-            id: tx.tx_id(chain),
-            bytes: tx.to_bytes(),
-            tx,
-            nullifiers,
-        })
-    }
-}
-
 /// The note-tree root as the ledger holds it now.
+#[cfg(test)]
 pub(crate) fn current_note_root(ledger: &PersistentLedger) -> Option<Hash32> {
-    let frontier = if ledger.pq_pool_frontier.is_empty() {
-        NoteFrontier::default()
-    } else {
-        NoteFrontier::from_bytes(&ledger.pq_pool_frontier)?
-    };
-    // The era being filled: eras roll over only when full, so the notes before the current
-    // tree's are a whole number of eras. Anchors are keyed by era as the pool keys its roots.
-    let era = (ledger.pq_pool_notes.len() as u64).saturating_sub(frontier.len()) >> 32;
-    Some(anchor_key(u32::try_from(era).ok()?, &frontier.root()))
+    xcr_state_transition::pool_spends::current_note_root(ledger)
 }
 
 /// The checks a member makes before it votes, and every node again when a seal applies the
-/// spend, against the ledger as the seal that opened the epoch left it: not recorded already,
-/// the fee, the turnstile, a root among `anchors`, nullifiers unspent and not frozen, the
-/// withdrawal's Account, and (with `verify_proof`) the proof.
+/// spend, against the ledger as the seal that opened the epoch left it.
 pub(crate) fn check_spend(
     chain: &ChainDomain,
     spend: &PoolSpend,
     ledger: &PersistentLedger,
-    min_fee_bits: u64,
+    min_fee_bits: u128,
     anchors: &[Hash32],
     verify_proof: bool,
 ) -> Result<(), &'static str> {
-    if ledger.spent_nullifiers.contains(&spend.id) {
-        return Err("pool spend already recorded");
-    }
-    // A deposit or a legacy sweep is a contract operation, whatever list names it: it never
-    // enters the pool through the fast path, so the deposit gate of the contract path holds.
-    if !is_fast_spend(&spend.tx) {
-        return Err("not a pool spend: deposits and legacy sweeps are contract operations");
-    }
-    if spend.tx.fee < min_fee_bits {
-        return Err("fee below the minimum");
-    }
-    let value_balance = spend.tx.value_balance().ok_or("amounts out of range")?;
-    if i128::from(ledger.pq_pool_balance.bits()) < i128::from(value_balance) {
-        return Err("turnstile: the pool doesn't hold that much");
-    }
-    if !anchors.contains(&anchor_key(spend.tx.era, &spend.tx.root)) {
-        return Err("the root it proves against is not a recent seal's (stale or unknown anchor)");
-    }
-    for nf in &spend.nullifiers {
-        if ledger.spent_nullifiers.contains(nf) {
-            return Err("double spend: nullifier already used");
-        }
-        if ledger.pq_pool_fast.is_frozen(nf) {
-            return Err("nullifier frozen: its owner signed two competing spends");
-        }
-    }
-    if let Some(w) = &spend.tx.withdrawal
-        && !ledger.accounts.contains_key(&w.to)
-    {
-        return Err("withdrawal recipient Pocket not found");
-    }
-    if verify_proof && spend.tx.verify_proof(chain).is_err() {
-        return Err("invalid spend proof");
-    }
-    Ok(())
-}
-
-/// A member's verdict on a seal's pool-spend list.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ListVerdict {
-    /// The member may vote for the seal.
-    Fine,
-    /// The member lacks these transactions (or certificates); it asks for them and waits.
-    Missing(Vec<Hash32>),
-    /// The member must not vote for the seal.
-    Refused(&'static str),
+    xcr_state_transition::pool_spends::check_spend(
+        chain,
+        spend,
+        ledger,
+        min_fee_bits,
+        anchors,
+        verify_proof,
+    )
 }
 
 /// What a node knows of pool spends: the spends it holds, their certificates, this member's own
@@ -234,7 +143,7 @@ impl PoolSpendBook {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(book),
             Err(e) => return Err(e),
         };
-        let Some((epoch, began, votes)) = decode_votes(&bytes) else {
+        let Some((epoch, began, votes)) = decode_pool_spend_votes(&bytes) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("corrupt {POOL_SPEND_VOTES_FILE} validator safety file"),
@@ -265,31 +174,14 @@ impl PoolSpendBook {
         spend: &PoolSpend,
         cap: usize,
     ) -> Result<(), &'static str> {
-        let (votes, began) = if self.votes_epoch == epoch {
-            (&self.my_votes, self.seal_began)
-        } else {
-            (&BTreeMap::new(), false)
-        };
-        if votes.contains_key(&spend.id) {
-            return if began {
-                Err("this epoch's seal vote has begun; send again in the next epoch")
-            } else {
-                Ok(())
-            };
-        }
-        if began {
-            return Err("this epoch's seal vote has begun; send again in the next epoch");
-        }
-        if votes.len() >= cap {
-            return Err("this member has voted for as many pool spends as an epoch allows");
-        }
-        for (other, nullifiers) in votes {
-            if nullifiers.iter().any(|nf| spend.nullifiers.contains(nf)) {
-                let _ = other;
-                return Err("a nullifier is locked to another spend");
-            }
-        }
-        Ok(())
+        xcr_state_transition::pool_spends::may_vote_pool_spend(
+            self.votes_epoch,
+            &self.my_votes,
+            self.seal_began,
+            epoch,
+            spend,
+            cap,
+        )
     }
 
     /// Records a vote for `spend` in `epoch`, on disk before the caller signs it.
@@ -321,7 +213,7 @@ impl PoolSpendBook {
             return Ok(());
         };
         let path = dir.join(POOL_SPEND_VOTES_FILE);
-        let bytes = encode_votes(self.votes_epoch, self.seal_began, &self.my_votes);
+        let bytes = encode_pool_spend_votes(self.votes_epoch, self.seal_began, &self.my_votes);
         xcr_durable_fs::replace_file_durably(&path, &bytes)
     }
 
@@ -408,97 +300,40 @@ impl PoolSpendBook {
         chain: &ChainDomain,
         epoch: EpochId,
         ledger: &PersistentLedger,
-        min_fee_bits: u64,
+        min_fee_bits: u128,
     ) -> SealPoolSpendList {
-        let anchors = &ledger.pq_pool_fast.anchors;
-        let mine = |id: &Hash32| self.votes_epoch == epoch && self.my_votes.contains_key(id);
-        let mut ranked: Vec<(u8, Hash32)> = self
-            .held
-            .values()
-            .filter(|(spend, _)| {
-                check_spend(chain, spend, ledger, min_fee_bits, anchors, false).is_ok()
-            })
-            .map(|(spend, _)| {
-                let rank = if mine(&spend.id) {
-                    0
-                } else if self.certs.contains_key(&spend.id) {
-                    1
-                } else {
-                    2
-                };
-                (rank, spend.id)
-            })
-            .collect();
-        ranked.sort();
-        let mut spends: Vec<Hash32> = ranked
-            .into_iter()
-            .take(MAX_SEAL_POOL_SPENDS)
-            .map(|(_, id)| id)
-            .collect();
-        spends.sort();
-        let mut releases: Vec<Hash32> = self
-            .certs
-            .iter()
-            .filter(|(id, cert)| {
-                self.held
-                    .get(*id)
-                    .is_some_and(|(spend, _)| releasable(spend, cert, &ledger.pq_pool_fast))
-            })
-            .map(|(id, _)| *id)
-            .take(MAX_SEAL_POOL_RELEASES)
-            .collect();
-        releases.sort();
-        SealPoolSpendList { spends, releases }
+        xcr_state_transition::pool_spends::build_seal_pool_spend_list(
+            chain,
+            epoch,
+            ledger,
+            min_fee_bits,
+            self.votes_epoch,
+            &self.my_votes,
+            self.held.values().map(|(spend, _)| spend),
+            &self.certs,
+            |id| self.held.get(id).map(|(spend, _)| spend),
+        )
     }
 
     /// A member's verdict on the pool-spend list of a seal for `epoch`: it must name every spend
     /// the member voted for in that epoch, and the member must hold every listed transaction
     /// and a certificate for every release.
+    #[cfg(test)]
     pub(crate) fn judge_list(
         &self,
         epoch: EpochId,
         list: &SealPoolSpendList,
         frozen: &PqPoolFastState,
     ) -> ListVerdict {
-        if !list.is_well_formed() {
-            return ListVerdict::Refused("malformed pool-spend list");
-        }
-        if self.votes_epoch == epoch {
-            for id in self.my_votes.keys() {
-                if list.spends.binary_search(id).is_err()
-                    && list.releases.binary_search(id).is_err()
-                {
-                    return ListVerdict::Refused(
-                        "the seal leaves out a pool spend this member voted for",
-                    );
-                }
-            }
-        }
-        let mut missing: Vec<Hash32> = list
-            .spends
-            .iter()
-            .chain(&list.releases)
-            .filter(|id| !self.held.contains_key(*id))
-            .copied()
-            .collect();
-        for id in &list.releases {
-            match (self.held.get(id), self.certs.get(id)) {
-                (Some((spend, _)), Some(cert)) => {
-                    if !releasable(spend, cert, frozen) {
-                        return ListVerdict::Refused("a release has no certificate from its epoch");
-                    }
-                }
-                (Some(_), None) => missing.push(*id),
-                (None, _) => {}
-            }
-        }
-        if missing.is_empty() {
-            ListVerdict::Fine
-        } else {
-            missing.sort();
-            missing.dedup();
-            ListVerdict::Missing(missing)
-        }
+        xcr_state_transition::pool_spends::judge_pool_spend_list(
+            self.votes_epoch,
+            &self.my_votes,
+            epoch,
+            list,
+            frozen,
+            |id| self.held.get(id).map(|(spend, _)| spend),
+            |id| self.certs.get(id),
+        )
     }
 
     /// The listed transactions this node does not hold.
@@ -550,67 +385,6 @@ impl PoolSpendBook {
     }
 }
 
-/// Whether `cert` releases the frozen spend `spend`: each of its nullifiers is frozen with the
-/// spend among the competitors, in the epoch the certificate is from.
-fn releasable(spend: &PoolSpend, cert: &QuorumCertificate, fast: &PqPoolFastState) -> bool {
-    spend.nullifiers.iter().all(|nf| {
-        fast.frozen_candidates(nf)
-            .is_some_and(|(epoch, candidates)| {
-                epoch == cert.epoch && candidates.contains(&spend.id)
-            })
-    })
-}
-
-fn encode_votes(epoch: EpochId, began: bool, votes: &BTreeMap<Hash32, Vec<Hash32>>) -> Vec<u8> {
-    let mut out = POOL_SPEND_VOTES_MAGIC.to_vec();
-    out.extend_from_slice(&epoch.0.to_le_bytes());
-    out.push(u8::from(began));
-    out.extend_from_slice(&(votes.len() as u32).to_le_bytes());
-    for (id, nullifiers) in votes {
-        out.extend_from_slice(id.as_bytes());
-        out.push(nullifiers.len() as u8);
-        for nf in nullifiers {
-            out.extend_from_slice(nf.as_bytes());
-        }
-    }
-    let check = xcr_crypto::domain_hash("XCR.NODE.POOL_SPEND_VOTES.V1", &[&out]);
-    out.extend_from_slice(check.as_bytes());
-    out
-}
-
-type RecordedVotes = (EpochId, bool, BTreeMap<Hash32, Vec<Hash32>>);
-
-fn decode_votes(bytes: &[u8]) -> Option<RecordedVotes> {
-    let (body, check) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-    if xcr_crypto::domain_hash("XCR.NODE.POOL_SPEND_VOTES.V1", &[body]).as_bytes() != check {
-        return None;
-    }
-    let rest = body.strip_prefix(&POOL_SPEND_VOTES_MAGIC)?;
-    let take32 = |b: &[u8], at: usize| -> Option<Hash32> {
-        Some(Hash32::from_bytes(b.get(at..at + 32)?.try_into().ok()?))
-    };
-    let epoch = EpochId(u64::from_le_bytes(rest.get(0..8)?.try_into().ok()?));
-    let began = *rest.get(8)? != 0;
-    let count = u32::from_le_bytes(rest.get(9..13)?.try_into().ok()?) as usize;
-    let mut at = 13;
-    let mut votes = BTreeMap::new();
-    for _ in 0..count {
-        let id = take32(rest, at)?;
-        let n = *rest.get(at + 32)? as usize;
-        at += 33;
-        let mut nullifiers = Vec::with_capacity(n);
-        for _ in 0..n {
-            nullifiers.push(take32(rest, at)?);
-            at += 32;
-        }
-        votes.insert(id, nullifiers);
-    }
-    Some((epoch, began, votes))
-}
-
-/// What applying a seal's pool spends did to each listed spend.
-pub(crate) type PoolSpendOutcomes = Vec<(Hash32, u8)>;
-
 /// Applies the pool spends a seal for `epoch` lists, before its contract operations: releases
 /// first, then each listed spend in order, every one checked again against the anchors as they
 /// stood before the seal. Spends of one nullifier that more than one valid listed spend uses
@@ -623,130 +397,40 @@ pub(crate) fn apply_seal_pool_spends(
     list: &SealPoolSpendList,
     lookup: &dyn Fn(&Hash32) -> Option<PoolSpend>,
     ledger: &mut PersistentLedger,
-    stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
-    data_dir: Option<&Path>,
-    unsettled_fee_bits: &mut i64,
+    _stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
+    _data_dir: Option<&Path>,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<PoolSpendOutcomes> {
-    let min_fee_bits = rules.min_base_fee_bits;
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-        let mut outcomes = Vec::new();
-        let anchors = ledger.pq_pool_fast.anchors.clone();
-        let mut fast = ledger.pq_pool_fast.clone();
-        // Releases: a frozen spend with a certificate from the epoch it was frozen in. At most
-        // one competitor can have one; the members that voted for the seal checked it.
-        for id in &list.releases {
-            let Some(spend) = lookup(id) else {
-                outcomes.push((*id, xcr_p2p::POOL_SPEND_REFUSED));
-                continue;
-            };
-            let candidate = spend.nullifiers.iter().all(|nf| {
-                fast.frozen_candidates(nf)
-                    .is_some_and(|(_, candidates)| candidates.contains(id))
-            });
-            if !candidate || spend.tx.verify_proof(chain).is_err() {
-                outcomes.push((*id, xcr_p2p::POOL_SPEND_REFUSED));
-                continue;
-            }
-            // Thaw its nullifiers, then apply it as any pool transaction against the roots the
-            // tree has had (its root was an anchor when it was frozen).
-            fast.frozen
-                .retain(|(nf, _, _)| !spend.nullifiers.contains(nf));
-            ledger.append_nosync(fast.to_record())?;
-            let (answer, applied, _) = crate::pq_pool::apply_decoded_pool_tx(
-                chain,
-                &spend.tx,
-                ledger,
-                stealth_announcements,
-                data_dir,
-                unsettled_fee_bits,
-                rules,
-                crate::pq_pool::RootCheck::AnyKnown,
-                true,
-            )?;
-            let _ = answer;
-            outcomes.push((
-                *id,
-                if applied {
-                    xcr_p2p::POOL_SPEND_SETTLED
-                } else {
-                    xcr_p2p::POOL_SPEND_REFUSED
-                },
-            ));
+        let applied = xcr_state_transition::pool_spends::apply_sealed_pool_spends(
+            chain, epoch, list, lookup, ledger, rules,
+        )
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupted pq_pool_frontier in ledger",
+            )
+        })?;
+        for rec in applied.records {
+            ledger.append_nosync(rec)?;
         }
-        // The listed spends that pass every check against the ledger before the seal.
-        let mut valid: Vec<PoolSpend> = Vec::with_capacity(list.spends.len());
-        for id in &list.spends {
-            match lookup(id) {
-                Some(spend)
-                    if check_spend(chain, &spend, ledger, min_fee_bits, &anchors, true).is_ok() =>
-                {
-                    valid.push(spend);
-                }
-                _ => outcomes.push((*id, xcr_p2p::POOL_SPEND_REFUSED)),
-            }
+        for split in applied.fees {
+            crate::add_unsettled_fee(unsettled_fee_bits, &split);
         }
-        let mut uses: BTreeMap<Hash32, usize> = BTreeMap::new();
-        for spend in &valid {
-            for nf in &spend.nullifiers {
-                *uses.entry(*nf).or_default() += 1;
-            }
-        }
-        let mut newly_frozen = Vec::new();
-        for spend in &valid {
-            if spend.nullifiers.iter().any(|nf| uses[nf] > 1) {
-                for nf in &spend.nullifiers {
-                    newly_frozen.push((*nf, epoch, spend.id));
-                }
-                outcomes.push((spend.id, xcr_p2p::POOL_SPEND_FROZEN));
-                continue;
-            }
-            let (_, applied, _) = crate::pq_pool::apply_decoded_pool_tx(
-                chain,
-                &spend.tx,
-                ledger,
-                stealth_announcements,
-                data_dir,
-                unsettled_fee_bits,
-                rules,
-                crate::pq_pool::RootCheck::Anchors(&anchors),
-                true,
-            )?;
-            outcomes.push((
-                spend.id,
-                if applied {
-                    xcr_p2p::POOL_SPEND_SETTLED
-                } else {
-                    xcr_p2p::POOL_SPEND_REFUSED
-                },
-            ));
-        }
-        if !newly_frozen.is_empty() {
-            fast.frozen.extend(newly_frozen);
-            fast.frozen.sort();
-            fast.frozen.dedup();
-            fast.frozen.truncate(xcr_wal_store::MAX_PQ_POOL_FROZEN_ROWS);
-        }
-        if fast != ledger.pq_pool_fast {
-            ledger.append_nosync(fast.to_record())?;
-        }
-        Ok(outcomes)
+        Ok(applied.outcomes)
     })
 }
 
 /// After a seal, records the note-tree root as the newest anchor and drops the oldest beyond
 /// [`POOL_ANCHOR_WINDOW`].
 pub(crate) fn record_seal_anchor(ledger: &mut PersistentLedger) -> io::Result<()> {
-    let Some(root) = current_note_root(ledger) else {
-        return Err(io::Error::new(
+    let rec = xcr_state_transition::pool_spends::record_seal_anchor(ledger).map_err(|_| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             "corrupted pq_pool_frontier in ledger",
-        ));
-    };
-    let mut fast = ledger.pq_pool_fast.clone();
-    fast.anchors.push(root);
-    let excess = fast.anchors.len().saturating_sub(POOL_ANCHOR_WINDOW);
-    fast.anchors.drain(..excess);
-    ledger.append_nosync(fast.to_record())?;
+        )
+    })?;
+    ledger.append_nosync(rec)?;
     Ok(())
 }

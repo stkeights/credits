@@ -50,16 +50,16 @@ use xcr_cli::silent_sos::{
 use xcr_cli::vault::fetch_vault_state;
 use xcr_cli::{cli_sidecar_path, load_wallet_seed};
 
-use super::{CliOpts, fail};
+use super::{CliOpts, clean_term, fail};
 
 /// The decoy's seed, from the wallet password and `--duress-pin`.
 fn decoy(opts: &CliOpts) -> [u8; 32] {
-    let raw = std::fs::read(opts.wallet_path.path())
+    let mut raw = xcr_cli::duress_pin::read_wallet_file(opts.wallet_path.path())
         .unwrap_or_else(|e| fail(&format!("could not read the wallet file: {e}")));
-    let password = opts
-        .wallet_path
-        .passphrase_for(&raw)
-        .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
+    let password_res = opts.wallet_path.passphrase_for(&raw);
+    xcr_secrets::zeroize_vec(&mut raw);
+    let password =
+        password_res.unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
     decoy_seed_for_setup(&opts.wallet_path, password, &opts.duress_pin).unwrap_or_else(|e| fail(&e))
 }
 
@@ -112,7 +112,7 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
             xcr_sdk::owner_only::write_owner_only_file(out, text.as_bytes())
                 .unwrap_or_else(|e| fail(&format!("could not write {}: {e}", out.display())));
             let g = done.guardian;
-            println!("Guardian       : {}", g.label);
+            println!("Guardian       : {}", clean_term(&g.label));
             println!(
                 "Decoy vault    : {}",
                 xcr_sdk::hex_encode(done.vault_owner.as_bytes())
@@ -138,7 +138,8 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
                         held.format_display()
                     ),
                     Err(e) => println!(
-                        "Courier        : not filled ({e}) Run `xcr-cli sos-fund --duress-pin <PIN>`."
+                        "Courier        : not filled ({}) Run `xcr-cli sos-fund --duress-pin <PIN>`.",
+                        clean_term(&e)
                     ),
                 }
             }
@@ -188,21 +189,22 @@ pub(crate) fn cmd_sos_status(opts: &CliOpts) {
                 );
             }
         }
-        Err(e) => println!("Courier        : unknown ({e})"),
+        Err(e) => println!("Courier        : unknown ({})", clean_term(&e)),
     }
     let newest_queued = fetch_vault_state(opts.node_addr, &vault)
         .ok()
         .and_then(|v| v.pending.iter().map(|(id, ..)| *id).max());
     for g in &kit.guardians {
         let last = g.first_ticket + u64::from(g.tickets) - 1;
+        let label = clean_term(&g.label);
         println!(
             "Guardian       : {} (can cancel withdrawals #{} to #{})",
-            g.label, g.first_ticket, last
+            label, g.first_ticket, last
         );
         if newest_queued.is_some_and(|id| id >= last) {
             println!(
                 "Warning        : the decoy vault has reached withdrawal #{last}. Remove {} and enrol them again with --first-id {}.",
-                g.label,
+                label,
                 last + 1
             );
         }
@@ -262,7 +264,7 @@ pub(crate) fn cmd_sos_remove(opts: &CliOpts) {
         &opts.group_name,
     ) {
         Ok(g) => {
-            println!("Removed        : {}", g.label);
+            println!("Removed        : {}", clean_term(&g.label));
             println!(
                 "Note           : they are no longer told, but the cancellations they hold (#{} to #{}) still work until the decoy vault has passed those numbers.",
                 g.first_ticket,
@@ -284,9 +286,10 @@ pub(crate) fn cmd_sos_drill(opts: &CliOpts) {
     ) {
         Ok(sent) => {
             for (name, outcome) in sent {
+                let safe_name = clean_term(&name);
                 match outcome {
-                    Ok(()) => println!("Drill sent     : {name}"),
-                    Err(e) => println!("Drill failed   : {name} ({e})"),
+                    Ok(()) => println!("Drill sent     : {safe_name}"),
+                    Err(e) => println!("Drill failed   : {safe_name} ({})", clean_term(&e)),
                 }
             }
             println!("Next           : each guardian's next `sos-watch` should report a drill.");
@@ -309,7 +312,7 @@ pub(crate) fn cmd_sos_guard_add(opts: &CliOpts) {
         opts.now_unix,
     ) {
         Ok(ward) => {
-            println!("Now guarding   : {}", ward.label);
+            println!("Now guarding   : {}", clean_term(&ward.label));
             println!(
                 "Their vault    : {}",
                 xcr_sdk::hex_encode(ward.owner().as_bytes())
@@ -335,7 +338,7 @@ pub(crate) fn cmd_sos_guard_list(opts: &CliOpts) {
     for w in &book.wards {
         println!(
             "Guarding       : {} ({}, {} cancellation(s))",
-            w.label,
+            clean_term(&w.label),
             w.owner().short_hex(),
             w.tickets.len()
         );
@@ -344,7 +347,7 @@ pub(crate) fn cmd_sos_guard_list(opts: &CliOpts) {
         let name = book
             .ward(&a.owner)
             .map_or_else(|| a.owner.short_hex(), |w| w.label.clone());
-        println!("Alert          : {}", describe_alert(&name, a));
+        println!("Alert          : {}", clean_term(&describe_alert(&name, a)));
     }
 }
 
@@ -356,7 +359,7 @@ pub(crate) fn cmd_sos_guard_remove(opts: &CliOpts) {
         &seed,
         &opts.group_name,
     ) {
-        Ok(w) => println!("No longer guarding: {}", w.label),
+        Ok(w) => println!("No longer guarding: {}", clean_term(&w.label)),
         Err(e) => fail(&e),
     }
 }
@@ -375,13 +378,23 @@ pub(crate) fn cmd_sos_watch(opts: &CliOpts) {
     ) {
         Ok(report) => {
             for (name, alert) in &report.new_alerts {
-                println!("New            : {}", describe_alert(name, alert));
+                println!(
+                    "New            : {}",
+                    clean_term(&describe_alert(name, alert))
+                );
             }
             for (name, alert) in &report.updated {
-                println!("Update         : {}", describe_alert(name, alert));
+                println!(
+                    "Update         : {}",
+                    clean_term(&describe_alert(name, alert))
+                );
             }
             for (name, alert, why) in &report.waiting {
-                println!("Waiting        : {} ({why})", describe_alert(name, alert));
+                println!(
+                    "Waiting        : {} ({})",
+                    clean_term(&describe_alert(name, alert)),
+                    clean_term(why)
+                );
             }
             if report.forged > 0 {
                 println!(

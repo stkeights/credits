@@ -36,177 +36,138 @@
 //!
 //! Tracks quorum-certified `EpochStateHeader` transitions from `Genesis (0 XCR)` and verifies
 //! compact `O(log2 N)` `StateInclusionProof`s so mobile and browser wallets never trust RPC nodes.
+//!
+//! All header verification, genesis seal derivation, and `XCR.MESH.COMMITTEE.V1` commitment logic
+//! delegate directly to [`xcr_epoch_kernel::LightClientVerifier`]. `MobileLightClient`
+//! intentionally does **not** implement `Default`: production networks (`Mainnet`, `TestnetBeta`)
+//! require an explicit non-zero pinned Epoch-1 `expected_committee_root` via
+//! [`MobileLightClient::for_network`], [`MobileLightClient::from_pinned_genesis`], or
+//! [`MobileLightClient::from_pinned_genesis_for_chain`]. Only local devnets/tests may call
+//! [`MobileLightClient::new_unpinned_for_devnet`].
 
-use xcr_consensus::QuorumCommittee;
-use xcr_crypto::{PublicKey, domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
+use core::ops::{Deref, DerefMut};
+
+use xcr_consensus::{NetworkProfile, QuorumCommittee};
+use xcr_primitives::{ChainDomain, Hash32};
 use xcr_state::{EpochStateHeader, StateInclusionProof, StateLeaf, SuccinctEpochProof};
 
-/// Verification failures raised by `MobileLightClient`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LightClientError {
-    EpochOverflow,
-    NonSequentialEpoch { expected: EpochId, actual: EpochId },
-    BrokenParentHeaderLink,
-    BrokenParentStateRoot,
-    BrokenCommitteeContinuity { expected: Hash32, actual: Hash32 },
-    InvalidEpochTransitionProof,
-}
+pub use xcr_epoch_kernel::{LightClientError, LightClientVerifier};
 
-/// Ultra-lightweight client verifier (~200 bytes in memory) suitable for phones, NFC cards, and WASM.
+/// Ultra-lightweight client verifier (~200 bytes in memory) suitable for phones, NFC cards, and
+/// WASM, delegating all consensus verification to [`LightClientVerifier`].
+///
+/// Intentionally does **not** implement `Default` so production wallets can never silently boot
+/// without a pinned Epoch-1 committee root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MobileLightClient {
-    pub latest_epoch: EpochId,
-    pub latest_header_hash: Hash32,
-    pub latest_state_root: Hash32,
-    pub inductive_chain_seal: Hash32,
-    pub circulating_supply: Amount,
-    pub expected_committee_root: Option<Hash32>,
-    pub verified_headers_bytes: usize,
+    inner: LightClientVerifier,
 }
 
-impl Default for MobileLightClient {
-    fn default() -> Self {
-        Self::from_genesis()
+impl Deref for MobileLightClient {
+    type Target = LightClientVerifier;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for MobileLightClient {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl From<LightClientVerifier> for MobileLightClient {
+    #[inline]
+    fn from(inner: LightClientVerifier) -> Self {
+        Self { inner }
     }
 }
 
 impl MobileLightClient {
-    /// Initializes at Constitutional Fair-Launch Genesis (`Epoch 0`, `Supply == 0.000000 XCR`).
-    pub fn from_genesis() -> Self {
-        Self {
-            latest_epoch: EpochId(0),
-            latest_header_hash: Hash32::ZERO,
-            latest_state_root: Hash32::ZERO,
-            inductive_chain_seal: domain_hash("XCR.LIGHT.GENESIS_SEAL.V1", &[]),
-            circulating_supply: Amount::ZERO,
-            expected_committee_root: None,
-            verified_headers_bytes: 0,
-        }
+    /// Initializes at Constitutional Fair-Launch Genesis (`Epoch 0`, `0 XCR`) with a mandatory
+    /// non-zero `expected_committee_root` for Epoch 1 (`XCR.LIGHT.GENESIS_SEAL.V1`).
+    pub fn from_pinned_genesis(expected_committee_root: Hash32) -> Result<Self, LightClientError> {
+        LightClientVerifier::from_pinned_genesis(expected_committee_root).map(Self::from)
     }
 
-    /// Initializes at Genesis for `chain`, pinning the expected Epoch-1 committee root so no
-    /// untrusted RPC can bootstrap the client onto a forged validator committee.
-    ///
-    /// Rejects `Hash32::ZERO` because an unpinned committee root would defeat continuity.
+    /// Initializes at Genesis for `chain` (`XCR.LIGHT.GENESIS_SEAL.V2`), pinning the mandatory
+    /// non-zero Epoch-1 `expected_committee_root` so no untrusted RPC can bootstrap the client
+    /// onto a forged validator committee or cross-chain replay headers.
+    pub fn from_pinned_genesis_for_chain(
+        chain: &ChainDomain,
+        expected_committee_root: Hash32,
+    ) -> Result<Self, LightClientError> {
+        LightClientVerifier::from_pinned_genesis_for_chain(chain, expected_committee_root)
+            .map(Self::from)
+    }
+
+    /// Compatibility alias for [`Self::from_pinned_genesis_for_chain`].
     pub fn from_genesis_with_committee_root(
         chain: &ChainDomain,
         genesis_committee_root: Hash32,
     ) -> Result<Self, LightClientError> {
-        if genesis_committee_root == Hash32::ZERO {
-            return Err(LightClientError::BrokenCommitteeContinuity {
-                expected: Hash32::ZERO,
-                actual: Hash32::ZERO,
-            });
-        }
-        Ok(Self {
-            latest_epoch: EpochId(0),
-            latest_header_hash: Hash32::ZERO,
-            latest_state_root: Hash32::ZERO,
-            inductive_chain_seal: domain_hash(
-                "XCR.LIGHT.GENESIS_SEAL.V2",
-                &[chain.chain_id.as_bytes(), chain.genesis_hash.as_bytes()],
-            ),
-            circulating_supply: Amount::ZERO,
-            expected_committee_root: Some(genesis_committee_root),
-            verified_headers_bytes: 0,
-        })
+        Self::from_pinned_genesis_for_chain(chain, genesis_committee_root)
     }
 
-    /// Canonical `XCR.MESH.COMMITTEE.V1` commitment matching `EpochStateHeader::next_committee_root`.
+    /// Network-enforced constructor:
+    /// - On [`NetworkProfile::Mainnet`] and [`NetworkProfile::TestnetBeta`], strictly requires
+    ///   `Some(non_zero_root)` and returns [`LightClientError::UnpinnedGenesisDisallowed`] when
+    ///   `None` is passed.
+    /// - On [`NetworkProfile::LocalDevnet`], pins `root` when provided or falls back to
+    ///   [`Self::new_unpinned_for_devnet`] when `None`.
+    pub fn for_network(
+        network: NetworkProfile,
+        expected_committee_root: Option<Hash32>,
+    ) -> Result<Self, LightClientError> {
+        LightClientVerifier::for_network(network, expected_committee_root).map(Self::from)
+    }
+
+    /// Explicit unpinned constructor strictly for ephemeral local devnets and unit tests.
+    ///
+    /// **NEVER** use on Mainnet or TestnetBeta: without a pinned Epoch-1 committee root, an
+    /// untrusted RPC can bootstrap the client onto a rogue self-signed committee.
+    pub fn new_unpinned_for_devnet() -> Self {
+        Self {
+            inner: LightClientVerifier::new_unpinned_for_devnet(),
+        }
+    }
+
+    /// Returns a reference to the underlying protocol [`LightClientVerifier`].
+    #[inline]
+    pub const fn verifier(&self) -> &LightClientVerifier {
+        &self.inner
+    }
+
+    /// Consumes this wrapper and returns the underlying protocol [`LightClientVerifier`].
+    #[inline]
+    pub fn into_verifier(self) -> LightClientVerifier {
+        self.inner
+    }
+
+    /// Returns `true` iff this client currently pins a non-empty expected committee root.
+    #[inline]
+    pub const fn is_pinned(&self) -> bool {
+        self.inner.is_pinned()
+    }
+
+    /// Canonical `XCR.MESH.COMMITTEE.V1` commitment matching `EpochStateHeader::next_committee_root`,
+    /// delegated to [`LightClientVerifier::committee_root`].
     pub fn committee_root(committee: &QuorumCommittee) -> Hash32 {
-        let members = committee.members();
-        let mut bytes = Vec::with_capacity(members.len() * 73);
-        for m in members {
-            bytes.extend_from_slice(m.address.as_bytes());
-            bytes.push(m.public_key.scheme as u8);
-            bytes.extend_from_slice(m.public_key.merkle_root.as_bytes());
-            bytes.extend_from_slice(&m.weight.to_le_bytes());
-        }
-        domain_hash(
-            "XCR.MESH.COMMITTEE.V1",
-            &[
-                &committee.epoch.0.to_le_bytes(),
-                &(members.len() as u32).to_le_bytes(),
-                &bytes,
-            ],
-        )
+        LightClientVerifier::committee_root(committee)
     }
 
-    /// Verifies a `188-byte` `EpochStateHeader` + `SuccinctEpochProof` against `committee`
-    /// and advances the mobile client's trusted state root without downloading epoch transactions.
+    /// Verifies an [`EpochStateHeader`] + [`SuccinctEpochProof`] against `committee` and advances
+    /// the mobile client's trusted state root without downloading epoch transactions.
     pub fn verify_and_advance(
         &mut self,
         header: &EpochStateHeader,
         proof: &SuccinctEpochProof,
         committee: &QuorumCommittee,
     ) -> Result<(), LightClientError> {
-        let next_epoch = self
-            .latest_epoch
-            .0
-            .checked_add(1)
-            .ok_or(LightClientError::EpochOverflow)?;
-        let expected_epoch = EpochId(next_epoch);
-        if header.epoch != expected_epoch {
-            return Err(LightClientError::NonSequentialEpoch {
-                expected: expected_epoch,
-                actual: header.epoch,
-            });
-        }
-        if committee.epoch != header.epoch {
-            return Err(LightClientError::NonSequentialEpoch {
-                expected: header.epoch,
-                actual: committee.epoch,
-            });
-        }
-        if header.prev_header_hash != self.latest_header_hash {
-            return Err(LightClientError::BrokenParentHeaderLink);
-        }
-        if header.prev_state_root != self.latest_state_root {
-            return Err(LightClientError::BrokenParentStateRoot);
-        }
-        let actual_committee_root = Self::committee_root(committee);
-        if let Some(expected) = self.expected_committee_root
-            && actual_committee_root != expected
-        {
-            return Err(LightClientError::BrokenCommitteeContinuity {
-                expected,
-                actual: actual_committee_root,
-            });
-        }
-        if header.next_committee_root == Hash32::ZERO {
-            return Err(LightClientError::BrokenCommitteeContinuity {
-                expected: actual_committee_root,
-                actual: Hash32::ZERO,
-            });
-        }
-
-        let dir: Vec<(Address, PublicKey, u64)> = committee
-            .members()
-            .iter()
-            .map(|m| (m.address, m.public_key, m.weight))
-            .collect();
-
-        if !proof.verify_transition(
-            &self.inductive_chain_seal,
-            self.circulating_supply,
-            header,
-            &dir,
-            committee.quorum_threshold(),
-        ) {
-            return Err(LightClientError::InvalidEpochTransitionProof);
-        }
-
-        self.latest_epoch = header.epoch;
-        self.latest_header_hash = header.header_hash();
-        self.latest_state_root = header.new_state_root;
-        self.inductive_chain_seal = proof.inductive_chain_seal;
-        self.circulating_supply = header.circulating_supply;
-        self.expected_committee_root = Some(header.next_committee_root);
-        self.verified_headers_bytes = self
-            .verified_headers_bytes
-            .saturating_add(EpochStateHeader::WIRE_LEN);
-        Ok(())
+        self.inner.verify_and_advance(header, proof, committee)
     }
 
     /// Cryptographically verifies a wallet's `balance` and `nonce` against `self.latest_state_root`.
@@ -215,7 +176,7 @@ impl MobileLightClient {
         leaf: &StateLeaf,
         inclusion_proof: &StateInclusionProof,
     ) -> bool {
-        inclusion_proof.verify(leaf, &self.latest_state_root)
+        self.inner.verify_my_account(leaf, inclusion_proof)
     }
 }
 
@@ -223,18 +184,16 @@ impl MobileLightClient {
 mod tests {
     use super::*;
     use xcr_consensus::QuorumMember;
-    use xcr_crypto::{Keypair, Scalar, SignatureScheme};
+    use xcr_crypto::{Keypair, PublicKey, Scalar, SignatureScheme};
+    use xcr_primitives::{Address, Amount, EpochId};
     use xcr_state::AuthenticatedStateTree;
 
-    #[test]
-    fn mobile_light_client_syncs_in_188_bytes_and_rejects_lying_rpc() {
-        let mut mobile = MobileLightClient::from_genesis();
-
-        let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [1; 32]);
-        let v2 = Keypair::from_seed(SignatureScheme::Ed25519, [2; 32]);
-        let v3 = Keypair::from_seed(SignatureScheme::Ed25519, [3; 32]);
+    fn mk_committee(epoch: u64, base_seed: u8) -> (QuorumCommittee, Vec<(Address, Keypair)>) {
+        let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [base_seed; 32]);
+        let v2 = Keypair::from_seed(SignatureScheme::Ed25519, [base_seed + 1; 32]);
+        let v3 = Keypair::from_seed(SignatureScheme::Ed25519, [base_seed + 2; 32]);
         let committee = QuorumCommittee::new(
-            EpochId(1),
+            EpochId(epoch),
             vec![
                 QuorumMember {
                     address: v1.address(),
@@ -256,16 +215,32 @@ mod tests {
                 },
             ],
         );
-        let mut signers = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
+        let signers = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
+        (committee, signers)
+    }
+
+    #[test]
+    fn mobile_light_client_syncs_in_204_bytes_and_rejects_lying_rpc() {
+        let (committee, mut signers) = mk_committee(1, 1);
+        let c1_root = MobileLightClient::committee_root(&committee);
+        assert_eq!(c1_root, LightClientVerifier::committee_root(&committee));
+
+        let mut mobile = MobileLightClient::from_pinned_genesis(c1_root).unwrap();
+        assert!(mobile.is_pinned());
 
         let alice = Address::from_bytes([0xaa; 32]);
         let tree = AuthenticatedStateTree::build(vec![StateLeaf {
             address: alice,
+            public_key: PublicKey {
+                scheme: SignatureScheme::Ed25519,
+                merkle_root: Hash32::ZERO,
+            },
             balance: Amount::from_credits(100).unwrap(),
             nonce: 0,
             daily_limit: Amount::from_credits(250).unwrap(),
             daily_spent: Amount::ZERO,
             current_day: 0,
+            last_touched_epoch: EpochId(0),
             key_record_commitment: Hash32::ZERO,
         }]);
 
@@ -293,7 +268,7 @@ mod tests {
         .unwrap();
 
         mobile.verify_and_advance(&hdr, &proof, &committee).unwrap();
-        assert_eq!(mobile.verified_headers_bytes, 188);
+        assert_eq!(mobile.verified_headers_bytes, 204);
 
         let (honest_leaf, branch) = tree.prove(&alice).unwrap();
         assert!(mobile.verify_my_account(&honest_leaf, &branch));
@@ -308,63 +283,11 @@ mod tests {
 
     #[test]
     fn mobile_light_client_enforces_committee_continuity_and_epoch_overflow() {
-        let mut mobile = MobileLightClient::from_genesis();
+        let mut mobile = MobileLightClient::new_unpinned_for_devnet();
+        assert!(!mobile.is_pinned());
 
-        let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [11; 32]);
-        let v2 = Keypair::from_seed(SignatureScheme::Ed25519, [12; 32]);
-        let v3 = Keypair::from_seed(SignatureScheme::Ed25519, [13; 32]);
-        let c1 = QuorumCommittee::new(
-            EpochId(1),
-            vec![
-                QuorumMember {
-                    address: v1.address(),
-                    public_key: v1.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: v2.address(),
-                    public_key: v2.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: v3.address(),
-                    public_key: v3.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-            ],
-        );
-        let mut s1 = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
-
-        let n1 = Keypair::from_seed(SignatureScheme::Ed25519, [21; 32]);
-        let n2 = Keypair::from_seed(SignatureScheme::Ed25519, [22; 32]);
-        let n3 = Keypair::from_seed(SignatureScheme::Ed25519, [23; 32]);
-        let c2 = QuorumCommittee::new(
-            EpochId(2),
-            vec![
-                QuorumMember {
-                    address: n1.address(),
-                    public_key: n1.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: n2.address(),
-                    public_key: n2.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: n3.address(),
-                    public_key: n3.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-            ],
-        );
-        let mut s2 = vec![(n1.address(), n1), (n2.address(), n2), (n3.address(), n3)];
+        let (c1, mut s1) = mk_committee(1, 11);
+        let (c2, mut s2) = mk_committee(2, 21);
 
         let hdr1 = EpochStateHeader {
             epoch: EpochId(1),
@@ -407,33 +330,7 @@ mod tests {
         };
 
         // Rogue committee with self-signed valid quorum proof must be rejected!
-        let r1 = Keypair::from_seed(SignatureScheme::Ed25519, [31; 32]);
-        let r2 = Keypair::from_seed(SignatureScheme::Ed25519, [32; 32]);
-        let r3 = Keypair::from_seed(SignatureScheme::Ed25519, [33; 32]);
-        let rogue_committee = QuorumCommittee::new(
-            EpochId(2),
-            vec![
-                QuorumMember {
-                    address: r1.address(),
-                    public_key: r1.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: r2.address(),
-                    public_key: r2.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: r3.address(),
-                    public_key: r3.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-            ],
-        );
-        let mut rogue_signers = vec![(r1.address(), r1), (r2.address(), r2), (r3.address(), r3)];
+        let (rogue_committee, mut rogue_signers) = mk_committee(2, 31);
         let rogue_proof = SuccinctEpochProof::prove_epoch_transition(
             &mobile.inductive_chain_seal,
             hdr1.circulating_supply,
@@ -480,48 +377,49 @@ mod tests {
     }
 
     #[test]
-    fn light_client_rejects_zero_next_committee_root_mismatched_epoch_and_unpinned_genesis() {
+    fn production_networks_require_pinned_genesis_committee_and_reject_rogue_epoch1() {
+        // Mainnet and TestnetBeta strictly forbid unpinned genesis (`None`).
+        assert_eq!(
+            MobileLightClient::for_network(NetworkProfile::Mainnet, None),
+            Err(LightClientError::UnpinnedGenesisDisallowed(
+                NetworkProfile::Mainnet
+            ))
+        );
+        assert_eq!(
+            MobileLightClient::for_network(NetworkProfile::TestnetBeta, None),
+            Err(LightClientError::UnpinnedGenesisDisallowed(
+                NetworkProfile::TestnetBeta
+            ))
+        );
+        // Zero committee root is always rejected.
+        assert!(matches!(
+            MobileLightClient::from_pinned_genesis(Hash32::ZERO),
+            Err(LightClientError::BrokenCommitteeContinuity { .. })
+        ));
         assert!(matches!(
             MobileLightClient::from_genesis_with_committee_root(&crate::TEST_CHAIN, Hash32::ZERO),
             Err(LightClientError::BrokenCommitteeContinuity { .. })
         ));
+        assert!(matches!(
+            MobileLightClient::for_network(NetworkProfile::Mainnet, Some(Hash32::ZERO)),
+            Err(LightClientError::BrokenCommitteeContinuity { .. })
+        ));
 
-        let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [41; 32]);
-        let v2 = Keypair::from_seed(SignatureScheme::Ed25519, [42; 32]);
-        let v3 = Keypair::from_seed(SignatureScheme::Ed25519, [43; 32]);
-        let make_members = || {
-            vec![
-                QuorumMember {
-                    address: v1.address(),
-                    public_key: v1.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: v2.address(),
-                    public_key: v2.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-                QuorumMember {
-                    address: v3.address(),
-                    public_key: v3.public_key(),
-                    weight: 100,
-                    wan_rtt_ms: 100,
-                },
-            ]
-        };
-        let c1 = QuorumCommittee::new(EpochId(1), make_members());
-        let c_wrong_epoch = QuorumCommittee::new(EpochId(9), make_members());
-        let mut signers = vec![(v1.address(), v1), (v2.address(), v2), (v3.address(), v3)];
+        // LocalDevnet permits explicit unpinned mode.
+        let dev = MobileLightClient::for_network(NetworkProfile::LocalDevnet, None).unwrap();
+        assert!(!dev.is_pinned());
 
+        let (c1, mut s1) = mk_committee(1, 41);
+        let (rogue, mut s_rogue) = mk_committee(1, 51);
+        let (c_wrong_epoch, _) = mk_committee(9, 41);
         let c1_root = MobileLightClient::committee_root(&c1);
-        let mut mobile =
-            MobileLightClient::from_genesis_with_committee_root(&crate::TEST_CHAIN, c1_root)
-                .unwrap();
 
-        // Zero next_committee_root must be rejected rather than clearing expected_committee_root.
-        let zero_next_hdr = EpochStateHeader {
+        let mut mobile =
+            MobileLightClient::for_network(NetworkProfile::Mainnet, Some(c1_root)).unwrap();
+        assert!(mobile.is_pinned());
+
+        // Rogue Epoch-1 committee is immediately refused by a pinned client.
+        let hdr_base = EpochStateHeader {
             epoch: EpochId(1),
             prev_header_hash: Hash32::ZERO,
             prev_state_root: Hash32::ZERO,
@@ -530,7 +428,31 @@ mod tests {
             circulating_supply: Amount::from_credits(10).unwrap(),
             total_burned: Amount::ZERO,
             verified_tx_count: 1,
+            next_committee_root: Hash32::from_bytes([0x99; 32]),
+        };
+        let rogue_proof = SuccinctEpochProof::prove_epoch_transition(
+            &mobile.inductive_chain_seal,
+            Amount::ZERO,
+            Scalar::ZERO,
+            Amount::from_credits(10).unwrap(),
+            Amount::ZERO,
+            Scalar::from_u64(3),
+            &hdr_base,
+            &mut s_rogue,
+        )
+        .unwrap();
+        assert_eq!(
+            mobile.verify_and_advance(&hdr_base, &rogue_proof, &rogue),
+            Err(LightClientError::BrokenCommitteeContinuity {
+                expected: c1_root,
+                actual: MobileLightClient::committee_root(&rogue),
+            })
+        );
+
+        // Zero next_committee_root must be rejected rather than clearing expected_committee_root.
+        let zero_next_hdr = EpochStateHeader {
             next_committee_root: Hash32::ZERO,
+            ..hdr_base.clone()
         };
         let zero_next_proof = SuccinctEpochProof::prove_epoch_transition(
             &mobile.inductive_chain_seal,
@@ -540,7 +462,7 @@ mod tests {
             Amount::ZERO,
             Scalar::from_u64(3),
             &zero_next_hdr,
-            &mut signers,
+            &mut s1,
         )
         .unwrap();
         assert_eq!(
@@ -553,10 +475,6 @@ mod tests {
         assert_eq!(mobile.expected_committee_root, Some(c1_root));
 
         // Committee whose epoch does not match header.epoch must be rejected.
-        let valid_hdr = EpochStateHeader {
-            next_committee_root: Hash32::from_bytes([0x99; 32]),
-            ..zero_next_hdr
-        };
         let valid_proof = SuccinctEpochProof::prove_epoch_transition(
             &mobile.inductive_chain_seal,
             Amount::ZERO,
@@ -564,12 +482,12 @@ mod tests {
             Amount::from_credits(10).unwrap(),
             Amount::ZERO,
             Scalar::from_u64(3),
-            &valid_hdr,
-            &mut signers,
+            &hdr_base,
+            &mut s1,
         )
         .unwrap();
         assert_eq!(
-            mobile.verify_and_advance(&valid_hdr, &valid_proof, &c_wrong_epoch),
+            mobile.verify_and_advance(&hdr_base, &valid_proof, &c_wrong_epoch),
             Err(LightClientError::NonSequentialEpoch {
                 expected: EpochId(1),
                 actual: EpochId(9),
@@ -578,7 +496,7 @@ mod tests {
 
         // Matching pinned genesis committee + non-zero next_committee_root advances cleanly.
         mobile
-            .verify_and_advance(&valid_hdr, &valid_proof, &c1)
+            .verify_and_advance(&hdr_base, &valid_proof, &c1)
             .unwrap();
         assert_eq!(
             mobile.expected_committee_root,

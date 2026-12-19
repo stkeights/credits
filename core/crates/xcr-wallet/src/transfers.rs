@@ -53,15 +53,17 @@ use xcr_sdk::{
 };
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{
+    cli_sidecar_path, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
+};
 
 /// Queries the live `Account` balance and `nonce` for `wallet_path` from `node_addr`.
 pub fn cli_get_balance(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
 ) -> io::Result<(Address, NodeRpcResponse)> {
-    let master = load_wallet_seed(wallet_path)?;
-    let kp = xcr_sdk::account_keypair(&master);
+    let master = load_wallet_seed_zeroizing(wallet_path)?;
+    let kp = xcr_sdk::account_keypair(master.as_bytes());
     let address = kp.address();
     let resp = rpc_call(
         node_addr,
@@ -274,10 +276,10 @@ pub fn cli_send_bulletproof_payment_with_memo(
     memo: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let master = load_wallet_seed(wallet_path)?;
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     send_bulletproof_payment_with_memo_inner(
-        &master,
-        Some(wallet_path),
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
         recipient_tag,
         amount,
         fee,
@@ -381,25 +383,37 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         uri_memo.unwrap_or_default()
     };
 
-    let eph_seed = fast_payment_ephemeral_seed(master, nonce, recipient_tag);
-    let (stealth_out, _stealth_tweak, memo_key) =
-        derive_stealth_output_with_memo_key(&target_meta, &eph_seed).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "recipient stealth address has an invalid ML-KEM or X25519 key",
-            )
-        })?;
+    let mut eph_seed = fast_payment_ephemeral_seed(master, nonce, recipient_tag);
+    let derived = derive_stealth_output_with_memo_key(&target_meta, &eph_seed);
+    zeroize_bytes(&mut eph_seed);
+    let (stealth_out, mut stealth_tweak, mut memo_key) = derived.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recipient stealth address has an invalid ML-KEM or X25519 key",
+        )
+    })?;
+    zeroize_bytes(&mut stealth_tweak);
 
     // Blinding and proof seed come from the per-output memo key, never from `stealth_tweak`, which the
     // recipient publishes when claiming (XCR-07).
     let gamma = Scalar::hash_from_parts("XCR.CLI.BP_GAMMA.V2", &[&memo_key, &nonce.to_le_bytes()]);
-    let bp_seed = domain_hash("XCR.CLI.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
-    let (v_commit, bp_proof) = BulletproofRange64::prove(final_amount, gamma, 64, &bp_seed)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Bulletproof prove failed"))?;
+    let mut bp_seed = domain_hash("XCR.CLI.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
+    let bp_res = BulletproofRange64::prove(final_amount, gamma, 64, &bp_seed);
+    zeroize_bytes(&mut bp_seed);
+    let (v_commit, bp_proof) = match bp_res {
+        Some(pair) => pair,
+        None => {
+            zeroize_bytes(&mut memo_key);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Bulletproof prove failed",
+            ));
+        }
+    };
     let bp_bytes = bp_proof.to_bytes();
     debug_assert_eq!(bp_bytes.len(), BulletproofRange64::SERIALIZED_SIZE_64BIT);
 
-    let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
+    let commitment_hash = xcr_sdk::fast_transfer_commit_tag(&v_commit.to_bytes());
     let kind = TransactionKind::FastTransfer {
         from,
         to_stealth: stealth_out.one_time_address,
@@ -413,15 +427,17 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
     let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
 
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
-        tx: Transaction {
-            id: tx_id,
-            kind,
-            signature_bytes: sig_bytes,
-        },
+        tx: Transaction::new(tx_id, kind, sig_bytes),
         value_commitment: v_commit.to_bytes(),
         bulletproof_672: bp_bytes,
     };
-    let resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)?;
+    let resp = match rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT) {
+        Ok(r) => r,
+        Err(e) => {
+            zeroize_bytes(&mut memo_key);
+            return Err(e);
+        }
+    };
     if let NodeRpcResponse::FastPayReceipt {
         accepted: true,
         tx_id,
@@ -434,12 +450,9 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         let encrypted_memo = seal_stealth_memo(&memo_key, &final_memo);
         let _ = rpc_call(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV2 {
-                one_time_address: stealth_out.one_time_address,
-                ephemeral_pub: stealth_out.ephemeral_pub,
-                view_tag: stealth_out.view_tag,
+            &NodeRpcRequest::AnnounceStealthOutputV3 {
+                output_bytes: stealth_out.to_bytes(),
                 encrypted_memo,
-                kem_ciphertext: stealth_out.kem_ciphertext.clone(),
             },
             Duration::from_millis(2_500),
         );
@@ -454,6 +467,7 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
             );
         }
     }
+    zeroize_bytes(&mut memo_key);
     Ok(resp)
 }
 
@@ -475,14 +489,16 @@ pub fn build_signed_compact_fast_transfer(
 ) -> io::Result<(Transaction, [u8; 32], StealthOutput, Vec<u8>)> {
     let mut kp = xcr_sdk::account_keypair(master_seed);
     let from = kp.address();
-    let eph_seed = fast_payment_ephemeral_seed(master_seed, nonce, recipient_tag);
-    let (stealth_out, _stealth_tweak, memo_key) =
-        derive_stealth_output_with_memo_key(target_meta, &eph_seed).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "recipient stealth address has an invalid ML-KEM or X25519 key",
-            )
-        })?;
+    let mut eph_seed = fast_payment_ephemeral_seed(master_seed, nonce, recipient_tag);
+    let derived = derive_stealth_output_with_memo_key(target_meta, &eph_seed);
+    zeroize_bytes(&mut eph_seed);
+    let (stealth_out, mut stealth_tweak, mut memo_key) = derived.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recipient stealth address has an invalid ML-KEM or X25519 key",
+        )
+    })?;
+    zeroize_bytes(&mut stealth_tweak);
 
     let (v_commit_bytes, commitment_hash) =
         xcr_consensus::plaintext_fast_transfer_commitment(&from, nonce, amount);
@@ -498,12 +514,9 @@ pub fn build_signed_compact_fast_transfer(
     };
     let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(chain, &mut kp, &kind);
     let encrypted_memo = seal_stealth_memo(&memo_key, memo);
+    zeroize_bytes(&mut memo_key);
     Ok((
-        Transaction {
-            id: tx_id,
-            kind,
-            signature_bytes: sig_bytes,
-        },
+        Transaction::new(tx_id, kind, sig_bytes),
         v_commit_bytes,
         stealth_out,
         encrypted_memo,
@@ -533,10 +546,10 @@ pub fn cli_send_compact_fast_payment_with_memo(
     memo: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let master = load_wallet_seed(wallet_path)?;
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     send_compact_fast_payment_with_memo_inner(
-        &master,
-        Some(wallet_path),
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
         recipient_tag,
         amount,
         fee,
@@ -646,12 +659,9 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
         }
         let _ = rpc_call(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV2 {
-                one_time_address: stealth_out.one_time_address,
-                ephemeral_pub: stealth_out.ephemeral_pub,
-                view_tag: stealth_out.view_tag,
+            &NodeRpcRequest::AnnounceStealthOutputV3 {
+                output_bytes: stealth_out.to_bytes(),
                 encrypted_memo,
-                kem_ciphertext: stealth_out.kem_ciphertext,
             },
             Duration::from_millis(2_500),
         );
@@ -943,7 +953,7 @@ mod tests {
                             message: "accepted compact fast transfer".to_owned(),
                         }
                     }
-                    NodeRpcRequest::AnnounceStealthOutputV2 { encrypted_memo, .. } => {
+                    NodeRpcRequest::AnnounceStealthOutputV3 { encrypted_memo, .. } => {
                         announced_memo = encrypted_memo;
                         NodeRpcResponse::AckStealthAnnounce
                     }

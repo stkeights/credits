@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, OrderWireRecord};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{LimitOrder, sign_converting_payment, sign_order_cancel, sign_token_fee_transfer};
 
 use crate::helpers::decode_hex32_cli;
@@ -86,14 +86,14 @@ pub fn cli_place_order_with_seed(
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let ord = LimitOrder::sign_new(
         &crate::cli_chain(),
         seed,
         asset_id,
         is_sell_asset,
         asset_units,
-        price_bits_per_unit,
+        u128::from(price_bits_per_unit),
         immediate_or_cancel,
         fee,
         salt,
@@ -231,7 +231,7 @@ pub fn cli_converting_payment_with_seed(
         ));
     }
     let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (payer, payer_pubkey, tx_id, signature_bytes) = sign_converting_payment(
         &crate::cli_chain(),
         seed,
@@ -239,7 +239,7 @@ pub fn cli_converting_payment_with_seed(
         &in_asset_id,
         max_in_units,
         out_asset_id.as_ref(),
-        min_out_amount_or_units,
+        u128::from(min_out_amount_or_units),
         fee,
         salt,
     )
@@ -254,7 +254,7 @@ pub fn cli_converting_payment_with_seed(
             in_asset_id,
             max_in_units,
             out_asset_id,
-            min_out_amount_or_units,
+            min_out_amount_or_units: u128::from(min_out_amount_or_units),
             fee,
             salt,
             signature_bytes,

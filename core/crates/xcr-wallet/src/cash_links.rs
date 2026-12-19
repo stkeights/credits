@@ -57,10 +57,10 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     CashLink, CashLinkError, held_payment_claim_digest, sign_cash_link_claim,
-    sign_cash_link_create, sign_cash_link_sweep,
+    sign_cash_link_create, sign_cash_link_sweep_with_expiry,
 };
 
 use crate::DEFAULT_RPC_TIMEOUT;
@@ -74,7 +74,7 @@ use crate::held_payments::cli_held_payment_claim_with_seed;
 pub const CASH_LINK_BOOK_EXT: &str = "cashlinks";
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 fn invalid(e: impl fmt::Display) -> io::Error {
@@ -389,12 +389,16 @@ pub fn cash_link_claim_with_seed(
         // Just claimed, and it was not even worth the fee of moving it on.
         return Err(CashLinkError::NothingToSweep.into());
     }
-    let sweep = sign_cash_link_sweep(
+    let sweep_expiry = link
+        .expiry_unix
+        .saturating_add(xcr_sdk::CASH_LINK_SWEEP_GRACE_SECS);
+    let sweep = sign_cash_link_sweep_with_expiry(
         &crate::cli_chain(),
         &claim_seed,
         &destination,
         if already_swept { link.amount } else { balance },
         fee(),
+        sweep_expiry,
     )
     .map_err(|e| unfinished(None, e.to_string()))?;
     if !already_swept {

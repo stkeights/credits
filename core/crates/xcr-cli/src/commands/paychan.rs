@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli channel-open`.
 pub(crate) fn cmd_channel_open(opts: &CliOpts) {
@@ -78,12 +78,12 @@ pub(crate) fn cmd_channel_open(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("PayChan Opened : {accepted} ({message})");
+                println!("PayChan Opened : {accepted} ({})", clean_term(&message));
                 println!("Channel ID     : {contract_id}");
                 println!("Deposit Cap    : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("channel-open failed: {e}")),
         }
     }
@@ -104,12 +104,12 @@ pub(crate) fn cmd_channel_close(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("PayChan Closed : {accepted} ({message})");
+            println!("PayChan Closed : {accepted} ({})", clean_term(&message));
             println!("Channel ID     : {contract_id}");
             println!("Settled Total  : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("channel-close failed: {e}")),
     };
 }
@@ -129,10 +129,10 @@ pub(crate) fn cmd_channel_reclaim(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("PayChan Reclaim: {accepted} ({message})");
+            println!("PayChan Reclaim: {accepted} ({})", clean_term(&message));
             println!("Channel ID     : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("channel-reclaim failed: {e}")),
     };
 }

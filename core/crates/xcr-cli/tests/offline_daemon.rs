@@ -131,7 +131,7 @@ fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -199,7 +199,7 @@ fn offline_payments_settle_and_a_double_spend_never_pays_twice() {
     let payer_start = balance(&payer_w, node);
     let shop_start = balance(&shop_w, node);
     let carol_start = balance(&carol_w, node);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
 
     let (payer_dir, shop_dir, carol_dir, walker_dir) = (
         dir.join("payer"),
@@ -486,7 +486,7 @@ fn a_payment_signed_offline_is_passed_on_by_a_nearby_phone() {
     let (shop, _) = cli_init_wallet(&WalletFile::new(&shop_w), shop_seed, node).unwrap();
     let sender_start = balance(&sender_w, node);
     let shop_start = balance(&shop_w, node);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
     let sender_dir = dir.join("sender");
 
     // With no connection, the sender signs a complete payment.

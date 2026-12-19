@@ -41,7 +41,7 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_sdk::sign_burn_receipt;
+use xcr_sdk::sign_burn_receipt_with_fee;
 
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
@@ -63,29 +63,32 @@ pub fn cli_burn_with_receipt(
         )?)),
         _ => None,
     };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt(
-        &crate::cli_chain(),
-        &seed,
-        asset_id.as_ref(),
-        amount_bits_or_units,
-        memo,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::BurnWithReceipt {
-            burn_id,
-            burner,
-            burner_pubkey,
-            asset_id,
-            amount_bits_or_units,
-            memo: memo.to_owned(),
-            fee,
-            salt,
-            signature_bytes,
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt_with_fee(
+                &crate::cli_chain(),
+                &seed,
+                asset_id.as_ref(),
+                u128::from(amount_bits_or_units),
+                memo,
+                fee,
+                salt,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            Ok::<_, io::Error>(NodeRpcRequest::BurnWithReceipt {
+                burn_id,
+                burner,
+                burner_pubkey,
+                asset_id,
+                amount_bits_or_units: u128::from(amount_bits_or_units),
+                memo: memo.to_owned(),
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }

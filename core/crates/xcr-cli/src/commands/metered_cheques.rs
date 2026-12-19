@@ -42,7 +42,7 @@ use xcr_cli::{
 use xcr_p2p::NodeRpcResponse;
 use xcr_sdk::metered_cheques::MeterReading;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 const LIMITS_NOTE: &str = "Nothing is locked: the money stays in your Pocket until the cheque is cashed, so it bounces if your Pocket is empty by then. The payee can cash at most the latest reading you signed, once, before the cheque expires.";
 
@@ -122,7 +122,7 @@ pub(crate) fn cmd_metered_check_cash(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("Check Cashed   : {accepted} ({message})");
+            println!("Check Cashed   : {accepted} ({})", clean_term(&message));
             println!("Check ID       : {contract_id}");
             println!("Cashed Amount  : {}", amount.format_symbolic());
             if let Some(total) = reading_total {
@@ -130,7 +130,7 @@ pub(crate) fn cmd_metered_check_cash(opts: &CliOpts) {
             }
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("metered-check-cash failed: {e}")),
     }
 }
@@ -146,11 +146,11 @@ pub(crate) fn cmd_metered_check_cancel(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Check Revoked  : {accepted} ({message})");
+            println!("Check Revoked  : {accepted} ({})", clean_term(&message));
             println!("Check ID       : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("metered-check-cancel failed: {e}")),
     }
 }

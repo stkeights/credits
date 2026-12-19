@@ -65,6 +65,27 @@ use commands::{
     stealth::*, subscriptions::*, tokens::*, trading::*, vault::*, wallet::*,
 };
 
+use passphrase_input::ZeroizingString;
+
+/// Sanitizes untrusted single-line text before printing to stdout/stderr (`H6`).
+pub(crate) fn clean_term(s: &str) -> String {
+    xcr_sdk::sanitize_terminal_text(s)
+}
+
+/// Sanitizes multi-line text line-by-line before printing to stdout/stderr (`H6`).
+pub(crate) fn clean_term_multiline(s: &str) -> String {
+    s.lines()
+        .map(xcr_sdk::sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Moves a secret argument out of `argv` into a [`ZeroizingString`] without copying, wiping the
+/// original `argv` slot in memory (`H5`).
+fn take_arg_secret(arg: &mut String) -> ZeroizingString {
+    ZeroizingString::new(std::mem::take(arg))
+}
+
 /// Everything `main` parses from the command line, handed to each command.
 #[derive(Clone)]
 struct CliOpts {
@@ -79,13 +100,13 @@ struct CliOpts {
     from_phrase: bool,
     bundle_path: PathBuf,
     amount_override: Option<Amount>,
-    chips: u64,
+    chips: u128,
     chips_given: bool,
     recipient: String,
     memo: String,
-    viewing_key: String,
+    viewing_key: ZeroizingString,
     invoice_id: String,
-    voucher_uri: String,
+    voucher_uri: ZeroizingString,
     handle_arg: String,
     /// Where passphrases come from: the terminal, or `--password-stdin`.
     passphrases: passphrase_input::PassphraseInput,
@@ -97,7 +118,7 @@ struct CliOpts {
     tax_year: Option<i64>,
     threshold: u8,
     total_shares: u8,
-    shares_list: String,
+    shares_list: ZeroizingString,
     pubkey_hex: String,
     unsigned_uri: String,
     signed_uri: String,
@@ -122,9 +143,9 @@ struct CliOpts {
     custodian_key: String,
     /// `release-key-update --new-key`: the replacement key custodian authentication key.
     new_custodian_key: String,
-    multisig_signatures_csv: String,
+    multisig_signatures_csv: ZeroizingString,
     hashlock_hex: String,
-    preimage_hex: String,
+    preimage_hex: ZeroizingString,
     contract_id_hex: String,
     timelock_secs: u64,
     /// `htlc-lock --counter-lock`: this lock answers someone else's funding lock.
@@ -133,13 +154,13 @@ struct CliOpts {
     their_expiry_unix: u64,
     /// `htlc-lock --confirmations`: confirmations the initiator's funding lock already has.
     their_confirmations: u32,
-    check_uri: String,
+    check_uri: ZeroizingString,
     reading_uri: String,
     tranche_specs: Vec<String>,
     counter_asset: String,
     counter_amount: String,
     script_uri: String,
-    limited_key_uri: String,
+    limited_key_uri: ZeroizingString,
     sponsor_wallet: Option<PathBuf>,
     asset_ticker: String,
     asset_supply: u64,
@@ -177,7 +198,7 @@ struct CliOpts {
     legacy_recipients: Vec<String>,
     genesis_headers_hex: String,
     genesis_headers_file: Option<PathBuf>,
-    executor_key_uri: String,
+    executor_key_uri: ZeroizingString,
     manifest_path: Option<PathBuf>,
     target_arg: String,
     /// `release-sign --artifact <target> <url> <file>`, once per extra platform.
@@ -194,9 +215,9 @@ struct CliOpts {
     group_name: String,
     group_arg: String,
     member_name: String,
-    code_arg: String,
+    code_arg: ZeroizingString,
     split_arg: String,
-    duress_pin: String,
+    duress_pin: ZeroizingString,
     sos_tickets: u16,
     sos_first_id: u64,
     sos_delay_secs: u64,
@@ -260,11 +281,12 @@ fn network_from_args(args: &[String]) -> Result<xcr_consensus::NetworkProfile, S
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Some(cmd) = args.first().map(String::as_str) else {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd_owned) = args.first().cloned() else {
         print_usage();
         process::exit(2);
     };
+    let cmd = cmd_owned.as_str();
     if matches!(cmd, "--version" | "-V" | "version") {
         println!("xcr-cli {}", xcr_primitives::FULL_VERSION);
         return;
@@ -308,13 +330,13 @@ fn main() {
     let mut from_phrase = false;
     let mut bundle_path = PathBuf::from("./cold_tx.bundle");
     let mut amount_override: Option<Amount> = None;
-    let mut chips: u64 = 100;
+    let mut chips: u128 = 100;
     let mut chips_given = false;
     let mut recipient = String::from("merchant-default");
     let mut memo = String::new();
-    let mut viewing_key = String::new();
+    let mut viewing_key = ZeroizingString::default();
     let mut invoice_id = String::new();
-    let mut voucher_uri = String::new();
+    let mut voucher_uri = ZeroizingString::default();
     let mut pico_total: Option<u128> = None;
     let mut handle_arg = String::new();
     let mut password_stdin = false;
@@ -326,7 +348,7 @@ fn main() {
     let mut tax_year: Option<i64> = None;
     let mut threshold: u8 = 2;
     let mut total_shares: u8 = 3;
-    let mut shares_list = String::new();
+    let mut shares_list = ZeroizingString::default();
     let mut pubkey_hex = String::new();
     let mut unsigned_uri = String::new();
     let mut signed_uri = String::new();
@@ -346,21 +368,21 @@ fn main() {
     let mut multisig_members_csv = String::new();
     let mut custodian_key = String::new();
     let mut new_custodian_key = String::new();
-    let mut multisig_signatures_csv = String::new();
+    let mut multisig_signatures_csv = ZeroizingString::default();
     let mut hashlock_hex = String::new();
-    let mut preimage_hex = String::new();
+    let mut preimage_hex = ZeroizingString::default();
     let mut contract_id_hex = String::new();
     let mut timelock_secs: u64 = 3_600;
     let mut counter_lock = false;
     let mut their_expiry_unix: u64 = 0;
     let mut their_confirmations: u32 = 0;
-    let mut check_uri = String::new();
+    let mut check_uri = ZeroizingString::default();
     let mut reading_uri = String::new();
     let mut tranche_specs: Vec<String> = Vec::new();
     let mut counter_asset = String::from("BTC-LN");
     let mut counter_amount = String::from("0.00100000");
     let mut script_uri = String::new();
-    let mut limited_key_uri = String::new();
+    let mut limited_key_uri = ZeroizingString::default();
     let mut sponsor_wallet: Option<PathBuf> = None;
     let mut asset_ticker = String::from("VIP2027");
     let mut asset_supply: u64 = 1_000;
@@ -396,7 +418,7 @@ fn main() {
     let mut legacy_recipients: Vec<String> = Vec::new();
     let mut genesis_headers_hex = String::new();
     let mut genesis_headers_file: Option<PathBuf> = None;
-    let mut executor_key_uri = String::new();
+    let mut executor_key_uri = ZeroizingString::default();
     let mut manifest_path: Option<PathBuf> = None;
     let mut target_arg = String::new();
     let mut release_artifacts: Vec<(String, String, PathBuf)> = Vec::new();
@@ -409,9 +431,9 @@ fn main() {
     let mut group_name = String::new();
     let mut group_arg = String::new();
     let mut member_name = String::new();
-    let mut code_arg = String::new();
+    let mut code_arg = ZeroizingString::default();
     let mut split_arg = String::new();
-    let mut duress_pin = String::new();
+    let mut duress_pin = ZeroizingString::default();
     let mut sos_tickets: u16 = xcr_sdk::DEFAULT_SOS_TICKETS;
     let mut sos_first_id: u64 = 0;
     let mut sos_delay_secs: u64 = 0;
@@ -498,7 +520,7 @@ fn main() {
                 i += 2;
             }
             "--viewing-key" if i + 1 < args.len() => {
-                viewing_key = args[i + 1].clone();
+                viewing_key = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--invoice" if i + 1 < args.len() => {
@@ -506,7 +528,7 @@ fn main() {
                 i += 2;
             }
             "--voucher" if i + 1 < args.len() => {
-                voucher_uri = args[i + 1].clone();
+                voucher_uri = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--pico" if i + 1 < args.len() => {
@@ -565,11 +587,11 @@ fn main() {
                 i += 2;
             }
             "--shares-list" if i + 1 < args.len() => {
-                shares_list = args[i + 1].clone();
+                shares_list = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--cards" if i + 1 < args.len() => {
-                shares_list = args[i + 1].clone();
+                shares_list = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--pubkey" if i + 1 < args.len() => {
@@ -649,7 +671,7 @@ fn main() {
                 i += 2;
             }
             "--signatures" if i + 1 < args.len() => {
-                multisig_signatures_csv = args[i + 1].clone();
+                multisig_signatures_csv = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--hashlock" | "--beacon" if i + 1 < args.len() => {
@@ -657,7 +679,7 @@ fn main() {
                 i += 2;
             }
             "--preimage" if i + 1 < args.len() => {
-                preimage_hex = args[i + 1].clone();
+                preimage_hex = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--escrow-id" | "--channel-id" if i + 1 < args.len() => {
@@ -680,7 +702,7 @@ fn main() {
                 i += 2;
             }
             "--session-key" if i + 1 < args.len() => {
-                limited_key_uri = args[i + 1].clone();
+                limited_key_uri = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--sponsor-wallet" if i + 1 < args.len() => {
@@ -725,7 +747,7 @@ fn main() {
                 i += 2;
             }
             "--check" if i + 1 < args.len() => {
-                check_uri = args[i + 1].clone();
+                check_uri = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--reading" if i + 1 < args.len() => {
@@ -895,7 +917,7 @@ fn main() {
                 i += 2;
             }
             "--code" if i + 1 < args.len() => {
-                code_arg = args[i + 1].clone();
+                code_arg = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--split" if i + 1 < args.len() => {
@@ -903,7 +925,7 @@ fn main() {
                 i += 2;
             }
             "--duress-pin" if i + 1 < args.len() => {
-                duress_pin = args[i + 1].clone();
+                duress_pin = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--tickets" if i + 1 < args.len() => {
@@ -957,7 +979,7 @@ fn main() {
                 process::exit(2);
             }
             "--executor-key" if i + 1 < args.len() => {
-                executor_key_uri = args[i + 1].clone();
+                executor_key_uri = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
             "--manifest" if i + 1 < args.len() => {
@@ -1001,7 +1023,7 @@ fn main() {
                 i += 2;
             }
             other => {
-                eprintln!("unknown option: {other}");
+                eprintln!("unknown option: {}", clean_term(other));
                 print_usage();
                 process::exit(2);
             }
@@ -1031,24 +1053,58 @@ fn main() {
             .unwrap_or_else(|e| fail(&format!("{e}")))
     };
 
-    // Allow passing `-` to read sensitive secrets/shares/keys from stdin instead of argv:
-    let resolve_stdin_secret = |flag: &str, slot: &mut String| {
-        if slot == "-" {
+    // Resolve sensitive secrets via `-` (stdin) or `@<path>` (owner-only file), emitting a stderr
+    // warning whenever a raw secret is passed directly on `argv` (`H5`).
+    let resolve_secret = |flag: &str,
+                          slot: &mut ZeroizingString,
+                          warn_raw_argv: bool,
+                          resolve_at_file: bool,
+                          allow_estate_at_passthrough: bool| {
+        if slot.is_empty() {
+            return;
+        }
+        let raw = slot.as_str();
+        if raw == "-" {
             *slot = passphrases
-                .resolve_secret_arg(flag, slot)
+                .resolve_secret_arg(flag, "-")
                 .unwrap_or_else(|e| fail(&format!("{e}")));
+        } else if allow_estate_at_passthrough
+            && raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .all(|item| item.starts_with('@'))
+        {
+            // `estate-seal-* --cards @card1.txt,@card2.txt`: paths only, read owner-only by `estate_seal`.
+        } else if resolve_at_file && raw.starts_with('@') {
+            *slot = passphrases
+                .resolve_secret_arg(flag, raw)
+                .unwrap_or_else(|e| fail(&format!("{e}")));
+        } else if warn_raw_argv {
+            eprintln!(
+                "warning: passing {flag} directly on the command line exposes secrets in process listings; prefer `{flag} -` (stdin) or `{flag} @<owner-only-file>`."
+            );
         }
     };
-    resolve_stdin_secret("--viewing-key", &mut viewing_key);
-    resolve_stdin_secret("--voucher", &mut voucher_uri);
-    resolve_stdin_secret("--shares-list", &mut shares_list);
-    resolve_stdin_secret("--signatures", &mut multisig_signatures_csv);
-    resolve_stdin_secret("--preimage", &mut preimage_hex);
-    resolve_stdin_secret("--session-key", &mut limited_key_uri);
-    resolve_stdin_secret("--check", &mut check_uri);
-    resolve_stdin_secret("--code", &mut code_arg);
-    resolve_stdin_secret("--duress-pin", &mut duress_pin);
-    resolve_stdin_secret("--executor-key", &mut executor_key_uri);
+    let is_estate_cmd = cmd.starts_with("estate-seal-");
+    resolve_secret("--viewing-key", &mut viewing_key, true, true, false);
+    resolve_secret("--voucher", &mut voucher_uri, true, true, false);
+    resolve_secret("--shares-list", &mut shares_list, true, true, is_estate_cmd);
+    resolve_secret(
+        "--signatures",
+        &mut multisig_signatures_csv,
+        false,
+        true,
+        false,
+    );
+    resolve_secret("--preimage", &mut preimage_hex, true, true, false);
+    resolve_secret("--session-key", &mut limited_key_uri, true, true, false);
+    resolve_secret("--check", &mut check_uri, false, true, false);
+    // `--code` is shared by public keys (`copilot-register`), group tabs (`@file` via `read_code_argument`),
+    // and undo codes, so only `-` stdin resolution is applied here while still zeroizing `code_arg`.
+    resolve_secret("--code", &mut code_arg, false, false, false);
+    resolve_secret("--duress-pin", &mut duress_pin, true, true, false);
+    resolve_secret("--executor-key", &mut executor_key_uri, true, true, false);
 
     if node_list.is_empty() {
         if use_testnet {
@@ -1083,9 +1139,9 @@ fn main() {
         chips_given,
         recipient: recipient.clone(),
         memo: memo.clone(),
-        viewing_key: viewing_key.clone(),
+        viewing_key,
         invoice_id: invoice_id.clone(),
-        voucher_uri: voucher_uri.clone(),
+        voucher_uri,
         handle_arg: handle_arg.clone(),
         passphrases: passphrases.clone(),
         query_arg: query_arg.clone(),
@@ -1096,7 +1152,7 @@ fn main() {
         tax_year,
         threshold,
         total_shares,
-        shares_list: shares_list.clone(),
+        shares_list,
         pubkey_hex: pubkey_hex.clone(),
         unsigned_uri: unsigned_uri.clone(),
         signed_uri: signed_uri.clone(),
@@ -1114,21 +1170,21 @@ fn main() {
         multisig_members_csv: multisig_members_csv.clone(),
         custodian_key: custodian_key.clone(),
         new_custodian_key: new_custodian_key.clone(),
-        multisig_signatures_csv: multisig_signatures_csv.clone(),
+        multisig_signatures_csv,
         hashlock_hex: hashlock_hex.clone(),
-        preimage_hex: preimage_hex.clone(),
+        preimage_hex,
         contract_id_hex: contract_id_hex.clone(),
         timelock_secs,
         counter_lock,
         their_expiry_unix,
         their_confirmations,
-        check_uri: check_uri.clone(),
+        check_uri,
         reading_uri: reading_uri.clone(),
         tranche_specs: tranche_specs.clone(),
         counter_asset: counter_asset.clone(),
         counter_amount: counter_amount.clone(),
         script_uri: script_uri.clone(),
-        limited_key_uri: limited_key_uri.clone(),
+        limited_key_uri,
         sponsor_wallet: sponsor_wallet.clone(),
         asset_ticker: asset_ticker.clone(),
         asset_supply,
@@ -1164,7 +1220,7 @@ fn main() {
         legacy_recipients: legacy_recipients.clone(),
         genesis_headers_hex: genesis_headers_hex.clone(),
         genesis_headers_file: genesis_headers_file.clone(),
-        executor_key_uri: executor_key_uri.clone(),
+        executor_key_uri,
         manifest_path: manifest_path.clone(),
         target_arg: target_arg.clone(),
         release_artifacts: release_artifacts.clone(),
@@ -1177,9 +1233,9 @@ fn main() {
         group_name: group_name.clone(),
         group_arg: group_arg.clone(),
         member_name: member_name.clone(),
-        code_arg: code_arg.clone(),
+        code_arg,
         split_arg: split_arg.clone(),
-        duress_pin: duress_pin.clone(),
+        duress_pin,
         sos_tickets,
         sos_first_id,
         sos_delay_secs,
@@ -1535,6 +1591,6 @@ fn print_usage() {
 }
 
 fn fail(msg: &str) -> ! {
-    eprintln!("error: {msg}");
+    eprintln!("error: {}", clean_term_multiline(msg));
     process::exit(1);
 }

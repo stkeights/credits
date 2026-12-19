@@ -34,6 +34,11 @@
 
 //! Live verified forwarding / relay rewards (`CLAIM-MINE-02`, `docs/CONSENSUS_PONC.md` §2.3).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure `SealRelayRef` bundle digests, packet digest derivation, bundle
+//!   verification, selection, and seal judgment delegate to `xcr_epoch_kernel::relay_bundle`; this
+//!   module retains live P2P ack/bundle gossip, caching, and request-retry orchestration.
+//!
 //! When `ProtocolRules::edge_relay_rewards` is active for an epoch:
 //! - Eligible receiver nodes issue signed [`SignedRelayReceipt`] acknowledgements back to the
 //!   established peer that forwarded valid sender-motivated traffic (`FastPayment`, `PoolSpend`,
@@ -51,22 +56,25 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use xcr_epoch_kernel::relay_bundle::{
+    RelayBundleVerifyError, build_relay_seal_context, build_seal_relay_ref,
+    collect_receipts_for_commitments, judge_seal_relay_commitments, median_confirm_ms,
+    verify_relay_receipt_bundle,
+};
+pub(super) use xcr_epoch_kernel::relay_bundle::{
+    compute_seal_relay_bundle_digest, min_distinct_relay_peers, relay_packet_digest,
+    select_publishable_bundle,
+};
 use xcr_epoch_kernel::seal::{RelaySealContext, Verdict};
 use xcr_p2p::p2p::SealRelayRef;
 use xcr_ponc::{
     ComputeShare, EpochShareDag, MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
-    MAX_RELAY_RECEIPTS_PER_BUNDLE, MIN_DISTINCT_RELAY_PEERS_DEVNET,
-    MIN_DISTINCT_RELAY_PEERS_MAINNET, RELAY_RECEIPT_DOMAIN, RelayTrafficKind, SignedRelayReceipt,
-    TARGET_GENESIS_MS, TARGET_MAX_MS, WorkProof, compute_receipt_root,
+    MAX_RELAY_RECEIPTS_PER_BUNDLE, RelayTrafficKind, SignedRelayReceipt, TARGET_MAX_MS, WorkProof,
+    compute_receipt_root,
 };
 
 use super::*;
 
-/// Wire-safe byte budget for one locally published `RelayReceiptBundle` packet (leaves ample
-/// headroom under `MAX_FRAGMENTED_PACKET_BYTES = 128 KiB` for Noise AEAD and framing overhead).
-const MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES: usize = 96 * 1024;
-/// Maximum number of receipts published in one node's local `RelayReceiptBundle`.
-const MAX_LOCAL_RELAY_BUNDLE_RECEIPTS: usize = 24;
 /// Maximum verified relay bundles cached per epoch across distinct `(relay_node, receipt_root)`.
 const MAX_BUNDLES_PER_EPOCH: usize = 256;
 /// Maximum unverified bundles buffered while waiting for receiver `ValidatorKeyBundle`s.
@@ -87,114 +95,6 @@ const RELAY_PUBLISH_INTERVAL: Duration = Duration::from_millis(350);
 #[inline]
 fn relay_author_address(pubkey: &PublicKey) -> Address {
     pubkey.to_address()
-}
-
-/// Canonical domain-separated commitment over the sorted `(relay_node, receipt_root)` pairs of
-/// every `EdgeRelay` commitment share included in a seal (`CLAIM-MINE-02`).
-///
-/// Returns `Hash32::ZERO` when `commitments` is empty so a seal with zero active relays still
-/// carries a canonical `SealRelayRef { receipt_bundle_digest: Hash32::ZERO, confirm_ms, relay_count: 0 }`.
-pub(super) fn compute_seal_relay_bundle_digest(
-    epoch: EpochId,
-    commitments: &[(Address, u32, Hash32)],
-) -> Hash32 {
-    if commitments.is_empty() {
-        return Hash32::ZERO;
-    }
-    let mut pairs: Vec<(Address, Hash32)> = commitments
-        .iter()
-        .map(|&(relay, _, root)| (relay, root))
-        .collect();
-    pairs.sort_unstable();
-    pairs.dedup();
-    let count_le = (pairs.len() as u32).to_le_bytes();
-    let epoch_le = epoch.0.to_le_bytes();
-    let mut payload = Vec::with_capacity(pairs.len().saturating_mul(64));
-    for (relay, root) in &pairs {
-        payload.extend_from_slice(relay.as_bytes());
-        payload.extend_from_slice(root.as_bytes());
-    }
-    domain_hash(
-        "XCR.SEAL.RELAY_BUNDLE.V1",
-        &[&epoch_le, &count_le, &payload],
-    )
-}
-
-/// Computes the domain-separated packet digest attested by a [`SignedRelayReceipt`].
-pub(super) fn relay_packet_digest(tag_byte: u8, item_digest: &Hash32) -> Hash32 {
-    domain_hash(
-        RELAY_RECEIPT_DOMAIN,
-        &[b"pkt", &[tag_byte], item_digest.as_bytes()],
-    )
-}
-
-/// Minimum distinct eligible PoNC receivers required for a relay to earn forwarding credit on `net`.
-pub(super) const fn min_distinct_relay_peers(net: NetworkProfile) -> usize {
-    match net {
-        NetworkProfile::LocalDevnet => MIN_DISTINCT_RELAY_PEERS_DEVNET,
-        NetworkProfile::Mainnet | NetworkProfile::TestnetBeta => MIN_DISTINCT_RELAY_PEERS_MAINNET,
-    }
-}
-
-/// Selects a deterministic, wire-budgeted subset of `earned` receipts that maximizes distinct
-/// receivers first (round-robin across receivers, up to `MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH`
-/// per receiver) while staying within `MAX_LOCAL_RELAY_BUNDLE_RECEIPTS` and
-/// `MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES`.
-pub(super) fn select_publishable_bundle(
-    epoch: EpochId,
-    relay_node: Address,
-    earned: &[SignedRelayReceipt],
-) -> Vec<SignedRelayReceipt> {
-    let mut by_receiver: BTreeMap<Address, Vec<SignedRelayReceipt>> = BTreeMap::new();
-    let mut seen_packets: BTreeSet<(Address, RelayTrafficKind, Hash32)> = BTreeSet::new();
-    for receipt in earned {
-        if receipt.epoch != epoch
-            || receipt.relay_node != relay_node
-            || receipt.receiver_node == relay_node
-        {
-            continue;
-        }
-        let dedup = (
-            receipt.receiver_node,
-            receipt.traffic_kind,
-            receipt.packet_digest,
-        );
-        if !seen_packets.insert(dedup) {
-            continue;
-        }
-        let slot = by_receiver.entry(receipt.receiver_node).or_default();
-        if (slot.len() as u64) < MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH {
-            slot.push(receipt.clone());
-        }
-    }
-    for list in by_receiver.values_mut() {
-        list.sort_by_key(SignedRelayReceipt::receipt_digest);
-    }
-
-    let mut selected = Vec::new();
-    let mut approx_bytes = 64usize;
-    let mut depth = 0usize;
-    while selected.len() < MAX_LOCAL_RELAY_BUNDLE_RECEIPTS {
-        let mut added_this_round = false;
-        for list in by_receiver.values() {
-            if let Some(receipt) = list.get(depth) {
-                let item_bytes = 128usize.saturating_add(receipt.signature.len());
-                if approx_bytes.saturating_add(item_bytes) <= MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES {
-                    approx_bytes = approx_bytes.saturating_add(item_bytes);
-                    selected.push(receipt.clone());
-                    added_this_round = true;
-                    if selected.len() >= MAX_LOCAL_RELAY_BUNDLE_RECEIPTS {
-                        break;
-                    }
-                }
-            }
-        }
-        if !added_this_round {
-            break;
-        }
-        depth += 1;
-    }
-    selected
 }
 
 /// One relay node's verified forwarding receipt bundle.
@@ -333,12 +233,7 @@ impl RelayBook {
     /// Canonical median confirmation latency (ms) observed during `self.epoch`, defaulting to
     /// `TARGET_GENESIS_MS` (`1_000`) when no samples were recorded, clamped to `[1, TARGET_MAX_MS]`.
     pub(super) fn epoch_confirm_ms(&self) -> u64 {
-        if self.confirm_samples_ms.is_empty() {
-            return TARGET_GENESIS_MS;
-        }
-        let mut sorted = self.confirm_samples_ms.clone();
-        sorted.sort_unstable();
-        sorted[sorted.len() / 2].clamp(1, TARGET_MAX_MS)
+        median_confirm_ms(&self.confirm_samples_ms)
     }
 
     /// Checks and marks whether we may sign a new `RelayAckReceipt` for `(peer_relay_addr, kind, packet_digest)`.
@@ -404,31 +299,11 @@ impl RelayBook {
         receipts: Vec<SignedRelayReceipt>,
         bundles: &BTreeMap<Address, HybridKeyBundle>,
     ) -> Result<Option<Hash32>, bool> {
-        if epoch != self.epoch
-            || receipts.is_empty()
-            || receipts.len() > MAX_RELAY_RECEIPTS_PER_BUNDLE
-        {
+        if epoch != self.epoch {
             return Err(false);
         }
-        for receipt in &receipts {
-            if &receipt.chain != chain
-                || receipt.epoch != epoch
-                || receipt.relay_node != relay_node
-                || receipt.receiver_node == relay_node
-            {
-                return Err(false);
-            }
-            let Some(bundle) = bundles.get(&receipt.receiver_node) else {
-                return Err(true);
-            };
-            if !receipt.verify_with_bundle(chain, epoch, bundle) {
-                return Err(false);
-            }
-        }
-        let root = compute_receipt_root(epoch, relay_node, &receipts);
-        if root == Hash32::ZERO {
-            return Err(false);
-        }
+        let root = verify_relay_receipt_bundle(chain, epoch, relay_node, &receipts, bundles)
+            .map_err(|err| matches!(err, RelayBundleVerifyError::MissingReceiverBundle(_)))?;
         if self.bundles_by_root.contains_key(&(relay_node, root)) {
             return Ok(None);
         }
@@ -474,15 +349,7 @@ impl RelayBook {
         &self,
         commitments: &[(Address, u32, Hash32)],
     ) -> Option<Vec<SignedRelayReceipt>> {
-        let mut out = Vec::new();
-        for &(relay_node, _, receipt_root) in commitments {
-            if receipt_root == Hash32::ZERO {
-                return None;
-            }
-            let bundle = self.bundle_for(relay_node, receipt_root)?;
-            out.extend(bundle.iter().cloned());
-        }
-        Some(out)
+        collect_receipts_for_commitments(commitments, &self.bundles_by_root)
     }
 
     /// Stores the exact relay bundles for `(epoch, digest)` so peers catching up can fetch them
@@ -755,7 +622,11 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || !self.rules.rules_at(epoch).edge_relay_rewards {
+        let now = Instant::now();
+        if self.standby_locked
+            || !self.rules.rules_at(epoch).edge_relay_rewards
+            || !self.p2p_request_budget.allow_request(src, now)
+        {
             return Ok(Flow::Continue);
         }
         let to_send: Vec<(Address, Vec<SignedRelayReceipt>)> = if let Some(saved) = self
@@ -787,26 +658,34 @@ impl NodeState {
                 if sent_receivers.insert(r.receiver_node)
                     && let Some(bundle) = self.lookup_receiver_bundle(&r.receiver_node)
                 {
-                    let _ = send_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                    let msg = P2pMessage::ValidatorKeyBundle { bundle };
+                    if !self.p2p_request_budget.allow_response_bytes(
                         src,
-                        &P2pMessage::ValidatorKeyBundle { bundle },
-                    );
+                        msg.encoded_size_hint(),
+                        false,
+                        now,
+                    ) {
+                        return Ok(Flow::Continue);
+                    }
+                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &msg);
                 }
             }
         }
         for (relay_node, receipts) in to_send {
-            let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+            let msg = P2pMessage::RelayReceiptBundle {
+                epoch,
+                relay_node,
+                receipts,
+            };
+            if !self.p2p_request_budget.allow_response_bytes(
                 src,
-                &P2pMessage::RelayReceiptBundle {
-                    epoch,
-                    relay_node,
-                    receipts,
-                },
-            );
+                msg.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                break;
+            }
+            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &msg);
         }
         Ok(Flow::Continue)
     }
@@ -981,8 +860,8 @@ impl NodeState {
                 _ => None,
             })
             .collect();
-        let digest = compute_seal_relay_bundle_digest(epoch, &commitments);
-        let confirm_ms = self.relay_book.epoch_confirm_ms();
+        let relay_ref =
+            build_seal_relay_ref(epoch, &commitments, self.relay_book.epoch_confirm_ms());
         let mut to_broadcast = Vec::with_capacity(commitments.len());
         for &(relay_node, _, receipt_root) in &commitments {
             if let Some(receipts) = self.relay_book.bundle_for(relay_node, receipt_root) {
@@ -990,8 +869,11 @@ impl NodeState {
             }
         }
         if !to_broadcast.is_empty() {
-            self.relay_book
-                .remember_seal_bundles(epoch, digest, to_broadcast.clone());
+            self.relay_book.remember_seal_bundles(
+                epoch,
+                relay_ref.receipt_bundle_digest,
+                to_broadcast.clone(),
+            );
             for (relay_node, receipts) in to_broadcast {
                 broadcast_encrypted(
                     &mut self.endpoint,
@@ -1005,11 +887,7 @@ impl NodeState {
                 );
             }
         }
-        SealRelayRef {
-            receipt_bundle_digest: digest,
-            confirm_ms,
-            relay_count: commitments.len() as u32,
-        }
+        relay_ref
     }
 
     /// Requests missing relay receipt bundles for `(epoch, digest)` with cooldown.
@@ -1055,34 +933,29 @@ impl NodeState {
         from: Option<SocketAddr>,
     ) -> Option<Verdict> {
         let active = self.rules.rules_at(epoch).edge_relay_rewards;
-        if !active {
-            return reserves.relay.is_some().then_some(Verdict::Invalid);
-        }
-        let Some(relay_ref) = reserves.relay else {
-            return Some(Verdict::Invalid);
-        };
-        if relay_ref.confirm_ms == 0 || relay_ref.confirm_ms > TARGET_MAX_MS {
-            return Some(Verdict::Invalid);
-        }
-        if relay_ref.relay_count as usize != commitments.len() {
-            return Some(Verdict::Invalid);
-        }
-        let expected_digest = compute_seal_relay_bundle_digest(epoch, commitments);
-        if relay_ref.receipt_bundle_digest != expected_digest {
-            return Some(Verdict::Invalid);
-        }
-        if !commitments.is_empty() {
+        let mut verdict = judge_seal_relay_commitments(
+            active,
+            epoch,
+            commitments,
+            reserves,
+            &self.relay_book.bundles_by_root,
+        );
+        if verdict == Some(Verdict::AwaitingOps) {
             self.retry_pending_relay_bundles();
-            if self
-                .relay_book
-                .collect_receipts_for_commitments(commitments)
-                .is_none()
+            verdict = judge_seal_relay_commitments(
+                active,
+                epoch,
+                commitments,
+                reserves,
+                &self.relay_book.bundles_by_root,
+            );
+            if verdict == Some(Verdict::AwaitingOps)
+                && let Some(relay_ref) = reserves.relay
             {
                 self.request_missing_relay_receipts(epoch, relay_ref.receipt_bundle_digest, from);
-                return Some(Verdict::AwaitingOps);
             }
         }
-        None
+        verdict
     }
 
     /// Ensures all relay bundles for a decided seal are held locally before applying it; returns
@@ -1124,31 +997,33 @@ impl NodeState {
         verified: &VerifiedSeal,
         reserves: &SealReserves,
     ) -> Option<RelaySealContext> {
-        if !self.rules.rules_at(epoch).edge_relay_rewards {
-            return None;
-        }
-        let relay_ref = reserves.relay?;
-        let commitments = verified.dag.edge_relay_commitments();
-        let relay_receipts = self
-            .relay_book
-            .collect_receipts_for_commitments(&commitments)
-            .unwrap_or_default();
-        if !commitments.is_empty() {
-            let mut bundles = Vec::with_capacity(commitments.len());
-            for &(relay_node, _, receipt_root) in &commitments {
-                if let Some(r) = self.relay_book.bundle_for(relay_node, receipt_root) {
-                    bundles.push((relay_node, r.to_vec()));
+        let active = self.rules.rules_at(epoch).edge_relay_rewards;
+        let receiver_bundles = self.known_receiver_bundles();
+        let ctx = build_relay_seal_context(
+            active,
+            self.chain,
+            verified,
+            reserves,
+            &self.relay_book.bundles_by_root,
+            receiver_bundles,
+        )?;
+        if let Some(relay_ref) = reserves.relay {
+            let commitments = verified.dag.edge_relay_commitments();
+            if !commitments.is_empty() {
+                let mut bundles = Vec::with_capacity(commitments.len());
+                for &(relay_node, _, receipt_root) in &commitments {
+                    if let Some(r) = self.relay_book.bundle_for(relay_node, receipt_root) {
+                        bundles.push((relay_node, r.to_vec()));
+                    }
                 }
+                self.relay_book.remember_seal_bundles(
+                    epoch,
+                    relay_ref.receipt_bundle_digest,
+                    bundles,
+                );
             }
-            self.relay_book
-                .remember_seal_bundles(epoch, relay_ref.receipt_bundle_digest, bundles);
         }
-        Some(RelaySealContext {
-            chain: Some(self.chain),
-            relay_receipts,
-            epoch_confirm_ms: Some(relay_ref.confirm_ms.clamp(1, TARGET_MAX_MS)),
-            receiver_bundles: self.known_receiver_bundles(),
-        })
+        Some(ctx)
     }
 }
 
@@ -1175,6 +1050,7 @@ pub(super) fn release_probe_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_ponc::TARGET_GENESIS_MS;
 
     fn hybrid_identity(seed: [u8; 32]) -> (PeerIdentity, HybridKeyBundle) {
         let id = PeerIdentity::from_seed(seed);
@@ -1345,5 +1221,302 @@ mod tests {
         book.record_confirm_ms(500);
         book.record_confirm_ms(u64::MAX); // clamped to TARGET_MAX_MS
         assert_eq!(book.epoch_confirm_ms(), 500);
+    }
+
+    /// Proves Boundary Audit P0.3: `header_of(..., Some(&relay_ctx))` and
+    /// `apply_verified_seal_with_relay(..., Some(&relay_ctx), ...)` both pass through
+    /// `seal_header_v2_with_relay_context` with the exact same `RelaySealContext`, agreeing on
+    /// `relay_context_digest`, `payout_root`, and `EdgeRelay` reward payouts (whereas passing
+    /// `None` would diverge!).
+    #[test]
+    fn header_of_and_apply_verified_seal_agree_on_edge_relay_context_and_payouts() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_edge_relay_header_apply_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.edge_relay_rewards = true;
+                r.dynamic_ponc_difficulty = false;
+                r.min_cpu_zero_bits = 1;
+                r.ponc_vm = PoncVmConfig {
+                    scratchpad_words: 64,
+                    rounds: 64,
+                };
+            })
+            .unwrap();
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let epoch = EpochId(1);
+        let seed = Hash32::from_bytes([0x6c; 32]);
+        let r1 = *rules.rules_at(epoch);
+
+        let worker_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+        let relay_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x22; 32]);
+        let (mut rcv1, rcv1_bundle) = hybrid_identity([0x33; 32]);
+        let (mut rcv2, rcv2_bundle) = hybrid_identity([0x44; 32]);
+
+        let worker_addr = worker_kp.address();
+        let worker_pk = worker_kp.public_key();
+        let relay_addr = relay_kp.address();
+        let relay_pk = relay_kp.public_key();
+
+        let mut known_bundles = BTreeMap::new();
+        known_bundles.insert(rcv1.address(), rcv1_bundle.clone());
+        known_bundles.insert(rcv2.address(), rcv2_bundle.clone());
+        let mut active_comm = QuorumCommittee::new(
+            epoch,
+            vec![
+                QuorumMember {
+                    address: rcv1.address(),
+                    public_key: rcv1.validator_public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 20,
+                },
+                QuorumMember {
+                    address: rcv2.address(),
+                    public_key: rcv2.validator_public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 20,
+                },
+            ],
+        );
+        active_comm.attach_key_bundle(&rcv1_bundle);
+        active_comm.attach_key_bundle(&rcv2_bundle);
+
+        let rec1 = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            relay_packet_digest(1, &Hash32([0x51; 32])),
+            rcv1.validator_keypair_mut(),
+        )
+        .unwrap();
+        let rec2 = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::ContractOp,
+            relay_packet_digest(2, &Hash32([0x52; 32])),
+            rcv2.validator_keypair_mut(),
+        )
+        .unwrap();
+        let receipts = vec![rec1, rec2];
+        let receipt_root = compute_receipt_root(epoch, relay_addr, &receipts);
+        let mut book = RelayBook::new(epoch);
+        assert_eq!(
+            book.ingest_verified_bundle(
+                &chain,
+                epoch,
+                relay_addr,
+                receipts.clone(),
+                &known_bundles
+            ),
+            Ok(Some(receipt_root))
+        );
+
+        let cpu_share = ComputeShare::mine_cpu_share_with_signals(
+            epoch,
+            &seed,
+            worker_addr,
+            own_share_reward(&r1, &worker_pk),
+            Vec::new(),
+            0,
+            0,
+            1,
+            &r1.ponc_vm,
+        );
+        // Relays must be PoNC-backed (`eligible_relays`) to prevent free non-mining Sybils.
+        let cpu_relay = ComputeShare::mine_cpu_share_with_signals(
+            epoch,
+            &seed,
+            relay_addr,
+            own_share_reward(&r1, &relay_pk),
+            Vec::new(),
+            0,
+            0,
+            1,
+            &r1.ponc_vm,
+        );
+        let relay_share = ComputeShare::new_edge_relay_share(
+            epoch,
+            relay_addr,
+            vec![cpu_share.id],
+            receipts.len() as u32,
+            receipt_root,
+        )
+        .expect("valid edge relay share");
+
+        let shares = vec![
+            (cpu_share, worker_pk, worker_pk),
+            (cpu_relay, relay_pk, relay_pk),
+            (relay_share, relay_pk, relay_pk),
+        ];
+        let verified =
+            verify_seal_shares(&rules, epoch, &seed, &[], &shares).expect("shares verify");
+
+        let commitments = verified.dag.edge_relay_commitments();
+        let seal_relay_ref = build_seal_relay_ref(epoch, &commitments, book.epoch_confirm_ms());
+        let reserves = SealReserves {
+            relay: Some(seal_relay_ref),
+            ..Default::default()
+        };
+        let relay_ctx = build_relay_seal_context(
+            true,
+            chain,
+            &verified,
+            &reserves,
+            &book.bundles_by_root,
+            known_bundles.clone(),
+        )
+        .expect("relay context built");
+
+        let ledger_path = dir.join("credit.wal");
+        let mut ledger = PersistentLedger::open(&ledger_path).unwrap();
+        let supply = seal_apply::supply_before_seal(&ledger);
+        let endurance = SecurityEndurancePool::new();
+        let seal_time = 1_700_000_060;
+        let settled_fees = Amount::from_bits(1_000);
+
+        let place = seal_agreement::SealPlace {
+            chain,
+            rules: &rules,
+            epoch,
+            epoch_seed: seed,
+            prev_seal_id: Hash32::ZERO,
+            prev_cumulative_ponc_work: 0,
+            endurance,
+            supply,
+            current_committee: Some(&active_comm),
+            proven_miners: BTreeSet::new(),
+        };
+        let (header_with_relay, committee_with_relay) = seal_agreement::header_of(
+            &place,
+            seal_time,
+            &[],
+            &reserves,
+            settled_fees,
+            &shares,
+            &verified,
+            Some(&relay_ctx),
+        );
+        let (header_without_relay, _) = seal_agreement::header_of(
+            &place,
+            seal_time,
+            &[],
+            &reserves,
+            settled_fees,
+            &shares,
+            &verified,
+            None,
+        );
+        assert_ne!(
+            header_with_relay.relay_context_digest,
+            Hash32::ZERO,
+            "header_of with relay_ctx must commit to non-zero relay_context_digest"
+        );
+        assert_ne!(
+            header_with_relay.relay_context_digest, header_without_relay.relay_context_digest,
+            "passing relay_ctx must change relay_context_digest vs None"
+        );
+        assert_ne!(
+            header_with_relay.payout_root, header_without_relay.payout_root,
+            "passing relay_ctx must also bind EdgeRelay payouts into header.payout_root"
+        );
+
+        // Compare directly against the exact `seal_header_v2_with_relay_context` call in `seal_apply.rs`:
+        let proven_miners = BTreeSet::new();
+        let apply_ctx = xcr_epoch_kernel::seal::SealHeaderContext {
+            chain,
+            shard_id: 0,
+            rules: &rules,
+            epoch,
+            epoch_seed: seed,
+            prev_seal_id: Hash32::ZERO,
+            state_root: Hash32::ZERO,
+            prev_cumulative_ponc_work: 0,
+            endurance_before: endurance,
+            supply,
+            current_committee: Some(&active_comm),
+            proven_miners: Some(&proven_miners),
+        };
+        let (apply_header, apply_outcome) =
+            xcr_epoch_kernel::seal::seal_header_v2_with_relay_context(
+                &apply_ctx,
+                seal_time,
+                &[],
+                &reserves,
+                settled_fees,
+                &shares,
+                &verified,
+                Some(&relay_ctx),
+            );
+        assert_eq!(header_with_relay.payout_root, apply_header.payout_root);
+        assert_eq!(
+            header_with_relay.relay_context_digest,
+            apply_header.relay_context_digest
+        );
+        assert_eq!(
+            committee_with_relay.members(),
+            apply_outcome.next_committee.members()
+        );
+        assert!(
+            apply_outcome
+                .settlement
+                .payouts
+                .iter()
+                .any(|(addr, amt, _)| *addr == relay_addr && !amt.is_zero()),
+            "EdgeRelay author must receive a non-zero payout when relay_ctx is unified"
+        );
+
+        // Also run `apply_verified_seal_with_relay` end-to-end and verify relay balance is credited!
+        let mut active_epoch = epoch;
+        let mut active_epoch_seed = seed;
+        let mut share_dag = new_share_dag(&rules, epoch, seed);
+        let mut share_meta = BTreeMap::new();
+        let mut unsettled_fee_bits: i128 = settled_fees.bits() as i128;
+        let mut endurance_pool = endurance;
+        let mut stealth_anns = BTreeMap::new();
+        let mut committee = Some(active_comm);
+        let mut last_seal_shares = Vec::new();
+        let mut epoch_started_at = Instant::now();
+        let mut has_mined = true;
+        seal_apply::apply_verified_seal_with_relay(
+            &mut rules,
+            epoch,
+            settled_fees,
+            supply,
+            seal_time,
+            &shares,
+            &verified,
+            &reserves,
+            Some(&relay_ctx),
+            &mut active_epoch,
+            &mut active_epoch_seed,
+            &mut share_dag,
+            &mut share_meta,
+            &mut unsettled_fee_bits,
+            &mut endurance_pool,
+            &mut ledger,
+            &mut stealth_anns,
+            Some(&dir),
+            &mut committee,
+            &mut last_seal_shares,
+            &mut epoch_started_at,
+            &mut has_mined,
+        )
+        .expect("apply_verified_seal_with_relay succeeds");
+        assert_eq!(active_epoch, EpochId(epoch.0 + 1));
+        assert!(
+            ledger
+                .miner_balances
+                .get(&relay_addr)
+                .is_some_and(|amt| !amt.is_zero()),
+            "EdgeRelay author must be credited in ledger after seal application"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

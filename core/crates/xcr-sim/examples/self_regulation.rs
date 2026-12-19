@@ -24,7 +24,7 @@ use xcr_primitives::{
 const EPOCHS_PER_YEAR: u64 = 525_600;
 const YEARS: u64 = 1_000;
 const TOTAL_EPOCHS: u64 = YEARS * EPOCHS_PER_YEAR;
-const XCR: u64 = BITS_PER_CREDIT;
+const XCR: u128 = BITS_PER_CREDIT;
 
 const DIFFICULTY_Q8_ONE_BIT: u32 = 256;
 const MAINNET_FLOOR_Q8: u32 = 10 * DIFFICULTY_Q8_ONE_BIT; // 10 leading zero bits
@@ -884,13 +884,13 @@ impl MacroScenario {
 
     /// Desired economic fee demand in bits per epoch at `year` (`0..1000`).
     #[inline]
-    fn demand_bits(self, year: u64) -> u64 {
+    fn demand_bits(self, year: u64) -> u128 {
         match self {
             Self::Silent => 0,
             Self::Steady1 => XCR,
             Self::GrowthTo1000 => {
                 let d = (year / 10).min(20) as u32;
-                ((XCR / 10).saturating_mul(1u64 << d)).min(1_000 * XCR)
+                ((XCR / 10).saturating_mul(1u128 << d)).min(1_000 * XCR)
             }
             Self::BoomAndBust50 => {
                 if (year / 10).is_multiple_of(2) {
@@ -940,7 +940,7 @@ struct MillenniumOutcome {
     y1000_pool_m: f64,
     y1000_archived_dead_m: f64,
     y1000_fee_line_m: f64,
-    y1000_base_fee_bits: u64,
+    y1000_base_fee_bits: u128,
     y1000_worker_pay_xcr: f64,
     min_worker_pay_after_y10_xcr: f64,
     crash_y101_pay_xcr: f64,
@@ -953,17 +953,18 @@ struct MillenniumOutcome {
 /// Runs all `525,600,000` epochs (`1,000` years) in exact `u64` / `u128` integer arithmetic,
 /// checking bit-for-bit monetary conservation at every single epoch!
 fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> MillenniumOutcome {
-    const TOTAL_TX_ROOM_PER_EPOCH: u64 = 12_000; // 256 contract + 3,072 pool + 8,672 fast-path
-    const TARGET_TX_PER_EPOCH: u64 = 6_000;
+    const TOTAL_TX_ROOM_PER_EPOCH: u128 = 12_000; // 256 contract + 3,072 pool + 8,672 fast-path
+    const TARGET_TX_PER_EPOCH: u128 = 6_000;
+    const ENDURANCE_DECAY_U128: u128 = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS as u128;
 
     let mut minted: u128 = 0;
     let mut burned: u128 = 0;
-    let mut live_circ: u64 = 0;
-    let mut pool_bal: u64 = 0;
-    let mut archived_dead: u64 = 0;
-    let mut unreplenished_archived: u64 = 0;
+    let mut live_circ: u128 = 0;
+    let mut pool_bal: u128 = 0;
+    let mut archived_dead: u128 = 0;
+    let mut unreplenished_archived: u128 = 0;
     let mut trailing_fee_ems: u128 = 0;
-    let mut base_fee_bits: u64 = 10;
+    let mut base_fee_bits: u128 = 10;
 
     let mut y1_supply_m = 0.0;
     let mut y30_supply_m = 0.0;
@@ -1017,7 +1018,7 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
                         if desired > TARGET_TX_PER_EPOCH.saturating_mul(base_fee_bits) {
                             let step = (base_fee_bits / 8).max(1);
                             base_fee_bits =
-                                base_fee_bits.saturating_add(step).min(u64::MAX / 20_000);
+                                base_fee_bits.saturating_add(step).min(u128::MAX / 20_000);
                         } else if txs < TARGET_TX_PER_EPOCH / 2 && base_fee_bits > 1 {
                             let step = (base_fee_bits / 8).max(1);
                             base_fee_bits = base_fee_bits.saturating_sub(step).max(1);
@@ -1030,7 +1031,6 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
 
             // Total ledger supply before seal (`minted - burned`):
             let total_supply_u128 = minted - burned;
-            let total_supply_u64 = total_supply_u128.min(u64::MAX as u128) as u64;
 
             // Split `cleared_fee_bits` into `worker (70%)`, `endurance_deposit`, and `burned`:
             let base_split = FeeSplit::compute(Amount::from_bits(cleared_fee_bits));
@@ -1038,7 +1038,7 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
             let nominal_pool_bits = base_split.endurance_deposit.bits();
             let nominal_burn_bits = base_split.burned.bits();
 
-            let actual_burn_bits: u64 = match policy.guard {
+            let actual_burn_bits: u128 = match policy.guard {
                 BurnGuard::Floor50PctIssued => {
                     let floor = (minted * 5_000) / 10_000;
                     if total_supply_u128 < floor {
@@ -1054,43 +1054,40 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
                     if s == 0 || s <= l {
                         offset
                     } else {
-                        let extra =
-                            ((nominal_burn_bits - offset) as u128).saturating_mul(s - l) / s;
-                        offset + (extra as u64)
+                        let extra = (nominal_burn_bits - offset).saturating_mul(s - l) / s;
+                        offset + extra
                     }
                 }
                 BurnGuard::SupplyLineLiveNaive => {
                     let offset = nominal_burn_bits.min(emission);
-                    let s_live = total_supply_u128.saturating_sub(archived_dead as u128);
+                    let s_live = total_supply_u128.saturating_sub(archived_dead);
                     let l = trailing_fee_ems;
                     if s_live == 0 || s_live <= l {
                         offset
                     } else {
-                        let extra = ((nominal_burn_bits - offset) as u128)
-                            .saturating_mul(s_live - l)
-                            / s_live;
-                        offset + (extra as u64)
+                        let extra =
+                            (nominal_burn_bits - offset).saturating_mul(s_live - l) / s_live;
+                        offset + extra
                     }
                 }
                 BurnGuard::SupplyLineLiveReplenishing => {
                     let offset = nominal_burn_bits.min(emission);
-                    let s_live = total_supply_u128.saturating_sub(archived_dead as u128);
+                    let s_live = total_supply_u128.saturating_sub(archived_dead);
                     let l = trailing_fee_ems;
                     if l > 0 && s_live < l && unreplenished_archived > 0 {
                         // Bounded archival replenishment: only unreplenished 25y-archived balances
                         // may offset `O` while `S_live < L`. Spam (`unreplenished == 0`) can NEVER
                         // reduce `O = min(B, M)` by even 1 bit!
-                        let max_relief = ((offset as u128).saturating_mul(l - s_live) / l) as u64;
+                        let max_relief = offset.saturating_mul(l - s_live) / l;
                         let relief = max_relief.min(unreplenished_archived).min(offset);
                         unreplenished_archived -= relief;
                         offset - relief
                     } else if s_live == 0 || s_live <= l {
                         offset
                     } else {
-                        let extra = ((nominal_burn_bits - offset) as u128)
-                            .saturating_mul(s_live - l)
-                            / s_live;
-                        offset + (extra as u64)
+                        let extra =
+                            (nominal_burn_bits - offset).saturating_mul(s_live - l) / s_live;
+                        offset + extra
                     }
                 }
             };
@@ -1102,31 +1099,30 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
 
             // Endurance Pool drip BEFORE depositing this seal's new endurance contribution
             // (matches `seal_outcome` in `xcr-net-operator/src/seal.rs`):
-            let drip_bits: u64 = if pool_bal == 0 {
+            let drip_bits: u128 = if pool_bal == 0 {
                 0
             } else {
                 let divisor = match policy.drip {
-                    DripMode::Unconditional1Yr => ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS,
+                    DripMode::Unconditional1Yr => ENDURANCE_DECAY_U128,
                     DripMode::UncappedSlow4Yr => {
-                        let avg_worker_1y = ((trailing_fee_ems * FEE_WORKER_SHARE_BPS as u128)
+                        let avg_worker_1y = (trailing_fee_ems * FEE_WORKER_SHARE_BPS as u128)
                             / 10_000
-                            / EPOCHS_PER_YEAR as u128)
-                            as u64;
+                            / EPOCHS_PER_YEAR as u128;
                         if worker_bits >= avg_worker_1y && worker_bits > 0 {
-                            ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS * 4
+                            ENDURANCE_DECAY_U128 * 4
                         } else {
-                            ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS
+                            ENDURANCE_DECAY_U128
                         }
                     }
                     DripMode::DroughtRationed3Yr => {
-                        let normal_drip = pool_bal / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS;
+                        let normal_drip = pool_bal / ENDURANCE_DECAY_U128;
                         if pool_deposit_bits.saturating_mul(2) < normal_drip {
                             // Severe fee drought (`inflow < 50% of 1y outflow`): ration pool over
                             // `3 * Y` so boom reserves sustain miners across multi-year recessions
                             // without latching or bloating steady-state pool balance!
-                            ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS * 3
+                            ENDURANCE_DECAY_U128 * 3
                         } else {
-                            ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS
+                            ENDURANCE_DECAY_U128
                         }
                     }
                 };
@@ -1135,19 +1131,18 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
             pool_bal = pool_bal - drip_bits + pool_deposit_bits;
 
             // Update 1-year fee moving sum (`A' = A - floor(A / Y) + U`):
-            trailing_fee_ems = trailing_fee_ems - (trailing_fee_ems / EPOCHS_PER_YEAR as u128)
-                + (cleared_fee_bits as u128);
+            trailing_fee_ems =
+                trailing_fee_ems - (trailing_fee_ems / EPOCHS_PER_YEAR as u128) + cleared_fee_bits;
 
             // Apply mint, fee payment, and worker payout:
             let paid_to_workers = emission + worker_bits + drip_bits;
             live_circ = live_circ - cleared_fee_bits + paid_to_workers;
-            minted += emission as u128;
-            burned += actual_burn_bits as u128;
-            year_worker_paid_bits += paid_to_workers as u128;
+            minted += emission;
+            burned += actual_burn_bits;
+            year_worker_paid_bits += paid_to_workers;
 
             // Exact bit conservation check every single epoch (`525,600,000` times!):
-            let accounted =
-                burned + (pool_bal as u128) + (live_circ as u128) + (archived_dead as u128);
+            let accounted = burned + pool_bal + live_circ + archived_dead;
             assert_eq!(
                 accounted,
                 minted,
@@ -1155,12 +1150,12 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
                 policy.code,
                 scenario.name()
             );
-            let _ = (total_supply_u64, FEE_ENDURANCE_SHARE_BPS);
+            let _ = FEE_ENDURANCE_SHARE_BPS;
         }
 
         // Annual key loss / dormancy archival transition at year boundary:
         if loss_bps > 0 && live_circ > 0 {
-            let lost_this_year = ((live_circ as u128 * loss_bps as u128) / 10_000) as u64;
+            let lost_this_year = (live_circ * loss_bps as u128) / 10_000;
             live_circ -= lost_this_year;
             archived_dead += lost_this_year;
             unreplenished_archived = unreplenished_archived.saturating_add(lost_this_year);
@@ -1660,15 +1655,15 @@ struct WeightAndBondRow {
 }
 
 fn sim_sr19_weight_fees_and_cancel_retention() -> [WeightAndBondRow; 2] {
-    let cycles_per_day: u64 = 100_000;
-    let order_bond_bits: u64 = 5_000; // 0.005 XCR resting-order bond
-    let quiet_base_fee_bits: u64 = 1; // 1-bit quiet-era base fee per simple 256B op
+    let cycles_per_day: u128 = 100_000;
+    let order_bond_bits: u128 = 5_000; // 0.005 XCR resting-order bond (at legacy 6-dec unit)
+    let quiet_base_fee_bits: u128 = 1; // 1-bit quiet-era base fee per simple 256B op
     let heavy_payload_bytes: u64 = 20 * 1_024; // 20 KB (20,480 bytes)
     let weight_unit_bytes: u64 = 256;
 
     // Before: 100% bond refund on early cancel + flat 1-bit minimum regardless of payload weight:
     let before_cycle_cost_bits = cycles_per_day * (2 * quiet_base_fee_bits);
-    let before_20kb_min_bits = quiet_base_fee_bits;
+    let before_20kb_min_bits = quiet_base_fee_bits as u64;
 
     // After (SR-19): 1% (`100 bps`) early-cancel retention on unfilled cancelled orders (100% refund
     // on filled orders!), routed through `FeeSplit`, plus `base_fee * ceil(bytes / 256)` floor:
@@ -1682,7 +1677,8 @@ fn sim_sr19_weight_fees_and_cancel_retention() -> [WeightAndBondRow; 2] {
         cycles_per_day * (retained_per_cancel_bits + 2 * quiet_base_fee_bits);
     let retained_non_worker_bits =
         cycles_per_day * (split.endurance_deposit.bits() + split.burned.bits());
-    let after_20kb_min_bits = quiet_base_fee_bits * heavy_payload_bytes.div_ceil(weight_unit_bytes);
+    let after_20kb_min_bits =
+        (quiet_base_fee_bits as u64) * heavy_payload_bytes.div_ceil(weight_unit_bytes);
 
     assert_eq!(after_20kb_min_bits, 80);
     assert!(after_cycle_cost_bits >= 25 * before_cycle_cost_bits);

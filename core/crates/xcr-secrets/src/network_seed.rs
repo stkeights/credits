@@ -33,49 +33,29 @@
 // ============================================================================================== //
 
 //! The seed a wallet or node uses on one network.
+//!
+//! Frozen pure derivation lives in `xcr_crypto::wallet_derivation`; this module binds it to
+//! `xcr_consensus::NetworkProfile`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: `XCR.WALLET.NETWORK_SEED.V1` per-network seed derivation is
+//!   permanent custody math; altering it silently changes derived keys and locks users out of existing funds.
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::domain_hash;
+pub use xcr_crypto::wallet_derivation::NETWORK_SEED_TAG;
 
 use crate::ZeroizingSeed;
-use crate::wipe::wipe_bytes;
-
-/// Domain tag for a wallet's seed on one network.
-pub const NETWORK_SEED_TAG: &str = "XCR.WALLET.NETWORK_SEED.V1";
 
 /// The seed a wallet uses on `network`: every key it signs or receives with there comes from
-/// this, never from the master seed directly. So one recovery phrase gives different keys and
-/// addresses on mainnet, the practice network and a local devnet, and a payment signed on one
-/// network can never be replayed on another (signed messages don't name the network; the keys
-/// that sign them do).
-///
-/// Apps pass this seed to every key derivation and SDK call that takes a "master seed". Only
-/// the recovery phrase, backups, wallet-file encryption and the release key use the master seed
-/// itself, so the one phrase still restores the wallet on every network. The apps' optional
-/// wallet for other chains (`xcr-ui`'s `xcr-multichain`) also starts from the master seed, but
-/// through BIP-32 / SLIP-0010 (HMAC-SHA512 under "Bitcoin seed" / "ed25519 seed"), a different
-/// function from the tagged SHA-256 here, so neither set of keys can be derived from the other.
-///
-/// The derived bytes are wiped on drop when held as [`network_seed_zeroizing`]. This function
-/// copies them out for callers that still take a plain array; that copy is theirs to wipe.
+/// this, never from the master seed directly.
 pub fn network_seed(master_seed: &[u8; 32], network: NetworkProfile) -> [u8; 32] {
-    let seed = network_seed_zeroizing(master_seed, network);
-    *seed.as_bytes()
+    xcr_crypto::wallet_derivation::network_seed(master_seed, network.chain_id())
 }
 
 /// [`network_seed`] kept in a [`ZeroizingSeed`], so the derived seed is wiped on drop.
-///
-/// The hash is written into the wrapper and the temporary array is wiped before this returns.
 #[must_use]
 pub fn network_seed_zeroizing(master_seed: &[u8; 32], network: NetworkProfile) -> ZeroizingSeed {
-    let mut derived = domain_hash(
-        NETWORK_SEED_TAG,
-        &[network.chain_id().as_bytes(), master_seed],
-    )
-    .0;
-    let seed = ZeroizingSeed::new(derived);
-    wipe_bytes(&mut derived);
-    seed
+    xcr_crypto::wallet_derivation::network_seed_zeroizing(master_seed, network.chain_id())
 }
 
 #[cfg(test)]

@@ -33,13 +33,19 @@
 // ============================================================================================== //
 
 //! The log file's frame around each record: writing a frame, reading one back, and telling a
-//! torn write from damage. The record format itself is `xcr_state`.
+//! torn write from damage. Frozen pure frame encoding/decoding lives in `xcr_state::disk_formats`
+//! and record schemas live in `xcr_state`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: On-disk `credit.wal` frame header, checksum, and torn-write
+//!   layout must stay backwards-readable so existing node logs replay cleanly across upgrades.
 
 use std::io;
 use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::wal_record::WalRecord;
+use xcr_state::disk_formats::{DiskFormatError, encode_wal_record_frame_into};
 
 pub use xcr_state::wal_header::*;
 
@@ -112,36 +118,12 @@ pub trait WalFrame {
 
 impl WalFrame for WalRecord {
     fn encode_frame_into(&self, seq: u64, buf: &mut Vec<u8>) -> io::Result<()> {
-        let frame_start = buf.len();
-        buf.reserve(29 + self.payload_size_hint());
-        buf.extend_from_slice(&seq.to_le_bytes());
-        buf.extend_from_slice(&[0u8; 5]); // placeholder: 4B payload_len + 1B tag
-        let payload_start = buf.len();
-        let tag = self.encode_payload_into(buf);
-        let payload = &buf[payload_start..];
-        let refusal = if payload.len() > MAX_WAL_PAYLOAD_LEN {
-            Some("its payload is larger than a WAL record may be")
-        } else if Self::decode(tag, payload).as_ref() != Some(self) {
-            Some("it holds a value its stored form has no room for, so it could not be read back")
-        } else {
-            None
-        };
-        if let Some(why) = refusal {
-            let payload_len = payload.len();
-            buf.truncate(frame_start);
-            return Err(io::Error::new(
+        encode_wal_record_frame_into(self, seq, buf).map_err(|err| match err {
+            DiskFormatError::InvalidInput(why) => io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to write WAL record seq {seq} (tag {tag}, {payload_len} payload \
-                     bytes): {why}; nothing was written"
-                ),
-            ));
-        }
-        let payload_len = (buf.len() - payload_start) as u32; // <= MAX_WAL_PAYLOAD_LEN
-        buf[frame_start + 8..frame_start + 12].copy_from_slice(&payload_len.to_le_bytes());
-        buf[frame_start + 12] = tag;
-        let checksum = record_checksum_16(seq, tag, &buf[payload_start..]);
-        buf.extend_from_slice(&checksum);
-        Ok(())
+                format!("refusing to write WAL record seq {seq}: {why}; nothing was written"),
+            ),
+            DiskFormatError::InvalidData(why) => io::Error::new(io::ErrorKind::InvalidData, why),
+        })
     }
 }

@@ -109,6 +109,10 @@ impl<'a> Reader<'a> {
         Some(u64::from_le_bytes(self.arr()?))
     }
 
+    pub(super) fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_le_bytes(self.arr()?))
+    }
+
     pub(super) fn str8(&mut self) -> Option<String> {
         let n = usize::from(self.u8()?);
         String::from_utf8(self.take(n)?.to_vec()).ok()

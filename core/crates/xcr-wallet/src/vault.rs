@@ -44,8 +44,10 @@ use xcr_consensus::{MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS};
 use crate::guardian::authorize_vault_recovery_with_pubkey;
 use crate::node_rpc::rpc_call;
 use crate::payments::PaymentsCtx;
-use crate::wallet_file::WalletFile;
-use crate::{cli_resolve_account_address, cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{
+    WalletFile, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
+};
+use crate::{cli_resolve_account_address, cli_sidecar_path};
 use xcr_crypto::os_random_16;
 use xcr_p2p::{
     NodeRpcRequest, NodeRpcResponse, VaultCancelWire, VaultDepositWire, VaultInfoWire,
@@ -84,8 +86,8 @@ pub fn fetch_vault_state(node: SocketAddr, owner: &Address) -> io::Result<VaultI
 }
 
 pub fn cli_vault_status(wallet_path: &WalletFile, node: SocketAddr) -> io::Result<VaultInfoWire> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let owner = xcr_sdk::account_keypair(&seed).address();
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let owner = xcr_sdk::account_keypair(seed.as_bytes()).address();
     fetch_vault_state(node, &owner)
 }
 
@@ -129,18 +131,19 @@ pub fn cli_vault_deposit(
     timelock_ms: u64,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let resp = vault_deposit_with_seed(&seed, amount, timelock_ms, fee, node)?;
-    if let NodeRpcResponse::ContractReceipt {
-        accepted: true,
-        contract_id,
-        ..
-    } = &resp
+    let resp = vault_deposit_with_seed(seed.as_bytes(), amount, timelock_ms, fee, node)?;
+    if !role.is_decoy()
+        && let NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            contract_id,
+            ..
+        } = &resp
     {
         EncryptedActivityLog::append_and_persist(
             &cli_sidecar_path(wallet_path, "history"),
-            &seed,
+            seed.as_bytes(),
             "moved_out",
             amount,
             contract_id.to_hex(),
@@ -192,14 +195,14 @@ pub fn cli_vault_withdraw(
     amount: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let self_addr = xcr_sdk::account_keypair(&seed).address();
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let self_addr = xcr_sdk::account_keypair(seed.as_bytes()).address();
     let destination = match destination_opt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(dest) if dest != "merchant-default" => cli_resolve_account_address(dest, node)?,
         _ => self_addr,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    vault_queue_withdrawal_with_seed(&seed, destination, amount, fee, node)
+    vault_queue_withdrawal_with_seed(seed.as_bytes(), destination, amount, fee, node)
 }
 
 /// Immediately cancels queued withdrawal `withdrawal_id` (zero network fee!), signed either by
@@ -250,7 +253,7 @@ pub fn cli_vault_cancel(
     now_unix: u64,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     if use_guardian_wots {
         let dir = wallet_path
             .parent()
@@ -261,16 +264,21 @@ pub fn cli_vault_cancel(
             xcr_consensus::NetworkProfile::TestnetBeta => "practice",
             xcr_consensus::NetworkProfile::LocalDevnet => "devnet",
         };
-        let ctx = PaymentsCtx {
-            seed: Some(seed),
+        let mut ctx = PaymentsCtx {
+            seed: Some(*seed.as_bytes()),
             node,
             dir,
             network: net_tag,
             now_unix,
         };
-        vault_emergency_cancel_with_seed(&seed, withdrawal_id, Some(&ctx), node)
+        let res =
+            vault_emergency_cancel_with_seed(seed.as_bytes(), withdrawal_id, Some(&ctx), node);
+        if let Some(ref mut s) = ctx.seed {
+            xcr_crypto::zeroize_bytes(s);
+        }
+        res
     } else {
-        vault_emergency_cancel_with_seed(&seed, withdrawal_id, None, node)
+        vault_emergency_cancel_with_seed(seed.as_bytes(), withdrawal_id, None, node)
     }
 }
 

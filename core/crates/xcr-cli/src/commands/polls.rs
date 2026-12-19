@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli poll-create`.
 pub(crate) fn cmd_poll_create(opts: &CliOpts) {
@@ -75,11 +75,11 @@ pub(crate) fn cmd_poll_create(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Proposal Open  : {accepted} ({message})");
+                println!("Proposal Open  : {accepted} ({})", clean_term(&message));
                 println!("Proposal ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("poll-create failed: {e}")),
         }
     }
@@ -106,11 +106,11 @@ pub(crate) fn cmd_poll_delegate(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("delegate Delegated : {accepted} ({message})");
+                println!("delegate Delegated : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("poll-delegate failed: {e}")),
         }
     }
@@ -134,11 +134,11 @@ pub(crate) fn cmd_poll_vote(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Vote Recorded  : {accepted} ({message})");
+                println!("Vote Recorded  : {accepted} ({})", clean_term(&message));
                 println!("Proposal ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("poll-vote failed: {e}")),
         }
     }
@@ -155,7 +155,9 @@ pub(crate) fn cmd_poll_list(opts: &CliOpts) {
             );
             for (pid, title, pkey, pval, yes_b, no_b, abs_b, _dl) in props {
                 println!(
-                    "  `{title}` [{pkey}={pval}] | YES={} | NO={} | ABSTAIN={} | id={pid}",
+                    "  `{}` [{}={pval}] | YES={} | NO={} | ABSTAIN={} | id={pid}",
+                    clean_term(&title),
+                    clean_term(&pkey),
                     Amount::from_bits(yes_b).format_symbolic(),
                     Amount::from_bits(no_b).format_symbolic(),
                     Amount::from_bits(abs_b).format_symbolic()

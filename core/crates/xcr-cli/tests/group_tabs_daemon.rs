@@ -136,12 +136,12 @@ fn balance(addr: Address, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn bits(a: Amount) -> i128 {
-    i128::from(a.bits())
+    i128::try_from(a.bits()).expect("amount fits i128")
 }
 
 /// One member's device: a wallet file, driven through the `xcr-cli` binary.

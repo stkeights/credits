@@ -107,14 +107,26 @@ fn child_peer_entrypoint() -> bool {
         .filter(|s| !s.is_empty())
         .map(|s| vec![s.parse().unwrap()])
         .unwrap_or_default();
-    let rules = Some(RuleSchedule::for_network(net));
+    let (min_quorum_peers, epoch_interval, rules) = if net.allows_operator_consensus_overrides() {
+        (
+            1,
+            Duration::from_millis(900),
+            Some(RuleSchedule::for_network(net)),
+        )
+    } else {
+        (
+            net.min_genesis_quorum_peers(),
+            Duration::from_millis(net.epoch_interval_ms()),
+            None,
+        )
+    };
     run_mesh_peer(MeshPeerConfig {
         network: net,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: PathBuf::from(dir),
         seed_peers,
-        min_quorum_peers: 1,
-        epoch_interval: Duration::from_millis(900),
+        min_quorum_peers,
+        epoch_interval,
         rules,
     })
     .unwrap();
@@ -177,7 +189,7 @@ fn state_root_and_epoch(node: SocketAddr) -> Option<(Hash32, u64)> {
     }
 }
 
-fn account_bits(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account_bits(wallet: &Path, node: SocketAddr) -> Option<u128> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
         NodeRpcResponse::AccountInfo {
             found: true,

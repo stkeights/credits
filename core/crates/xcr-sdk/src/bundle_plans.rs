@@ -130,8 +130,8 @@ impl BundleStep {
     /// One line for the review screen: "Pay 5.00 XCR to @maya", "Buy 10 USDX, paying at
     /// most 0.52 XCR each".
     pub fn describe(&self) -> String {
-        let units = |u: u64, t: &str| format!("{} {t}", group_thousands(u));
-        let xcr = |b: u64| Amount::from_bits(b).format_display();
+        let units = |u: u64, t: &str| format!("{} {t}", group_thousands(u128::from(u)));
+        let xcr = |b: u64| Amount::from_bits(u128::from(b)).format_display();
         match self {
             Self::PayXcr { to, amount } => format!("Pay {} to {to}", amount.format_display()),
             Self::SendToken {
@@ -238,8 +238,8 @@ pub fn check_bundle(
     }
     let mut held: std::collections::BTreeMap<Hash32, u64> = tokens.iter().copied().collect();
     // XCR in hand, worst case, as the steps run. The fee comes off first, as on the node.
-    let mut xcr = u128::from(spendable_xcr.bits());
-    let (mut out_bits, mut in_bits) = (u128::from(fee.bits()), 0u128);
+    let mut xcr = spendable_xcr.bits();
+    let (mut out_bits, mut in_bits) = (fee.bits(), 0u128);
     if xcr < out_bits {
         return Err(BundleProblem::ShortOfXcr { step: 1 });
     }
@@ -262,7 +262,7 @@ pub fn check_bundle(
                 if amount.is_zero() {
                     return Err(BundleProblem::EmptyStep { step });
                 }
-                (u128::from(amount.bits()), 0)
+                (amount.bits(), 0)
             }
             BundleStep::SendToken {
                 asset_id,
@@ -285,11 +285,11 @@ pub fn check_bundle(
                 if *units == 0 || *max_price_bits == 0 {
                     return Err(BundleProblem::EmptyStep { step });
                 }
-                let budget = LimitOrder::checked_quote_bits(*units, *max_price_bits)
+                let budget = LimitOrder::checked_quote_bits(*units, u128::from(*max_price_bits))
                     .ok_or(BundleProblem::TooLarge { step })?;
                 let have = held.entry(*asset_id).or_default();
                 *have = have.saturating_add(*units);
-                (u128::from(budget), 0)
+                (budget, 0)
             }
             BundleStep::Sell {
                 asset_id,
@@ -301,22 +301,25 @@ pub fn check_bundle(
                     return Err(BundleProblem::EmptyStep { step });
                 }
                 spend_token(asset_id, *units, ticker)?;
-                let least = LimitOrder::checked_quote_bits(*units, *min_price_bits)
+                let least = LimitOrder::checked_quote_bits(*units, u128::from(*min_price_bits))
                     .ok_or(BundleProblem::TooLarge { step })?;
-                (0, u128::from(least))
+                (0, least)
             }
         };
         if xcr < debit {
             return Err(BundleProblem::ShortOfXcr { step });
         }
-        xcr = xcr - debit + credit;
-        out_bits += debit;
-        in_bits += credit;
+        xcr = (xcr - debit)
+            .checked_add(credit)
+            .ok_or(BundleProblem::TooLarge { step })?;
+        out_bits = out_bits
+            .checked_add(debit)
+            .ok_or(BundleProblem::TooLarge { step })?;
+        in_bits = in_bits
+            .checked_add(credit)
+            .ok_or(BundleProblem::TooLarge { step })?;
     }
-    let most = out_bits.saturating_sub(in_bits);
-    u64::try_from(most)
-        .map(Amount::from_bits)
-        .map_err(|_| BundleProblem::TooLarge { step: steps.len() })
+    Ok(Amount::from_bits(out_bits.saturating_sub(in_bits)))
 }
 
 /// The kinds of step the apps offer when building a bundle.
@@ -469,9 +472,9 @@ mod tests {
 
     fn lvl(price: u64, units: u64) -> BookLevel {
         BookLevel {
-            price_bits_per_unit: price,
+            price_bits_per_unit: u128::from(price),
             remaining_units: units,
-            escrowed_xcr_bits: price * units,
+            escrowed_xcr_bits: u128::from(price) * u128::from(units),
         }
     }
 
@@ -500,7 +503,7 @@ mod tests {
     #[test]
     fn bundle_check_walks_steps_in_order_with_the_worst_case() {
         let fee = Amount::from_bits(10);
-        let pay = |b: u64| BundleStep::PayXcr {
+        let pay = |b: u128| BundleStep::PayXcr {
             to: "@maya".into(),
             amount: Amount::from_bits(b),
         };
@@ -567,7 +570,7 @@ mod tests {
             draft_step(StepKind::PayXcr, "@maya", "2.5", None, &[], 100),
             Ok(BundleStep::PayXcr {
                 to: "@maya".into(),
-                amount: Amount::from_bits(2_500_000)
+                amount: Amount::from_chips(250).unwrap()
             })
         );
         assert_eq!(
@@ -601,7 +604,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].0, "Step 1");
         assert!(lines[1].1.starts_with("Sell 2 USDX"));
-        assert_eq!(lines[2].1, "0.000234 XCR (fee included)");
+        assert_eq!(lines[2].1, "0.000000000234 XCR (fee included)");
     }
 
     #[test]
@@ -633,9 +636,9 @@ mod tests {
         assert_eq!(pay.recipient(), Some("@maya"));
         assert!(buy(2, 3).to_op(None).is_some());
         assert_eq!(
-            buy(10, 520_000).describe(),
+            buy(10, 520_000_000_000).describe(),
             "Buy 10 USDX, paying at most 0.52 XCR each"
         );
-        assert_eq!(pay.describe(), "Pay 0.000005 XCR to @maya");
+        assert_eq!(pay.describe(), "Pay 0.000000000005 XCR to @maya");
     }
 }

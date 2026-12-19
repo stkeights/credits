@@ -34,6 +34,12 @@
 
 //! **The quantum-safe shielded pool on the node** (`docs/QUANTUM_READINESS.md` item 14, stage 5),
 //! including **Cheat-Proof Branch-B Legacy Estate Sweeps** (`PoolTx::legacy_sweep`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Shielded-pool execution, note-tree frontier updates, and
+//!   `PoolTx::legacy_sweep` estate sweeps determine post-seal ledger state; unilateral edits fork
+//!   Mainnet. Pure frozen consensus rules (including legacy-sweep inline-credit stripping and
+//!   estate-cascade expansion) now delegate to `xcr_state_transition::pq_pool` in `xcr-protocol`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -46,7 +52,7 @@ use xcr_state_transition::pq_pool::CorruptFrontier;
 use xcr_wal_store::PersistentLedger;
 
 use crate::StealthAnnouncement;
-use crate::inheritance::pay_estate;
+use crate::inheritance::apply_estate_cascade_output;
 
 // For the tests, which `use super::*`.
 #[cfg(test)]
@@ -66,7 +72,7 @@ pub fn execute_pq_pool_rpc(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<Option<(NodeRpcResponse, bool)>> {
     let mut dummy_anns = BTreeMap::new();
@@ -95,22 +101,38 @@ pub fn execute_pq_pool_rpc_full(
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<Option<PoolRpcOutcome>> {
-    crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+    let records_before = ledger.record_count();
+    let mut staged_announcements = stealth_announcements.clone();
+    let mut out = crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         execute_pq_pool_rpc_full_unchecked(
             chain,
             req,
             ledger,
-            stealth_announcements,
-            data_dir,
+            &mut staged_announcements,
+            // Defer disk persistence until conservation succeeds and commits outside dry-run.
+            None,
             unsettled_fee_bits,
             // The pool's rules read no clock (a deposit's daily limit is the ledger's), so the
             // context's time is never used here.
             &xcr_state_transition::Ctx::new(rules, 0),
         )
-    })
+    })?;
+    if let Some((ref mut resp, mutated, ref new_announcements)) = out {
+        crate::refresh_receipt_state_root(resp, mutated, ledger);
+        if mutated {
+            *stealth_announcements = staged_announcements;
+            if ledger.record_count() > records_before
+                && let Some(dir) = data_dir
+                && !new_announcements.is_empty()
+            {
+                crate::append_stealth_announcements_batch(dir, new_announcements)?;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn execute_pq_pool_rpc_full_unchecked(
@@ -119,7 +141,7 @@ fn execute_pq_pool_rpc_full_unchecked(
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     ctx: &xcr_state_transition::Ctx,
 ) -> io::Result<Option<PoolRpcOutcome>> {
     let (outcome, estate) = match req {
@@ -162,7 +184,7 @@ pub fn apply_decoded_pool_tx(
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     roots: RootCheck<'_>,
     proof_verified: bool,
@@ -194,7 +216,7 @@ fn write_outcome(
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
 ) -> io::Result<PoolRpcOutcome> {
     let change = match outcome {
         xcr_state_transition::Outcome::Answer(response) => {
@@ -202,25 +224,26 @@ fn write_outcome(
         }
         xcr_state_transition::Outcome::Write(change) => change,
     };
+    let records_before = ledger.record_count();
     for split in &change.fees {
-        crate::add_unsettled_fee(unsettled_fee_bits, split);
+        crate::try_add_unsettled_fee(unsettled_fee_bits, split)?;
     }
-    for record in change.records {
-        ledger.append_nosync(record)?;
-    }
-    let mut new_announcements = Vec::new();
-    if let Some(e) = estate {
-        new_announcements = pay_estate(
-            e.tx_id,
-            e.deceased,
-            &e.policy,
-            e.amount,
+    let new_announcements = if let Some(e) = estate {
+        let expanded = xcr_state_transition::pq_pool::expand_legacy_sweep_with_estate_cascade(
+            change.records,
+            &e,
             ledger,
-            stealth_announcements,
-            data_dir,
-        )?;
+        );
+        apply_estate_cascade_output(expanded, ledger, stealth_announcements, data_dir)?
+    } else {
+        for record in change.records {
+            ledger.append_nosync(record)?;
+        }
+        Vec::new()
+    };
+    if ledger.record_count() > records_before {
+        ledger.flush_wal()?;
     }
-    ledger.flush_wal()?;
     Ok((
         change.reply.into_response(ledger.state_merkle_root()),
         true,
@@ -244,11 +267,18 @@ mod tests {
     struct World {
         _dir: std::path::PathBuf,
         ledger: PersistentLedger,
-        fees: i64,
+        fees: i128,
         account: Keypair,
         alice: SpendingKey,
         /// The note tree as the node holds it.
         tree: NoteTree,
+    }
+
+    fn pool_rules() -> ProtocolRules {
+        ProtocolRules {
+            min_base_fee_bits: u128::from(FEE),
+            ..crate::test_genesis_rules()
+        }
     }
 
     fn world(name: &str) -> World {
@@ -256,6 +286,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+        ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: xcr_primitives::EpochId(1),
+                minted_emission: Amount::from_credits(100).unwrap(),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         let account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
         ledger
             .append(WalRecord::UpsertAccount {
@@ -281,16 +320,10 @@ mod tests {
         let req = NodeRpcRequest::PqPoolTransact {
             tx_bytes: tx.to_bytes(),
         };
-        match execute_pq_pool_rpc(
-            chain,
-            &req,
-            &mut w.ledger,
-            &mut w.fees,
-            &crate::test_genesis_rules(),
-        )
-        .unwrap()
-        .unwrap()
-        .0
+        match execute_pq_pool_rpc(chain, &req, &mut w.ledger, &mut w.fees, &pool_rules())
+            .unwrap()
+            .unwrap()
+            .0
         {
             NodeRpcResponse::ContractReceipt {
                 accepted, message, ..
@@ -338,7 +371,7 @@ mod tests {
         let input = SpendInput {
             note,
             position: pos,
-            path: tree.path(pos).unwrap(),
+            path: tree.path(u64::from(pos)).unwrap(),
             ask: w.alice.ask,
             nk: w.alice.nk,
         };
@@ -365,7 +398,7 @@ mod tests {
         let chain = crate::test_chain();
         let tx = deposit_tx(w, &chain, amount, seed);
         assert!(submit(w, &chain, &tx).0);
-        w.tree.append(tx.outputs[0].cm)
+        w.tree.append(tx.outputs[0].cm).unwrap() as u32
     }
 
     /// A deposit of `amount` into two notes for Alice, under `rules`.
@@ -460,7 +493,7 @@ mod tests {
         let (tx, notes) = two_note_deposit(&mut w, 2_000, 0x50);
         let no_eras = ProtocolRules {
             pool_note_eras: false,
-            ..crate::test_genesis_rules()
+            ..pool_rules()
         };
         let before = (w.ledger.pq_pool_balance, w.ledger.record_count());
         let (accepted, msg) = submit_under(&mut w, &tx, &no_eras);
@@ -469,7 +502,7 @@ mod tests {
 
         // With eras: the first note fills the tree, whose root becomes an anchor for good, and
         // the second starts era 1 at position 0.
-        let eras = crate::test_genesis_rules();
+        let eras = pool_rules();
         assert!(eras.pool_note_eras);
         let (accepted, msg) = submit_under(&mut w, &tx, &eras);
         assert!(accepted, "{msg}");
@@ -481,7 +514,7 @@ mod tests {
                 .contains(&anchor_key(0, &full.root()))
         );
         let mut era1 = NoteTree::new();
-        let pos = era1.append(notes[1].commitment());
+        let pos = era1.append(notes[1].commitment()).unwrap() as u32;
         assert_eq!(pos, 0);
         // The era-1 root is an anchor of era 1 only.
         assert!(
@@ -507,7 +540,7 @@ mod tests {
         let input = SpendInput {
             note: notes[1].clone(),
             position: pos,
-            path: era1.path(pos).unwrap(),
+            path: era1.path(u64::from(pos)).unwrap(),
             ask: w.alice.ask,
             nk: w.alice.nk,
         };
@@ -548,7 +581,7 @@ mod tests {
         let input = SpendInput {
             note,
             position: pos,
-            path: w.tree.path(pos).unwrap(),
+            path: w.tree.path(u64::from(pos)).unwrap(),
             ask: w.alice.ask,
             nk: w.alice.nk,
         };
@@ -591,7 +624,7 @@ mod tests {
 
         let mut w = world("view_tag_bypass");
         let chain = crate::test_chain();
-        let rules = crate::test_genesis_rules();
+        let rules = pool_rules();
         let bob = SpendingKey::from_seed(&[0xb1; 32]);
         let carol = SpendingKey::from_seed(&[0xc1; 32]);
 
@@ -642,8 +675,8 @@ mod tests {
         );
         let (accepted, msg) = submit(&mut w, &chain, &tagged_tx);
         assert!(accepted, "{msg}");
-        let pos_v2_a = w.tree.append(tagged_tx.outputs[0].cm);
-        w.tree.append(tagged_tx.outputs[1].cm);
+        let pos_v2_a = w.tree.append(tagged_tx.outputs[0].cm).unwrap() as u32;
+        w.tree.append(tagged_tx.outputs[1].cm).unwrap();
 
         // 2. Submit one legacy V1 untagged note for Alice + one V2 tagged decoy note for Bob.
         let alice_v1 = create_note(&w.alice.address(), 900, b"v1-legacy", &[0x14; 32]).unwrap();
@@ -654,14 +687,14 @@ mod tests {
         let mixed_tx = sign_deposit(&mut w, &[alice_v1.clone(), bob_v2], 2_000 + FEE, 0x16);
         let (accepted, msg) = submit(&mut w, &chain, &mixed_tx);
         assert!(accepted, "{msg}");
-        w.tree.append(mixed_tx.outputs[0].cm);
-        w.tree.append(mixed_tx.outputs[1].cm);
+        w.tree.append(mixed_tx.outputs[0].cm).unwrap();
+        w.tree.append(mixed_tx.outputs[1].cm).unwrap();
 
         // 3. Spend one of Alice's V2 tagged notes into a fresh V2 tagged change note + Carol decoy.
         let spend_in = SpendInput {
             note: alice_v2_a.0.clone(),
             position: pos_v2_a,
-            path: w.tree.path(pos_v2_a).unwrap(),
+            path: w.tree.path(u64::from(pos_v2_a)).unwrap(),
             ask: w.alice.ask,
             nk: w.alice.nk,
         };
@@ -682,8 +715,8 @@ mod tests {
         .unwrap();
         let (accepted, msg) = submit(&mut w, &chain, &spend);
         assert!(accepted, "{msg}");
-        w.tree.append(spend.outputs[0].cm);
-        w.tree.append(spend.outputs[1].cm);
+        w.tree.append(spend.outputs[0].cm).unwrap();
+        w.tree.append(spend.outputs[1].cm).unwrap();
 
         // 4. Append 256 unrelated V2 tagged decoy notes for Bob/Carol into the ledger frontier so
         //    `GetPqPoolNotes` serves a realistic multi-page stream (> 256 unrelated V2 notes).
@@ -704,7 +737,7 @@ mod tests {
             let (_, enc) = create_note(recip, 100 + i as u64, b"decoy", &seed).unwrap();
             assert!(enc.ephemeral_x25519.is_some());
             frontier.append(enc.cm).unwrap();
-            w.tree.append(enc.cm);
+            w.tree.append(enc.cm).unwrap();
             decoy_raw.push(note_bytes(&enc));
         }
         w.ledger
@@ -723,10 +756,10 @@ mod tests {
         // 5. Read the full note stream back through `execute_pq_pool_rpc(GetPqPoolNotes)`.
         let mut fetched = Vec::new();
         let mut scanned_tree = NoteTree::new();
-        let expected_total = (6 + DECOY_COUNT) as u32;
+        let expected_total = (6 + DECOY_COUNT) as u64;
         let node_root = loop {
             let req = NodeRpcRequest::GetPqPoolNotes {
-                start_index: fetched.len() as u32,
+                start_index: fetched.len() as u64,
             };
             let (resp, mutated) =
                 execute_pq_pool_rpc(&chain, &req, &mut w.ledger, &mut w.fees, &rules)
@@ -748,7 +781,7 @@ mod tests {
             }
             for raw in notes {
                 let enc = note_from_bytes(&raw).expect("valid encoded note");
-                scanned_tree.append(enc.cm);
+                scanned_tree.append(enc.cm).unwrap();
                 fetched.push(enc);
             }
         };
@@ -849,7 +882,10 @@ mod tests {
         }
         let tx = deposit_tx(&mut w, &here, 1_000, 0x11);
         assert!(submit(&mut w, &here, &tx).0);
-        assert_eq!(w.ledger.pq_pool_balance, Amount::from_bits(1_000 - FEE));
+        assert_eq!(
+            w.ledger.pq_pool_balance,
+            Amount::from_bits(u128::from(1_000 - FEE))
+        );
     }
 
     #[test]
@@ -861,11 +897,11 @@ mod tests {
         let mut forged = NoteTree::new();
         let (fake, fake_enc) =
             create_note(&w.alice.address(), 1_000_000, b"", &[0x21; 32]).unwrap();
-        let pos = forged.append(fake_enc.cm);
+        let pos = forged.append(fake_enc.cm).unwrap() as u32;
         let input = SpendInput {
             note: fake,
             position: pos,
-            path: forged.path(pos).unwrap(),
+            path: forged.path(u64::from(pos)).unwrap(),
             ask: w.alice.ask,
             nk: w.alice.nk,
         };

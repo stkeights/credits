@@ -41,7 +41,7 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{PresignedTransfer, PresignedTransferV2, hex_decode, hex_encode};
 
 use crate::helpers::decode_hex33_cli;
@@ -78,7 +78,7 @@ pub fn cli_presigned_prepare(
         lane_id,
         lane_seq: next_lane_seq,
         amount,
-        fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+        fee: Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
     };
     Ok(req.to_uri())
 }
@@ -114,7 +114,7 @@ pub fn cli_presigned_prepare_not_before(
         lane_id,
         lane_seq: next_lane_seq,
         amount,
-        fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+        fee: Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
         not_before_unix,
     };
     Ok(req.to_uri())

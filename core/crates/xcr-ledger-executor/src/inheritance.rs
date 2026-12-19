@@ -44,14 +44,11 @@ use std::path::Path;
 use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
-use xcr_crypto::{STEALTH_KEM_CT_BYTES, domain_hash};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{
-    Address, Amount, EpochId, Hash32, LegacyAllocation, VaultState, split_bits_by_bps,
-};
-use xcr_wal_store::{PersistentLedger, StoredHeldPayment, WalRecord};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, LegacyAllocation};
+use xcr_wal_store::PersistentLedger;
 
-use crate::{StealthAnnouncement, append_stealth_announcement};
+use crate::StealthAnnouncement;
 
 #[cfg(test)]
 use xcr_contracts::inheritance::{
@@ -70,32 +67,14 @@ use xcr_p2p::{
     MAX_FINALIZED_LEGACY_PAGE, VaultCancelWire, VaultDepositWire, VaultQueueWire,
 };
 #[cfg(test)]
+use xcr_primitives::VaultState;
+#[cfg(test)]
 use xcr_state_transition::inheritance::{
     finalized_legacies as handle_get_finalized_legacies, finalized_legacy_page,
     own_status as handle_get_own_legacy_status,
 };
 #[cfg(test)]
-use xcr_wal_store::StoredLegacyState;
-
-fn receipt(
-    ledger: &PersistentLedger,
-    accepted: bool,
-    id: Hash32,
-    amount: Amount,
-    msg: String,
-) -> NodeRpcResponse {
-    NodeRpcResponse::ContractReceipt {
-        accepted,
-        contract_id: id,
-        amount,
-        new_state_root: ledger.state_merkle_root(),
-        message: if accepted {
-            msg
-        } else {
-            format!("rejected: {msg}")
-        },
-    }
-}
+use xcr_wal_store::{StoredLegacyState, WalRecord};
 
 /// A read of finalized estates or of the owner's own plan.
 pub fn is_legacy_read_rpc(req: &NodeRpcRequest) -> bool {
@@ -117,12 +96,12 @@ pub fn execute_legacy_rpc(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     active_epoch: EpochId,
     now_unix: u64,
     rules: &ProtocolRules,
 ) -> io::Result<Option<VaultLegacyRpcOutcome>> {
-    crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+    let mut out = crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
         let Some(outcome) = xcr_state_transition::inheritance::execute_at_epoch(
             chain,
@@ -144,13 +123,17 @@ pub fn execute_legacy_rpc(
         };
         let (resp, mutated) = crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
         Ok(Some((resp, mutated, Vec::new())))
-    })
+    })?;
+    if let Some((ref mut resp, mutated, _)) = out {
+        crate::refresh_receipt_state_root(resp, mutated, ledger);
+    }
+    Ok(out)
 }
 
 mod estate_cascade;
 mod legacy_distribution;
 
-use estate_cascade::open_estate_escrow;
+pub(crate) use estate_cascade::apply_estate_cascade_output;
 pub use estate_cascade::{close_due_estate_windows, heir_escrow_claim_id, pay_estate};
 pub use legacy_distribution::*;
 

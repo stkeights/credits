@@ -5,12 +5,12 @@ use xcr_primitives::{Address, Amount, Hash32};
 use xcr_state::LedgerState;
 use xcr_state::offline_allowances::{CLAIM_PAID, StoredOfflineAllowance, StoredOfflineClaim};
 
-fn claim(nonce: u32, amount_bits: u64, payment: u8) -> StoredOfflineClaim {
+fn claim(nonce: u32, slice_start: u128, amount_bits: u128, payment: u8) -> StoredOfflineClaim {
     StoredOfflineClaim {
         payment_id: Hash32::from_bytes([payment; 32]),
         recipient: Address::from_bytes([payment; 32]),
         counter: nonce,
-        slice_start: Amount::ZERO,
+        slice_start: Amount::from_bits(slice_start),
         amount: Amount::from_bits(amount_bits),
         status: CLAIM_PAID,
         paid: Amount::from_bits(amount_bits),
@@ -18,7 +18,7 @@ fn claim(nonce: u32, amount_bits: u64, payment: u8) -> StoredOfflineClaim {
 }
 
 fn allowance(pubkey: PublicKey, claims: Vec<StoredOfflineClaim>) -> StoredOfflineAllowance {
-    let paid = claims.iter().fold(0u64, |acc, c| acc + c.paid.bits());
+    let paid = claims.iter().fold(0u128, |acc, c| acc + c.paid.bits());
     StoredOfflineAllowance {
         allowance_id: Hash32::from_bytes([0x77; 32]),
         owner: Address::from_bytes([0x01; 32]),
@@ -49,16 +49,32 @@ fn apply(ledger: &mut LedgerState, tag: u8, allowance: StoredOfflineAllowance) {
 fn divergent_offline_allowances_merge_when_the_ledger_applies_them() {
     let pubkey = Keypair::from_seed(SignatureScheme::Ed25519, [0x61; 32]).public_key();
     let mut ledger = LedgerState::new();
-    apply(&mut ledger, 1, allowance(pubkey, vec![claim(1, 300, 0x10)]));
-    apply(&mut ledger, 2, allowance(pubkey, vec![claim(2, 450, 0x20)]));
+    apply(
+        &mut ledger,
+        1,
+        allowance(pubkey, vec![claim(1, 0, 300, 0x10)]),
+    );
+    apply(
+        &mut ledger,
+        2,
+        allowance(pubkey, vec![claim(2, 300, 450, 0x20)]),
+    );
     let stored = &ledger.offline_allowances[&Hash32::from_bytes([0x77; 32])];
     assert_eq!(stored.claims.len(), 2);
     assert_eq!(stored.paid_out, Amount::from_bits(750));
     assert!(!stored.double_spent);
 
     let mut other = LedgerState::new();
-    apply(&mut other, 2, allowance(pubkey, vec![claim(2, 450, 0x20)]));
-    apply(&mut other, 1, allowance(pubkey, vec![claim(1, 300, 0x10)]));
+    apply(
+        &mut other,
+        2,
+        allowance(pubkey, vec![claim(2, 300, 450, 0x20)]),
+    );
+    apply(
+        &mut other,
+        1,
+        allowance(pubkey, vec![claim(1, 0, 300, 0x10)]),
+    );
     assert_eq!(
         other.offline_allowances[&Hash32::from_bytes([0x77; 32])].claims,
         stored.claims

@@ -34,6 +34,10 @@
 
 //! Splitting a packet larger than one datagram into fragments and reassembling it, with per-peer bounds.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: The frozen pure `XQF2`/`XQF3` fragment wire codec, replay window, and
+//!   address helpers live in `xcr_wire_protocol::transport_frame` and are re-exported/delegated here.
+//!
 //! Every `XQF2` fragment carries two return-routability cookies ([`StatelessCookieGuard`]):
 //! the one the receiver handed the sender (the *echo*), and the sender's own cookie for the
 //! receiver (the *return* cookie), which lets the receiver's fragmented answers through the
@@ -43,170 +47,34 @@
 //!
 //! [`StatelessCookieGuard`]: crate::transport::StatelessCookieGuard
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-/// Largest UDP payload sent as a single datagram: fits the IPv6 minimum MTU (1,280 bytes) after
-/// IP and UDP headers, and common VPN and tunnel overheads.
-pub const MAX_DATAGRAM_BYTES: usize = 1_200;
 pub use xcr_wire_protocol::MAX_FRAGMENTED_PACKET_BYTES;
+pub(crate) use xcr_wire_protocol::transport_frame::{
+    FRAG_AUTH_MAGIC, FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, FRAG_MAGIC, FragReplayWindow,
+    FragmentCookies, FragmentHeader, MAX_FRAGMENTS, MAX_PENDING_PER_PEER, fragment_message_id,
+    is_unicast_peer, verify_authenticated_fragment,
+};
+pub use xcr_wire_protocol::transport_frame::{
+    MAX_DATAGRAM_BYTES, MAX_UNKNOWN_PEER_REASSEMBLIES, can_dial, can_dial_from, can_dial_mode,
+    canonical_peer_addr, wire_peer_addr,
+};
 
-/// `XQF2`: fragments with cookies. `XQF1`, without them, is retired.
-pub(crate) const FRAG_MAGIC: [u8; 4] = *b"XQF2";
-/// `XQF3`: fragments authenticated per-datagram with a 16-byte session MAC (`NODE-04`).
-pub(crate) const FRAG_AUTH_MAGIC: [u8; 4] = *b"XQF3";
-// magic (4) + cookie/mac (16) + message id (8) + index (2) + count (2)
-pub(crate) const FRAG_HEADER_LEN: usize = 4 + 8 + 8 + 8 + 2 + 2;
-pub(crate) const FRAG_CHUNK_BYTES: usize = MAX_DATAGRAM_BYTES - FRAG_HEADER_LEN;
-pub(crate) const MAX_FRAGMENTS: usize = MAX_FRAGMENTED_PACKET_BYTES.div_ceil(FRAG_CHUNK_BYTES);
+/// Scaled in-flight reassembly slot cap for established peers (`4,096`, replacing the legacy `192`
+/// cap so `2,048+` active sessions never thrash each other's multi-fragment consensus messages).
+pub const MAX_KNOWN_PEER_REASSEMBLIES: usize = 4_096;
+/// Global buffered chunk byte budget (`32 MiB`) across all established-peer in-flight assemblies.
+pub const MAX_KNOWN_REASSEMBLY_BYTES: usize = 32 * 1024 * 1024;
+/// Global buffered chunk byte budget (`2 MiB`) across unauthenticated cookie-verified assemblies.
+pub const MAX_UNKNOWN_REASSEMBLY_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) fn compute_frag_mac(
-    frag_key: &[u8; 32],
-    message_id: u64,
-    index: u16,
-    count: u16,
-    chunk: &[u8],
-) -> [u8; 16] {
-    let digest = xcr_crypto::domain_hash(
-        "XCR.NET.XQF3_FRAG_MAC.V1",
-        &[
-            frag_key,
-            &message_id.to_le_bytes(),
-            &index.to_le_bytes(),
-            &count.to_le_bytes(),
-            chunk,
-        ],
-    );
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&digest.0[..16]);
-    tag
-}
-
-pub(crate) fn verify_authenticated_fragment(datagram: &[u8], frag_key: &[u8; 32]) -> bool {
-    if datagram.len() <= FRAG_HEADER_LEN || datagram[0..4] != FRAG_AUTH_MAGIC {
-        return false;
-    }
-    let Some(mac16) = datagram[4..20].try_into().ok() else {
-        return false;
-    };
-    let mac16: [u8; 16] = mac16;
-    let message_id = u64::from_le_bytes(datagram[20..28].try_into().unwrap());
-    let index = u16::from_le_bytes(datagram[28..30].try_into().unwrap());
-    let count = u16::from_le_bytes(datagram[30..32].try_into().unwrap());
-    let chunk = &datagram[FRAG_HEADER_LEN..];
-    let is_last = (index as usize) + 1 == (count as usize);
-    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
-        || (index as usize) >= (count as usize)
-        || chunk.len() > FRAG_CHUNK_BYTES
-        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
-    {
-        return false;
-    }
-    let expected = compute_frag_mac(frag_key, message_id, index, count, chunk);
-    xcr_crypto::ct_eq_slice(&mac16, &expected)
-}
-
-/// Extracts the 64-bit `message_id` from a well-formed `XQF2`/`XQF3` fragment datagram.
-pub(crate) fn fragment_message_id(datagram: &[u8]) -> Option<u64> {
-    if datagram.len() <= FRAG_HEADER_LEN {
-        return None;
-    }
-    Some(u64::from_le_bytes(datagram[20..28].try_into().ok()?))
-}
-
-/// Sliding 128-bit replay window for completed `XQF3` fragment `message_id`s (`M-1`), defeating
-/// on-path replay of authenticated fragments to re-open/evict `known_pending` slots.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FragReplayWindow {
-    initialized: bool,
-    highest: u64,
-    /// Bit `k` (`0..128`) is set iff `highest.wrapping_sub(k)` was already reassembled.
-    bitmap: u128,
-}
-
-impl FragReplayWindow {
-    pub(crate) fn is_replayed(&self, message_id: u64) -> bool {
-        if !self.initialized {
-            return false;
-        }
-        let delta = message_id.wrapping_sub(self.highest) as i64;
-        if delta > 0 {
-            return false;
-        }
-        let behind = self.highest.wrapping_sub(message_id);
-        if behind >= 128 {
-            return true;
-        }
-        (self.bitmap & (1u128 << behind)) != 0
-    }
-
-    pub(crate) fn mark_completed(&mut self, message_id: u64) {
-        if !self.initialized {
-            self.initialized = true;
-            self.highest = message_id;
-            self.bitmap = 1;
-            return;
-        }
-        let delta = message_id.wrapping_sub(self.highest) as i64;
-        if delta > 0 {
-            let shift = delta as u64;
-            if shift >= 128 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
-            self.highest = message_id;
-        } else {
-            let behind = self.highest.wrapping_sub(message_id);
-            if behind < 128 {
-                self.bitmap |= 1u128 << behind;
-            }
-        }
-    }
-}
-
-/// Incomplete reassemblies kept per sending address, and in segregated known-peer (`192`) vs
-/// unknown-sender (`64`) pools so `XQF2` floods from random IPs can never evict an
-/// established peer's in-flight hybrid transaction or STARK proof.
-pub(crate) const MAX_PENDING_PER_PEER: usize = 8;
-pub const MAX_KNOWN_PEER_REASSEMBLIES: usize = 192;
-pub const MAX_UNKNOWN_PEER_REASSEMBLIES: usize = 64;
 #[cfg(test)]
 pub(crate) const MAX_PENDING_REASSEMBLIES: usize = MAX_UNKNOWN_PEER_REASSEMBLIES;
 pub(crate) const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The two cookies a fragment carries: the receiver's cookie for the sender (zero when the sender
-/// has none) and the sender's cookie for the receiver.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FragmentCookies {
-    pub(crate) echo: [u8; 8],
-    pub(crate) ret: [u8; 8],
-}
-
-/// What a fragment's header says, read before any state is kept for it.
-pub(crate) struct FragmentHeader {
-    pub(crate) cookies: FragmentCookies,
-    pub(crate) index: usize,
-}
-
-impl FragmentHeader {
-    pub(crate) fn parse(datagram: &[u8]) -> Option<Self> {
-        if datagram.len() <= FRAG_HEADER_LEN
-            || (datagram[0..4] != FRAG_MAGIC && datagram[0..4] != FRAG_AUTH_MAGIC)
-        {
-            return None;
-        }
-        Some(Self {
-            cookies: FragmentCookies {
-                echo: datagram[4..12].try_into().ok()?,
-                ret: datagram[12..20].try_into().ok()?,
-            },
-            index: u16::from_le_bytes(datagram[28..30].try_into().ok()?) as usize,
-        })
-    }
-}
+const REASSEMBLY_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Splits an encoded packet into `XQF3` session-authenticated fragment datagrams (`NODE-04`).
 pub(crate) fn fragment_packet_authenticated(
@@ -214,35 +82,8 @@ pub(crate) fn fragment_packet_authenticated(
     frag_key: &[u8; 32],
     packet: &[u8],
 ) -> io::Result<Vec<Vec<u8>>> {
-    if packet.len() <= MAX_DATAGRAM_BYTES {
-        return Ok(vec![packet.to_vec()]);
-    }
-    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "packet of {} bytes exceeds the {MAX_FRAGMENTED_PACKET_BYTES}-byte transport limit",
-                packet.len()
-            ),
-        ));
-    }
-    let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
-    Ok(packet
-        .chunks(FRAG_CHUNK_BYTES)
-        .enumerate()
-        .map(|(i, chunk)| {
-            let idx = i as u16;
-            let mac = compute_frag_mac(frag_key, message_id, idx, count, chunk);
-            let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
-            d.extend_from_slice(&FRAG_AUTH_MAGIC);
-            d.extend_from_slice(&mac);
-            d.extend_from_slice(&message_id.to_le_bytes());
-            d.extend_from_slice(&idx.to_le_bytes());
-            d.extend_from_slice(&count.to_le_bytes());
-            d.extend_from_slice(chunk);
-            d
-        })
-        .collect())
+    xcr_wire_protocol::transport_frame::fragment_packet_authenticated(message_id, frag_key, packet)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))
 }
 
 /// Splits an encoded packet into `XQF2` fragment datagrams (one datagram, unchanged, if it fits).
@@ -251,122 +92,8 @@ pub(crate) fn fragment_packet(
     cookies: FragmentCookies,
     packet: &[u8],
 ) -> io::Result<Vec<Vec<u8>>> {
-    if packet.len() <= MAX_DATAGRAM_BYTES {
-        return Ok(vec![packet.to_vec()]);
-    }
-    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "packet of {} bytes exceeds the {MAX_FRAGMENTED_PACKET_BYTES}-byte transport limit",
-                packet.len()
-            ),
-        ));
-    }
-    let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
-    Ok(packet
-        .chunks(FRAG_CHUNK_BYTES)
-        .enumerate()
-        .map(|(i, chunk)| {
-            let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
-            d.extend_from_slice(&FRAG_MAGIC);
-            d.extend_from_slice(&cookies.echo);
-            d.extend_from_slice(&cookies.ret);
-            d.extend_from_slice(&message_id.to_le_bytes());
-            d.extend_from_slice(&(i as u16).to_le_bytes());
-            d.extend_from_slice(&count.to_le_bytes());
-            d.extend_from_slice(chunk);
-            d
-        })
-        .collect())
-}
-
-/// The address a socket is given for `peer`. A socket bound to an IPv6 address (`[::]` listens
-/// on IPv4 too, where the system allows it) reaches an IPv4 peer at its IPv4-mapped IPv6 address
-/// (`::ffff:a.b.c.d`); any other address is used as it is.
-pub fn wire_peer_addr(socket_is_ipv6: bool, peer: SocketAddr) -> SocketAddr {
-    match peer {
-        SocketAddr::V4(v4) if socket_is_ipv6 => {
-            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-        }
-        other => other,
-    }
-}
-
-/// A peer's address as a node keys it: an IPv4-mapped IPv6 address (how a dual-stack socket
-/// reports an IPv4 sender) is unwrapped to the IPv4 address, so a peer has one address whichever
-/// way it was heard or configured.
-pub fn canonical_peer_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
-            None => addr,
-        },
-        v4 => v4,
-    }
-}
-
-/// Whether a socket with the given IPv6 and dual-stack mode may dial `peer`.
-///
-/// - An IPv4 socket (`socket_is_ipv6 == false`, `socket_is_dual_stack == false`) reaches only
-///   IPv4 peers (an IPv4-mapped address counts as its IPv4 form).
-/// - A specific-IPv6 socket (`socket_is_ipv6 == true`, `socket_is_dual_stack == false`, such as
-///   `[::1]:9400` or `[2001:db8::1]:9400`) reaches only native IPv6 peers, because OS kernels
-///   refuse IPv4-mapped (`::ffff:a.b.c.d`) sends from a specific IPv6 bind address.
-/// - An unspecified IPv6 dual-stack socket (`[::]`, `socket_is_ipv6 == true`,
-///   `socket_is_dual_stack == true`) reaches both IPv4 and IPv6 peers.
-///
-/// A multicast, broadcast, or unspecified address is never a peer: an unspecified address would
-/// reach this host. Port 0 is not a peer. [`crate::DatagramEndpoint::can_dial`] is this check for
-/// a bound socket.
-pub fn can_dial_mode(socket_is_ipv6: bool, socket_is_dual_stack: bool, peer: SocketAddr) -> bool {
-    let canonical = canonical_peer_addr(peer);
-    let family_ok = if socket_is_dual_stack {
-        true
-    } else if socket_is_ipv6 {
-        canonical.is_ipv6()
-    } else {
-        canonical.is_ipv4()
-    };
-    family_ok && peer.port() != 0 && is_unicast_peer(&canonical)
-}
-
-/// Whether a socket bound to `local_addr` may dial `peer`.
-///
-/// Distinguishes IPv4 (`127.0.0.1` / `0.0.0.0`), specific IPv6 (`[::1]` / `[2001:db8::1]`), and
-/// dual-stack unspecified IPv6 (`[::]`).
-pub fn can_dial_from(local_addr: SocketAddr, peer: SocketAddr) -> bool {
-    let socket_is_ipv6 = local_addr.is_ipv6();
-    let socket_is_dual_stack = socket_is_ipv6 && local_addr.ip().is_unspecified();
-    can_dial_mode(socket_is_ipv6, socket_is_dual_stack, peer)
-}
-
-/// Whether a dual-stack IPv6 (`socket_is_ipv6 = true`) or IPv4 (`socket_is_ipv6 = false`) socket
-/// may dial `peer`.
-///
-/// Prefer [`can_dial_from`] or [`crate::DatagramEndpoint::can_dial`] when a concrete bound address
-/// is known so specific-IPv6 sockets (`[::1]`, `[2001:db8::1]`) never dial IPv4 peers.
-pub fn can_dial(socket_is_ipv6: bool, peer: SocketAddr) -> bool {
-    can_dial_mode(socket_is_ipv6, socket_is_ipv6, peer)
-}
-
-/// A unicast address with a real port. Mapped IPv6 addresses are judged as their IPv4 form.
-pub(crate) fn is_unicast_peer(peer: &SocketAddr) -> bool {
-    let peer = canonical_peer_addr(*peer);
-    if peer.port() == 0 {
-        return false;
-    }
-    match peer.ip() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !v4.is_broadcast()
-                && !v4.is_multicast()
-                && !v4.is_unspecified()
-                && o[0] != 0
-                && o[0] < 240
-        }
-        std::net::IpAddr::V6(v6) => !v6.is_multicast() && !v6.is_unspecified(),
-    }
+    xcr_wire_protocol::transport_frame::fragment_packet(message_id, cookies, packet)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))
 }
 
 /// `socket.send_to(buf, peer)`, with `peer` written for the socket's address family.
@@ -424,17 +151,30 @@ pub(crate) fn send_packet(
 pub(crate) struct Reassembly {
     pub(super) parts: Vec<Option<Vec<u8>>>,
     pub(super) received: usize,
+    pub(super) stored_bytes: usize,
     pub(super) started: Instant,
 }
 
-/// Bounded two-pool reassembly of `XQF2` fragments keyed by `(sender, message id)`.
+#[derive(Default)]
+pub(super) struct PoolMeta {
+    per_peer: HashMap<SocketAddr, VecDeque<u64>>,
+    expiry_queue: VecDeque<(Instant, SocketAddr, u64)>,
+    total_bytes: usize,
+    last_sweep: Option<Instant>,
+}
+
+/// Bounded, per-peer-fair two-pool reassembly of `XQF2`/`XQF3` fragments keyed by `(sender, message id)`.
 ///
-/// Known/established peers have a dedicated 192-slot pool isolated from the 64-slot unknown-sender
-/// pool, preventing unauthenticated IP-spoofed fragment floods from starving active peers.
+/// Known/established peers have a dedicated `4,096`-slot / `32 MiB` pool isolated from the
+/// `64`-slot / `2 MiB` unknown-sender pool, with per-peer quotas (`MAX_PENDING_PER_PEER = 8`) and
+/// O(1) amortized FIFO head-expiry + periodic tombstone compaction (no full-table `.retain()` scan
+/// per fragment).
 #[derive(Default)]
 pub(crate) struct Reassembler {
     pub(super) known_pending: HashMap<(SocketAddr, u64), Reassembly>,
     pub(super) unknown_pending: HashMap<(SocketAddr, u64), Reassembly>,
+    known_meta: PoolMeta,
+    unknown_meta: PoolMeta,
 }
 
 impl Reassembler {
@@ -466,10 +206,9 @@ impl Reassembler {
             return None;
         }
 
-        self.known_pending
-            .retain(|_, r| now.saturating_duration_since(r.started) < REASSEMBLY_TIMEOUT);
-        self.unknown_pending
-            .retain(|_, r| now.saturating_duration_since(r.started) < REASSEMBLY_TIMEOUT);
+        // O(1) amortized head-expiry of timed-out entries on both pools (no `.retain()` scan per fragment).
+        Self::expire_stale(&mut self.known_pending, &mut self.known_meta, now);
+        Self::expire_stale(&mut self.unknown_pending, &mut self.unknown_meta, now);
 
         let key = (src, message_id);
         let use_known_pool = if self.known_pending.contains_key(&key) {
@@ -480,68 +219,252 @@ impl Reassembler {
             is_known_peer
         };
 
-        let (pool, pool_cap) = if use_known_pool {
-            (&mut self.known_pending, MAX_KNOWN_PEER_REASSEMBLIES)
+        let (pool, meta, pool_cap, byte_budget) = if use_known_pool {
+            (
+                &mut self.known_pending,
+                &mut self.known_meta,
+                MAX_KNOWN_PEER_REASSEMBLIES,
+                MAX_KNOWN_REASSEMBLY_BYTES,
+            )
         } else {
-            (&mut self.unknown_pending, MAX_UNKNOWN_PEER_REASSEMBLIES)
+            (
+                &mut self.unknown_pending,
+                &mut self.unknown_meta,
+                MAX_UNKNOWN_PEER_REASSEMBLIES,
+                MAX_UNKNOWN_REASSEMBLY_BYTES,
+            )
         };
 
         if !pool.contains_key(&key) {
-            Self::make_room_in_pool(pool, src, pool_cap);
+            Self::make_room_for_new(pool, meta, src, chunk.len(), pool_cap, byte_budget);
+            if pool.len() >= pool_cap || meta.total_bytes.saturating_add(chunk.len()) > byte_budget
+            {
+                return None;
+            }
             pool.insert(
                 key,
                 Reassembly {
                     parts: vec![None; count],
                     received: 0,
+                    stored_bytes: 0,
                     started: now,
                 },
             );
+            meta.per_peer.entry(src).or_default().push_back(message_id);
+            meta.expiry_queue.push_back((now, src, message_id));
         }
-        let entry = pool.get_mut(&key)?;
-        if entry.parts.len() != count {
-            return None;
-        }
-        if entry.parts[index].is_none() {
+
+        let need_insert = {
+            let entry = pool.get(&key)?;
+            if entry.parts.len() != count {
+                return None;
+            }
+            entry.parts[index].is_none()
+        };
+
+        if need_insert {
+            if meta.total_bytes.saturating_add(chunk.len()) > byte_budget {
+                Self::free_bytes_excluding(pool, meta, key, chunk.len(), byte_budget);
+                if meta.total_bytes.saturating_add(chunk.len()) > byte_budget {
+                    return None;
+                }
+            }
+            let entry = pool.get_mut(&key)?;
             entry.parts[index] = Some(chunk.to_vec());
             entry.received += 1;
+            entry.stored_bytes = entry.stored_bytes.saturating_add(chunk.len());
+            meta.total_bytes = meta.total_bytes.saturating_add(chunk.len());
+            if entry.received < count {
+                return None;
+            }
+        } else {
+            let entry = pool.get(&key)?;
+            if entry.received < count {
+                return None;
+            }
         }
-        if entry.received < count {
-            return None;
-        }
-        let done = pool.remove(&key)?;
-        let mut packet = Vec::with_capacity(count * FRAG_CHUNK_BYTES);
+
+        let done = Self::remove_entry(pool, meta, key)?;
+        let mut packet = Vec::with_capacity(done.stored_bytes);
         for part in done.parts {
             packet.extend_from_slice(&part?);
         }
         Some(packet)
     }
 
-    pub(super) fn make_room_in_pool(
-        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
-        src: SocketAddr,
-        pool_cap: usize,
-    ) {
-        let from_src = pool.keys().filter(|(a, _)| *a == src).count();
-        let evict = if from_src >= MAX_PENDING_PER_PEER {
-            Self::oldest_in_pool(pool, |(a, _)| *a == src)
-        } else if pool.len() >= pool_cap {
-            Self::oldest_in_pool(pool, |_| true)
-        } else {
-            None
-        };
-        if let Some(k) = evict {
-            pool.remove(&k);
+    /// Removes all in-flight established-peer assemblies for `peer` in `O(MAX_PENDING_PER_PEER)`.
+    pub(super) fn remove_peer(&mut self, peer: SocketAddr) {
+        if let Some(ids) = self.known_meta.per_peer.remove(&peer) {
+            for msg_id in ids {
+                if let Some(removed) = self.known_pending.remove(&(peer, msg_id)) {
+                    self.known_meta.total_bytes = self
+                        .known_meta
+                        .total_bytes
+                        .saturating_sub(removed.stored_bytes);
+                }
+            }
         }
     }
 
-    pub(super) fn oldest_in_pool(
-        pool: &HashMap<(SocketAddr, u64), Reassembly>,
-        pick: impl Fn(&(SocketAddr, u64)) -> bool,
-    ) -> Option<(SocketAddr, u64)> {
-        pool.iter()
-            .filter(|(k, _)| pick(k))
-            .min_by_key(|(_, r)| r.started)
-            .map(|(k, _)| *k)
+    fn remove_entry(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        key: (SocketAddr, u64),
+    ) -> Option<Reassembly> {
+        let removed = pool.remove(&key)?;
+        meta.total_bytes = meta.total_bytes.saturating_sub(removed.stored_bytes);
+        if let Some(queue) = meta.per_peer.get_mut(&key.0) {
+            if let Some(pos) = queue.iter().position(|&id| id == key.1) {
+                queue.remove(pos);
+            }
+            if queue.is_empty() {
+                meta.per_peer.remove(&key.0);
+            }
+        }
+        Some(removed)
+    }
+
+    fn expire_stale(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        now: Instant,
+    ) {
+        while let Some(&(started, src, msg_id)) = meta.expiry_queue.front() {
+            if now.saturating_duration_since(started) < REASSEMBLY_TIMEOUT {
+                break;
+            }
+            meta.expiry_queue.pop_front();
+            if pool
+                .get(&(src, msg_id))
+                .is_some_and(|r| r.started == started)
+            {
+                Self::remove_entry(pool, meta, (src, msg_id));
+            }
+        }
+        let needs_compact = meta.expiry_queue.len()
+            > pool.len().saturating_mul(4).saturating_add(128)
+            || (meta
+                .last_sweep
+                .is_some_and(|t| now.saturating_duration_since(t) >= REASSEMBLY_SWEEP_INTERVAL)
+                && meta.expiry_queue.len() > pool.len().saturating_mul(2).saturating_add(32));
+        if needs_compact {
+            meta.expiry_queue.retain(|&(started, src, msg_id)| {
+                pool.get(&(src, msg_id))
+                    .is_some_and(|r| r.started == started)
+            });
+            meta.last_sweep = Some(now);
+        } else if meta.last_sweep.is_none() {
+            meta.last_sweep = Some(now);
+        }
+    }
+
+    fn evict_one_fair(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        exclude: Option<(SocketAddr, u64)>,
+    ) -> bool {
+        // Fairness first: if any peer holds more than 1 in-flight assembly, evict the oldest
+        // assembly from the peer holding the most so single-assembly sessions aren't thrashed.
+        let heavy_victim = meta
+            .per_peer
+            .iter()
+            .filter_map(|(&peer, ids)| {
+                if ids.len() <= 1 {
+                    return None;
+                }
+                let victim_id = ids
+                    .iter()
+                    .copied()
+                    .find(|&id| exclude != Some((peer, id)))?;
+                let started = pool.get(&(peer, victim_id))?.started;
+                Some((ids.len(), std::cmp::Reverse(started), (peer, victim_id)))
+            })
+            .max_by_key(|&(cnt, rev_started, _)| (cnt, rev_started))
+            .map(|(_, _, key)| key);
+
+        if let Some(victim) = heavy_victim {
+            return Self::remove_entry(pool, meta, victim).is_some();
+        }
+
+        // Otherwise evict the oldest live entry from the FIFO expiry queue.
+        let mut skipped: Vec<(Instant, SocketAddr, u64)> = Vec::new();
+        let mut evicted = false;
+        while let Some((started, src, msg_id)) = meta.expiry_queue.pop_front() {
+            let key = (src, msg_id);
+            if !pool.get(&key).is_some_and(|r| r.started == started) {
+                continue;
+            }
+            if exclude == Some(key) {
+                skipped.push((started, src, msg_id));
+                continue;
+            }
+            if Self::remove_entry(pool, meta, key).is_some() {
+                evicted = true;
+                break;
+            }
+        }
+        for item in skipped.into_iter().rev() {
+            meta.expiry_queue.push_front(item);
+        }
+        if evicted {
+            return true;
+        }
+
+        // Fallback if expiry_queue was empty while pool still held an entry.
+        if let Some(key) = pool.keys().copied().find(|&k| exclude != Some(k)) {
+            return Self::remove_entry(pool, meta, key).is_some();
+        }
+        false
+    }
+
+    fn make_room_for_new(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        src: SocketAddr,
+        incoming_bytes: usize,
+        pool_cap: usize,
+        byte_budget: usize,
+    ) {
+        // 1. Enforce strict per-peer quota (`<= MAX_PENDING_PER_PEER = 8`) by evicting only
+        //    `src`'s own oldest incomplete assembly.
+        while meta
+            .per_peer
+            .get(&src)
+            .is_some_and(|q| q.len() >= MAX_PENDING_PER_PEER)
+        {
+            let Some(oldest_id) = meta.per_peer.get(&src).and_then(|q| q.front().copied()) else {
+                break;
+            };
+            if Self::remove_entry(pool, meta, (src, oldest_id)).is_none()
+                && let Some(q) = meta.per_peer.get_mut(&src)
+            {
+                q.pop_front();
+            }
+        }
+
+        // 2. Enforce global slot cap and global byte budget with per-peer fairness.
+        while !pool.is_empty()
+            && (pool.len() >= pool_cap
+                || meta.total_bytes.saturating_add(incoming_bytes) > byte_budget)
+        {
+            if !Self::evict_one_fair(pool, meta, None) {
+                break;
+            }
+        }
+    }
+
+    fn free_bytes_excluding(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        keep: (SocketAddr, u64),
+        incoming_bytes: usize,
+        byte_budget: usize,
+    ) {
+        while meta.total_bytes.saturating_add(incoming_bytes) > byte_budget {
+            if !Self::evict_one_fair(pool, meta, Some(keep)) {
+                break;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -550,9 +473,21 @@ impl Reassembler {
     }
 
     #[cfg(test)]
+    pub(crate) fn total_known_bytes(&self) -> usize {
+        self.known_meta.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_unknown_bytes(&self) -> usize {
+        self.unknown_meta.total_bytes
+    }
+
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.known_pending.clear();
         self.unknown_pending.clear();
+        self.known_meta = PoolMeta::default();
+        self.unknown_meta = PoolMeta::default();
     }
 }
 

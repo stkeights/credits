@@ -73,15 +73,11 @@ use xcr_p2p::MAX_SEAL_SHARES_WIRE_BYTES;
 use xcr_epoch_kernel::seal::SEAL_TIME_MAX_BEHIND_SECS;
 #[cfg(test)]
 pub(crate) use xcr_epoch_kernel::seal::seal_body_digest;
+pub(crate) use xcr_epoch_kernel::seal::seal_header_id;
 use xcr_epoch_kernel::seal::{SEAL_TIME_MAX_AHEAD_SECS, SealShares};
-pub(crate) use xcr_epoch_kernel::seal::{seal_body_digest_for_epoch, seal_header_id};
 
 /// Where a validator keeps what it has voted for in the epoch being sealed.
 const SEAL_VOTES_FILE: &str = "seal_votes.bin";
-/// The longest a validator waits before it insists that work it knows of is in a seal.
-const KNOWN_WORK_GRACE_MAX: Duration = Duration::from_secs(2);
-/// At Epoch 0, how long each author in turn has to seal before the next one may.
-const GENESIS_TURN_STAGGER_SECS: u64 = 12;
 /// Decided seals kept for peers that missed them.
 const DECIDED_SEALS_KEPT: usize = 8;
 /// Proposed seals a node keeps the contents of in one epoch.
@@ -283,10 +279,15 @@ impl NodeState {
     /// one this node applied) and the Security Endurance Pool before it.
     pub(in crate::mesh_node) fn seal_place(&self) -> SealPlace<'_> {
         SealPlace {
+            chain: self.chain,
             rules: &self.rules,
             epoch: self.active_epoch,
             epoch_seed: self.active_epoch_seed,
             prev_seal_id: self.seal_chain.last_seal_id(&self.chain),
+            prev_cumulative_ponc_work: self
+                .seal_chain
+                .last()
+                .map_or(0, |link| link.header.cumulative_ponc_work),
             endurance: self.endurance_pool,
             supply: supply_before_seal(&self.ledger),
             current_committee: self.committee.as_ref(),

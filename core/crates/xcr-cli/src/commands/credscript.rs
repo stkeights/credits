@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli script-inheritance`.
 pub(crate) fn cmd_script_inheritance(opts: &CliOpts) {
@@ -96,12 +96,12 @@ pub(crate) fn cmd_script_lock(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Vault Locked   : {accepted} ({message})");
+                println!("Vault Locked   : {accepted} ({})", clean_term(&message));
                 println!("Vault ID       : {contract_id}");
                 println!("Locked Balance : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("script-lock failed: {e}")),
         }
     }
@@ -141,12 +141,12 @@ pub(crate) fn cmd_script_spend(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Vault Spent    : {accepted} ({message})");
+                println!("Vault Spent    : {accepted} ({})", clean_term(&message));
                 println!("Vault ID       : {contract_id}");
                 println!("Released       : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("script-spend failed: {e}")),
         }
     }

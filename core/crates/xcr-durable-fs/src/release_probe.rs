@@ -148,12 +148,24 @@ fn replaced(dir: &Path) -> Result<(), String> {
 
     let kept = dir.join("keep.bin");
     fs::write(&kept, b"keep").map_err(|e| io_fail("writing a file to keep", e))?;
-    fs::create_dir(sibling_tmp_path(&kept))
-        .map_err(|e| io_fail("blocking the temporary name", e))?;
-    if replace_file_durably(&kept, b"new").is_ok() {
-        return fail("replace succeeded when its temporary name was a folder");
+    // A directory at legacy `<path>.tmp` must not block unique temporary replacement (`M-4`).
+    let legacy_dir = sibling_tmp_path(&kept);
+    fs::create_dir(&legacy_dir).map_err(|e| io_fail("making legacy tmp decoy", e))?;
+    replace_file_durably(&kept, b"keep-updated")
+        .map_err(|e| io_fail("replacing beside legacy tmp decoy", e))?;
+    if fs::read(&kept).map_err(|e| io_fail("reading updated file", e))? != b"keep-updated" {
+        return fail("replace beside legacy tmp decoy did not write the new bytes");
     }
-    if fs::read(&kept).map_err(|e| io_fail("reading a file that should have been kept", e))?
+    fs::remove_dir(&legacy_dir).map_err(|e| io_fail("cleaning legacy tmp decoy", e))?;
+    // Replacing a directory destination fails before modifying anything inside it.
+    let blocked_dir = dir.join("blocked_dir");
+    fs::create_dir(&blocked_dir).map_err(|e| io_fail("making blocked destination dir", e))?;
+    let inner = blocked_dir.join("stay.bin");
+    fs::write(&inner, b"keep").map_err(|e| io_fail("writing inner file to keep", e))?;
+    if replace_file_durably(&blocked_dir, b"new").is_ok() {
+        return fail("replace succeeded when its destination was a folder");
+    }
+    if fs::read(&inner).map_err(|e| io_fail("reading a file that should have been kept", e))?
         != b"keep"
     {
         return fail("a failed temporary write changed the old file");

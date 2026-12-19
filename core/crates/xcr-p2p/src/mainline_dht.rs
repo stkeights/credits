@@ -3,62 +3,177 @@
 
 //! Ownerless global peer rendezvous via the public BitTorrent Mainline DHT (BEP-5).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Frozen pure `chain_id`-to-BEP-5 `info_hash` derivation, XOR distance,
+//!   and KRPC `get_peers`/`announce_peer` wire codecs live in `xcr_wire_protocol::discovery_wire`
+//!   and are re-exported/delegated here.
+//!
 //! Credits nodes and wallets require zero hardcoded Credits seed servers and zero Credits-owned
 //! DNS domains to discover peers across the public internet:
 //!
-//! 1. Each public network derives a deterministic 20-byte BEP-5 `info_hash` from its `chain_id`.
-//! 2. On cold start (and periodically when isolated or to refresh announcements), a node performs
-//!    a bounded iterative `get_peers` walk over the public 20M-node Mainline DHT.
-//! 3. Live Credits nodes also send `announce_peer` with their listening port to the closest DHT
-//!    nodes using the returned write tokens, so future brand-new Credits nodes anywhere on the
-//!    internet can discover them without touching any Credits-operated server.
+//! 1. Each public network derives `K` daily epoch-salted 20-byte BEP-5 `info_hash` shards from its
+//!    `(chain_id, utc_day, shard)` so 1M–1B nodes distribute evenly across the BitTorrent DHT
+//!    instead of concentrating all traffic onto 8 DHT nodes for one static `info_hash`.
+//! 2. On cold start (and periodically when isolated or to refresh announcements), a node queries
+//!    bucket `0` (for reliable small-network rendezvous) plus 2 random shards in `1..K`, enforcing
+//!    cryptographic per-query `(tx_id, src)` matching, bounded frontiers (`<= 256`), public unicast
+//!    filtering, and `/16` (IPv4) / `/32` (IPv6) subnet diversity (`<= 2` peers per subnet).
+//! 3. Live Credits nodes announce their listening port to 1 random shard in `0..K` using returned
+//!    write tokens, spreading announcement load uniformly across all `K` DHT neighborhoods.
 
-use std::collections::{BTreeMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::sha3_256;
+use xcr_wire_protocol::discovery_wire::{
+    decode_krpc_peers_and_nodes, encode_announce_peer, encode_get_peers, xor_distance,
+};
 
-/// Public third-party BEP-5 Mainline DHT entry routers used solely to enter the global DHT.
-/// None are operated by Credits; once a node receives compact `nodes` responses, the walk fans out
-/// across independent DHT peers closest to the Credits infohash.
-pub const MAINLINE_DHT_ROUTERS: &[&str] = &[
-    "router.bittorrent.com:6881",
-    "dht.transmissionbt.com:6881",
-    "router.utorrent.com:6881",
-    "dht.aelitis.com:6881",
-];
+pub use xcr_wire_protocol::discovery_wire::{MAINLINE_DHT_ROUTERS, network_dht_infohash};
+
+use crate::kademlia_table::{is_public_ip, network_range};
 
 /// Maximum number of distinct DHT nodes queried in a single bounded lookup walk.
 const MAX_DHT_QUERIES: usize = 24;
+/// Maximum number of unqueried closest contacts retained in the iterative walk frontier.
+pub const MAX_DHT_FRONTIER: usize = 256;
 /// Maximum number of closest DHT nodes to send `announce_peer` to per walk.
 const MAX_ANNOUNCE_TARGETS: usize = 8;
-/// Maximum number of Credits peers returned from a single DHT walk.
-const MAX_DISCOVERED_PEERS: usize = 64;
+/// Maximum number of Credits peers returned from a DHT lookup.
+pub const MAX_DISCOVERED_PEERS: usize = 64;
+/// Maximum discovered Credits peers accepted from any single IPv4 `/16` or IPv6 `/32` subnet.
+pub const MAX_DISCOVERED_PER_SUBNET: usize = 2;
 /// Per-packet socket read timeout during the iterative walk.
 const SOCKET_READ_POLL: Duration = Duration::from_millis(80);
-/// Maximum bencode nesting depth accepted from untrusted UDP packets.
-const MAX_BENCODE_DEPTH: usize = 8;
+/// Epoch rotation duration for sharded Mainline DHT rendezvous hashes (`1` UTC day).
+pub const DHT_SHARD_EPOCH_SECS: u64 = 86_400;
+/// Number of epoch-salted rendezvous shards on Mainnet (`K = 64`) for 1M–1B node distribution.
+pub const DHT_SHARD_COUNT_MAINNET: u16 = 64;
+/// Number of epoch-salted rendezvous shards on TestnetBeta (`K = 8`) for smaller testnets.
+pub const DHT_SHARD_COUNT_TESTNET: u16 = 8;
+/// Number of distinct shards queried per cold bootstrap (bucket `0` + 2 random shards).
+const BOOTSTRAP_QUERY_SHARDS: usize = 3;
+/// Domain tag for epoch-salted sharded Mainline DHT rendezvous hashes.
+const DHT_SHARD_DOMAIN: &str = "XCR.MAINLINE_DHT.SHARD.V1";
 
-/// Derives the deterministic 20-byte BEP-5 `info_hash` for `network`.
-/// Returns `None` for `LocalDevnet` (local devnets never touch the public internet).
-pub fn network_dht_infohash(network: NetworkProfile) -> Option<[u8; 20]> {
-    if matches!(network, NetworkProfile::LocalDevnet) {
+type DhtTxId = [u8; 4];
+
+/// Returns the deterministic rendezvous shard count `K` for `network` (`0` on `LocalDevnet`).
+#[inline]
+pub const fn dht_shard_count(network: NetworkProfile) -> u16 {
+    match network {
+        NetworkProfile::Mainnet => DHT_SHARD_COUNT_MAINNET,
+        NetworkProfile::TestnetBeta => DHT_SHARD_COUNT_TESTNET,
+        NetworkProfile::LocalDevnet => 0,
+    }
+}
+
+/// Derives the deterministic 20-byte epoch-salted BEP-5 `info_hash` for `(network, utc_day, shard)`.
+///
+/// Returns `None` on `NetworkProfile::LocalDevnet`. `shard` is reduced modulo
+/// [`dht_shard_count(network)`].
+#[must_use]
+pub fn network_dht_shard_infohash(
+    network: NetworkProfile,
+    utc_day: u64,
+    shard: u16,
+) -> Option<[u8; 20]> {
+    let k = dht_shard_count(network);
+    if k == 0 {
         return None;
     }
-    let mut preimage = Vec::with_capacity(64);
-    preimage.extend_from_slice(b"XCR.MAINLINE_DHT.RENDEZVOUS.V1:");
-    preimage.extend_from_slice(network.chain_id().as_bytes());
-    let digest = sha3_256(&preimage);
+    let bucket = shard % k;
+    let digest = xcr_crypto::domain_hash(
+        DHT_SHARD_DOMAIN,
+        &[
+            network.chain_id().as_bytes(),
+            &utc_day.to_le_bytes(),
+            &bucket.to_le_bytes(),
+        ],
+    );
     let mut out = [0u8; 20];
-    out.copy_from_slice(&digest[..20]);
+    out.copy_from_slice(&digest.0[..20]);
     Some(out)
 }
 
-/// Queries the public BitTorrent Mainline DHT for live Credits peers on `network`, and—when
-/// `announce_port` is `Some(port)` (nonzero)—announces this node's listening port to the closest
-/// responding DHT nodes so future cold-start peers can discover it.
+/// Deterministic shard selection for one bootstrap / refresh pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DhtBootstrapShardPlan {
+    /// Shards to query (`bucket 0` + random shards in `1..K`, up to 3 total).
+    pub query_shards: Vec<(u16, [u8; 20])>,
+    /// Single uniform random shard in `0..K` to announce this node's listening port to (if any).
+    pub announce_shard: Option<(u16, [u8; 20])>,
+}
+
+/// Selects the shards to query (bucket `0` + 2 distinct random shards in `1..K`) and, when
+/// `announce` is `true`, 1 uniform random shard in `0..K` to announce to.
+///
+/// Bucket `0` is always probed so small testnets still converge reliably, while announcements are
+/// distributed uniformly across all `0..K` buckets so 1M–1B nodes never hotspot a single DHT
+/// neighborhood.
+#[must_use]
+pub fn select_bootstrap_shard_plan(
+    network: NetworkProfile,
+    unix_timestamp_secs: u64,
+    announce: bool,
+    entropy: &[u8; 32],
+) -> DhtBootstrapShardPlan {
+    let k = dht_shard_count(network);
+    if k == 0 {
+        return DhtBootstrapShardPlan {
+            query_shards: Vec::new(),
+            announce_shard: None,
+        };
+    }
+    let utc_day = unix_timestamp_secs / DHT_SHARD_EPOCH_SECS;
+    let announce_bucket = u16::from_le_bytes([entropy[0], entropy[1]]) % k;
+    let target_count = BOOTSTRAP_QUERY_SHARDS.min(usize::from(k));
+
+    let mut chosen: Vec<u16> = Vec::with_capacity(target_count);
+    chosen.push(0);
+    if announce && announce_bucket != 0 && chosen.len() < target_count {
+        chosen.push(announce_bucket);
+    }
+
+    let mut offset = 2usize;
+    while chosen.len() < target_count && offset + 1 < entropy.len() {
+        let raw = u16::from_le_bytes([entropy[offset], entropy[offset + 1]]);
+        offset += 2;
+        let candidate = if k > 1 { 1 + (raw % (k - 1)) } else { 0 };
+        if !chosen.contains(&candidate) {
+            chosen.push(candidate);
+        }
+    }
+    // Deterministic fallback sweep in the astronomically rare case all random draws collided.
+    for bucket in 1..k {
+        if chosen.len() >= target_count {
+            break;
+        }
+        if !chosen.contains(&bucket) {
+            chosen.push(bucket);
+        }
+    }
+
+    let query_shards: Vec<(u16, [u8; 20])> = chosen
+        .into_iter()
+        .filter_map(|b| network_dht_shard_infohash(network, utc_day, b).map(|h| (b, h)))
+        .collect();
+    let announce_shard = announce.then(|| {
+        let h = network_dht_shard_infohash(network, utc_day, announce_bucket)
+            .expect("non-devnet network has shard infohash");
+        (announce_bucket, h)
+    });
+
+    DhtBootstrapShardPlan {
+        query_shards,
+        announce_shard,
+    }
+}
+
+/// Queries the public BitTorrent Mainline DHT for live Credits peers on `network` across sharded
+/// epoch-salted rendezvous buckets, and—when `announce_port` is `Some(port)` (nonzero)—announces
+/// this node's listening port to 1 random shard so future cold-start peers can discover it.
 ///
 /// Bounded by `timeout` wall-clock time; returns an empty `Vec` on `LocalDevnet` or if offline.
 pub fn find_and_announce_mainline_dht_peers(
@@ -66,9 +181,9 @@ pub fn find_and_announce_mainline_dht_peers(
     announce_port: Option<u16>,
     timeout: Duration,
 ) -> Vec<SocketAddr> {
-    let Some(info_hash) = network_dht_infohash(network) else {
+    if dht_shard_count(network) == 0 || timeout.is_zero() {
         return Vec::new();
-    };
+    }
     let deadline = Instant::now() + timeout;
     let routers = resolve_routers_bounded(
         MAINLINE_DHT_ROUTERS,
@@ -81,7 +196,64 @@ pub fn find_and_announce_mainline_dht_peers(
     if remaining.is_zero() {
         return Vec::new();
     }
-    query_dht_walk(info_hash, &routers, announce_port, remaining)
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let entropy = xcr_crypto::os_random_32();
+    let valid_announce_port = announce_port.filter(|&p| p != 0);
+    let plan =
+        select_bootstrap_shard_plan(network, now_unix, valid_announce_port.is_some(), &entropy);
+    if plan.query_shards.is_empty() {
+        return Vec::new();
+    }
+
+    let announce_bucket = plan.announce_shard.map(|(b, _)| b);
+    let per_shard_results: Vec<Vec<SocketAddr>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = plan
+            .query_shards
+            .iter()
+            .map(|&(bucket, info_hash)| {
+                let routers_ref = &routers;
+                let port_for_shard = if announce_bucket == Some(bucket) {
+                    valid_announce_port
+                } else {
+                    None
+                };
+                scope.spawn(move || {
+                    query_dht_walk(info_hash, routers_ref, port_for_shard, remaining)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut discovered = Vec::new();
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+    let mut subnet_counts: HashMap<[u8; 5], usize> = HashMap::new();
+    for shard_peers in per_shard_results {
+        for peer in shard_peers {
+            if discovered.len() >= MAX_DISCOVERED_PEERS {
+                break;
+            }
+            let peer = crate::canonical_peer_addr(peer);
+            if peer.port() == 0 || !is_public_ip(&peer.ip()) || !seen.insert(peer) {
+                continue;
+            }
+            let range = network_range(&peer.ip());
+            let count = subnet_counts.entry(range).or_insert(0);
+            if *count >= MAX_DISCOVERED_PER_SUBNET {
+                continue;
+            }
+            *count += 1;
+            discovered.push(peer);
+        }
+    }
+    crate::wallet_peers::shuffle_addrs(&mut discovered);
+    discovered
 }
 
 fn resolve_routers_bounded(specs: &[&str], timeout: Duration) -> Vec<SocketAddr> {
@@ -122,8 +294,29 @@ fn resolve_routers_bounded(specs: &[&str], timeout: Duration) -> Vec<SocketAddr>
     out
 }
 
+fn random_tx_id(pending: &HashMap<(DhtTxId, SocketAddr), Instant>, target: SocketAddr) -> DhtTxId {
+    let mut tx = [0u8; 4];
+    for _ in 0..8 {
+        xcr_crypto::os_random_fill(&mut tx);
+        if !pending.contains_key(&(tx, target)) {
+            return tx;
+        }
+    }
+    tx
+}
+
 /// Performs a bounded iterative BEP-5 `get_peers` walk starting from `initial_nodes`,
 /// optionally sending `announce_peer` to the closest responders that supplied a write token.
+///
+/// Security invariants (Node Audit C-4):
+/// - Every outbound query uses a fresh cryptographic random 4-byte `tx_id` tracked in
+///   `pending_queries: HashMap<([u8; 4], SocketAddr), Instant>`. Any inbound UDP packet whose
+///   `(tx_id, src)` does not match an outstanding query is dropped immediately (preventing blind
+///   unsolicited UDP poisoning and response replays).
+/// - `frontier` is strictly bounded to [`MAX_DHT_FRONTIER`] (`256`) deduplicated closest contacts.
+/// - `discovered` is strictly bounded to [`MAX_DISCOVERED_PEERS`] (`64`) globally routable public
+///   unicast peers with at most [`MAX_DISCOVERED_PER_SUBNET`] (`2`) peers per IPv4 `/16` or
+///   IPv6 `/32` subnet.
 pub(crate) fn query_dht_walk(
     info_hash: [u8; 20],
     initial_nodes: &[SocketAddr],
@@ -145,16 +338,20 @@ pub(crate) fn query_dht_walk(
 
     let deadline = Instant::now() + timeout;
     let mut queried: HashSet<SocketAddr> = HashSet::new();
+    let mut pending_queries: HashMap<(DhtTxId, SocketAddr), Instant> = HashMap::new();
     let mut frontier: Vec<([u8; 20], SocketAddr)> = Vec::new();
+    let mut frontier_seen: HashSet<SocketAddr> = HashSet::new();
     let mut discovered: Vec<SocketAddr> = Vec::new();
+    let mut discovered_seen: HashSet<SocketAddr> = HashSet::new();
+    let mut subnet_counts: HashMap<[u8; 5], usize> = HashMap::new();
     let mut announce_candidates: Vec<([u8; 20], SocketAddr, Vec<u8>)> = Vec::new();
-    let mut tx_counter: u16 = 1;
 
     // Kick off initial queries to entry routers.
     for &router in initial_nodes.iter().take(6) {
+        let router = crate::canonical_peer_addr(router);
         if queried.insert(router) {
-            let tx = tx_counter.to_be_bytes();
-            tx_counter = tx_counter.wrapping_add(1);
+            let tx = random_tx_id(&pending_queries, router);
+            pending_queries.insert((tx, router), Instant::now());
             let pkt = encode_get_peers(&tx, &self_id, &info_hash);
             let _ = socket.send_to(&pkt, router);
         }
@@ -163,27 +360,73 @@ pub(crate) fn query_dht_walk(
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline && discovered.len() < MAX_DISCOVERED_PEERS {
         match socket.recv_from(&mut buf) {
-            Ok((len, src)) => {
-                if let Some(resp) = decode_get_peers_response(&buf[..len]) {
-                    for peer in resp.peers {
-                        if peer.port() != 0 && !discovered.contains(&peer) {
-                            discovered.push(peer);
-                            if discovered.len() >= MAX_DISCOVERED_PEERS {
-                                break;
-                            }
-                        }
+            Ok((len, raw_src)) => {
+                let src = crate::canonical_peer_addr(raw_src);
+                let Some(resp) = decode_krpc_peers_and_nodes(&buf[..len]) else {
+                    continue;
+                };
+                if resp.query_method.is_some() {
+                    continue;
+                }
+                let Ok(rx_tx): Result<DhtTxId, _> = resp.tx_id.as_slice().try_into() else {
+                    continue;
+                };
+                let Some(sent_at) = pending_queries.remove(&(rx_tx, src)) else {
+                    continue;
+                };
+                if sent_at.elapsed() > timeout {
+                    continue;
+                }
+
+                for raw_peer in resp.peers {
+                    let peer = crate::canonical_peer_addr(raw_peer);
+                    if peer.port() == 0
+                        || !is_public_ip(&peer.ip())
+                        || discovered_seen.contains(&peer)
+                    {
+                        continue;
                     }
-                    if let (Some(node_id), Some(token)) = (resp.responder_id, resp.token) {
-                        let dist = xor_distance(&node_id, &info_hash);
-                        if !announce_candidates.iter().any(|(_, a, _)| *a == src) {
-                            announce_candidates.push((dist, src, token));
-                        }
+                    let range = network_range(&peer.ip());
+                    let range_count = subnet_counts.entry(range).or_insert(0);
+                    if *range_count >= MAX_DISCOVERED_PER_SUBNET {
+                        continue;
                     }
-                    for (nid, addr) in resp.nodes {
-                        if addr.port() != 0 && !queried.contains(&addr) {
-                            let dist = xor_distance(&nid, &info_hash);
-                            frontier.push((dist, addr));
-                        }
+                    *range_count += 1;
+                    discovered_seen.insert(peer);
+                    discovered.push(peer);
+                    if discovered.len() >= MAX_DISCOVERED_PEERS {
+                        break;
+                    }
+                }
+
+                if let (Some(node_id), Some(token)) = (resp.responder_id, resp.token)
+                    && !token.is_empty()
+                    && token.len() <= 128
+                    && announce_candidates.len() < MAX_DHT_QUERIES
+                    && !announce_candidates.iter().any(|(_, a, _)| *a == src)
+                {
+                    let dist = xor_distance(&node_id, &info_hash);
+                    announce_candidates.push((dist, src, token));
+                }
+
+                let mut added_nodes = false;
+                for node in resp.nodes {
+                    let addr = SocketAddr::V4(node.addr);
+                    if addr.port() == 0
+                        || !is_public_ip(&addr.ip())
+                        || queried.contains(&addr)
+                        || !frontier_seen.insert(addr)
+                    {
+                        continue;
+                    }
+                    let dist = xor_distance(&node.node_id, &info_hash);
+                    frontier.push((dist, addr));
+                    added_nodes = true;
+                }
+                if added_nodes && frontier.len() > MAX_DHT_FRONTIER {
+                    frontier.sort_unstable_by_key(|a| a.0);
+                    for (_, dropped) in frontier.drain(MAX_DHT_FRONTIER..) {
+                        frontier_seen.remove(&dropped);
                     }
                 }
             }
@@ -197,9 +440,10 @@ pub(crate) fn query_dht_walk(
             let mut sent_wave = 0usize;
             while sent_wave < 4 && queried.len() < MAX_DHT_QUERIES && !frontier.is_empty() {
                 let (_, next_addr) = frontier.remove(0);
+                frontier_seen.remove(&next_addr);
                 if queried.insert(next_addr) {
-                    let tx = tx_counter.to_be_bytes();
-                    tx_counter = tx_counter.wrapping_add(1);
+                    let tx = random_tx_id(&pending_queries, next_addr);
+                    pending_queries.insert((tx, next_addr), Instant::now());
                     let pkt = encode_get_peers(&tx, &self_id, &info_hash);
                     let _ = socket.send_to(&pkt, next_addr);
                     sent_wave += 1;
@@ -213,9 +457,9 @@ pub(crate) fn query_dht_walk(
     {
         announce_candidates.sort_unstable_by_key(|a| a.0);
         for (_, target, token) in announce_candidates.into_iter().take(MAX_ANNOUNCE_TARGETS) {
-            let tx = tx_counter.to_be_bytes();
-            tx_counter = tx_counter.wrapping_add(1);
-            let pkt = encode_announce_peer(&tx, &self_id, &info_hash, port, &token);
+            let mut tx = [0u8; 4];
+            xcr_crypto::os_random_fill(&mut tx);
+            let pkt = encode_announce_peer(&tx, &self_id, &info_hash, port, &token, false);
             let _ = socket.send_to(&pkt, target);
         }
     }
@@ -224,184 +468,11 @@ pub(crate) fn query_dht_walk(
     discovered
 }
 
-fn xor_distance(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
-    let mut d = [0u8; 20];
-    for i in 0..20 {
-        d[i] = a[i] ^ b[i];
-    }
-    d
-}
-
-/// Encodes a canonical BEP-5 `get_peers` KRPC query dictionary.
-pub(crate) fn encode_get_peers(tx: &[u8], self_id: &[u8; 20], info_hash: &[u8; 20]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(112);
-    out.extend_from_slice(b"d1:ad2:id20:");
-    out.extend_from_slice(self_id);
-    out.extend_from_slice(b"9:info_hash20:");
-    out.extend_from_slice(info_hash);
-    out.extend_from_slice(b"e1:q9:get_peers1:t");
-    push_bencode_bytes(&mut out, tx);
-    out.extend_from_slice(b"1:y1:qe");
-    out
-}
-
-/// Encodes a canonical BEP-5 `announce_peer` KRPC query dictionary.
-pub(crate) fn encode_announce_peer(
-    tx: &[u8],
-    self_id: &[u8; 20],
-    info_hash: &[u8; 20],
-    port: u16,
-    token: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(160 + token.len());
-    out.extend_from_slice(b"d1:ad2:id20:");
-    out.extend_from_slice(self_id);
-    out.extend_from_slice(b"9:info_hash20:");
-    out.extend_from_slice(info_hash);
-    out.extend_from_slice(b"4:porti");
-    out.extend_from_slice(port.to_string().as_bytes());
-    out.extend_from_slice(b"e5:token");
-    push_bencode_bytes(&mut out, token);
-    out.extend_from_slice(b"e1:q13:announce_peer1:t");
-    push_bencode_bytes(&mut out, tx);
-    out.extend_from_slice(b"1:y1:qe");
-    out
-}
-
-fn push_bencode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(bytes.len().to_string().as_bytes());
-    out.push(b':');
-    out.extend_from_slice(bytes);
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct GetPeersResponse {
-    pub responder_id: Option<[u8; 20]>,
-    pub token: Option<Vec<u8>>,
-    pub peers: Vec<SocketAddr>,
-    pub nodes: Vec<([u8; 20], SocketAddr)>,
-}
-
-#[derive(Debug)]
-enum BVal<'a> {
-    Bytes(&'a [u8]),
-    Int,
-    List(Vec<BVal<'a>>),
-    Dict(BTreeMap<&'a [u8], BVal<'a>>),
-}
-
-fn parse_bencode<'a>(input: &'a [u8], depth: usize) -> Option<(BVal<'a>, &'a [u8])> {
-    if depth > MAX_BENCODE_DEPTH || input.is_empty() {
-        return None;
-    }
-    match input[0] {
-        b'i' => {
-            let end = input.iter().position(|&b| b == b'e')?;
-            if end <= 1 {
-                return None;
-            }
-            Some((BVal::Int, &input[end + 1..]))
-        }
-        b'l' => {
-            let mut rest = &input[1..];
-            let mut items = Vec::new();
-            while !rest.is_empty() && rest[0] != b'e' {
-                let (v, next) = parse_bencode(rest, depth + 1)?;
-                items.push(v);
-                rest = next;
-            }
-            if rest.first() != Some(&b'e') {
-                return None;
-            }
-            Some((BVal::List(items), &rest[1..]))
-        }
-        b'd' => {
-            let mut rest = &input[1..];
-            let mut map = BTreeMap::new();
-            while !rest.is_empty() && rest[0] != b'e' {
-                let (BVal::Bytes(k), after_k) = parse_bencode(rest, depth + 1)? else {
-                    return None;
-                };
-                let (v, after_v) = parse_bencode(after_k, depth + 1)?;
-                map.insert(k, v);
-                rest = after_v;
-            }
-            if rest.first() != Some(&b'e') {
-                return None;
-            }
-            Some((BVal::Dict(map), &rest[1..]))
-        }
-        b'0'..=b'9' => {
-            let colon = input.iter().position(|&b| b == b':')?;
-            let len_str = std::str::from_utf8(&input[..colon]).ok()?;
-            let len: usize = len_str.parse().ok()?;
-            let start = colon + 1;
-            let end = start.checked_add(len)?;
-            if end > input.len() {
-                return None;
-            }
-            Some((BVal::Bytes(&input[start..end]), &input[end..]))
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn decode_get_peers_response(packet: &[u8]) -> Option<GetPeersResponse> {
-    let (BVal::Dict(root), _) = parse_bencode(packet, 0)? else {
-        return None;
-    };
-    if !matches!(root.get(b"y".as_slice()), Some(BVal::Bytes(b"r"))) {
-        return None;
-    }
-    let Some(BVal::Dict(r)) = root.get(b"r".as_slice()) else {
-        return None;
-    };
-
-    let mut out = GetPeersResponse::default();
-    if let Some(BVal::Bytes(id)) = r.get(b"id".as_slice())
-        && id.len() == 20
-    {
-        let mut arr = [0u8; 20];
-        arr.copy_from_slice(id);
-        out.responder_id = Some(arr);
-    }
-    if let Some(BVal::Bytes(tok)) = r.get(b"token".as_slice())
-        && !tok.is_empty()
-        && tok.len() <= 128
-    {
-        out.token = Some(tok.to_vec());
-    }
-    if let Some(BVal::List(values)) = r.get(b"values".as_slice()) {
-        for item in values {
-            if let BVal::Bytes(compact) = item
-                && compact.len() == 6
-            {
-                let ip = Ipv4Addr::new(compact[0], compact[1], compact[2], compact[3]);
-                let port = u16::from_be_bytes([compact[4], compact[5]]);
-                if !ip.is_unspecified() && port != 0 {
-                    out.peers.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-                }
-            }
-        }
-    }
-    if let Some(BVal::Bytes(nodes)) = r.get(b"nodes".as_slice()) {
-        for chunk in nodes.as_chunks::<26>().0 {
-            let mut nid = [0u8; 20];
-            nid.copy_from_slice(&chunk[..20]);
-            let ip = Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);
-            let port = u16::from_be_bytes([chunk[24], chunk[25]]);
-            if !ip.is_unspecified() && port != 0 {
-                out.nodes
-                    .push((nid, SocketAddr::V4(SocketAddrV4::new(ip, port))));
-            }
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddrV4;
+    use xcr_wire_protocol::discovery_wire::{MainlineDhtNode, encode_get_peers_response};
 
     #[test]
     fn infohash_is_distinct_per_public_network_and_none_on_devnet() {
@@ -410,6 +481,63 @@ mod tests {
         let test = network_dht_infohash(NetworkProfile::TestnetBeta).unwrap();
         assert_ne!(main, test);
         assert_ne!(main, [0u8; 20]);
+    }
+
+    #[test]
+    fn sharded_infohashes_distribute_uniformly_and_rotate_daily() {
+        assert!(network_dht_shard_infohash(NetworkProfile::LocalDevnet, 20_000, 0).is_none());
+        let day0_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_000, 0).unwrap();
+        let day0_s1 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_000, 1).unwrap();
+        let day1_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_001, 0).unwrap();
+        let test_s0 = network_dht_shard_infohash(NetworkProfile::TestnetBeta, 20_000, 0).unwrap();
+        assert_ne!(day0_s0, day0_s1);
+        assert_ne!(day0_s0, day1_s0);
+        assert_ne!(day0_s0, test_s0);
+
+        // Across many random nodes, bootstrap plans always probe bucket 0 + 2 distinct random
+        // shards, and announce_shard spreads across all K = 64 Mainnet buckets!
+        let mut announce_buckets = HashSet::new();
+        let mut queried_buckets = HashSet::new();
+        for i in 0..512u32 {
+            let entropy = xcr_crypto::domain_hash("TEST.DHT.SHARD", &[&i.to_le_bytes()]).0;
+            let plan = select_bootstrap_shard_plan(
+                NetworkProfile::Mainnet,
+                20_500 * DHT_SHARD_EPOCH_SECS + 123,
+                true,
+                &entropy,
+            );
+            assert_eq!(plan.query_shards.len(), 3);
+            assert_eq!(plan.query_shards[0].0, 0, "bucket 0 must always be probed");
+            let uniq: HashSet<u16> = plan.query_shards.iter().map(|(b, _)| *b).collect();
+            assert_eq!(uniq.len(), 3, "queried shards must be distinct");
+            for (b, _) in &plan.query_shards {
+                queried_buckets.insert(*b);
+            }
+            let (ann_b, ann_h) = plan.announce_shard.expect("announce shard selected");
+            assert!(ann_b < DHT_SHARD_COUNT_MAINNET);
+            assert!(
+                plan.query_shards
+                    .iter()
+                    .any(|&(b, h)| b == ann_b && h == ann_h),
+                "announce shard must be among queried shards so write tokens are collected"
+            );
+            announce_buckets.insert(ann_b);
+        }
+        assert!(
+            announce_buckets.len() >= 56,
+            "expected wide shard spread across 64 buckets, got {}",
+            announce_buckets.len()
+        );
+        assert!(
+            queried_buckets.len() >= 60,
+            "expected queries across nearly all 64 buckets, got {}",
+            queried_buckets.len()
+        );
+
+        // LocalDevnet returns an empty plan.
+        let dev = select_bootstrap_shard_plan(NetworkProfile::LocalDevnet, 0, true, &[7; 32]);
+        assert!(dev.query_shards.is_empty());
+        assert!(dev.announce_shard.is_none());
     }
 
     #[test]
@@ -422,23 +550,18 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let (len, from) = mock.recv_from(&mut buf).unwrap();
-            let req = &buf[..len];
-            assert!(req.windows(9).any(|w| w == b"get_peers"));
+            let req = decode_krpc_peers_and_nodes(&buf[..len]).expect("decode get_peers");
+            assert_eq!(req.query_method.as_deref(), Some("get_peers"));
+            assert_eq!(req.tx_id.len(), 4, "must use 4-byte random tx_id");
 
-            // Reply with 1 compact peer (203.0.113.42:9500) + write token "tok1".
-            let mut resp = Vec::new();
-            resp.extend_from_slice(b"d1:rd2:id20:");
-            resp.extend_from_slice(&[0x42u8; 20]);
-            resp.extend_from_slice(b"5:token4:tok16:valuesl6:");
-            resp.extend_from_slice(&[
-                203,
-                0,
-                113,
-                42,
-                (9500u16 >> 8) as u8,
-                (9500u16 & 0xff) as u8,
-            ]);
-            resp.extend_from_slice(b"ee1:t2:\x00\x011:y1:re");
+            // Reply with 1 public compact peer (8.8.4.4:9500) + write token "tok1" echoing tx_id.
+            let resp = encode_get_peers_response(
+                &req.tx_id,
+                &[0x42u8; 20],
+                &["8.8.4.4:9500".parse::<SocketAddrV4>().unwrap()],
+                &[],
+                b"tok1",
+            );
             mock.send_to(&resp, from).unwrap();
 
             // Expect announce_peer carrying our port 9500 and token "tok1".
@@ -454,12 +577,130 @@ mod tests {
             Some(9500),
             Duration::from_millis(250),
         );
-        assert_eq!(peers, vec!["203.0.113.42:9500".parse().unwrap()]);
+        assert_eq!(peers, vec!["8.8.4.4:9500".parse().unwrap()]);
 
         let ann = ann_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(ann.windows(13).any(|w| w == b"announce_peer"));
         assert!(ann.windows(4).any(|w| w == b"tok1"));
         assert!(ann.windows(10).any(|w| w == b"4:porti950"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_unsolicited_wrong_tx_or_wrong_src_and_enforces_public_subnet_diversity() {
+        let router = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let attacker = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let router_addr = router.local_addr().unwrap();
+        router
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (len, client_addr) = router.recv_from(&mut buf).unwrap();
+            let q = decode_krpc_peers_and_nodes(&buf[..len]).expect("decode get_peers");
+            assert_eq!(q.tx_id.len(), 4);
+
+            // 1. Unsolicited attacker from a different socket replaying the EXACT tx_id -> REJECT!
+            let spoof_src = encode_get_peers_response(
+                &q.tx_id,
+                &[0xaa; 20],
+                &["9.9.9.9:9500".parse().unwrap()],
+                &[],
+                b"evil",
+            );
+            attacker.send_to(&spoof_src, client_addr).unwrap();
+
+            // 2. Queried router replying with WRONG tx_id -> REJECT!
+            let mut bad_tx = q.tx_id.clone();
+            bad_tx[0] ^= 0xff;
+            let wrong_tx = encode_get_peers_response(
+                &bad_tx,
+                &[0xbb; 20],
+                &["1.1.1.1:9500".parse().unwrap()],
+                &[],
+                b"evil2",
+            );
+            router.send_to(&wrong_tx, client_addr).unwrap();
+
+            // 3. Genuine reply from queried router with matching tx_id containing:
+            //    - 6 peers in the same /16 (44.10.x.y) -> must cap at 2!
+            //    - non-public / documentation peers (203.0.113.5, 10.0.0.5) -> must drop!
+            //    - 1 peer in another /16 (45.20.1.1) -> must keep!
+            let mut reply_peers: Vec<SocketAddrV4> = (1..=6u8)
+                .map(|i| SocketAddrV4::new(std::net::Ipv4Addr::new(44, 10, i, 1), 9500))
+                .collect();
+            reply_peers.push("203.0.113.5:9500".parse().unwrap());
+            reply_peers.push("10.0.0.5:9500".parse().unwrap());
+            reply_peers.push("45.20.1.1:9500".parse().unwrap());
+
+            // Also include 300 nodes to confirm frontier cap doesn't panic or blow up.
+            let flood_nodes: Vec<MainlineDhtNode> = (0..120u16)
+                .map(|i| MainlineDhtNode {
+                    node_id: [i as u8; 20],
+                    addr: SocketAddrV4::new(
+                        std::net::Ipv4Addr::new(46, (i / 250) as u8 + 1, (i % 250) as u8 + 1, 1),
+                        6881,
+                    ),
+                })
+                .collect();
+
+            let genuine = encode_get_peers_response(
+                &q.tx_id,
+                &[0xcc; 20],
+                &reply_peers,
+                &flood_nodes,
+                b"good",
+            );
+            router.send_to(&genuine, client_addr).unwrap();
+
+            // 4. Replay of the SAME valid tx_id from the SAME router with another peer -> REJECT!
+            let replay = encode_get_peers_response(
+                &q.tx_id,
+                &[0xdd; 20],
+                &["50.50.50.50:9500".parse().unwrap()],
+                &[],
+                b"replay",
+            );
+            router.send_to(&replay, client_addr).unwrap();
+        });
+
+        let info_hash = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_500, 0).unwrap();
+        let peers = query_dht_walk(info_hash, &[router_addr], None, Duration::from_millis(250));
+        server.join().unwrap();
+
+        assert!(
+            !peers.contains(&"9.9.9.9:9500".parse().unwrap()),
+            "wrong-src reply poisoned peers: {peers:?}"
+        );
+        assert!(
+            !peers.contains(&"1.1.1.1:9500".parse().unwrap()),
+            "wrong-tx reply poisoned peers: {peers:?}"
+        );
+        assert!(
+            !peers.contains(&"50.50.50.50:9500".parse().unwrap()),
+            "replayed tx_id poisoned peers: {peers:?}"
+        );
+        assert!(
+            !peers.contains(&"203.0.113.5:9500".parse().unwrap()),
+            "documentation IP must be filtered: {peers:?}"
+        );
+        assert!(
+            !peers.contains(&"10.0.0.5:9500".parse().unwrap()),
+            "private IP must be filtered: {peers:?}"
+        );
+        assert!(
+            peers.contains(&"45.20.1.1:9500".parse().unwrap()),
+            "valid distinct-subnet public peer missing: {peers:?}"
+        );
+        let in_44_10 = peers
+            .iter()
+            .filter(|p| network_range(&p.ip()) == [4, 44, 10, 0, 0])
+            .count();
+        assert_eq!(
+            in_44_10, MAX_DISCOVERED_PER_SUBNET,
+            "subnet cap must limit 44.10.0.0/16 to 2 peers: {peers:?}"
+        );
+        assert_eq!(peers.len(), 3);
     }
 }

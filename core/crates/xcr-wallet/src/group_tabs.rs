@@ -67,7 +67,7 @@ use std::path::{Path, PathBuf};
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::NodeRpcRequest;
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::group_tabs::{
     Balance, Countersignature, Expense, ExpenseKind, GROUP_EXPENSE_PREFIX, GROUP_INVITE_PREFIX,
     GROUP_SIGNATURE_PREFIX, Group, GroupTab, GroupTabBook, Recorded, SettlementBundle,
@@ -87,9 +87,9 @@ fn refused(e: TabError) -> io::Error {
     invalid(e.to_string())
 }
 
-/// The fee of one settlement Bundle: the same as an ordinary payment.
+/// The weight-scaled fee of one settlement Bundle.
 pub fn settlement_fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 /// Where a wallet's group tabs are kept on this run's network: next to the wallet file.
@@ -855,7 +855,8 @@ mod tests {
             merged[1],
             Ok(Imported::Signature { complete: true, .. })
         ));
-        assert_eq!(alice.view().my_balance(), 60_000_000);
+        let xcr_bits = xcr_primitives::BITS_PER_CREDIT as i128;
+        assert_eq!(alice.view().my_balance(), 60 * xcr_bits);
         assert!(alice.view().pending.is_empty());
 
         // Bob pays 30 XCR for a taxi for himself and Carol only, by exact shares.
@@ -898,9 +899,9 @@ mod tests {
         assert_eq!(bob.view().plan, view.plan);
         assert_eq!(view.balances.iter().map(|b| b.net_bits).sum::<i128>(), 0);
         // Alice is owed 60; Bob owes 30 and is owed 20; Carol owes 30 and 20.
-        assert_eq!(view.my_balance(), 60_000_000);
-        assert_eq!(bob.view().my_balance(), -10_000_000);
-        assert_eq!(carol.view().my_balance(), -50_000_000);
+        assert_eq!(view.my_balance(), 60 * xcr_bits);
+        assert_eq!(bob.view().my_balance(), -10 * xcr_bits);
+        assert_eq!(carol.view().my_balance(), -50 * xcr_bits);
         assert_eq!(view.plan.method, SettlementMethod::Exact);
         assert_eq!(view.plan.transfers.len(), 2);
         assert!(view.my_bundles.is_empty());
@@ -912,7 +913,7 @@ mod tests {
         );
         let listed = list_tabs(&bob.book, &bob.seed).unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].1, -10_000_000);
+        assert_eq!(listed[0].1, -10 * xcr_bits);
         assert_eq!(
             describe_entry(&view.group, &taxi),
             format!("Bob paid {}, shared by 2: taxi", xcr("30").format_display())
@@ -960,7 +961,7 @@ mod tests {
         alice.import(&at_bob.to_invite(), false);
 
         let chain = crate::cli_chain();
-        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let fee = settlement_fee();
         let owed = xcr("5");
         let entry = |paid: Amount, seq: u64| {
             let bundle = SettlementBundle {

@@ -132,12 +132,12 @@ fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(MIN_BASE_FEE_BITS * 22)
 }
 
 fn now() -> u64 {
@@ -148,7 +148,7 @@ fn now() -> u64 {
 }
 
 fn hex(a: &Address) -> String {
-    xcr_primitives::Hash32(a.0).to_hex()
+    xcr_sdk::format_payable_address(a)
 }
 
 fn ctx(seed: [u8; 32], node: SocketAddr, dir: &Path, now_unix: u64) -> PaymentsCtx<'_> {

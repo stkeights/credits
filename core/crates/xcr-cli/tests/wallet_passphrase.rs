@@ -270,7 +270,7 @@ fn changing_the_password_keeps_the_duress_decoy() {
     let file = xcr_sdk::seal_paired_wallet(&real, "real pass").unwrap();
     xcr_sdk::owner_only::write_owner_only_file(
         &wallet,
-        &set_decoy(&file, "real pass", &decoy, "2580").unwrap(),
+        &set_decoy(&file, "real pass", &decoy, "25809134").unwrap(),
     )
     .unwrap();
 
@@ -284,7 +284,7 @@ fn changing_the_password_keeps_the_duress_decoy() {
     let opened = open_paired_wallet(&raw, "new real pass").unwrap();
     assert_eq!(opened.seed.as_bytes(), &real);
     assert_eq!(opened.role, SlotRole::Guarded);
-    let d = open_paired_wallet(&raw, "2580").unwrap();
+    let d = open_paired_wallet(&raw, "25809134").unwrap();
     assert_eq!(d.seed.as_bytes(), &decoy);
     assert_eq!(d.role, SlotRole::Decoy);
     let _ = fs::remove_dir_all(&dir);

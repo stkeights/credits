@@ -35,14 +35,13 @@
 //! Finding peers through the public BitTorrent DHT.
 
 use super::*;
+use crate::kademlia_table::network_range;
+use std::collections::HashMap;
+use xcr_wire_protocol::discovery_wire::xor_distance;
 
-pub(super) fn xor_dist_20(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
-    let mut out = [0u8; 20];
-    for i in 0..20 {
-        out[i] = a[i] ^ b[i];
-    }
-    out
-}
+const MAX_WALK_FRONTIER: usize = 256;
+const MAX_WALK_DISCOVERED_PEERS: usize = 64;
+const MAX_WALK_PEERS_PER_SUBNET: usize = 2;
 
 /// Queries explicit DHT router socket addresses using non-blocking UDP `get_peers` walks (and
 /// optional `announce_peer` when `announce_port` is `Some`), bounded strictly by `timeout`.
@@ -128,15 +127,21 @@ fn dht_walk(
     let socket = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" })?;
     socket.set_nonblocking(true)?;
 
-    let mut frontier: Vec<([u8; 20], SocketAddr)> =
-        entry_routers.iter().map(|&sa| ([0xff; 20], sa)).collect();
+    let mut frontier: Vec<([u8; 20], SocketAddr)> = entry_routers
+        .iter()
+        .take(MAX_WALK_FRONTIER)
+        .map(|&sa| ([0xff; 20], crate::canonical_peer_addr(sa)))
+        .collect();
+    let mut frontier_seen: HashSet<SocketAddr> = frontier.iter().map(|(_, a)| *a).collect();
     let mut queried: HashSet<SocketAddr> = HashSet::new();
-    let mut pending_queries: BTreeMap<SocketAddr, [u8; 2]> = BTreeMap::new();
+    let mut pending_queries: HashMap<([u8; 2], SocketAddr), Instant> = HashMap::new();
     let mut discovered_peers: Vec<SocketAddr> = Vec::new();
+    let mut discovered_seen: HashSet<SocketAddr> = HashSet::new();
+    let mut subnet_counts: HashMap<[u8; 5], usize> = HashMap::new();
     let deadline = Instant::now() + timeout;
     let mut rx_buf = [0u8; 4_096];
 
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && discovered_peers.len() < MAX_WALK_DISCOVERED_PEERS {
         // Dispatch up to 4 concurrent unqueried closest contacts per wave:
         frontier.sort_by_key(|(dist, _)| *dist);
         let mut sent_this_wave = 0usize;
@@ -149,7 +154,7 @@ fn dht_walk(
             }
             let mut tx_id = [0u8; 2];
             os_random_fill(&mut tx_id);
-            pending_queries.insert(target_addr, tx_id);
+            pending_queries.insert((tx_id, target_addr), Instant::now());
             let pkt = encode_get_peers(&tx_id, local_node_id, info_hash);
             let _ = socket.send_to(&pkt, target_addr);
             sent_this_wave += 1;
@@ -157,27 +162,44 @@ fn dht_walk(
 
         // Non-blocking drain of arrived KRPC replies (bounded by `deadline` on every iteration, `M-2`):
         let mut drained = 0usize;
-        while Instant::now() < deadline && drained < 64 {
+        while Instant::now() < deadline
+            && drained < 64
+            && discovered_peers.len() < MAX_WALK_DISCOVERED_PEERS
+        {
             drained += 1;
             match socket.recv_from(&mut rx_buf) {
                 Ok((len, responder_src)) => {
                     let responder_src = crate::canonical_peer_addr(responder_src);
-                    let Some(expected_tx) = pending_queries.get(&responder_src).copied() else {
-                        continue;
-                    };
                     let Some(resp) = decode_krpc_peers_and_nodes(&rx_buf[..len]) else {
                         continue;
                     };
-                    if resp.query_method.is_some()
-                        || resp.tx_id.len() != 2
-                        || !ct_eq_slice(&resp.tx_id, &expected_tx)
-                    {
+                    if resp.query_method.is_some() {
                         continue;
                     }
-                    pending_queries.remove(&responder_src);
-                    for p in resp.peers {
-                        if !discovered_peers.contains(&p) {
-                            discovered_peers.push(p);
+                    let Ok(rx_tx): Result<[u8; 2], _> = resp.tx_id.as_slice().try_into() else {
+                        continue;
+                    };
+                    let Some(sent_at) = pending_queries.remove(&(rx_tx, responder_src)) else {
+                        continue;
+                    };
+                    if sent_at.elapsed() > timeout {
+                        continue;
+                    }
+                    for raw_p in resp.peers {
+                        let p = crate::canonical_peer_addr(raw_p);
+                        if p.port() == 0 || discovered_seen.contains(&p) {
+                            continue;
+                        }
+                        let range = network_range(&p.ip());
+                        let count = subnet_counts.entry(range).or_insert(0);
+                        if *count >= MAX_WALK_PEERS_PER_SUBNET {
+                            continue;
+                        }
+                        *count += 1;
+                        discovered_seen.insert(p);
+                        discovered_peers.push(p);
+                        if discovered_peers.len() >= MAX_WALK_DISCOVERED_PEERS {
+                            break;
                         }
                     }
                     if let (Some(port), Some(token)) = (announce_port, resp.token.as_deref()) {
@@ -206,9 +228,18 @@ fn dht_walk(
                             .map(|n| (n.node_id, SocketAddr::V4(n.addr)))
                             .collect()
                     };
+                    let mut added = false;
                     for (node_id, sa) in contacts {
-                        if !queried.contains(&sa) && !frontier.iter().any(|(_, a)| *a == sa) {
-                            frontier.push((xor_dist_20(&node_id, info_hash), sa));
+                        let sa = crate::canonical_peer_addr(sa);
+                        if !queried.contains(&sa) && frontier_seen.insert(sa) {
+                            frontier.push((xor_distance(&node_id, info_hash), sa));
+                            added = true;
+                        }
+                    }
+                    if added && frontier.len() > MAX_WALK_FRONTIER {
+                        frontier.sort_unstable_by_key(|(dist, _)| *dist);
+                        for (_, dropped) in frontier.drain(MAX_WALK_FRONTIER..) {
+                            frontier_seen.remove(&dropped);
                         }
                     }
                 }

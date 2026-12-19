@@ -132,6 +132,260 @@ pub(super) fn stealth_publish_allowed(ip: std::net::IpAddr, now: Instant) -> boo
     })
 }
 
+/// Bounded map size for per-IP and per-subnet RPC token buckets (`C-5`).
+pub(super) const MAX_RPC_RATE_BUCKETS: usize = 4_096;
+/// Per-IP RPC request token bucket (requests).
+pub(super) const RPC_IP_REQ_BURST: u64 = 120;
+pub(super) const RPC_IP_REQ_PER_SEC: u64 = 60;
+/// Per-subnet (`/16` IPv4 / `/32` IPv6) RPC request token bucket (requests).
+pub(super) const RPC_SUBNET_REQ_BURST: u64 = 480;
+pub(super) const RPC_SUBNET_REQ_PER_SEC: u64 = 240;
+/// Per-IP RPC response-bandwidth token bucket (bytes, even after cookie verification).
+pub(super) const RPC_IP_BYTES_BURST: u64 = 512 * 1024;
+pub(super) const RPC_IP_BYTES_PER_SEC: u64 = 256 * 1024;
+/// Per-subnet (`/16` IPv4 / `/32` IPv6) RPC response-bandwidth token bucket (bytes).
+pub(super) const RPC_SUBNET_BYTES_BURST: u64 = 2 * 1024 * 1024;
+pub(super) const RPC_SUBNET_BYTES_PER_SEC: u64 = 1024 * 1024;
+
+/// Bounded per-peer budget map for P2P `Request*` handlers (`H-5`).
+pub(super) const MAX_P2P_BUDGET_PEERS: usize = 2_048;
+pub(super) const P2P_REQ_BURST: u64 = 64;
+pub(super) const P2P_REQ_PER_SEC: u64 = 32;
+pub(super) const P2P_BYTES_BURST: u64 = 1024 * 1024;
+pub(super) const P2P_BYTES_PER_SEC: u64 = 512 * 1024;
+pub(super) const P2P_SYNC_BYTES_BURST: u64 = 4 * 1024 * 1024;
+pub(super) const P2P_SYNC_BYTES_PER_SEC: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct TokenBucket {
+    /// Available tokens scaled by `1_000` (milli-tokens) for drift-free integer refill.
+    milli_tokens: u128,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn full(burst: u64, now: Instant) -> Self {
+        Self {
+            milli_tokens: u128::from(burst).saturating_mul(1_000),
+            last_refill: now,
+        }
+    }
+
+    fn refill(&mut self, burst: u64, rate_per_sec: u64, now: Instant) {
+        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_millis();
+        if elapsed_ms > 0 {
+            let max_milli = u128::from(burst).saturating_mul(1_000);
+            let added = elapsed_ms.saturating_mul(u128::from(rate_per_sec));
+            self.milli_tokens = self.milli_tokens.saturating_add(added).min(max_milli);
+            self.last_refill = now;
+        }
+    }
+
+    fn can_take(&mut self, cost: u64, burst: u64, rate_per_sec: u64, now: Instant) -> bool {
+        self.refill(burst, rate_per_sec, now);
+        let need = u128::from(cost).saturating_mul(1_000);
+        self.milli_tokens >= need
+    }
+
+    fn take(&mut self, cost: u64) {
+        let need = u128::from(cost).saturating_mul(1_000);
+        self.milli_tokens = self.milli_tokens.saturating_sub(need);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DualBucket {
+    reqs: TokenBucket,
+    bytes: TokenBucket,
+    touched: Instant,
+}
+
+fn evict_oldest_bucket<K: Ord + Copy>(map: &mut BTreeMap<K, DualBucket>, cap: usize) {
+    while map.len() >= cap {
+        let Some(oldest) = map.iter().min_by_key(|(_, b)| b.touched).map(|(&k, _)| k) else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+/// Per-IP and per-subnet (`/16` IPv4 / `/32` IPv6) token-bucket RPC request-rate and
+/// response-bandwidth limiter (`C-5`). Enforced even after return-routability cookie verification;
+/// bypassed ONLY when [`DatagramEndpoint::admin_received_on_loopback`] is `true`.
+#[derive(Default)]
+pub(super) struct RpcRateLimiter {
+    by_ip: BTreeMap<std::net::IpAddr, DualBucket>,
+    by_subnet: BTreeMap<xcr_consensus::IpSubnetBucket, DualBucket>,
+}
+
+impl RpcRateLimiter {
+    pub(super) fn allow_request(
+        &mut self,
+        src: SocketAddr,
+        now: Instant,
+        strict_loopback: bool,
+    ) -> bool {
+        if strict_loopback {
+            return true;
+        }
+        let canon = xcr_p2p::canonical_peer_addr(src);
+        let ip_key = rate_limit_ip_key(canon.ip());
+        let subnet_key = xcr_consensus::IpSubnetBucket::of_ip(canon.ip());
+
+        if !self.by_ip.contains_key(&ip_key) && self.by_ip.len() >= MAX_RPC_RATE_BUCKETS {
+            evict_oldest_bucket(&mut self.by_ip, MAX_RPC_RATE_BUCKETS);
+        }
+        if !self.by_subnet.contains_key(&subnet_key) && self.by_subnet.len() >= MAX_RPC_RATE_BUCKETS
+        {
+            evict_oldest_bucket(&mut self.by_subnet, MAX_RPC_RATE_BUCKETS);
+        }
+
+        let ip_b = self.by_ip.entry(ip_key).or_insert_with(|| DualBucket {
+            reqs: TokenBucket::full(RPC_IP_REQ_BURST, now),
+            bytes: TokenBucket::full(RPC_IP_BYTES_BURST, now),
+            touched: now,
+        });
+        let sub_b = self
+            .by_subnet
+            .entry(subnet_key)
+            .or_insert_with(|| DualBucket {
+                reqs: TokenBucket::full(RPC_SUBNET_REQ_BURST, now),
+                bytes: TokenBucket::full(RPC_SUBNET_BYTES_BURST, now),
+                touched: now,
+            });
+        ip_b.touched = now;
+        sub_b.touched = now;
+        if !ip_b
+            .reqs
+            .can_take(1, RPC_IP_REQ_BURST, RPC_IP_REQ_PER_SEC, now)
+            || !sub_b
+                .reqs
+                .can_take(1, RPC_SUBNET_REQ_BURST, RPC_SUBNET_REQ_PER_SEC, now)
+        {
+            return false;
+        }
+        ip_b.reqs.take(1);
+        sub_b.reqs.take(1);
+        true
+    }
+
+    pub(super) fn allow_response_bytes(
+        &mut self,
+        src: SocketAddr,
+        response_bytes: usize,
+        now: Instant,
+        strict_loopback: bool,
+    ) -> bool {
+        if strict_loopback || response_bytes == 0 {
+            return true;
+        }
+        let cost = u64::try_from(response_bytes).unwrap_or(u64::MAX);
+        let canon = xcr_p2p::canonical_peer_addr(src);
+        let ip_key = rate_limit_ip_key(canon.ip());
+        let subnet_key = xcr_consensus::IpSubnetBucket::of_ip(canon.ip());
+
+        if !self.by_ip.contains_key(&ip_key) && self.by_ip.len() >= MAX_RPC_RATE_BUCKETS {
+            evict_oldest_bucket(&mut self.by_ip, MAX_RPC_RATE_BUCKETS);
+        }
+        if !self.by_subnet.contains_key(&subnet_key) && self.by_subnet.len() >= MAX_RPC_RATE_BUCKETS
+        {
+            evict_oldest_bucket(&mut self.by_subnet, MAX_RPC_RATE_BUCKETS);
+        }
+
+        let ip_b = self.by_ip.entry(ip_key).or_insert_with(|| DualBucket {
+            reqs: TokenBucket::full(RPC_IP_REQ_BURST, now),
+            bytes: TokenBucket::full(RPC_IP_BYTES_BURST, now),
+            touched: now,
+        });
+        let sub_b = self
+            .by_subnet
+            .entry(subnet_key)
+            .or_insert_with(|| DualBucket {
+                reqs: TokenBucket::full(RPC_SUBNET_REQ_BURST, now),
+                bytes: TokenBucket::full(RPC_SUBNET_BYTES_BURST, now),
+                touched: now,
+            });
+        ip_b.touched = now;
+        sub_b.touched = now;
+        if !ip_b
+            .bytes
+            .can_take(cost, RPC_IP_BYTES_BURST, RPC_IP_BYTES_PER_SEC, now)
+            || !sub_b
+                .bytes
+                .can_take(cost, RPC_SUBNET_BYTES_BURST, RPC_SUBNET_BYTES_PER_SEC, now)
+        {
+            return false;
+        }
+        ip_b.bytes.take(cost);
+        sub_b.bytes.take(cost);
+        true
+    }
+}
+
+/// Per-peer request-rate and response-bandwidth budget for P2P `Request*` amplification handlers (`H-5`).
+#[derive(Default)]
+pub(super) struct P2pRequestBudget {
+    peers: BTreeMap<SocketAddr, DualBucket>,
+    sync_peers: BTreeMap<SocketAddr, DualBucket>,
+}
+
+impl P2pRequestBudget {
+    pub(super) fn allow_request(&mut self, peer: SocketAddr, now: Instant) -> bool {
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        if !self.peers.contains_key(&canon) && self.peers.len() >= MAX_P2P_BUDGET_PEERS {
+            evict_oldest_bucket(&mut self.peers, MAX_P2P_BUDGET_PEERS);
+        }
+        let b = self.peers.entry(canon).or_insert_with(|| DualBucket {
+            reqs: TokenBucket::full(P2P_REQ_BURST, now),
+            bytes: TokenBucket::full(P2P_BYTES_BURST, now),
+            touched: now,
+        });
+        b.touched = now;
+        if !b.reqs.can_take(1, P2P_REQ_BURST, P2P_REQ_PER_SEC, now) {
+            return false;
+        }
+        b.reqs.take(1);
+        true
+    }
+
+    pub(super) fn allow_response_bytes(
+        &mut self,
+        peer: SocketAddr,
+        response_bytes: usize,
+        is_sync: bool,
+        now: Instant,
+    ) -> bool {
+        if response_bytes == 0 {
+            return true;
+        }
+        let cost = u64::try_from(response_bytes).unwrap_or(u64::MAX);
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        let (map, burst, rate) = if is_sync {
+            (
+                &mut self.sync_peers,
+                P2P_SYNC_BYTES_BURST,
+                P2P_SYNC_BYTES_PER_SEC,
+            )
+        } else {
+            (&mut self.peers, P2P_BYTES_BURST, P2P_BYTES_PER_SEC)
+        };
+        if !map.contains_key(&canon) && map.len() >= MAX_P2P_BUDGET_PEERS {
+            evict_oldest_bucket(map, MAX_P2P_BUDGET_PEERS);
+        }
+        let b = map.entry(canon).or_insert_with(|| DualBucket {
+            reqs: TokenBucket::full(P2P_REQ_BURST, now),
+            bytes: TokenBucket::full(burst, now),
+            touched: now,
+        });
+        b.touched = now;
+        if !b.bytes.can_take(cost, burst, rate, now) {
+            return false;
+        }
+        b.bytes.take(cost);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

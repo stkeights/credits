@@ -42,7 +42,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli htlc-secret`.
 pub(crate) fn cmd_htlc_secret(_opts: &CliOpts) {
@@ -111,12 +111,12 @@ pub(crate) fn cmd_htlc_lock(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("HTLC Accepted  : {accepted} ({message})");
+                println!("HTLC Accepted  : {accepted} ({})", clean_term(&message));
                 println!("Escrow ID      : {contract_id}");
                 println!("Locked Amount  : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("htlc-lock failed: {e}")),
         }
     }
@@ -138,7 +138,7 @@ pub(crate) fn cmd_htlc_claim(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("HTLC Claimed   : {accepted} ({message})");
+            println!("HTLC Claimed   : {accepted} ({})", clean_term(&message));
             println!("Escrow ID      : {contract_id}");
             println!("Credited       : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
@@ -163,7 +163,7 @@ pub(crate) fn cmd_htlc_refund(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("HTLC Refunded  : {accepted} ({message})");
+            println!("HTLC Refunded  : {accepted} ({})", clean_term(&message));
             println!("Escrow ID      : {contract_id}");
             println!("Refunded       : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
@@ -234,10 +234,10 @@ pub(crate) fn cmd_offer_post(opts: &CliOpts) {
                     accepted, message, ..
                 },
             )) => {
-                println!("Swap Offer Posted: {accepted} ({message})");
+                println!("Swap Offer Posted: {accepted} ({})", clean_term(&message));
                 println!("Offer URI        : {uri}");
             }
-            Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("offer-post failed: {e}")),
         }
     }
@@ -257,8 +257,8 @@ pub(crate) fn cmd_offer_list(opts: &CliOpts) {
                     "  offer={} | {} <-> {} {} | maker={} | hashlock={}",
                     o.offer_id,
                     o.xcr_amount.format_symbolic(),
-                    o.counter_amount,
-                    o.counter_asset,
+                    clean_term(&o.counter_amount),
+                    clean_term(&o.counter_asset),
                     o.maker_address,
                     o.hashlock
                 );

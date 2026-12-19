@@ -44,7 +44,7 @@ use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{KEY_ROLE_TRADE_ONLY, TradeKeyBand};
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// The limits of a trade-only key from the command line, or what to add if any are missing.
 fn trade_band_from_args(opts: &CliOpts) -> TradeKeyBand {
@@ -60,18 +60,22 @@ fn trade_band_from_args(opts: &CliOpts) -> TradeKeyBand {
     ) else {
         fail(TRADE_KEY_BAND_HELP)
     };
-    // The command line's own orders carry the network's minimum fee, so by default the key
-    // may pay that for an order, and a hundred of them a day.
-    let max_fee = band.max_fee_bits.unwrap_or(MIN_BASE_FEE_BITS);
+    // The command line's own hybrid orders carry the weight-scaled minimum fee (12 units), so by
+    // default the key may pay that for an order, and a hundred of them a day.
+    let max_fee = band
+        .max_fee_bits
+        .map(u128::from)
+        .unwrap_or(MIN_BASE_FEE_BITS.saturating_mul(12));
     TradeKeyBand {
         asset_id,
-        min_sell_price_bits: min_sell,
-        max_buy_price_bits: max_buy,
+        min_sell_price_bits: u128::from(min_sell),
+        max_buy_price_bits: u128::from(max_buy),
         max_units_per_order: band.max_units_order,
         max_units_per_day: units_day,
         max_fee_bits_per_order: max_fee,
         max_fee_bits_per_day: band
             .max_fee_bits_day
+            .map(u128::from)
             .unwrap_or_else(|| max_fee.saturating_mul(100)),
     }
 }
@@ -110,11 +114,11 @@ pub(crate) fn cmd_restricted_key_bind(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("RestrictedKey Bound: {accepted} ({message})");
+                println!("RestrictedKey Bound: {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("restricted-key-bind failed: {e}")),
         }
     }
@@ -150,11 +154,11 @@ pub(crate) fn cmd_restricted_key_poll_vote(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("RestrictedKey Vote : {accepted} ({message})");
+                println!("RestrictedKey Vote : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("restricted-key-poll-vote failed: {e}")),
         }
     }
@@ -230,11 +234,11 @@ pub(crate) fn cmd_restricted_key_trade(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("RestrictedKey Order: {accepted} ({message})");
+            println!("RestrictedKey Order: {accepted} ({})", clean_term(&message));
             println!("Order ID       : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("restricted-key-trade failed: {e}")),
     }
 }

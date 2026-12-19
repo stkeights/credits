@@ -52,7 +52,7 @@ fn temp(name: &str) -> PathBuf {
     d
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -88,11 +88,12 @@ fn recipients_offline_need_a_full_address() {
     let link = offline_receive_link(&a, Some(xcr(3)));
     assert_eq!(parse_offline_recipient(&link).unwrap(), (a, Some(xcr(3))));
     assert_eq!(
-        parse_offline_recipient(&hex_encode(a.as_bytes()))
+        parse_offline_recipient(&xcr_crypto::format_payable_address(&a))
             .unwrap()
             .0,
         a
     );
+    assert!(parse_offline_recipient(&hex_encode(a.as_bytes())).is_err());
     assert!(parse_offline_recipient("@maya").is_err());
     assert!(parse_offline_recipient(&a.short_hex()).is_err());
 }
@@ -268,7 +269,7 @@ fn relay_codes_carry_a_complete_signed_payment() {
     let c = ctx(&dir, sender, 1_900_000_000);
     run(
         OfflineAction::SignForRelay {
-            to: hex_encode(to.as_bytes()),
+            to: xcr_crypto::format_payable_address(&to),
             amount: xcr(2),
         },
         &c,
@@ -304,7 +305,7 @@ fn relay_codes_carry_a_complete_signed_payment() {
     let mut v2 = OfflineView::default();
     run(
         OfflineAction::SignForRelay {
-            to: hex_encode(to.as_bytes()),
+            to: xcr_crypto::format_payable_address(&to),
             amount: xcr(1),
         },
         &c,
@@ -409,6 +410,11 @@ fn inspect(found: Option<Hash32>) -> NodeRpcResponse {
         daily_spent: Amount::ZERO,
         current_day: 0,
         key_record_commitment: Hash32::ZERO,
+        public_key: xcr_crypto::PublicKey {
+            scheme: xcr_crypto::SignatureScheme::Ed25519,
+            merkle_root: Hash32::ZERO,
+        },
+        last_touched_epoch: EpochId(0),
         epoch: EpochId(0),
         authenticated_root: Hash32::ZERO,
         inclusion_proof_bytes: Vec::new(),
@@ -465,8 +471,8 @@ fn signed_for_relay(dir: &Path, seed: [u8; 32], n: u64) -> ShowCode {
     let mut v = OfflineView::default();
     run(
         OfflineAction::SignForRelay {
-            to: hex_encode(&[0x44; 32]),
-            amount: xcr(n),
+            to: xcr_crypto::format_payable_address(&Address::from_bytes([0x44; 32])),
+            amount: xcr(u128::from(n)),
         },
         &ctx(dir, seed, 1_900_000_000),
         &mut v,

@@ -41,7 +41,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli deposit-filter`.
 pub(crate) fn cmd_deposit_filter(opts: &CliOpts) {
@@ -78,11 +78,11 @@ pub(crate) fn cmd_deposit_filter(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Deposit filter : {accepted} ({message})");
+                println!("Deposit filter : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("deposit-filter failed: {e}")),
         }
     }
@@ -101,7 +101,7 @@ pub(crate) fn cmd_deposit_filter_show(opts: &CliOpts) {
     };
     match xcr_cli::deposit_filter::get_deposit_filter(owner, opts.node_addr) {
         Ok(f) => {
-            println!("Deposit filter : {}", f.summary());
+            println!("Deposit filter : {}", clean_term(&f.summary()));
             if f.active && !f.only_approved {
                 println!("Minimum        : {}", f.min_deposit.format_display());
             }
@@ -128,7 +128,7 @@ pub(crate) fn cmd_deposit_filter_clear(opts: &CliOpts) {
         Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
             fail(&format!("deposit-filter-clear refused: {message}"))
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("deposit-filter-clear failed: {e}")),
     }
 }
@@ -148,6 +148,6 @@ pub(crate) fn explain_deposit_filter_refusal(
         .and_then(|a| xcr_cli::deposit_filter::get_deposit_filter(a, node_addr).ok());
     if let Some(why) = xcr_cli::deposit_filter::explain_refusal(message, recipient, filter.as_ref())
     {
-        println!("{why}");
+        println!("{}", clean_term(&why));
     }
 }

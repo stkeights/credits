@@ -33,8 +33,19 @@
 // ============================================================================================== //
 
 //! Certified payment commits and the tracker that remembers them per sender and per epoch.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - Pure frozen `XCRCMT01` record encoding (`certified_commits.bin`) delegates to
+//!   `xcr_state::disk_formats`, and payment day / stealth claim nullifier helpers delegate to
+//!   `xcr_state_transition::fast_pay`; local deferral queues and side-log I/O remain here.
 
 use super::*;
+pub(super) use xcr_state::disk_formats::COMMITS_FILE;
+use xcr_state::disk_formats::{
+    COMMIT_DROP, COMMIT_KEEP, COMMITS_DOMAIN, COMMITS_MAGIC, encode_commit_drop_body,
+    encode_commit_keep_body,
+};
+use xcr_state_transition::fast_pay::{day_index, stealth_claim_nullifier_v1};
 
 /// A transaction finalized by a quorum, kept with the certificate that proves it so it can be
 /// re-sent to peers that missed it (`docs/QUANTUM_READINESS.md` item 7).
@@ -57,20 +68,12 @@ impl CertifiedCommit {
     }
 }
 
-/// The file beside the WAL that keeps certified payments across a restart (E4).
-pub(super) const COMMITS_FILE: &str = "certified_commits.bin";
-const COMMITS_MAGIC: [u8; 8] = *b"XCRCMT01";
-const COMMITS_DOMAIN: &str = "XCR.NODE.CERTIFIED_COMMITS.V1";
 /// The newest payments told to peers in summaries; a commit with no sender and number (none
 /// today) is kept only while it is among them.
 const RECENT_COMMITS: usize = 512;
 /// Most certified payments kept at all. A payment is normally dropped once sealed states have
 /// passed it; this bounds memory and disk if seals stop for a long time.
 pub(super) const MAX_KEPT_COMMITS: usize = 16_384;
-/// A record that keeps a payment (followed by its `FinalityCommit` message), and one that
-/// drops it (followed by its id).
-const COMMIT_KEEP: u8 = 1;
-const COMMIT_DROP: u8 = 0;
 
 /// The certified payments this node keeps to re-serve to peers that missed them. A payment
 /// is kept, in memory and in [`COMMITS_FILE`], until the sender's number has passed it in
@@ -106,9 +109,7 @@ pub(super) struct CommitTracker {
 pub(super) const EPOCH_TIMES_KEPT: usize = 16;
 
 fn keep_record(commit: &CertifiedCommit) -> Vec<u8> {
-    let mut body = vec![COMMIT_KEEP];
-    body.extend_from_slice(&commit.to_message().encode());
-    body
+    encode_commit_keep_body(&commit.to_message().encode())
 }
 
 fn sender_nonce(tx: &Transaction) -> Option<(Address, u64)> {
@@ -118,6 +119,10 @@ fn sender_nonce(tx: &Transaction) -> Option<(Address, u64)> {
         _ => None,
     }
 }
+
+/// Hard upper bounds on deferred certified commits waiting on missing prior nonces/funding (`H-4`).
+pub(super) const MAX_DEFERRED_COMMITS: usize = 4_096;
+pub(super) const MAX_DEFERRED_STEALTH: usize = 4_096;
 
 impl CommitTracker {
     /// The tracker of a node whose data directory is `data_dir`, with the certified payments
@@ -238,9 +243,7 @@ impl CommitTracker {
         if !dropped.is_empty() {
             if let Some(store) = &mut self.store {
                 for id in &dropped {
-                    let mut body = vec![COMMIT_DROP];
-                    body.extend_from_slice(id.as_bytes());
-                    store.append(&body);
+                    store.append(&encode_commit_drop_body(id));
                 }
             }
             let by_id = &self.by_id;
@@ -284,7 +287,7 @@ impl CommitTracker {
     pub(super) fn payment_day(&self, epoch: EpochId) -> Option<u64> {
         self.epoch_opened_unix
             .get(&epoch.0)
-            .map(|opened| opened / 86_400)
+            .map(|opened| day_index(*opened))
     }
 
     /// `true` if this exact transaction is already waiting to be applied.
@@ -311,7 +314,7 @@ impl CommitTracker {
         commit: &CertifiedCommit,
         ledger: &mut PersistentLedger,
         locks: &mut BTreeMap<(Address, u64), Hash32>,
-        unsettled_fee_bits: &mut i64,
+        unsettled_fee_bits: &mut i128,
         rules: &RuleSchedule,
     ) -> io::Result<bool> {
         let tx = &commit.tx;
@@ -333,6 +336,16 @@ impl CommitTracker {
                 }
                 // Whatever stops it applying now (an earlier payment, the seal that creates or
                 // funds the Account, or the seal that opens its epoch has not arrived), it waits.
+                if !self.deferred.contains_key(&(sender, tx_nonce))
+                    && self.deferred.len() >= MAX_DEFERRED_COMMITS
+                    && let Some(oldest) = self
+                        .deferred
+                        .iter()
+                        .min_by_key(|(_, c)| c.certificate.epoch.0)
+                        .map(|(&k, _)| k)
+                {
+                    self.deferred.remove(&oldest);
+                }
                 self.deferred.insert((sender, tx_nonce), commit.clone());
                 let before = ledger.finalized_txs.len();
                 self.drain_deferred_for_sender(sender, ledger, locks, unsettled_fee_bits, rules)?;
@@ -345,6 +358,16 @@ impl CommitTracker {
                 input_one_time_address,
                 ..
             } => {
+                if !self.deferred_stealth.contains_key(input_one_time_address)
+                    && self.deferred_stealth.len() >= MAX_DEFERRED_STEALTH
+                    && let Some(oldest) = self
+                        .deferred_stealth
+                        .iter()
+                        .min_by_key(|(_, c)| c.certificate.epoch.0)
+                        .map(|(&k, _)| k)
+                {
+                    self.deferred_stealth.remove(&oldest);
+                }
                 self.deferred_stealth
                     .insert(*input_one_time_address, commit.clone());
                 let before = ledger.finalized_txs.len();
@@ -361,7 +384,7 @@ impl CommitTracker {
         &mut self,
         ledger: &mut PersistentLedger,
         locks: &mut BTreeMap<(Address, u64), Hash32>,
-        unsettled_fee_bits: &mut i64,
+        unsettled_fee_bits: &mut i128,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
         // A payment whose number the Account has passed can never apply: another payment with
@@ -384,7 +407,7 @@ impl CommitTracker {
         &mut self,
         ledger: &mut PersistentLedger,
         locks: &mut BTreeMap<(Address, u64), Hash32>,
-        unsettled_fee_bits: &mut i64,
+        unsettled_fee_bits: &mut i128,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
         loop {
@@ -401,8 +424,9 @@ impl CommitTracker {
                 let Some(day) = self.payment_day(queued.certificate.epoch) else {
                     continue;
                 };
-                let legacy_supply_floor_bps =
-                    effective_legacy_floor_bps(rules.rules_at(queued.certificate.epoch));
+                let legacy_supply_floor_bps = rules
+                    .rules_at(queued.certificate.epoch)
+                    .effective_legacy_floor_bps();
                 if !apply_finalized_tx_to_wal(
                     &queued.tx,
                     queued.certificate.epoch,
@@ -414,10 +438,9 @@ impl CommitTracker {
                     // Drop only if this input stealth output was already emptied and its base
                     // nullifier spent (overtaken by an earlier claim).
                     if !ledger.stealth_utxos.contains_key(&input_addr)
-                        && ledger.spent_nullifiers.contains(&domain_hash(
-                            "XCR.STEALTH.CLAIM_NULL.V1",
-                            &[input_addr.as_bytes()],
-                        ))
+                        && ledger
+                            .spent_nullifiers
+                            .contains(&stealth_claim_nullifier_v1(&input_addr))
                     {
                         self.deferred_stealth.remove(&input_addr);
                     }
@@ -446,7 +469,7 @@ impl CommitTracker {
         sender: Address,
         ledger: &mut PersistentLedger,
         locks: &mut BTreeMap<(Address, u64), Hash32>,
-        unsettled_fee_bits: &mut i64,
+        unsettled_fee_bits: &mut i128,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
         while let Some(expected_nonce) = ledger.accounts.get(&sender).map(|sp| sp.state.nonce) {
@@ -462,8 +485,9 @@ impl CommitTracker {
                 break;
             };
             // The payment is charged by the rules of the epoch it was certified in.
-            let legacy_supply_floor_bps =
-                effective_legacy_floor_bps(rules.rules_at(queued.certificate.epoch));
+            let legacy_supply_floor_bps = rules
+                .rules_at(queued.certificate.epoch)
+                .effective_legacy_floor_bps();
             if !apply_finalized_tx_to_wal(
                 &queued.tx,
                 queued.certificate.epoch,

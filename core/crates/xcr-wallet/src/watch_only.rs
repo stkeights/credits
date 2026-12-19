@@ -35,13 +35,12 @@
 //! Watch-only & treasury audit wallet operations (`xcrwatch1:` export/import, remote Merkle
 //! light-proof balance corroboration, V2 stealth output scanning, and sanitized tax CSV export).
 
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 
 use xcr_crypto::domain_hash;
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_sdk::{WatchOnlyDescriptor, WatchedStealthReceipt};
 use xcr_state::{StateLeaf, verify_account_inclusion_proof};
@@ -168,6 +167,8 @@ fn verify_remote_watch_balance(
         daily_spent,
         current_day,
         key_record_commitment,
+        public_key,
+        last_touched_epoch,
         inclusion_proof_bytes,
     } = resp
     else {
@@ -192,11 +193,13 @@ fn verify_remote_watch_balance(
     }
     let leaf = StateLeaf {
         address: desc.account_address,
+        public_key,
         balance,
         nonce,
         daily_limit,
         daily_spent,
         current_day,
+        last_touched_epoch,
         key_record_commitment,
     };
     if !verify_account_inclusion_proof(&inclusion_proof_bytes, &leaf, &authenticated_root) {
@@ -208,32 +211,14 @@ fn verify_remote_watch_balance(
     Ok((balance, nonce))
 }
 
-fn fetch_watched_stealth_records(node_addr: SocketAddr) -> io::Result<Vec<StealthOutputRecordV2>> {
-    match xcr_p2p::fetch_all_stealth_outputs(node_addr, DEFAULT_RPC_TIMEOUT) {
-        Ok(outputs) => Ok(outputs),
-        Err(_) => {
-            let NodeRpcResponse::StealthOutputs { outputs } = rpc_call(
-                node_addr,
-                &NodeRpcRequest::GetStealthOutputs,
-                DEFAULT_RPC_TIMEOUT,
-            )?
-            else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected GetStealthOutputs reply",
-                ));
-            };
-            Ok(outputs
-                .into_iter()
-                .map(|(a, amt, eph, vt, ct)| (a, amt, eph, vt, Vec::new(), ct))
-                .collect())
-        }
-    }
+fn fetch_watched_stealth_records(node_addr: SocketAddr) -> io::Result<Vec<StealthOutputRecordV3>> {
+    crate::stealth::fetch_stealth_outputs_from_seq(node_addr, 0, DEFAULT_RPC_TIMEOUT)
+        .map(|(outputs, _)| outputs)
 }
 
 /// Loads `watch_file`, queries the watched `Account` balance (enforcing Merkle `LightAccountProof`
-/// verification when talking to a remote non-loopback RPC node), fetches all announced V2 stealth
-/// outputs via [`xcr_p2p::fetch_all_stealth_outputs`], decrypts owned memos, and computes
+/// verification when talking to a remote non-loopback RPC node), fetches all announced V3 stealth
+/// outputs via [`xcr_p2p::fetch_all_stealth_outputs_v3`], decrypts owned memos, and computes
 /// `total_balance = account_balance + unspent_stealth_balance`.
 pub fn cli_watch_audit_report(
     watch_file: &Path,
@@ -280,7 +265,7 @@ pub fn cli_watch_audit_report(
         account_nonce = verified_nonce;
     }
 
-    let announced = fetch_watched_stealth_records(node_addr)?;
+    let announced: Vec<xcr_sdk::AnnouncedStealthRecord> = fetch_watched_stealth_records(node_addr)?;
     let stealth_outputs = desc.scan_watched_outputs(&announced);
 
     let mut unspent_stealth_balance = Amount::ZERO;
@@ -396,12 +381,7 @@ pub fn cli_watch_export_tax_csv(
 ) -> io::Result<usize> {
     let report = cli_watch_audit_report(watch_file, node_addr)?;
     let (csv, rows) = format_watch_audit_tax_csv(&report);
-    if let Some(parent) = csv_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(csv_path, csv.as_bytes())?;
+    xcr_sdk::owner_only::write_owner_only_file(csv_path, csv.as_bytes())?;
     Ok(rows)
 }
 
@@ -409,6 +389,7 @@ pub fn cli_watch_export_tax_csv(
 mod tests {
     use super::*;
     use crate::wallet_file::save_wallet_seed;
+    use std::fs;
     use std::time::Duration;
     use xcr_crypto::{derive_stealth_output_with_memo_key, seal_stealth_memo};
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
@@ -422,11 +403,17 @@ mod tests {
             handle_hint: Some(String::from("@treasury.xcr")),
             account_balance: Amount::from_credits(500).unwrap(),
             account_nonce: 4,
-            unspent_stealth_balance: Amount::from_bits(12_500_000),
-            total_balance: Amount::from_bits(512_500_000),
+            unspent_stealth_balance: Amount::from_bits(
+                12 * xcr_primitives::BITS_PER_CREDIT + xcr_primitives::BITS_PER_CREDIT / 2,
+            ),
+            total_balance: Amount::from_bits(
+                512 * xcr_primitives::BITS_PER_CREDIT + xcr_primitives::BITS_PER_CREDIT / 2,
+            ),
             stealth_outputs: vec![WatchedStealthReceipt {
                 one_time_address: Address::from_bytes([0x22; 32]),
-                amount: Amount::from_bits(12_500_000),
+                amount: Amount::from_bits(
+                    12 * xcr_primitives::BITS_PER_CREDIT + xcr_primitives::BITS_PER_CREDIT / 2,
+                ),
                 view_tag: 0x07,
                 stealth_tweak: [0x33; 32],
                 memo: Some(String::from("=CMD|' /C calc'!A0, \"Invoice #9\"")),
@@ -441,11 +428,11 @@ mod tests {
             "kind,address_or_output,amount_xcr,amount_bits,memo"
         );
         assert!(lines[1].starts_with("account,11111111"));
-        assert!(lines[1].ends_with(",500.000000,500000000,'@treasury.xcr"));
+        assert!(lines[1].ends_with(",500.000000000000,500000000000000,'@treasury.xcr"));
         assert!(lines[2].starts_with("stealth_output,22222222"));
-        assert!(
-            lines[2].ends_with(",12.500000,12500000,\"'=CMD|' /C calc'!A0, \"\"Invoice #9\"\"\"")
-        );
+        assert!(lines[2].ends_with(
+            ",12.500000000000,12500000000000,\"'=CMD|' /C calc'!A0, \"\"Invoice #9\"\"\""
+        ));
     }
 
     #[test]
@@ -505,16 +492,25 @@ mod tests {
                             daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
                         }
                     }
-                    NodeRpcRequest::GetStealthOutputsV2 => NodeRpcResponse::StealthOutputsV2 {
-                        outputs: vec![(
+                    NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
+                        let all = [(
                             stealth_out.one_time_address,
                             Amount::from_credits(45).unwrap(),
                             stealth_out.ephemeral_pub,
                             stealth_out.view_tag,
                             enc_memo.clone(),
                             stealth_out.kem_ciphertext.clone(),
-                        )],
-                    },
+                            stealth_out.janus_tag,
+                            stealth_out.out_ciphertext.clone(),
+                        )];
+                        let start = (from_seq as usize).min(all.len());
+                        NodeRpcResponse::StealthOutputsSince {
+                            outputs: all[start..].to_vec(),
+                            next_seq: all.len() as u64,
+                            total_seq: all.len() as u64,
+                            has_more: false,
+                        }
+                    }
                     other => panic!("unexpected RPC request: {other:?}"),
                 };
                 ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode())
@@ -539,10 +535,12 @@ mod tests {
 
         let rows = cli_watch_export_tax_csv(&watch_file, &csv_file, node_addr).unwrap();
         assert_eq!(rows, 2);
-        let csv_text = fs::read_to_string(&csv_file).unwrap();
+        assert!(xcr_sdk::owner_only::is_owner_only(&csv_file));
+        let csv_bytes = xcr_sdk::owner_only::read_owner_only_file(&csv_file).unwrap();
+        let csv_text = String::from_utf8(csv_bytes).unwrap();
         assert!(csv_text.contains("Ecosystem Grant #7"));
-        assert!(csv_text.contains("250.000000"));
-        assert!(csv_text.contains("45.000000"));
+        assert!(csv_text.contains("250.000000000000"));
+        assert!(csv_text.contains("45.000000000000"));
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = server.join();

@@ -47,13 +47,13 @@ use xcr_crypto::{
     zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, Transaction, TransactionKind};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
 use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, parse_decimal_xcr};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::stealth::cli_stealth_address;
 use crate::transfers::resolve_recipient_destination;
-use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 
 /// Splits a single multi-payout leg `dest:amount_xcr[:memo]` without breaking on the scheme colon
 /// inside `address:...`, `address/private:...`, `address/shielded:...`, or `xcr:...` destinations.
@@ -111,8 +111,8 @@ pub fn cli_send_multi_payout(
         ));
     }
 
-    let master = load_wallet_seed(wallet_path)?;
-    let mut kp = xcr_sdk::account_keypair(&master);
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let mut kp = xcr_sdk::account_keypair(master.as_bytes());
     let from = kp.address();
 
     let NodeRpcResponse::AccountInfo {
@@ -132,7 +132,7 @@ pub fn cli_send_multi_payout(
         ));
     };
 
-    let fee = Amount::from_bits(500);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let mut total_needed = Amount::ZERO;
     for (_, amt, _) in &legs {
         total_needed = total_needed
@@ -152,10 +152,11 @@ pub fn cli_send_multi_payout(
     }
 
     // Resolve every leg before proving anything, so one bad recipient fails the whole batch.
+    let sidecar_wallet = (!role.is_decoy()).then_some(wallet_path.path());
     let targets = legs
         .iter()
         .map(|(dest, amt, note)| {
-            let (meta, _, _) = resolve_recipient_destination(Some(wallet_path), dest, node_addr)?;
+            let (meta, _, _) = resolve_recipient_destination(sidecar_wallet, dest, node_addr)?;
             Ok((dest.clone(), meta, *amt, note.clone()))
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -166,7 +167,7 @@ pub fn cli_send_multi_payout(
         targets.iter().map(|(_, meta, ..)| meta.to_uri()).collect();
     for ((dest, _, amt, _), private) in targets.iter().zip(&private_addresses) {
         crate::recipient_shield::gate(
-            &master,
+            master.as_bytes(),
             &crate::recipient_shield::ShieldTo {
                 text: Some(dest),
                 private: Some(private),
@@ -182,30 +183,39 @@ pub fn cli_send_multi_payout(
         let mut handles = Vec::with_capacity(targets.len());
         for (idx, (dest, meta, amt, note)) in targets.into_iter().enumerate() {
             let seq_nonce = base_nonce + idx as u64;
-            let m_copy = master;
+            let m_copy = xcr_sdk::ZeroizingSeed::new(*master.as_bytes());
             handles.push(s.spawn(move || {
                 // Same domain as a batch output. Fresh OS entropy so a replacement at this
                 // account nonce is not the same ephemeral. The recipient scans `ephemeral_pub`.
                 let mut os_ent = os_random_32();
-                let eph_seed = domain_hash(
+                let mut eph_seed = domain_hash(
                     "XCR.CLI.BATCH_EPH.V1",
-                    &[&m_copy, &seq_nonce.to_le_bytes(), dest.as_bytes(), &os_ent],
+                    &[
+                        m_copy.as_bytes(),
+                        &seq_nonce.to_le_bytes(),
+                        dest.as_bytes(),
+                        &os_ent,
+                    ],
                 )
                 .0;
                 zeroize_bytes(&mut os_ent);
                 // Recipients were parsed (and their ML-KEM keys checked) above.
-                let (stealth_out, _stealth_tweak, memo_key) =
-                    derive_stealth_output_with_memo_key(&meta, &eph_seed)
-                        .expect("validated recipient meta-address");
+                let derived = derive_stealth_output_with_memo_key(&meta, &eph_seed);
+                zeroize_bytes(&mut eph_seed);
+                let (stealth_out, mut stealth_tweak, mut memo_key) =
+                    derived.expect("validated recipient meta-address");
+                zeroize_bytes(&mut stealth_tweak);
                 // From the per-output memo key, never from the published `stealth_tweak` (XCR-07).
                 let gamma = Scalar::hash_from_parts(
                     "XCR.CLI.BP_GAMMA.V2",
                     &[&memo_key, &seq_nonce.to_le_bytes()],
                 );
-                let bp_seed =
+                let mut bp_seed =
                     domain_hash("XCR.CLI.BP_SEED.V2", &[&memo_key, &seq_nonce.to_le_bytes()]).0;
                 let (vc, bp) = BulletproofRange64::prove(amt, gamma, 64, &bp_seed).unwrap();
+                zeroize_bytes(&mut bp_seed);
                 let enc_memo = seal_stealth_memo(&memo_key, &note);
+                zeroize_bytes(&mut memo_key);
                 (
                     dest,
                     amt,
@@ -224,7 +234,7 @@ pub fn cli_send_multi_payout(
     let mut ch = PersistentRpcChannel::connect(node_addr)?;
     let mut receipts = Vec::with_capacity(proved.len());
     for (dest, amt, note, seq_nonce, stealth_out, vc_bytes, bp_bytes, enc_memo) in proved {
-        let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&vc_bytes]);
+        let commitment_hash = xcr_sdk::fast_transfer_commit_tag(&vc_bytes);
         let kind = TransactionKind::FastTransfer {
             from,
             to_stealth: stealth_out.one_time_address,
@@ -238,11 +248,7 @@ pub fn cli_send_multi_payout(
         let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
         let resp = ch.call(
             &NodeRpcRequest::SubmitBulletproofFastPay {
-                tx: Transaction {
-                    id: tx_id,
-                    kind,
-                    signature_bytes: sig_bytes,
-                },
+                tx: Transaction::new(tx_id, kind, sig_bytes),
                 value_commitment: vc_bytes,
                 bulletproof_672: bp_bytes,
             },
@@ -256,25 +262,24 @@ pub fn cli_send_multi_payout(
                 ..
             } => {
                 let _ = ch.call(
-                    &NodeRpcRequest::AnnounceStealthOutputV2 {
-                        one_time_address: stealth_out.one_time_address,
-                        ephemeral_pub: stealth_out.ephemeral_pub,
-                        view_tag: stealth_out.view_tag,
+                    &NodeRpcRequest::AnnounceStealthOutputV3 {
+                        output_bytes: stealth_out.to_bytes(),
                         encrypted_memo: enc_memo,
-                        kem_ciphertext: stealth_out.kem_ciphertext.clone(),
                     },
                     Duration::from_millis(2_500),
                 );
-                EncryptedActivityLog::append_and_persist(
-                    &cli_sidecar_path(wallet_path, "history"),
-                    &master,
-                    "sent",
-                    amt,
-                    tx_id.to_hex(),
-                    format!("{dest}: {note}"),
-                );
+                if !role.is_decoy() {
+                    EncryptedActivityLog::append_and_persist(
+                        &cli_sidecar_path(wallet_path, "history"),
+                        master.as_bytes(),
+                        "sent",
+                        amt,
+                        tx_id.to_hex(),
+                        format!("{dest}: {note}"),
+                    );
+                }
                 crate::recipient_shield::remember_paid(
-                    &master,
+                    master.as_bytes(),
                     &crate::recipient_shield::ShieldTo::text(&dest),
                 );
                 receipts.push((dest, amt, tx_id, finality_latency_ms));
@@ -306,8 +311,8 @@ pub fn cli_split_bill_invoices(
         ));
     }
     let (_, stealth_uri) = cli_stealth_address(wallet_path)?;
-    let each_bits = total_amount.bits() / ways;
-    let rem_bits = total_amount.bits() % ways;
+    let each_bits = total_amount.bits() / u128::from(ways);
+    let rem_bits = total_amount.bits() % u128::from(ways);
     let mut out = Vec::with_capacity(ways as usize);
     for idx in 1..=ways {
         let share_bits = if idx == 1 {

@@ -56,13 +56,13 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 #[cfg(test)]
 use xcr_sdk::hex_encode;
 use xcr_sdk::{
-    held_payment_claim_digest, hex_decode_array, sign_burn_receipt, sign_group_pledge_create,
-    sign_group_pledge_join, sign_held_payment_create, sign_poll_create, sign_poll_delegate,
-    sign_poll_vote,
+    held_payment_claim_digest, hex_decode_array, sign_burn_receipt_with_fee,
+    sign_group_pledge_create, sign_group_pledge_join, sign_held_payment_create, sign_poll_create,
+    sign_poll_delegate, sign_poll_vote,
 };
 
 use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};
@@ -86,7 +86,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 /// A 64-hex id, with or without spaces around it.
@@ -201,6 +201,7 @@ pub fn group_pledge_create_with_seed(
         return Err(invalid("The goal must be more than zero."));
     }
     let beneficiary = cli_resolve_account_address(beneficiary, node_addr)?;
+    let fee = fee();
     let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_group_pledge_create(
         &crate::cli_chain(),
         seed,
@@ -208,7 +209,7 @@ pub fn group_pledge_create_with_seed(
         title,
         goal,
         deadline_unix,
-        Amount::from_bits(MIN_BASE_FEE_BITS),
+        fee,
         salt,
     )
     .map_err(invalid)?;
@@ -222,7 +223,7 @@ pub fn group_pledge_create_with_seed(
             title: title.to_owned(),
             goal_amount: goal,
             deadline_unix,
-            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+            fee,
             salt,
             signature_bytes,
         },
@@ -490,9 +491,9 @@ pub fn list_polls(node_addr: SocketAddr) -> io::Result<(Vec<PollView>, u32)> {
                 title,
                 topic,
                 value,
-                yes,
-                no,
-                abstain,
+                yes: u64::try_from(yes).unwrap_or(u64::MAX),
+                no: u64::try_from(no).unwrap_or(u64::MAX),
+                abstain: u64::try_from(abstain).unwrap_or(u64::MAX),
                 deadline_unix,
             },
         )
@@ -525,19 +526,20 @@ pub fn burn_with_seed(
         return Err(invalid("The amount must be more than zero."));
     }
     let fee = fee();
-    let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt(
+    let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt_with_fee(
         &crate::cli_chain(),
         seed,
         asset_id.as_ref(),
-        amount,
+        u128::from(amount),
         memo,
+        fee,
         salt,
     )
     .map_err(invalid)?;
     let receipt = BurnReceipt {
         burner,
         asset_id,
-        amount,
+        amount: u128::from(amount),
         memo: memo.to_owned(),
         salt,
     };
@@ -549,7 +551,7 @@ pub fn burn_with_seed(
             burner,
             burner_pubkey,
             asset_id,
-            amount_bits_or_units: amount,
+            amount_bits_or_units: u128::from(amount),
             memo: memo.to_owned(),
             fee,
             salt,
@@ -798,7 +800,7 @@ mod tests {
         let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let a = Address::from_bytes([0xab; 32]);
         let hex = hex_encode(a.as_bytes());
-        assert_eq!(held_payment_recipient(&hex, nowhere).unwrap(), a);
+        assert!(held_payment_recipient(&hex, nowhere).is_err());
         assert_eq!(
             held_payment_recipient(&xcr_crypto::format_payable_address(&a), nowhere).unwrap(),
             a

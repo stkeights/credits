@@ -123,13 +123,14 @@ fn pipelined_p2p_swarm_relays_verified_chunks_before_full_download_completes() {
     }
 
     // Node A now serves every chunk with a valid Merkle proof:
+    let peer: SocketAddr = "127.0.0.1:19730".parse().unwrap();
     for idx in 0..tree.total_chunks() {
         let Some(P2pMessage::ReleaseChunkData {
             chunk_bytes,
             merkle_proof,
             total_chunks,
             ..
-        }) = node_a.serve_chunk(99_999, test_target.as_str(), idx)
+        }) = node_a.serve_chunk(peer, 99_999, test_target.as_str(), idx)
         else {
             panic!("expected chunk {idx} from seeder");
         };
@@ -213,9 +214,10 @@ fn a_binary_that_reports_another_build_than_its_manifest_is_not_staged() {
     // Signed as build +10, but the binary says it is the build already running.
     let stale = script(xcr_primitives::BUILD_NUMBER);
     let art = NodeBinaryArtifact::from_binary(target, &stale, None).unwrap();
-    let err = updater
+    updater
         .finalize_assembled_binary(signed, target, &art, stale)
-        .unwrap_err();
+        .unwrap();
+    let err = updater.wait_pending_preflight().unwrap().unwrap_err();
     assert!(err.contains("reports build"), "{err}");
     assert!(updater.staged_verified_exes.is_empty());
     assert!(updater.rejected_builds.contains(&signed));
@@ -239,9 +241,10 @@ fn a_binary_that_reports_another_build_than_its_manifest_is_not_staged() {
     let greedy_build = signed + 2;
     let greedy = script_with(greedy_build, &greedy_report);
     let art = NodeBinaryArtifact::from_binary(target, &greedy, None).unwrap();
-    let err = updater
+    updater
         .finalize_assembled_binary(greedy_build, target, &art, greedy)
-        .unwrap_err();
+        .unwrap();
+    let err = updater.wait_pending_preflight().unwrap().unwrap_err();
     assert!(err.contains("money"), "{err}");
     assert!(!updater.staged_verified_exes.contains_key(&greedy_build));
     assert!(updater.rejected_builds.contains(&greedy_build));
@@ -259,6 +262,7 @@ fn a_binary_that_reports_another_build_than_its_manifest_is_not_staged() {
     updater
         .finalize_assembled_binary(honest_build, target, &art, honest)
         .unwrap();
+    updater.wait_pending_preflight().unwrap().unwrap();
     assert!(updater.staged_verified_exes.contains_key(&honest_build));
 
     let _ = fs::remove_dir_all(&dir);
@@ -303,6 +307,8 @@ fn stalled_download(dir: &Path, url: &str, payload: &[u8]) -> (NodeSwarmUpdater,
         AutoUpdateMode::StageOnly,
         ReleaseAuthority::single_signer(&[0x79; 32]),
     );
+    let stalled_at = Instant::now() - Duration::from_secs(11);
+    updater.https_pinned_ip_override = Some("2606:4700:4700::1111".parse().unwrap());
     updater.active_download = Some(ActiveSwarmDownload {
         build_number: 99_998,
         target,
@@ -310,7 +316,8 @@ fn stalled_download(dir: &Path, url: &str, payload: &[u8]) -> (NodeSwarmUpdater,
         artifact: art,
         verified_chunks: BTreeMap::new(),
         in_flight: BTreeMap::new(),
-        started_at: Instant::now() - Duration::from_secs(11),
+        last_progress_at: stalled_at,
+        peer_penalties: BTreeMap::new(),
         https_attempted: false,
         https_fetch: None,
         peer_cursor: 0,
@@ -334,9 +341,7 @@ fn https_fallback_never_blocks_the_event_loop_and_stages_the_binary_when_done() 
     fs::write(
         &curl,
         format!(
-            "#!/bin/sh\necho \"$@\" > '{args}'\nout=''\nwhile [ $# -gt 0 ]; do\n  \
-             if [ \"$1\" = -o ]; then out=\"$2\"; shift; fi\n  shift\ndone\n\
-             sleep 2\ncp '{src}' \"$out\"\n",
+            "#!/bin/sh\necho \"$@\" > '{args}'\nsleep 2\ncat '{src}'\n",
             args = dir.join("args.txt").display(),
             src = dir.join("binary.src").display(),
         ),
@@ -366,6 +371,11 @@ fn https_fallback_never_blocks_the_event_loop_and_stages_the_binary_when_done() 
     assert!(polls > 10, "only {polls} polls in two seconds");
     assert!(updater.active_download.is_none());
     let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+    assert!(args.starts_with("-q --noproxy *"), "{args}");
+    assert!(
+        args.contains("--resolve releases.example:443:[2606:4700:4700::1111]"),
+        "{args}"
+    );
     assert!(args.trim_end().ends_with(&format!("-- {url}")), "{args}");
     assert!(
         args.contains("--proto =https --proto-redir =https"),
@@ -388,9 +398,7 @@ fn https_fallback_refuses_wrong_bytes_and_non_https_urls() {
     fs::write(
         &curl,
         format!(
-            "#!/bin/sh\ntouch '{ran}'\nout=''\nwhile [ $# -gt 0 ]; do\n  \
-             if [ \"$1\" = -o ]; then out=\"$2\"; shift; fi\n  shift\ndone\n\
-             head -c 40000 /dev/zero > \"$out\"\n",
+            "#!/bin/sh\ntouch '{ran}'\nhead -c 40000 /dev/zero\n",
             ran = dir.join("ran").display(),
         ),
     )
@@ -932,6 +940,9 @@ fn failed_preflight_never_leaves_staged_final_binary_on_disk_or_across_restart()
         if let Err(err) = res {
             last_err = Some(err);
         }
+    }
+    if let Some(Err(err)) = updater.wait_pending_preflight() {
+        last_err = Some(err);
     }
     assert!(
         last_err

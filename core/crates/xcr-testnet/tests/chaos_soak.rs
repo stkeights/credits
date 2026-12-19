@@ -41,7 +41,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_testnet::chaos_soak::{ChaosSoakConfig, run_chaos_launch_soak};
 use xcr_testnet::{Config, Testnet, node_binary, recipient};
 
@@ -135,7 +135,7 @@ fn chaos_launch_soak_survives_loss_partition_sigkill_and_conserves_supply() {
 /// Debug-build bound for the short rehearsal. Each wait returns as soon as it holds.
 const BOUNDED_WAIT: Duration = Duration::from_secs(120);
 
-fn xcr(credits: u64) -> Amount {
+fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).expect("valid whole-XCR test amount")
 }
 
@@ -167,7 +167,7 @@ fn bounded_five_nodes_pay_kill_restart_and_agree() {
     net.wait_for_balance(&payer_addr, xcr(20), &all, BOUNDED_WAIT);
 
     let amount = xcr(1);
-    let fee = Amount::from_bits(1_000);
+    let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
     let left = xcr(20)
         .checked_sub(amount)
         .and_then(|b| b.checked_sub(fee))
@@ -189,8 +189,8 @@ fn bounded_five_nodes_pay_kill_restart_and_agree() {
     let wal = fs::read(&wal_path)
         .unwrap_or_else(|err| panic!("node {KILLED} has no credit.wal to restart from: {err}"));
     assert!(
-        wal.starts_with(b"XCRWAL01"),
-        "node {KILLED} must restart from its XCRWAL01 log (len={})",
+        wal.starts_with(b"XCRWAL02"),
+        "node {KILLED} must restart from its XCRWAL02 log (len={})",
         wal.len()
     );
     let ready_before = ready_lines(&net.log(KILLED));

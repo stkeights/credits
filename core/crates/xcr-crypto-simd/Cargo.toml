@@ -1,0 +1,19 @@
+[package]
+name = "xcr-crypto-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Zero-dependency core::arch SIMD-accelerated CryptoBackend (Q-05) for Credits (XCR) with automatic scalar fallback."
+
+[dependencies]
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+
+# The workspace forbids `unsafe` code. Here it is denied instead, so that only the two
+# architecture-gated `core::arch` intrinsic modules (`x86_64` and `aarch64`) may allow it for
+# SIMD intrinsics and unaligned vector loads/stores; every `unsafe` entry is guarded by runtime
+# CPU feature detection (or baseline ABI guarantees), and tests enforce that nothing else in the
+# crate uses `unsafe`.
+[lints.rust]
+unsafe_code = "deny"

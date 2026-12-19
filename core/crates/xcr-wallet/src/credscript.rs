@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{
     CredScript, CredWitnessItem, encode_witness_stack, script_vault_spend_digest,
     sign_script_vault_lock,
@@ -77,7 +77,7 @@ pub fn cli_lock_script_vault(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrscript1_ URI"))?;
     // Whoever satisfies the script collects: the shield can't know who that is.
     crate::recipient_shield::gate(&seed, &crate::recipient_shield::ShieldTo::nobody(), amount)?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
         &crate::cli_chain(),
         &seed,

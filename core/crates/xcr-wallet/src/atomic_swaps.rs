@@ -87,7 +87,7 @@ const EXPECTATIONS_FILE: &str = "atomic_swap_expectations.txt";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwapExpectation {
     pub hashlock: Hash32,
-    pub expected_min_xcr_bits: u64,
+    pub expected_min_xcr_bits: u128,
     pub network: String,
 }
 
@@ -252,7 +252,7 @@ pub fn load_swap_expectations(app_dir: &Path) -> Vec<SwapExpectation> {
         let Some(hl) = decode_hex_32(parts[0]).map(Hash32) else {
             continue;
         };
-        let Ok(min_bits) = parts[1].parse::<u64>() else {
+        let Ok(min_bits) = parts[1].parse::<u128>() else {
             continue;
         };
         if min_bits == 0 || parts[2].trim().is_empty() {
@@ -343,7 +343,7 @@ pub fn create_and_persist_swap_secret_with_expectation(
     app_dir: &Path,
     master_seed: &[u8; 32],
     label: &str,
-    expected_min_xcr_bits: u64,
+    expected_min_xcr_bits: u128,
 ) -> io::Result<StoredSwapSecret> {
     if expected_min_xcr_bits == 0 {
         return Err(io::Error::new(

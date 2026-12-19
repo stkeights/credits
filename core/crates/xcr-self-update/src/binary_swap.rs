@@ -197,6 +197,32 @@ pub(super) fn verify_stored_prev_image_hash(data_dir: &Path, prev_bytes: &[u8]) 
     Ok(())
 }
 
+/// Verifies `path` is a regular (non-symlink) file whose full contents match `expected_sha256`
+/// in constant time, closing TOCTOU gaps immediately before atomic executable replacement.
+pub(super) fn verify_regular_file_sha256(
+    path: &Path,
+    expected_sha256: &[u8; 32],
+) -> io::Result<()> {
+    let bytes = read_regular_bytes(path)?;
+    let actual = xcr_crypto::sha256(&bytes);
+    if !xcr_crypto::ct_eq_slice(&actual, expected_sha256) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file {} failed SHA-256 verification immediately before atomic swap",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 96-bit OS CSPRNG hex token for unpredictable temporary filenames (`create_new(true)`).
+fn random_temp_token() -> String {
+    let hex = Hash32(xcr_crypto::os_random_32()).to_hex();
+    hex[..24].to_owned()
+}
+
 /// Puts `<cur_exe>.prev` back at `cur_exe` only when those bytes match the hash stored beside
 /// the boot guard. The live file is left in place until that write has finished.
 pub(super) fn restore_previous_executable(data_dir: &Path, cur_exe: &Path) -> io::Result<PathBuf> {
@@ -205,7 +231,13 @@ pub(super) fn restore_previous_executable(data_dir: &Path, cur_exe: &Path) -> io
     ensure_not_symlink(&cur_exe)?;
     let prev_bytes = read_regular_bytes(&prev_exe)?;
     verify_stored_prev_image_hash(data_dir, &prev_bytes)?;
-    write_executable_atomically(&cur_exe, &prev_bytes)?;
+    let expected_hash = xcr_crypto::sha256(&prev_bytes);
+    let tmp = create_unique_temp_sibling(&cur_exe, true, &prev_bytes)?;
+    if let Err(e) = verify_regular_file_sha256(&tmp, &expected_hash) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    place_temp_over_dest(&cur_exe, &tmp)?;
     Ok(cur_exe)
 }
 
@@ -216,9 +248,9 @@ fn create_unique_temp_sibling(dest: &Path, executable: bool, bytes: &[u8]) -> io
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("xcr-node");
-    let pid = std::process::id();
-    for seq in 0..256u32 {
-        let tmp = parent.join(format!(".{base}.tmp.{pid}.{seq}"));
+    for _ in 0..32u32 {
+        let token = random_temp_token();
+        let tmp = parent.join(format!(".{base}.tmp.{token}"));
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -270,6 +302,7 @@ fn sync_parent_dir_best_effort(dest: &Path) {
     let _ = dest;
 }
 
+#[cfg(test)]
 pub(super) fn write_executable_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     ensure_not_symlink(dest)?;
     let tmp = create_unique_temp_sibling(dest, true, bytes)?;
@@ -282,17 +315,17 @@ pub(super) fn write_regular_file_atomically(dest: &Path, bytes: &[u8]) -> io::Re
     place_temp_over_dest(dest, &tmp)
 }
 
-/// Creates a unique executable temp file inside `dir` preserving `binary_name` at the end
-/// (including `.exe` on Windows) with `create_new`, `0o755`, and `sync_all`.
+/// Creates an unpredictable executable temp file inside `dir` preserving `binary_name` at the end
+/// (including `.exe` on Windows) with `create_new(true)`, `0o755`, and `sync_all`.
 pub(super) fn create_unique_staging_exe(
     dir: &Path,
     binary_name: &str,
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
     use std::io::Write;
-    let pid = std::process::id();
-    for seq in 0..256u32 {
-        let tmp = dir.join(format!(".staging.{pid}.{seq}.{binary_name}"));
+    for _ in 0..32u32 {
+        let token = random_temp_token();
+        let tmp = dir.join(format!(".staging.{token}.{binary_name}"));
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -331,6 +364,8 @@ pub(super) fn create_unique_staging_exe(
 /// `tmp` already holds a complete, synced image. `dest` stays where it is until that write has
 /// finished. A failed replacement puts `dest` back.
 pub(super) fn place_temp_over_dest(dest: &Path, tmp: &Path) -> io::Result<()> {
+    ensure_not_symlink(tmp)?;
+    ensure_not_symlink(dest)?;
     match fs::rename(tmp, dest) {
         Ok(()) => {
             sync_parent_dir_best_effort(dest);
@@ -373,11 +408,8 @@ fn unique_sibling(dest: &Path, kind: &str) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("xcr-node");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{base}.{kind}.{}.{nanos}", std::process::id()))
+    let token = random_temp_token();
+    parent.join(format!(".{base}.{kind}.{token}"))
 }
 
 /// Reads the staged binary at `staged_bin` and returns its bytes only if it is what `manifest`
@@ -408,7 +440,7 @@ pub fn verified_staged_binary(
             target.as_str()
         ))
     })?;
-    let bytes = fs::read(staged_bin)?;
+    let bytes = read_regular_bytes(staged_bin)?;
     if !art.verify_complete_binary(&bytes) {
         return Err(refuse(format!(
             "{} is not the binary build {} signs for {}",
@@ -516,7 +548,16 @@ pub fn install_staged_executable(
     let prev_bytes = read_regular_bytes(&cur_exe)?;
     store_prev_image_hash(data_dir, &prev_bytes)?;
 
+    let expected_staged_hash = xcr_crypto::sha256(staged_bytes);
     let staged_tmp = create_unique_temp_sibling(&cur_exe, true, staged_bytes)?;
+    if let Err(e) = verify_regular_file_sha256(&staged_tmp, &expected_staged_hash) {
+        let _ = fs::remove_file(&staged_tmp);
+        return Err(e);
+    }
+    if let Err(e) = ensure_not_symlink(&cur_exe).and_then(|()| ensure_not_symlink(&prev_exe)) {
+        let _ = fs::remove_file(&staged_tmp);
+        return Err(e);
+    }
     if let Err(e) = remove_regular_file_if_present(&prev_exe) {
         let _ = fs::remove_file(&staged_tmp);
         return Err(e);

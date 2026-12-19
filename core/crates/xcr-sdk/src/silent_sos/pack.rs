@@ -197,11 +197,24 @@ impl GuardianPack {
         let mut body = self.encode();
         let tag = seal_in_place(&key, &nonce, PACK_AAD, &mut body);
 
-        let mut raw = Vec::with_capacity(32 + 1 + 32 + STEALTH_KEM_CT_BYTES + 28 + body.len());
+        let mut raw = Vec::with_capacity(
+            32 + 1
+                + 16
+                + 32
+                + STEALTH_KEM_CT_BYTES
+                + 2
+                + output.out_ciphertext.len()
+                + 28
+                + body.len(),
+        );
         raw.extend_from_slice(&output.ephemeral_pub);
         raw.push(output.view_tag);
+        raw.extend_from_slice(&output.janus_tag);
         raw.extend_from_slice(output.one_time_address.as_bytes());
         raw.extend_from_slice(&output.kem_ciphertext);
+        let out_ct_len = u16::try_from(output.out_ciphertext.len()).unwrap_or(u16::MAX);
+        raw.extend_from_slice(&out_ct_len.to_le_bytes());
+        raw.extend_from_slice(&output.out_ciphertext);
         raw.extend_from_slice(&nonce);
         raw.extend_from_slice(&body);
         raw.extend_from_slice(&tag);
@@ -222,11 +235,23 @@ impl GuardianPack {
         let raw = b64url_decode(text).ok_or(SosError::Malformed)?;
         let mut r = Reader::new(&raw);
         let head = (|| {
+            let ephemeral_pub = r.arr()?;
+            let view_tag = r.u8()?;
+            let janus_tag = r.arr()?;
+            let one_time_address = Address(r.arr()?);
+            let kem_ciphertext = r.take(STEALTH_KEM_CT_BYTES)?.to_vec();
+            let out_ct_len = usize::from(r.u16()?);
+            if out_ct_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+                return None;
+            }
+            let out_ciphertext = r.take(out_ct_len)?.to_vec();
             Some(StealthOutput {
-                ephemeral_pub: r.arr()?,
-                view_tag: r.u8()?,
-                one_time_address: Address(r.arr()?),
-                kem_ciphertext: r.take(STEALTH_KEM_CT_BYTES)?.to_vec(),
+                ephemeral_pub,
+                view_tag,
+                janus_tag,
+                one_time_address,
+                kem_ciphertext,
+                out_ciphertext,
             })
         })()
         .ok_or(SosError::Malformed)?;

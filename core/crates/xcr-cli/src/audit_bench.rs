@@ -48,7 +48,7 @@ use xcr_crypto::{
     derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PersistentRpcChannel, rpc_call};
-use xcr_primitives::{Address, Amount, Transaction, TransactionKind};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
 
 use crate::{cli_get_status, cli_shutdown_daemon};
 
@@ -121,11 +121,7 @@ fn build_signed_bp_tx_to_meta(
     let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&xcr_wallet::cli_chain(), kp, &kind);
 
     Ok(NodeRpcRequest::SubmitBulletproofFastPay {
-        tx: Transaction {
-            id: tx_id,
-            kind,
-            signature_bytes: sig_bytes,
-        },
+        tx: Transaction::new(tx_id, kind, sig_bytes),
         value_commitment: v_commit.to_bytes(),
         bulletproof_672: bp_bytes,
     })
@@ -223,7 +219,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     let _ = wait_for_account_across_nodes(ds_addr, nodes, Duration::from_secs(4));
 
     let spend_amt = Amount::from_credits(5).unwrap();
-    let fee = Amount::from_bits(500);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let req_a = build_signed_bp_tx(
         &mut kp_a,
         &ds_master,
@@ -283,7 +279,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
             min_observed_balance = min_observed_balance.min(balance);
         }
     }
-    let min_legal_balance = Amount::from_bits(14_999_500); // >= 14.999500 XCR (at most one 5 XCR spend)
+    let min_legal_balance = Amount::from_credits(15).unwrap().checked_sub(fee).unwrap();
     let ds_defeated = !(acc_a && acc_b)
         && max_observed_nonce <= 1
         && min_observed_balance.bits() >= min_legal_balance.bits();
@@ -349,7 +345,10 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
             "FAIL"
         }
     );
-    println!("      Node Verdict: {tamper_msg}");
+    println!(
+        "      Node Verdict: {}",
+        xcr_sdk::sanitize_terminal_text(&tamper_msg)
+    );
     all_passed &= tamper_defeated;
 
     // -------------------------------------------------------------------------
@@ -406,7 +405,10 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
             "FAIL"
         }
     );
-    println!("      Node Verdict: {mismatch_msg}");
+    println!(
+        "      Node Verdict: {}",
+        xcr_sdk::sanitize_terminal_text(&mismatch_msg)
+    );
     all_passed &= mismatch_defeated;
 
     // -------------------------------------------------------------------------
@@ -426,8 +428,8 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         primary,
         &register_account_request(
             &mut ovf_kp,
-            Amount::from_bits(u64::MAX / 2),
-            Amount::from_bits(u64::MAX / 2),
+            Amount::from_bits(u128::MAX / 2),
+            Amount::from_bits(u128::MAX / 2),
         ),
         BENCH_RPC_TIMEOUT,
     )?;
@@ -440,11 +442,11 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     };
     let attack4_ok = shutdown_blocked && grant_clamped;
     println!(
-        "  [4] Remote Shutdown Guard & u64::MAX Mint Clamping           : {}",
+        "  [4] Remote Shutdown Guard & u128::MAX Mint Clamping          : {}",
         if attack4_ok { "PASS (BLOCKED)" } else { "FAIL" }
     );
     println!(
-        "      Remote Shutdown Blocked={shutdown_blocked} | Requested ~9.2e12 XCR -> Clamped to {}",
+        "      Remote Shutdown Blocked={shutdown_blocked} | Requested ~1.7e26 XCR -> Clamped to {}",
         clamped_bal.format_symbolic()
     );
     all_passed &= attack4_ok;
@@ -623,7 +625,7 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
             s.spawn(move || {
                 let mut local_built = Vec::with_capacity((total_txs / worker_count) + 2);
                 let mut cached_wallet: Option<(usize, Keypair)> = None;
-                let fee = Amount::from_bits(500);
+                let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
                 loop {
                     let idx = cursor.fetch_add(1, Ordering::Relaxed);
                     if idx >= items_ref.len() {
@@ -652,7 +654,7 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
                         nonce,
                         meta_ref,
                         &tag_buf,
-                        Amount::from_chips(chips).unwrap(),
+                        Amount::from_chips(u128::from(chips)).unwrap(),
                         fee,
                     )
                     .expect("valid bench Bulletproof");

@@ -649,6 +649,8 @@ fn verify_light_account_proof_response(
         daily_spent,
         current_day,
         key_record_commitment,
+        public_key,
+        last_touched_epoch,
         inclusion_proof_bytes,
     } = resp
     else {
@@ -677,11 +679,13 @@ fn verify_light_account_proof_response(
 
     let leaf = StateLeaf {
         address,
+        public_key,
         balance,
         nonce,
         daily_limit,
         daily_spent,
         current_day,
+        last_touched_epoch,
         key_record_commitment,
     };
     if !verify_account_inclusion_proof(&inclusion_proof_bytes, &leaf, &authenticated_root) {
@@ -748,6 +752,8 @@ fn inspect_response_merkle_verified(resp: &NodeRpcResponse) -> bool {
             daily_spent,
             current_day,
             key_record_commitment,
+            public_key,
+            last_touched_epoch,
             authenticated_root,
             inclusion_proof_bytes,
             ..
@@ -757,11 +763,13 @@ fn inspect_response_merkle_verified(resp: &NodeRpcResponse) -> bool {
                     inclusion_proof_bytes,
                     &StateLeaf {
                         address: *address,
+                        public_key: *public_key,
                         balance: *balance,
                         nonce: *nonce,
                         daily_limit: *daily_limit,
                         daily_spent: *daily_spent,
                         current_day: *current_day,
+                        last_touched_epoch: *last_touched_epoch,
                         key_record_commitment: *key_record_commitment,
                     },
                     authenticated_root,
@@ -785,8 +793,8 @@ pub fn cli_supply_check(node_addr: SocketAddr) -> io::Result<NodeRpcResponse> {
 /// post-`2027-01-01T00:00:00Z` Bitcoin block hash (`64` hex chars) has been observed.
 pub fn cli_unlock_mainnet_genesis(
     btc_block_hash_hex: &str,
-    public_headline: &str,
-    node_addr: SocketAddr,
+    _public_headline: &str,
+    _node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let clean_hex = btc_block_hash_hex.trim().to_ascii_lowercase();
     if clean_hex.len() != 64 || !clean_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -795,24 +803,16 @@ pub fn cli_unlock_mainnet_genesis(
             "Bitcoin block hash must be 64 hexadecimal characters",
         ));
     }
-    let headline = if public_headline.trim().is_empty() {
-        format!("2027-01-01 00:00 UTC — Credits (XCR) Fair Open Genesis (BTC {clean_hex})")
-    } else {
-        public_headline.trim().to_owned()
-    };
-    let req = wrap_admin_rpc(
-        node_addr,
-        NodeRpcRequest::UnlockMainnetGenesis {
-            btc_block_hash_hex: clean_hex,
-            public_headline: headline,
-        },
-    )?;
-    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "UnlockMainnetGenesis RPC (tag 7) was replaced by UnlockGenesisWithHeaders (tag 190); use unlock_genesis_with_headers",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::{PublicKey, SignatureScheme};
     use xcr_primitives::EpochId;
     use xcr_state::AuthenticatedStateTree;
 
@@ -828,6 +828,11 @@ mod tests {
             daily_spent: Amount::ZERO,
             current_day: 0,
             key_record_commitment: Hash32::ZERO,
+            public_key: PublicKey {
+                scheme: SignatureScheme::Ed25519,
+                merkle_root: Hash32::ZERO,
+            },
+            last_touched_epoch: EpochId(0),
             epoch: EpochId(1),
             authenticated_root: Hash32::from_bytes([0x11; 32]),
             inclusion_proof_bytes: Vec::new(),
@@ -837,11 +842,16 @@ mod tests {
         let addr = Address::from_bytes([0x42; 32]);
         let leaf = StateLeaf {
             address: addr,
+            public_key: PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32::from_bytes([0x77; 32]),
+            },
             balance: Amount::from_credits(25).unwrap(),
             nonce: 3,
             daily_limit: Amount::from_credits(250).unwrap(),
             daily_spent: Amount::ZERO,
             current_day: 0,
+            last_touched_epoch: EpochId(19),
             key_record_commitment: Hash32::ZERO,
         };
         let tree = AuthenticatedStateTree::build(vec![leaf]);
@@ -855,6 +865,8 @@ mod tests {
             daily_spent: leaf.daily_spent,
             current_day: leaf.current_day,
             key_record_commitment: leaf.key_record_commitment,
+            public_key: leaf.public_key,
+            last_touched_epoch: leaf.last_touched_epoch,
             inclusion_proof_bytes: branch.to_bytes(),
         };
 
@@ -882,6 +894,8 @@ mod tests {
             daily_spent: leaf.daily_spent,
             current_day: leaf.current_day,
             key_record_commitment: leaf.key_record_commitment,
+            public_key: leaf.public_key,
+            last_touched_epoch: leaf.last_touched_epoch,
             inclusion_proof_bytes: branch.to_bytes(),
         };
         assert!(verify_light_account_proof_response(addr, zero_root_resp, None).is_err());
@@ -1025,11 +1039,16 @@ mod tests {
 
         let honest_leaf = StateLeaf {
             address: addr,
+            public_key: PublicKey {
+                scheme: SignatureScheme::Ed25519,
+                merkle_root: Hash32::ZERO,
+            },
             balance: Amount::from_credits(42).unwrap(),
             nonce: 2,
             daily_limit: Amount::from_credits(250).unwrap(),
             daily_spent: Amount::ZERO,
             current_day: 0,
+            last_touched_epoch: EpochId(0),
             key_record_commitment: Hash32::ZERO,
         };
         let honest_tree = AuthenticatedStateTree::build(vec![honest_leaf]);
@@ -1079,6 +1098,8 @@ mod tests {
                             daily_spent: rogue_leaf.daily_spent,
                             current_day: rogue_leaf.current_day,
                             key_record_commitment: Hash32::ZERO,
+                            public_key: rogue_leaf.public_key,
+                            last_touched_epoch: rogue_leaf.last_touched_epoch,
                             inclusion_proof_bytes: rogue_proof_bytes.clone(),
                         }
                     }
@@ -1132,6 +1153,8 @@ mod tests {
                             daily_spent: honest_leaf.daily_spent,
                             current_day: honest_leaf.current_day,
                             key_record_commitment: Hash32::ZERO,
+                            public_key: honest_leaf.public_key,
+                            last_touched_epoch: honest_leaf.last_touched_epoch,
                             inclusion_proof_bytes: honest_proof_bytes.clone(),
                         }
                     }

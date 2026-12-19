@@ -33,8 +33,16 @@
 // ============================================================================================== //
 
 //! Routing a decrypted mesh frame to its handler.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Decrypted mesh-frame routing and re-handshake framing expectations
+//!   govern live peer interoperability; incompatible dispatch changes break communication with deployed nodes.
 
 use super::*;
+
+/// Non-`P2pMessage` envelope prefix (`0xfe` is outside `P2pMessage` tags `1..=81`) used to carry
+/// encrypted `StealthAddressLookup` replies over an established Noise P2P session (`M-3`).
+pub(super) const ENCRYPTED_STEALTH_LOOKUP_PREFIX: &[u8; 6] = b"\xfeXCRSL";
 
 /// Whether a packet of `payload_len` bytes from an address that no session opens may make this
 /// node handshake with that address again: only an address it already knows (`known`), whose
@@ -100,16 +108,27 @@ impl NodeState {
     /// An encrypted packet from a peer: decrypt it and handle the message inside.
     pub(super) fn on_mesh_frame(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         {
-            let Some(plaintext) = self.sessions.get_mut(&src).and_then(|peer| {
-                let plain = peer.cipher.open(&frame.payload)?;
-                peer.last_heard = Instant::now();
-                self.peers_seen.insert(peer.address, peer.last_heard);
-                Some(plain)
-            }) else {
+            let Some((peer_addr, plaintext, heard_at)) =
+                self.sessions.get_mut(&src).and_then(|peer| {
+                    let plain = peer.cipher.open(&frame.payload)?;
+                    let now = Instant::now();
+                    peer.last_heard = now;
+                    Some((peer.address, plain, now))
+                })
+            else {
                 self.rehandshake_after_unreadable_frame(src, &frame);
                 return Ok(Flow::Continue);
             };
+            self.record_peer_seen(peer_addr, heard_at);
             let Some(msg) = P2pMessage::decode(&plaintext) else {
+                // M-3: Encrypted `StealthAddressLookup` reply sent on the established P2P session.
+                if self.sessions.get(&src).is_some_and(|p| p.hello.is_some())
+                    && let Some(rest) = plaintext.strip_prefix(ENCRYPTED_STEALTH_LOOKUP_PREFIX)
+                    && let Some(NodeRpcResponse::StealthAddressLookup { id, meta_bytes }) =
+                        NodeRpcResponse::decode(rest)
+                {
+                    self.ingest_peer_stealth_address_lookup(id, meta_bytes);
+                }
                 return Ok(Flow::Continue);
             };
             // Nothing but `Hello` counts from a peer until it has said which network and run it's
@@ -149,12 +168,23 @@ impl NodeState {
                 P2pMessage::ReliableGossip { .. } | P2pMessage::GossipAck { .. } => {}
                 msg @ P2pMessage::Hello { .. } => return self.on_hello(src, msg),
                 P2pMessage::DiscoverPing { target } => {
-                    let closest = self.dht.closest_peers(&target, 16);
-                    let pong = P2pMessage::DiscoverPong {
-                        observed_caller_addr: src,
-                        closest_peers: closest,
-                    };
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &pong);
+                    let now = Instant::now();
+                    if self.p2p_request_budget.allow_request(src, now) {
+                        let closest = self.dht.closest_peers(&target, 16);
+                        let pong = P2pMessage::DiscoverPong {
+                            observed_caller_addr: src,
+                            closest_peers: closest,
+                        };
+                        if self.p2p_request_budget.allow_response_bytes(
+                            src,
+                            pong.encoded_size_hint(),
+                            false,
+                            now,
+                        ) {
+                            let _ =
+                                send_encrypted(&mut self.endpoint, &mut self.sessions, src, &pong);
+                        }
+                    }
                 }
                 msg @ P2pMessage::DiscoverPong { .. } => return self.on_discover_pong(src, msg),
                 msg @ P2pMessage::RequestHolePunch { .. } => {
@@ -199,19 +229,33 @@ impl NodeState {
                 msg @ P2pMessage::QuorumVoteReply { .. } => {
                     return self.on_quorum_vote_reply(src, msg);
                 }
-                msg @ P2pMessage::GossipStealthAddress { .. } => {
-                    return self.on_gossip_stealth_address(src, msg);
-                }
                 P2pMessage::RequestStealthAddress { id } => {
-                    if let Some(meta_bytes) = self.stealth_directory.get(&id) {
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            src,
-                            &P2pMessage::GossipStealthAddress {
-                                meta_bytes: meta_bytes.clone(),
-                            },
+                    let now = Instant::now();
+                    if self.p2p_request_budget.allow_request(src, now)
+                        && let Some(meta_bytes) = self.stealth_directory.get(&id).cloned()
+                    {
+                        let encoded_reply =
+                            NodeRpcResponse::StealthAddressLookup { id, meta_bytes }.encode();
+                        let mut framed = Vec::with_capacity(
+                            ENCRYPTED_STEALTH_LOOKUP_PREFIX.len() + encoded_reply.len(),
                         );
+                        framed.extend_from_slice(ENCRYPTED_STEALTH_LOOKUP_PREFIX);
+                        framed.extend_from_slice(&encoded_reply);
+                        if self.p2p_request_budget.allow_response_bytes(
+                            src,
+                            framed.len(),
+                            false,
+                            now,
+                        ) && let Some(peer) = self.sessions.get_mut(&src)
+                        {
+                            // M-3: Always encrypt stealth lookup replies over the established Noise session.
+                            let sealed = peer.cipher.seal(&framed);
+                            let _ = self.endpoint.send_1rtt_raw(
+                                src,
+                                ChannelTag::P2pEncryptedMesh,
+                                &sealed,
+                            );
+                        }
                     }
                 }
                 msg @ P2pMessage::ValidatorKeyBundle { .. } => {
@@ -233,9 +277,6 @@ impl NodeState {
                 msg @ P2pMessage::RequestSenderCommits { .. } => {
                     return self.on_request_sender_commits(src, msg);
                 }
-                msg @ P2pMessage::AnnounceGenesisBeacon { .. } => {
-                    return self.on_announce_genesis_beacon(src, msg);
-                }
                 msg @ P2pMessage::GossipStealthOutput { .. } => {
                     return self.on_gossip_stealth_output(src, msg);
                 }
@@ -245,6 +286,7 @@ impl NodeState {
                 msg @ P2pMessage::RequestStealthFunding { .. } => {
                     return self.on_request_stealth_funding(src, msg);
                 }
+                #[allow(deprecated)]
                 msg @ P2pMessage::ContractOp { .. } => {
                     return self.on_contract_op(src, msg);
                 }
@@ -294,9 +336,17 @@ impl NodeState {
                     target,
                     chunk_index,
                 } => {
-                    if let Some(reply) =
-                        self.swarm_updater
-                            .serve_chunk(build_number, &target, chunk_index)
+                    let now = Instant::now();
+                    if self.p2p_request_budget.allow_request(src, now)
+                        && let Some(reply) =
+                            self.swarm_updater
+                                .serve_chunk(src, build_number, &target, chunk_index)
+                        && self.p2p_request_budget.allow_response_bytes(
+                            src,
+                            reply.encoded_size_hint(),
+                            false,
+                            now,
+                        )
                     {
                         let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
                     }
@@ -309,7 +359,8 @@ impl NodeState {
                     chunk_bytes,
                     merkle_proof,
                 } => {
-                    let _ = self.swarm_updater.ingest_p2p_chunk(
+                    let _ = self.swarm_updater.ingest_p2p_chunk_from(
+                        Some(src),
                         build_number,
                         &target,
                         chunk_index,
@@ -363,6 +414,12 @@ impl NodeState {
                 msg @ P2pMessage::RequestBftDagBatch { .. } => {
                     return self.on_request_bft_dag_batch(src, msg);
                 }
+                P2pMessage::FinalityCommitCompact { .. }
+                | P2pMessage::ConsensusTxOp { .. }
+                | P2pMessage::EncryptedTxEnvelope { .. }
+                | P2pMessage::CompactBlockAnnounce { .. }
+                | P2pMessage::SyncRangeRequest { .. }
+                | P2pMessage::SyncRangeResponse { .. } => {}
             }
         }
         Ok(Flow::Continue)

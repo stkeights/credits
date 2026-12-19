@@ -45,15 +45,17 @@ use xcr_cli::cosigner_cancel::{
 use xcr_cli::load_wallet_seed;
 use xcr_cli::recipient_shield::{
     ShieldedOutcome, add_ward, clear_co_pilot, cli_co_pilot_path_for, keep_shield, load_book,
-    request_undo, set_co_pilot, set_shield, shield_route_with_window, sync, trust_recipient,
-    undo_code_for, undo_with_code, untrust_recipient, watched_sends,
+    register_shield_store, request_undo, set_co_pilot, set_shield, shield_route_with_window, sync,
+    trust_recipient, undo_code_for, undo_with_code, untrust_recipient, watched_sends,
 };
 use xcr_primitives::Amount;
 use xcr_sdk::recipient_shield::{
     ChangeOutcome, DEFAULT_SHIELD_WINDOW_SECS, ShieldPolicy, network_window_limits,
 };
 
-use super::{CliOpts, fail};
+use xcr_secrets::write_owner_only_file;
+
+use super::{CliOpts, clean_term, fail};
 
 fn open(opts: &CliOpts) -> ([u8; 32], PathBuf) {
     let seed = load_wallet_seed(&opts.wallet_path)
@@ -102,12 +104,12 @@ fn print_policy(label: &str, p: &ShieldPolicy) {
 pub(crate) fn print_shielded(opts: &CliOpts, seed: &[u8; 32], s: &ShieldedOutcome) {
     let book = xcr_cli::cli_sidecar_path(&opts.wallet_path, "cancellable");
     CancellableBook::remember_made(&book, seed, &s.send);
-    println!("Shield         : {}", s.describe());
+    println!("Shield         : {}", clean_term(&s.describe()));
     println!("Sent           : {}", s.send.amount.format_display());
     println!("To             : {}", s.send.recipient.short_hex());
     println!("Cancel window  : {}", window_label(s.window_secs));
     println!("Send ID        : {}", s.send.send_id);
-    println!("Node           : {}", s.message);
+    println!("Node           : {}", clean_term(&s.message));
     println!(
         "To cancel      : xcr-cli cancel-send --send-id {}",
         s.send.send_id
@@ -135,6 +137,13 @@ pub(crate) fn rerouted_by_shield_with_window(
         // The command itself reports a wallet that can't be opened.
         return false;
     };
+    // If this unlocked slot (including a decoy slot whose user explicitly ran `shield-set`)
+    // already owns a readable co-pilot book on disk, ensure its own store is registered without
+    // ever creating a file or reading another slot's book.
+    let path = cli_co_pilot_path_for(&opts.wallet_path, &seed);
+    if path.is_file() && load_book(&path, &seed).is_ok() {
+        register_shield_store(&seed, path);
+    }
     match shield_route_with_window(&seed, recipient, amount, at_least_secs, opts.node_addr) {
         Ok(Some(shielded)) => {
             print_shielded(opts, &seed, &shielded);
@@ -224,7 +233,7 @@ pub(crate) fn cmd_shield_status(opts: &CliOpts) {
     match &book.co_pilot {
         Some(c) => println!(
             "Co-pilot: {} (told about every shielded send; can ask you to undo one).",
-            c.name
+            clean_term(&c.name)
         ),
         None => println!("Co-pilot: none. Name one with xcr-cli copilot-set."),
     }
@@ -234,14 +243,14 @@ pub(crate) fn cmd_shield_status(opts: &CliOpts) {
             time_left_label(p.effective_unix.saturating_sub(now)),
             p.next
                 .as_ref()
-                .map_or("no co-pilot".to_owned(), |c| c.name.clone())
+                .map_or("no co-pilot".to_owned(), |c| clean_term(&c.name))
         );
     }
     let window = book.active.window_secs;
     for k in &book.trusted {
         println!(
             "Trusted: {} ({}){}",
-            k.name.as_deref().unwrap_or(""),
+            clean_term(k.name.as_deref().unwrap_or("")),
             k.address,
             if k.seasoned(window, now) {
                 String::new()
@@ -285,7 +294,8 @@ pub(crate) fn cmd_shield_trust(opts: &CliOpts) {
         .active
         .window_secs;
     println!(
-        "Trusted: {to}. With the shield on this counts in {}: until then a large payment to them is still sent as a cancellable send.",
+        "Trusted: {}. With the shield on this counts in {}: until then a large payment to them is still sent as a cancellable send.",
+        clean_term(to),
         window_label(window)
     );
 }
@@ -295,8 +305,8 @@ pub(crate) fn cmd_shield_untrust(opts: &CliOpts) {
     let (seed, path) = open(opts);
     let to = given_recipient(opts, "shield-untrust");
     match untrust_recipient(&path, &seed, to) {
-        Ok(true) => println!("No longer trusted: {to}."),
-        Ok(false) => println!("{to} wasn't on the trusted list."),
+        Ok(true) => println!("No longer trusted: {}.", clean_term(to)),
+        Ok(false) => println!("{} wasn't on the trusted list.", clean_term(to)),
         Err(e) => fail(&format!("shield-untrust: {e}")),
     }
 }
@@ -337,7 +347,7 @@ pub(crate) fn cmd_copilot_watch(opts: &CliOpts) {
     .unwrap_or_else(|e| fail(&format!("copilot-watch: {e}")));
     println!(
         "Watching over {} ({}). Check what they send with xcr-cli copilot-check.",
-        opts.group_name.trim(),
+        clean_term(opts.group_name.trim()),
         address.short_hex()
     );
 }
@@ -352,7 +362,7 @@ pub(crate) fn cmd_copilot_check(opts: &CliOpts) {
     let watched = watched_sends(&path, &seed, opts.node_addr)
         .unwrap_or_else(|e| fail(&format!("copilot-check: {e}")));
     for w in &watched {
-        println!("{}  {}", w.note.send_id, w.describe());
+        println!("{}  {}", w.note.send_id, clean_term(&w.describe()));
     }
     let book = load_book(&path, &seed).unwrap_or_else(|e| fail(&e.to_string()));
     let requests = book.open_undo_requests(opts.now_unix);
@@ -384,7 +394,7 @@ pub(crate) fn cmd_copilot_ask_undo(opts: &CliOpts) {
     let send_id =
         parse_id(&opts.contract_id_hex, "--send-id").unwrap_or_else(|e| fail(&e.to_string()));
     match request_undo(&path, &seed, &send_id, opts.node_addr) {
-        Ok(message) => println!("{message}"),
+        Ok(message) => println!("{}", clean_term(&message)),
         Err(why) => fail(&format!("copilot-ask-undo: {why}")),
     }
 }
@@ -398,7 +408,7 @@ pub(crate) fn cmd_copilot_undo_code(opts: &CliOpts) {
     let code = undo_code_for(&seed, &send_id);
     match &opts.out_path {
         Some(out) => {
-            std::fs::write(out, &code)
+            write_owner_only_file(out, code.as_bytes())
                 .unwrap_or_else(|e| fail(&format!("could not write {}: {e}", out.display())));
             println!("Undo code written to {}.", out.display());
         }
@@ -419,11 +429,16 @@ pub(crate) fn cmd_copilot_undo(opts: &CliOpts) {
     let code = if given.starts_with("xcrundo1_") {
         given.to_owned()
     } else {
-        std::fs::read_to_string(given)
-            .unwrap_or_else(|e| fail(&format!("could not read the undo code from {given}: {e}")))
+        let bytes = xcr_cli::node_update_cli::read_regular_file_capped(
+            std::path::Path::new(given),
+            xcr_secrets::DEFAULT_MAX_OWNER_ONLY_FILE_BYTES,
+        )
+        .unwrap_or_else(|e| fail(&format!("could not read the undo code from {given}: {e}")));
+        String::from_utf8(bytes)
+            .unwrap_or_else(|_| fail(&format!("undo code file {given} is not valid UTF-8")))
     };
     match undo_with_code(&code, opts.node_addr) {
-        Ok(message) => println!("Undone         : {message}"),
+        Ok(message) => println!("Undone         : {}", clean_term(&message)),
         Err(why) => fail(&format!("copilot-undo refused: {why}")),
     }
 }
@@ -452,7 +467,7 @@ pub(crate) fn cmd_copilot_register(opts: &CliOpts) {
         );
     }
     match register_copilot(&seed, code, opts.node_addr) {
-        Ok(message) => println!("Co-pilot       : {message}"),
+        Ok(message) => println!("Co-pilot       : {}", clean_term(&message)),
         Err(why) => fail(&format!("copilot-register refused: {why}")),
     }
     println!(
@@ -466,7 +481,7 @@ pub(crate) fn cmd_copilot_register(opts: &CliOpts) {
 pub(crate) fn cmd_copilot_unregister(opts: &CliOpts) {
     let (seed, _) = open(opts);
     match unregister_copilot(&seed, opts.node_addr) {
-        Ok(message) => println!("Co-pilot       : {message}"),
+        Ok(message) => println!("Co-pilot       : {}", clean_term(&message)),
         Err(why) => fail(&format!("copilot-unregister refused: {why}")),
     }
     println!(
@@ -487,7 +502,7 @@ pub(crate) fn cmd_copilot_status(opts: &CliOpts) {
     };
     match copilot_status(&owner, opts.node_addr) {
         Ok(status) => {
-            println!("{}", status.describe());
+            println!("{}", clean_term(&status.describe()));
             println!(
                 "Replacing or removing a registered co-pilot waits {}.",
                 window_label(status.change_delay_secs)
@@ -516,7 +531,7 @@ pub(crate) fn cmd_copilot_cancel(opts: &CliOpts) {
             .unwrap_or_else(|e| fail(&format!("copilot-cancel: {e}")))
     };
     match copilot_cancel(&seed, &send_id, &sender, opts.node_addr) {
-        Ok(message) => println!("Cancelled      : {message}"),
+        Ok(message) => println!("Cancelled      : {}", clean_term(&message)),
         Err(why) => fail(&format!(
             "copilot-cancel refused: {why}. This works only if your key was their registered co-pilot when the send was made (copilot-register) and its window is still open. Otherwise ask them to undo it: xcr-cli copilot-ask-undo --send-id {send_id}"
         )),

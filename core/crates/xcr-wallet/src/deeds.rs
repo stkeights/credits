@@ -42,7 +42,7 @@ use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::transfers::cli_resolve_account_address;
 use crate::wallet_file::{WalletFile, load_wallet_seed};
 use xcr_p2p::{DeedWireRecord, EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{deed_content_hash, sign_deed_issue, sign_deed_transfer};
 
 /// A deed as the chain holds it.
@@ -76,9 +76,9 @@ impl DeedView {
     }
 }
 
-/// The network fee for a deed or endorsement.
+/// The weight-scaled network fee for a deed or endorsement.
 pub fn deed_fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 /// Checks a new deed's fields the way the node will, so the app can say what's wrong before

@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Crash-Safe Append-Only **Write-Ahead Log (`XCRWAL01`)** & Materialized Ledger Store.
+//! Crash-Safe Append-Only **Write-Ahead Log (`XCRWAL02`)** & Materialized Ledger Store.
 //!
 //! - Every state transition (`Account` registration, `1-RTT` finality settlement, `Epoch` PoNC
 //!   payout, `Vault` update, and spent Privacy Pool `nullifier`) is journaled with a 16-byte
@@ -46,6 +46,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod disk_state_store;
 pub mod ledger;
 mod ledger_ops;
 pub mod ledger_sync;
@@ -96,12 +97,18 @@ pub use xcr_state::radix_merkle::{
 };
 pub use xcr_state::records::*;
 pub use xcr_state::recurring_mandates::{PendingMandatePull, StoredRecurringMandate};
+pub use xcr_state::snapshot::{
+    CLOSED_CONTRACT_RETENTION_SECS, HTLC_PREIMAGE_GRACE_SECS, debited_accounts_of_record,
+    debited_accounts_of_records,
+};
 pub use xcr_state::state_leaves::*;
 pub use xcr_state::trade_keys::StoredTradeKey;
+pub use xcr_state::undo::{LedgerStage, LedgerUndoLog};
 pub use xcr_state::wal_record::*;
 
 mod release_probe;
 
+pub use disk_state_store::{DiskStateStore, DiskStateStoreConfig, DiskStateStoreStats};
 pub use ledger::*;
 pub use release_probe::release_probe;
 pub use wal_frame_io::*;

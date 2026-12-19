@@ -33,8 +33,17 @@
 // ============================================================================================== //
 
 //! The self-check a binary runs before it is trusted to replace the running one.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: The `--self-check` CLI contract is invoked by older running nodes
+//!   to vet newly staged binaries before executable swap; breaking this ABI causes live upgrades
+//!   to abort. Pure frozen CLI flags and `SELF_CHECK_OK` banner formatting/parsing now delegate to
+//!   `xcr_wire_protocol::update_abi` in `xcr-protocol`.
 
 use super::*;
+use xcr_wire_protocol::update_abi::{
+    SELF_CHECK_FLAG, SELF_CHECK_OK_PREFIX, format_self_check_ok, parse_self_check_ok,
+};
 
 /// Fast `< 50 ms` cryptographic, PoNC, and ZK self-test executed by `xcr-headless-node --self-check` inside
 /// a staged binary *before* the live daemon ever swaps its own executable.
@@ -73,16 +82,17 @@ pub fn execute_local_self_check() -> Result<String, String> {
         return Err("Bulletproof64 verify self-check failed".to_owned());
     }
 
-    Ok(format!(
-        "SELF_CHECK_OK {} {}",
+    Ok(format_self_check_ok(
         xcr_primitives::FULL_VERSION,
-        xcr_primitives::BUILD_NUMBER
+        xcr_primitives::BUILD_NUMBER,
     ))
 }
 
 /// Runs `<staged_bin> --self-check` in a child process and verifies `SELF_CHECK_OK` output,
-/// catching OS/CPU/glibc mismatches or corrupted executables before swapping. Returns the
-/// build number the binary reports, which the caller compares with the signed manifest's.
+/// catching OS/CPU/glibc mismatches or corrupted executables before swapping. Drains `stdout` and
+/// `stderr` concurrently BEFORE waiting so large output can never deadlock on the OS pipe buffer
+/// (WAL Audit H-3). Returns the build number the binary reports, which the caller compares with
+/// the signed manifest's.
 pub fn run_preflight_self_check(staged_bin: &Path) -> Result<u64, String> {
     #[cfg(unix)]
     {
@@ -90,44 +100,25 @@ pub fn run_preflight_self_check(staged_bin: &Path) -> Result<u64, String> {
         fs::set_permissions(staged_bin, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("chmod +x {} failed: {e}", staged_bin.display()))?;
     }
-    let mut command = Command::new(staged_bin);
-    super::trial::isolate(&mut command);
-    let mut child = command
-        .arg("--self-check")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed spawning {} --self-check: {e}", staged_bin.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "staged binary {} timed out (> 5s) during --self-check",
-                        staged_bin.display()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "failed polling {} --self-check: {e}",
-                    staged_bin.display()
-                ));
-            }
+    let out = super::constitution::run_bounded_raw(
+        staged_bin,
+        &[SELF_CHECK_FLAG],
+        Duration::from_secs(5),
+        super::constitution::MAX_CHILD_STDOUT_BYTES,
+        super::constitution::MAX_CHILD_STDERR_BYTES,
+    )
+    .map_err(|e| {
+        if e.contains("took longer than") {
+            format!(
+                "staged binary {} timed out (> 5s) during --self-check",
+                staged_bin.display()
+            )
+        } else {
+            format!(
+                "failed running {} {SELF_CHECK_FLAG}: {e}",
+                staged_bin.display()
+            )
         }
-    }
-    let out = child.wait_with_output().map_err(|e| {
-        format!(
-            "failed reading {} --self-check output: {e}",
-            staged_bin.display()
-        )
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -138,12 +129,15 @@ pub fn run_preflight_self_check(staged_bin: &Path) -> Result<u64, String> {
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("SELF_CHECK_OK "))
-        .ok_or_else(|| format!("staged binary missing SELF_CHECK_OK banner: {stdout}"))?;
-    line.split_whitespace()
-        .nth(2)
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| format!("staged binary's SELF_CHECK_OK banner names no build: {line}"))
+    if let Some((_version, build)) = parse_self_check_ok(&stdout) {
+        return Ok(build);
+    }
+    match stdout.lines().find(|l| l.starts_with(SELF_CHECK_OK_PREFIX)) {
+        Some(line) => Err(format!(
+            "staged binary's SELF_CHECK_OK banner names no build: {line}"
+        )),
+        None => Err(format!(
+            "staged binary missing SELF_CHECK_OK banner: {stdout}"
+        )),
+    }
 }

@@ -48,7 +48,7 @@ use crate::keystore_v6::{
 };
 
 /// Shortest duress PIN the apps accept.
-pub const MIN_DURESS_PIN_LEN: usize = 4;
+pub const MIN_DURESS_PIN_LEN: usize = 8;
 
 /// Why a duress PIN couldn't be set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,16 +250,16 @@ mod tests {
     #[test]
     fn the_duress_pin_opens_the_decoy_and_the_password_the_wallet() {
         let f = seal_paired_wallet(&MAIN, "correct horse").unwrap();
-        let f = set_decoy(&f, "correct horse", &DECOY, "2580").unwrap();
+        let f = set_decoy(&f, "correct horse", &DECOY, "25802580").unwrap();
         let real = open_paired_wallet(&f, "correct horse").unwrap();
         assert_eq!(real.seed.as_bytes(), &MAIN);
         assert_eq!(real.role, SlotRole::Guarded);
-        let decoy = open_paired_wallet(&f, "2580").unwrap();
+        let decoy = open_paired_wallet(&f, "25802580").unwrap();
         assert_eq!(decoy.seed.as_bytes(), &DECOY);
         assert_eq!(decoy.role, SlotRole::Decoy);
         assert_ne!(real.slot, decoy.slot);
         assert_eq!(
-            open_wallet_bytes(&f, Some("2580")).unwrap().as_bytes(),
+            open_wallet_bytes(&f, Some("25802580")).unwrap().as_bytes(),
             &DECOY
         );
     }
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn files_with_and_without_a_decoy_have_the_same_shape() {
         let alone = seal_paired_wallet(&MAIN, "pw-one").unwrap();
-        let guarded = set_decoy(&alone, "pw-one", &DECOY, "9999").unwrap();
+        let guarded = set_decoy(&alone, "pw-one", &DECOY, "99991111").unwrap();
         assert_eq!(alone.len(), guarded.len());
         assert_eq!(alone[..KEYSTORE_HEADER_LEN], guarded[..KEYSTORE_HEADER_LEN]);
         assert_eq!(&alone[..8], b"XCRENC06");
@@ -329,10 +329,10 @@ mod tests {
                 reseal_slot(&old, 0, &MAIN, "pw-two", SlotRole::Guarded).err(),
                 Some(KeystoreError::LegacyDecoyNeedsPin)
             );
-            let moved = set_decoy(&old, "pw-one", &DECOY, "2580").unwrap();
+            let moved = set_decoy(&old, "pw-one", &DECOY, "25802580").unwrap();
             assert!(is_current_paired(&moved));
             assert_eq!(
-                open_paired_wallet(&moved, "2580").unwrap().role,
+                open_paired_wallet(&moved, "25802580").unwrap().role,
                 SlotRole::Decoy
             );
             let cleared = clear_decoy(&old, "pw-one").unwrap();
@@ -344,13 +344,13 @@ mod tests {
     #[test]
     fn the_decoy_can_never_replace_the_wallet() {
         let f = seal_paired_wallet(&MAIN, "pw-one").unwrap();
-        let f = set_decoy(&f, "pw-one", &DECOY, "1357").unwrap();
+        let f = set_decoy(&f, "pw-one", &DECOY, "13572468").unwrap();
         assert_eq!(
-            set_decoy(&f, "1357", &[0x33; 32], "2468").err(),
+            set_decoy(&f, "13572468", &[0x33; 32], "24681357").err(),
             Some(DuressError::NotTheWallet)
         );
         assert_eq!(
-            clear_decoy(&f, "1357").err(),
+            clear_decoy(&f, "13572468").err(),
             Some(DuressError::NotTheWallet)
         );
         assert_eq!(
@@ -361,21 +361,21 @@ mod tests {
 
     #[test]
     fn setting_a_pin_refuses_mistakes() {
-        let f = seal_paired_wallet(&MAIN, "pw-one").unwrap();
+        let f = seal_paired_wallet(&MAIN, "pw-one-long").unwrap();
         assert_eq!(
-            set_decoy(&f, "pw-one", &DECOY, "123").err(),
+            set_decoy(&f, "pw-one-long", &DECOY, "1234567").err(),
             Some(DuressError::PinTooShort)
         );
         assert_eq!(
-            set_decoy(&f, "pw-one", &DECOY, "pw-one").err(),
+            set_decoy(&f, "pw-one-long", &DECOY, "pw-one-long").err(),
             Some(DuressError::PinIsPassword)
         );
         assert_eq!(
-            set_decoy(&f, "nope", &DECOY, "4321").err(),
+            set_decoy(&f, "nope", &DECOY, "43218765").err(),
             Some(DuressError::WrongPassword)
         );
         assert_eq!(
-            set_decoy(&f, "pw-one", &MAIN, "4321").err(),
+            set_decoy(&f, "pw-one-long", &MAIN, "43218765").err(),
             Some(DuressError::SameWallet)
         );
     }
@@ -383,9 +383,9 @@ mod tests {
     #[test]
     fn clearing_the_decoy_leaves_noise_and_the_wallet() {
         let f = seal_paired_wallet(&MAIN, "pw-one").unwrap();
-        let f = set_decoy(&f, "pw-one", &DECOY, "1357").unwrap();
+        let f = set_decoy(&f, "pw-one", &DECOY, "13572468").unwrap();
         let f = clear_decoy(&f, "pw-one").unwrap();
-        assert!(open_paired_wallet(&f, "1357").is_err());
+        assert!(open_paired_wallet(&f, "13572468").is_err());
         let o = open_paired_wallet(&f, "pw-one").unwrap();
         assert_eq!(o.role, SlotRole::Alone);
         assert_eq!(o.seed.as_bytes(), &MAIN);
@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(o.seed.as_bytes(), &MAIN);
         assert!(open_and_pair(&new, "pw-one").unwrap().1.is_none());
 
-        let guarded = set_decoy(&new, "pw-one", &DECOY, "8642").unwrap();
+        let guarded = set_decoy(&new, "pw-one", &DECOY, "86428642").unwrap();
         let mine = open_paired_wallet(&guarded, "pw-one").unwrap();
         let moved = reseal_slot(&guarded, mine.slot.unwrap(), &MAIN, "pw-two", mine.role).unwrap();
         assert_eq!(
@@ -408,7 +408,10 @@ mod tests {
             SlotRole::Guarded
         );
         assert_eq!(
-            open_paired_wallet(&moved, "8642").unwrap().seed.as_bytes(),
+            open_paired_wallet(&moved, "86428642")
+                .unwrap()
+                .seed
+                .as_bytes(),
             &DECOY
         );
         assert!(open_paired_wallet(&moved, "pw-one").is_err());
@@ -419,7 +422,7 @@ mod tests {
         let mut future = seal_paired_wallet(&MAIN, "pw-one").unwrap();
         future[..8].copy_from_slice(b"XCRENC09");
         assert!(matches!(
-            set_decoy(&future, "pw-one", &DECOY, "2580"),
+            set_decoy(&future, "pw-one", &DECOY, "25802580"),
             Err(DuressError::Keystore(KeystoreError::NewerFormat { .. }))
         ));
         assert!(matches!(

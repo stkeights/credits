@@ -115,15 +115,74 @@ impl NodeState {
                     .insert(one_time_address, encrypted_memo.to_vec());
             }
         }
-        xcr_ledger_executor::append_stealth_announcement_nosync(
+        if let Err(err) = xcr_ledger_executor::append_stealth_announcement_nosync(
             &self.cfg.data_dir,
             &one_time_address,
             &ephemeral_pub,
             view_tag,
             kem_ciphertext,
-        );
-        self.stealth_disk_dirty = true;
+        ) {
+            eprintln!("[stealth] failed to append stealth announcement: {err}");
+        } else {
+            self.stealth_disk_dirty = true;
+        }
         true
+    }
+
+    /// Stores a V3 stealth output announcement along with its PQ Carrot `janus_tag` and optional
+    /// `out_ciphertext` so V3 queries round-trip them faithfully.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_funded_stealth_announcement_v3(
+        &mut self,
+        one_time_address: Address,
+        ephemeral_pub: [u8; 32],
+        view_tag: u8,
+        encrypted_memo: &[u8],
+        kem_ciphertext: &[u8],
+        janus_tag: [u8; 16],
+        out_ciphertext: &[u8],
+    ) -> bool {
+        if out_ciphertext.len() > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+            return false;
+        }
+        let newly_stored = self.record_funded_stealth_announcement(
+            one_time_address,
+            ephemeral_pub,
+            view_tag,
+            encrypted_memo,
+            kem_ciphertext,
+        );
+        let candidate_present = self
+            .stealth_announcements
+            .get(&one_time_address)
+            .is_some_and(|first| {
+                first.0 == ephemeral_pub && first.1 == view_tag && first.2 == kem_ciphertext
+            })
+            || self
+                .stealth_extra_candidates
+                .get(&one_time_address)
+                .is_some_and(|extras| {
+                    extras.iter().any(|((e, v, c), _)| {
+                        *e == ephemeral_pub && *v == view_tag && c.as_slice() == kem_ciphertext
+                    })
+                });
+        if candidate_present {
+            let key = stealth_v3_meta_key(&ephemeral_pub, view_tag, kem_ciphertext);
+            let value = (janus_tag, out_ciphertext.to_vec());
+            let entry_key = (one_time_address, key);
+            if self.stealth_v3_meta.get(&entry_key) != Some(&value) {
+                append_stealth_v3_meta(
+                    &self.cfg.data_dir,
+                    &one_time_address,
+                    &key,
+                    &janus_tag,
+                    out_ciphertext,
+                );
+                self.stealth_v3_meta.insert(entry_key, value);
+                self.stealth_disk_dirty = true;
+            }
+        }
+        newly_stored
     }
 
     /// Promotes any short-TTL pending P2P gossip announcements whose `one_time_address` has now
@@ -165,35 +224,6 @@ impl NodeState {
             }
         }
         self.pending_stealth_gossip = keep;
-    }
-
-    pub(super) fn on_gossip_stealth_address(
-        &mut self,
-        src: SocketAddr,
-        msg: P2pMessage,
-    ) -> io::Result<Flow> {
-        let P2pMessage::GossipStealthAddress { meta_bytes } = msg else {
-            unreachable!("dispatched by message type")
-        };
-        if !src.ip().is_loopback() && !stealth_publish_allowed(src.ip(), Instant::now()) {
-            return Ok(Flow::Continue);
-        }
-        if let Some((_, true)) = accept_stealth_address_ordered(
-            &mut self.stealth_directory,
-            &mut self.stealth_dir_order,
-            &self.cfg.data_dir,
-            &meta_bytes,
-        ) {
-            self.stealth_disk_dirty = true;
-            broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
-                Some(src),
-                &P2pMessage::GossipStealthAddress { meta_bytes },
-            );
-        }
-        Ok(Flow::Continue)
     }
 
     pub(super) fn on_gossip_stealth_output(
@@ -340,11 +370,7 @@ impl NodeState {
                 },
             );
         }
-        let _ = send_rpc_reply(
-            &mut self.endpoint,
-            src,
-            &NodeRpcResponse::AckStealthAnnounce,
-        );
+        let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::AckStealthAnnounce);
         Ok(Flow::Continue)
     }
 
@@ -375,11 +401,7 @@ impl NodeState {
                 }
             }
         }
-        let _ = send_rpc_reply(
-            &mut self.endpoint,
-            src,
-            &NodeRpcResponse::StealthOutputs { outputs },
-        );
+        let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::StealthOutputs { outputs });
         Ok(Flow::Continue)
     }
 
@@ -435,11 +457,62 @@ impl NodeState {
                 );
             }
         }
-        let _ = send_rpc_reply(
-            &mut self.endpoint,
-            src,
-            &NodeRpcResponse::AckStealthAnnounce,
-        );
+        let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::AckStealthAnnounce);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn rpc_announce_stealth_output_v3(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes,
+            encrypted_memo,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let Some(out) = xcr_crypto::StealthOutput::from_bytes(&output_bytes) else {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::Error("invalid V3 stealth output".to_owned()),
+            );
+            return Ok(Flow::Continue);
+        };
+        if encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::Error("stealth memo exceeds V3 limit".to_owned()),
+            );
+            return Ok(Flow::Continue);
+        }
+        if self.is_funded_or_inflight_stealth(&out.one_time_address)
+            && self.record_funded_stealth_announcement_v3(
+                out.one_time_address,
+                out.ephemeral_pub,
+                out.view_tag,
+                &encrypted_memo,
+                &out.kem_ciphertext,
+                out.janus_tag,
+                &out.out_ciphertext,
+            )
+        {
+            broadcast_reliable(
+                &mut self.endpoint,
+                &mut self.sessions,
+                &mut self.gossip_outbox,
+                None,
+                &P2pMessage::GossipStealthOutputV2 {
+                    one_time_address: out.one_time_address,
+                    ephemeral_pub: out.ephemeral_pub,
+                    view_tag: out.view_tag,
+                    encrypted_memo,
+                    kem_ciphertext: out.kem_ciphertext,
+                },
+            );
+        }
+        let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::AckStealthAnnounce);
         Ok(Flow::Continue)
     }
 
@@ -451,9 +524,10 @@ impl NodeState {
         let NodeRpcRequest::PublishStealthAddress { meta_bytes } = req else {
             unreachable!("dispatched by message type")
         };
-        if !src.ip().is_loopback() && !stealth_publish_allowed(src.ip(), Instant::now()) {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+        if !self.endpoint.admin_received_on_loopback(src)
+            && !stealth_publish_allowed(src.ip(), Instant::now())
+        {
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::Error(
                     "too many stealth address publications from this IP; try again shortly"
@@ -471,19 +545,12 @@ impl NodeState {
             Some((id, newly_added)) => {
                 if newly_added {
                     self.stealth_disk_dirty = true;
-                    broadcast_reliable(
-                        &mut self.endpoint,
-                        &mut self.sessions,
-                        &mut self.gossip_outbox,
-                        None,
-                        &P2pMessage::GossipStealthAddress { meta_bytes },
-                    );
                 }
                 NodeRpcResponse::StealthAddressPublished { id }
             }
             None => NodeRpcResponse::Error("not a valid stealth address".to_owned()),
         };
-        let _ = send_rpc_reply(&mut self.endpoint, src, &resp);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
         Ok(Flow::Continue)
     }
 
@@ -513,12 +580,57 @@ impl NodeState {
                     );
                 }
             }
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::StealthAddressLookup { id, meta_bytes },
             );
         }
+        Ok(Flow::Continue)
+    }
+
+    /// Absorbs a verified, content-addressed `StealthAddressLookup` reply received from an
+    /// established peer over its encrypted Noise session (`M-3`).
+    pub(super) fn ingest_peer_stealth_address_lookup(&mut self, id: Hash32, meta_bytes: Vec<u8>) {
+        self.stealth_id_requests
+            .retain(|_, t| t.elapsed() < Duration::from_secs(5));
+        if meta_bytes.is_empty() || !self.stealth_id_requests.contains_key(&id) {
+            return;
+        }
+        let Some(meta) = xcr_crypto::StealthMetaAddress::from_bytes(&meta_bytes) else {
+            return;
+        };
+        if meta.id() != id {
+            return;
+        }
+        if let Some((_, newly_added)) = accept_stealth_address_ordered(
+            &mut self.stealth_directory,
+            &mut self.stealth_dir_order,
+            &self.cfg.data_dir,
+            &meta_bytes,
+        ) {
+            if newly_added {
+                self.stealth_disk_dirty = true;
+            }
+            self.stealth_id_requests.remove(&id);
+        }
+    }
+
+    /// Rejects unencrypted external `ClientRpcResponse::StealthAddressLookup` replies (`M-3`):
+    /// peers with an established Noise session MUST reply encrypted over `P2pEncryptedMesh`.
+    pub(super) fn on_peer_rpc_response(
+        &mut self,
+        src: SocketAddr,
+        frame: WireFrame,
+    ) -> io::Result<Flow> {
+        if !self.endpoint.admin_received_on_loopback(src) || self.sessions.contains_key(&src) {
+            return Ok(Flow::Continue);
+        }
+        let Some(NodeRpcResponse::StealthAddressLookup { id, meta_bytes }) =
+            NodeRpcResponse::decode(&frame.payload)
+        else {
+            return Ok(Flow::Continue);
+        };
+        self.ingest_peer_stealth_address_lookup(id, meta_bytes);
         Ok(Flow::Continue)
     }
 
@@ -544,13 +656,75 @@ impl NodeState {
                 &self.stealth_memos,
                 after,
             );
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
-                src,
-                &NodeRpcResponse::StealthOutputsV2 { outputs },
-            );
+            let _ =
+                self.send_rpc_reply_budgeted(src, &NodeRpcResponse::StealthOutputsV2 { outputs });
         }
         Ok(Flow::Continue)
+    }
+
+    pub(super) fn rpc_get_stealth_outputs_v3(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let req @ (NodeRpcRequest::GetStealthOutputsV3
+        | NodeRpcRequest::GetStealthOutputsV3After { .. }) = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let after = match req {
+            NodeRpcRequest::GetStealthOutputsV3After { after } => Some(after),
+            _ => None,
+        };
+        let outputs = stealth_output_page_v3_with_candidates(
+            &self.ledger,
+            &self.stealth_announcements,
+            &self.stealth_extra_candidates,
+            &self.stealth_memos,
+            &self.stealth_v3_meta,
+            after,
+        );
+        let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::StealthOutputsV3 { outputs });
+        Ok(Flow::Continue)
+    }
+
+    /// Chronologically paginated stealth-output query (`tag 246` -> `tag 149`) backed by
+    /// `xcr_ledger_executor::stealth_outputs_since` with optional `view_tag_filter` and zero
+    /// `32,768`-output truncation cap.
+    pub(super) fn rpc_get_stealth_outputs_since(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::GetStealthOutputsSince {
+            from_seq,
+            view_tag_filter,
+            max_items,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let resp = self.build_stealth_outputs_since_response(from_seq, view_tag_filter, max_items);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn build_stealth_outputs_since_response(
+        &self,
+        from_seq: u64,
+        view_tag_filter: Option<u8>,
+        max_items: u16,
+    ) -> NodeRpcResponse {
+        stealth_outputs_since_response(
+            &self.cfg.data_dir,
+            &self.ledger,
+            &self.stealth_extra_candidates,
+            &self.stealth_memos,
+            &self.stealth_v3_meta,
+            from_seq,
+            view_tag_filter,
+            max_items,
+        )
     }
 
     /// A claim of a stealth output into an Account. It credits an Account, so it is a contract
@@ -561,23 +735,93 @@ impl NodeState {
         req: NodeRpcRequest,
     ) -> io::Result<Flow> {
         if self.standby_locked {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
-                src,
-                &NodeRpcResponse::StealthClaimReceipt {
-                    accepted: false,
-                    claimed_amount: Amount::ZERO,
-                    fee_burned: Amount::ZERO,
-                    new_account_balance: Amount::ZERO,
-                    new_state_root: self.ledger.state_merkle_root(),
-                    message: format!(
-                        "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
-                    )
-                    .to_owned(),
-                },
-            );
+            let resp = NodeRpcResponse::StealthClaimReceipt {
+                accepted: false,
+                claimed_amount: Amount::ZERO,
+                fee_burned: Amount::ZERO,
+                new_account_balance: Amount::ZERO,
+                new_state_root: self.ledger.state_merkle_root(),
+                message: format!(
+                    "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                ),
+            };
+            let _ = self.send_rpc_reply_budgeted(src, &resp);
             return Ok(Flow::Continue);
         }
         self.submit_contract_op(src, &req)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stealth_outputs_since_response(
+    data_dir: &Path,
+    ledger: &PersistentLedger,
+    stealth_extra_candidates: &StealthExtraCandidates,
+    stealth_memos: &BTreeMap<Address, Vec<u8>>,
+    stealth_v3_meta: &StealthV3Meta,
+    from_seq: u64,
+    view_tag_filter: Option<u8>,
+    max_items: u16,
+) -> NodeRpcResponse {
+    let page = match xcr_ledger_executor::stealth_outputs_since(
+        data_dir,
+        from_seq,
+        view_tag_filter,
+        max_items,
+        |addr| {
+            ledger
+                .stealth_utxos
+                .get(addr)
+                .is_some_and(|amt| !amt.is_zero())
+        },
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return NodeRpcResponse::Error(format!("failed reading stealth outputs: {err}"));
+        }
+    };
+    let mut outputs = Vec::with_capacity(page.items.len());
+    for entry in page.items {
+        let Some(&amount) = ledger
+            .stealth_utxos
+            .get(&entry.one_time_address)
+            .filter(|amt| !amt.is_zero())
+        else {
+            continue;
+        };
+        let encrypted_memo = stealth_extra_candidates
+            .get(&entry.one_time_address)
+            .and_then(|extras| {
+                extras.iter().find_map(|((e, v, c), memo)| {
+                    (*e == entry.ephemeral_pub
+                        && *v == entry.view_tag
+                        && c.as_slice() == entry.kem_ciphertext.as_slice())
+                    .then(|| memo.clone())
+                })
+            })
+            .or_else(|| stealth_memos.get(&entry.one_time_address).cloned())
+            .unwrap_or_default();
+        let v3_key =
+            stealth_v3_meta_key(&entry.ephemeral_pub, entry.view_tag, &entry.kem_ciphertext);
+        let (janus_tag, out_ciphertext) = stealth_v3_meta
+            .get(&(entry.one_time_address, v3_key))
+            .cloned()
+            .unwrap_or(([0u8; 16], Vec::new()));
+        outputs.push((
+            entry.one_time_address,
+            amount,
+            entry.ephemeral_pub,
+            entry.view_tag,
+            encrypted_memo,
+            entry.kem_ciphertext,
+            janus_tag,
+            out_ciphertext,
+        ));
+    }
+    NodeRpcResponse::StealthOutputsSince {
+        outputs,
+        next_seq: page.next_seq.max(from_seq),
+        total_seq: page.total_seq,
+        has_more: page.has_more,
     }
 }

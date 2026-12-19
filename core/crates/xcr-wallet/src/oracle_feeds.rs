@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::Amount;
 use xcr_sdk::{sign_local_currency_payment, sign_price_report};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
@@ -98,7 +98,7 @@ pub fn cli_local_currency_pay(
         &crate::recipient_shield::ShieldTo::both(recipient_str, recipient),
         max_xcr_spend,
     )?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (payer, payer_pubkey, tx_id, signature_bytes) = sign_local_currency_payment(
         &crate::cli_chain(),
         &seed,

@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{sign_held_payment_claim, sign_held_payment_create};
 
 use crate::helpers::decode_hex32_cli;
@@ -68,7 +68,7 @@ pub fn cli_held_payment_create(
         &crate::recipient_shield::ShieldTo::both(recipient_str, recipient),
         amount,
     )?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (sender, sender_pubkey, claim_id, signature_bytes) = sign_held_payment_create(
         &crate::cli_chain(),
         &seed,

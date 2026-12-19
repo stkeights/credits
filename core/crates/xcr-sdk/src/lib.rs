@@ -82,6 +82,7 @@ pub mod shamir;
 pub mod silent_sos;
 pub mod subscription_schedules;
 pub mod subscriptions;
+pub mod terminal_sanitize;
 pub mod vault_ledger;
 pub mod wallet_keys;
 pub mod wallet_notebook;
@@ -147,10 +148,11 @@ pub use burn_receipts::{
 pub use cash_links::{
     CASH_LINK_DEFAULT_EXPIRY_SECS, CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS,
     CASH_LINK_KDF_MEMORY_KIB, CASH_LINK_MAX_KDF_ROUNDS, CASH_LINK_MAX_PIN_BYTES,
-    CASH_LINK_MIN_PIN_CHARS, CASH_LINK_PREFIX, CASH_LINK_SWEEP_EXPIRY, CASH_LINK_URL_PATH,
-    CASH_LINK_VERSION, CashLink, CashLinkError, SignedCashLink, SignedCashLinkClaim,
-    SignedCashLinkSweep, cash_link_address, derive_cash_link_seed, normalize_cash_link_pin,
-    sign_cash_link_claim, sign_cash_link_create, sign_cash_link_sweep,
+    CASH_LINK_MIN_PIN_CHARS, CASH_LINK_PREFIX, CASH_LINK_SWEEP_EXPIRY, CASH_LINK_SWEEP_GRACE_SECS,
+    CASH_LINK_URL_PATH, CASH_LINK_VERSION, CashLink, CashLinkError, SignedCashLink,
+    SignedCashLinkClaim, SignedCashLinkSweep, cash_link_address, derive_cash_link_seed,
+    normalize_cash_link_pin, sign_cash_link_claim, sign_cash_link_create, sign_cash_link_sweep,
+    sign_cash_link_sweep_with_expiry,
 };
 pub use cheques::{
     CHECK_STATUS_CANCELLED, CHECK_STATUS_CASHED, CHECK_STATUS_OPEN, DigitalCheque,
@@ -163,7 +165,8 @@ pub use cold_sign::{
     ColdRequestProgress, ColdReview, ColdReviewRecipient, ColdSignError, ColdSignRequest,
     ColdSignature, ColdTransferRequest, MAX_COLD_CLAIMS, RECIPIENT_NOT_CHECKED, SignedColdClaims,
     SignedColdTransfer, UnsignedColdTransfer, VIEW_KEY_PREFIX, VerifiedColdClaim, cold_memo,
-    derive_cold_payment_output, require_quantum_safe_account, view_key_from_uri, view_key_to_uri,
+    derive_cold_payment_output, fast_transfer_commit_tag, require_quantum_safe_account,
+    view_key_from_uri, view_key_to_uri,
 };
 pub use credscript::{
     CredEvalContext, CredOp, CredScript, CredWitnessItem, decode_witness_stack,
@@ -241,7 +244,8 @@ pub use hex::{
 pub use history::{
     AccountBook, ActivityEntry, EncryptedActivityLog, KIND_FEE_OR_OTHER, KIND_MOVED_IN,
     KIND_MOVED_OUT, KIND_RECEIVED, KIND_SENT, KIND_TO_PRIVATE, MAX_HISTORY_ENTRIES,
-    current_utc_year, format_utc_minute, kind_for_private_payment, tax_csv, utc_date_string,
+    MAX_HISTORY_STR_BYTES, current_utc_year, format_utc_minute, kind_for_private_payment, tax_csv,
+    utc_date_string,
 };
 pub use htlc::{
     generate_htlc_secret, htlc_lock_signing_digest, sign_htlc_lock, verify_htlc_preimage,
@@ -261,11 +265,11 @@ pub use keystore_legacy::{
     encrypt_wallet_seed, is_one_slot_wallet_bytes, seal_legacy_xcrenc01, seal_legacy_xcrenc03,
 };
 pub use keystore_v6::{
-    KEYSTORE_KDF, KeystoreError, ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet,
-    PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole, ZeroizingPassphrase, ZeroizingSeed,
-    is_encrypted_wallet_bytes, is_paired_wallet_bytes, is_wallet_file_bytes,
-    keystore_needs_upgrade, newer_wallet_format, open_any_wallet, open_paired_wallet,
-    open_wallet_bytes, seal_keystore, seal_paired_wallet,
+    KEYSTORE_KDF, KeystoreError, MAX_KDF_WORK_FACTOR, MAX_M_COST_KIB, ONE_SLOT_WALLET_LEN,
+    ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole,
+    ZeroizingPassphrase, ZeroizingSeed, derive_keystore_key_zeroizing, is_encrypted_wallet_bytes,
+    is_paired_wallet_bytes, is_wallet_file_bytes, keystore_needs_upgrade, newer_wallet_format,
+    open_any_wallet, open_paired_wallet, open_wallet_bytes, seal_keystore, seal_paired_wallet,
 };
 pub use lanes::{
     LaneAdvanceError, LanePayTimeError, MAX_LANE_ADVANCE_SEQ, MAX_LANE_ID, check_lane_advance,
@@ -273,7 +277,7 @@ pub use lanes::{
     parallel_lane_pay_v2_digest, sign_lane_advance, sign_parallel_lane_pay,
     sign_parallel_lane_pay_v2, verify_lane_sig,
 };
-pub use light_client::{LightClientError, MobileLightClient};
+pub use light_client::{LightClientError, LightClientVerifier, MobileLightClient};
 pub use metered_cheques::{
     MeterReading, MeteredCash, MeteredCheque, MeteredChequeError, check_metered_cancel,
     check_metered_cash, meter_keypair, meter_reading_digest, metered_cancel_digest,
@@ -388,6 +392,7 @@ pub use subscription_schedules::{
     presign_subscription_schedule, verify_subscription_schedule,
 };
 pub use subscriptions::{SubscriptionBook, SubscriptionMandate};
+pub use terminal_sanitize::sanitize_terminal_text;
 pub use token_payments::{
     converting_payment_digest, sign_converting_payment, sign_token_fee_transfer,
     token_fee_transfer_digest,
@@ -479,8 +484,7 @@ impl CreditWallet {
         initial_vault: Amount,
         vault_timelock_ms: u64,
     ) -> Self {
-        let pq_seed =
-            ZeroizingSeed::new(domain_hash(crate::wallet_keys::PQ_GUARDIAN_TAG, &[&master_seed]).0);
+        let pq_seed = xcr_crypto::wallet_derivation::pq_guardian_seed(&master_seed);
         let eph_hedge_key =
             ZeroizingSeed::new(domain_hash("XCR.WALLET.EPH_HEDGE.V1", &[&master_seed]).0);
 
@@ -515,8 +519,7 @@ impl CreditWallet {
         vault_timelock_ms: u64,
         pq_guardian_root: Hash32,
     ) -> Self {
-        let pq_seed =
-            ZeroizingSeed::new(domain_hash(crate::wallet_keys::PQ_GUARDIAN_TAG, &[&master_seed]).0);
+        let pq_seed = xcr_crypto::wallet_derivation::pq_guardian_seed(&master_seed);
         let eph_hedge_key =
             ZeroizingSeed::new(domain_hash("XCR.WALLET.EPH_HEDGE.V1", &[&master_seed]).0);
 
@@ -632,18 +635,6 @@ impl CreditWallet {
         let commitment = BlindedCommitment::commit(amount, &blinding);
         xcr_secrets::wipe_bytes(&mut blinding);
 
-        let encrypted_receipt = commercial_memo.map(|memo| {
-            let mut view_key = domain_hash("XCR.WALLET.VIEW_KEY.V2", &[&memo_key]).0;
-            let mut nonce = [0u8; 16];
-            nonce.copy_from_slice(&eph_seed[..16]);
-            let receipt = EncryptedIso20022Receipt::encrypt(&memo, &view_key, nonce);
-            xcr_secrets::wipe_bytes(&mut view_key);
-            xcr_secrets::wipe_bytes(&mut nonce);
-            receipt
-        });
-        xcr_secrets::wipe_bytes(&mut memo_key);
-        xcr_secrets::wipe_bytes(&mut eph_seed);
-
         let tx_nonce = self.account.nonce;
         let kind = TransactionKind::FastTransfer {
             from: self.account_address(),
@@ -658,12 +649,23 @@ impl CreditWallet {
         let (id, sig) = wallet_keys::sign_fast_transfer(chain, &mut self.account_signer, &kind);
         self.account.nonce = self.account.nonce.saturating_add(1);
 
+        let encrypted_receipt = commercial_memo.and_then(|memo| {
+            let mut view_key = domain_hash("XCR.WALLET.VIEW_KEY.V2", &[&memo_key]).0;
+            let mut nonce = [0u8; 16];
+            nonce.copy_from_slice(&eph_seed[..16]);
+            let mut aad = [0u8; 64];
+            aad[..32].copy_from_slice(id.as_bytes());
+            aad[32..].copy_from_slice(commitment.0.as_bytes());
+            let receipt = EncryptedIso20022Receipt::encrypt(&memo, &view_key, nonce, &aad);
+            xcr_secrets::wipe_bytes(&mut view_key);
+            xcr_secrets::wipe_bytes(&mut nonce);
+            receipt
+        });
+        xcr_secrets::wipe_bytes(&mut memo_key);
+        xcr_secrets::wipe_bytes(&mut eph_seed);
+
         PreparedPayment {
-            transaction: Transaction {
-                id,
-                kind,
-                signature_bytes: sig,
-            },
+            transaction: Transaction::new(id, kind, sig),
             stealth_output,
             commitment,
             encrypted_receipt,

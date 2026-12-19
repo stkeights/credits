@@ -173,7 +173,7 @@ pub fn run(
         } => {
             let seed = need_seed(ctx)?;
             let paid = pay_with_receipt(
-                &seed,
+                seed.as_bytes(),
                 &PayWithReceipt {
                     to: &to,
                     amount,
@@ -198,13 +198,17 @@ pub fn run(
         MerchantAction::SaveTravelProfile(mut party) => {
             let seed = need_seed(ctx)?;
             party.tidy();
-            let path = travel_profile_path(ctx.dir, &seed);
+            let path = travel_profile_path(ctx.dir, seed.as_bytes());
+            let mut party_bytes = party_to_bytes(&party);
+            let mut seal_entropy = xcr_crypto::os_random_32();
             let sealed = seal_for_wallet(
-                &seed,
+                seed.as_bytes(),
                 TRAVEL_PROFILE_PURPOSE,
-                &party_to_bytes(&party),
-                xcr_crypto::os_random_32(),
+                &party_bytes,
+                seal_entropy,
             );
+            xcr_sdk::wipe_bytes(&mut seal_entropy);
+            xcr_sdk::zeroize_vec(&mut party_bytes);
             write_private(&path, &sealed).map_err(|e| e.to_string())?;
             view.travel_profile = Some(*party);
             Ok(String::from(
@@ -213,29 +217,44 @@ pub fn run(
         }
         MerchantAction::ForgetTravelProfile => {
             let seed = need_seed(ctx)?;
-            let _ = fs::remove_file(travel_profile_path(ctx.dir, &seed));
+            let _ = fs::remove_file(travel_profile_path(ctx.dir, seed.as_bytes()));
             view.travel_profile = None;
             Ok(String::from("Forgotten."))
         }
         MerchantAction::Refresh => {
             let seed = need_seed(ctx)?;
-            view.travel_profile = load_travel_profile(ctx.dir, &seed);
-            let book = ReceiptBook::load(&receipt_book_path(ctx.dir, &seed, ctx.network), &seed);
+            view.travel_profile = load_travel_profile(ctx.dir, seed.as_bytes());
+            let book = ReceiptBook::load(
+                &receipt_book_path(ctx.dir, seed.as_bytes(), ctx.network),
+                seed.as_bytes(),
+            )
+            .map_err(|e| format!("Couldn't open the receipt book: {e}"))?;
             view.receipts = book.rows();
             Ok(String::new())
         }
         MerchantAction::AcceptReceipt { code } => {
             let seed = need_seed(ctx)?;
-            let path = receipt_book_path(ctx.dir, &seed, ctx.network);
-            let row = accept_receipt(&seed, &code, &path, ctx.now_unix, ctx.node)?;
-            view.receipts = ReceiptBook::load(&path, &seed).rows();
+            let path = receipt_book_path(ctx.dir, seed.as_bytes(), ctx.network);
+            let row = accept_receipt(seed.as_bytes(), &code, &path, ctx.now_unix, ctx.node)?;
+            view.receipts = ReceiptBook::load(&path, seed.as_bytes())
+                .map_err(|e| format!("Couldn't open the receipt book: {e}"))?
+                .rows();
             Ok(accepted_message(&row))
         }
         MerchantAction::Refund { receipt, amount } => {
             let seed = need_seed(ctx)?;
-            let path = receipt_book_path(ctx.dir, &seed, ctx.network);
-            let msg = refund_receipt(&seed, &path, &receipt, amount, ctx.now_unix, ctx.node)?;
-            view.receipts = ReceiptBook::load(&path, &seed).rows();
+            let path = receipt_book_path(ctx.dir, seed.as_bytes(), ctx.network);
+            let msg = refund_receipt(
+                seed.as_bytes(),
+                &path,
+                &receipt,
+                amount,
+                ctx.now_unix,
+                ctx.node,
+            )?;
+            view.receipts = ReceiptBook::load(&path, seed.as_bytes())
+                .map_err(|e| format!("Couldn't open the receipt book: {e}"))?
+                .rows();
             Ok(msg)
         }
         MerchantAction::CheckReserves {
@@ -257,8 +276,9 @@ pub fn run(
     }
 }
 
-pub(super) fn need_seed(ctx: &MerchantCtx<'_>) -> Result<[u8; 32], String> {
+pub(super) fn need_seed(ctx: &MerchantCtx<'_>) -> Result<xcr_sdk::ZeroizingSeed, String> {
     ctx.seed
+        .map(xcr_sdk::ZeroizingSeed::new)
         .ok_or_else(|| String::from("Unlock your wallet first."))
 }
 

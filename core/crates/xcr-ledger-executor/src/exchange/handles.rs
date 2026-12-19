@@ -34,13 +34,16 @@
 
 //! Freeing the handles of abandoned wallets at a seal (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
 //! The handle requests themselves (register, transfer, release, resolve) are sealed operations
-//! in `xcr-request-handlers/src/handles.rs`.
+//! in `xcr-state-transition/src/handles.rs`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Abandoned-handle sweep cadence (`HANDLE_SWEEP_EVERY_EPOCHS`), batch
+//!   cap, and deterministic release ordering run at epoch seals; unilateral edits fork Mainnet.
+//!   Pure frozen sweep rules now delegate to `xcr_state_transition::handle_sweep` in `xcr-protocol`.
 
 use super::*;
 
-/// How often, in epochs, a seal looks for handles to free: once a day. A handle is freed at the
-/// first such seal after its wallet's dormancy and grace periods have both run out.
-pub const HANDLE_SWEEP_EVERY_EPOCHS: u64 = 1_440;
+pub use xcr_state_transition::handle_sweep::HANDLE_SWEEP_EVERY_EPOCHS;
 
 /// Frees the handles of abandoned wallets ([`PersistentLedger::abandoned_handles`]) at the seal
 /// that moves the network to `next_epoch`, at the seal's own time. Called by every node applying
@@ -52,26 +55,14 @@ pub fn release_abandoned_handles_at_epoch(
     next_epoch: u64,
     seal_time_unix: u64,
 ) -> io::Result<Vec<String>> {
-    if !rules.handle_expiry.is_on() || !next_epoch.is_multiple_of(HANDLE_SWEEP_EVERY_EPOCHS) {
-        return Ok(Vec::new());
-    }
-    let due = ledger.abandoned_handles_with_dust(
+    let sweep = xcr_state_transition::handle_sweep::build_abandoned_handle_release_records(
+        rules,
+        ledger,
         next_epoch,
         seal_time_unix,
-        rules.handle_expiry.total_epochs(),
-        rules.state_hygiene.dust_handle_max_dormancy_epochs,
     );
-    for name in &due {
-        let tx_id = xcr_crypto::domain_hash(
-            "XCR.HANDLE.FREED.V1",
-            &[name.as_bytes(), &next_epoch.to_le_bytes()],
-        );
-        ledger.append_nosync(WalRecord::ReleaseHandle {
-            tx_id,
-            name: name.clone(),
-            account_updates: Vec::new(),
-            fee_burned: Amount::ZERO,
-        })?;
+    for record in sweep.records {
+        ledger.append_nosync(record)?;
     }
-    Ok(due)
+    Ok(sweep.freed_names)
 }

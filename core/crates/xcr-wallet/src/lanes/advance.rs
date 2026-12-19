@@ -37,7 +37,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::Amount;
 use xcr_sdk::sign_lane_advance;
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
@@ -53,7 +53,7 @@ pub fn cli_lane_advance(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (sender, sender_pubkey, tx_id, signature_bytes) =
         sign_lane_advance(&crate::cli_chain(), &seed, lane_id, new_seq, fee)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

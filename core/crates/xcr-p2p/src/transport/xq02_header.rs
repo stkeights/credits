@@ -33,44 +33,10 @@
 // ============================================================================================== //
 
 //! The `XQ02` packet header and its encoding.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: The frozen pure `XQ02` magic bytes, packet flags, and little-endian
+//!   header codec live in `xcr_wire_protocol::transport_frame` and are re-exported here.
 
-use crate::WireFrame;
-use crate::transport::{FLAG_DATAGRAM_1RTT, HEADER_LEN, QUIC_UDP_MAGIC};
-
-#[inline]
-pub(crate) fn write_quic_header(out: &mut Vec<u8>, connection_id: u64, packet_number: u64) {
-    out.extend_from_slice(&QUIC_UDP_MAGIC);
-    out.push(FLAG_DATAGRAM_1RTT);
-    out.extend_from_slice(&connection_id.to_le_bytes());
-    out.extend_from_slice(&packet_number.to_le_bytes());
-}
-
-/// Decoded UDP transport packet: one frame behind the `XQ02` header.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Xq02Header {
-    pub connection_id: u64,
-    pub packet_number: u64,
-    pub frame: WireFrame,
-}
-
-impl Xq02Header {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + 18 + self.frame.payload.len());
-        write_quic_header(&mut out, self.connection_id, self.packet_number);
-        WireFrame::encode_raw_into(self.frame.channel, &self.frame.payload, &mut out);
-        out
-    }
-
-    /// Parses one packet. Any packet type but the 1-RTT datagram (the retired reliable,
-    /// acknowledgement-only and selective-ACK types among them) is refused.
-    pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < HEADER_LEN || raw[0..4] != QUIC_UDP_MAGIC || raw[4] != FLAG_DATAGRAM_1RTT {
-            return None;
-        }
-        Some(Self {
-            connection_id: u64::from_le_bytes(raw[5..13].try_into().ok()?),
-            packet_number: u64::from_le_bytes(raw[13..21].try_into().ok()?),
-            frame: WireFrame::decode(&raw[HEADER_LEN..])?,
-        })
-    }
-}
+pub use xcr_wire_protocol::transport_frame::Xq02Header;
+pub(crate) use xcr_wire_protocol::transport_frame::write_quic_header;

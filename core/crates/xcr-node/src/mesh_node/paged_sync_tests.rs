@@ -270,8 +270,8 @@ fn served_pages_cover_the_snapshot_exactly() {
 fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_limit() {
     use xcr_consensus::{SealCertificate, SealPrecommit, SealVoteKind, seal_vote_signing_bytes};
     use xcr_epoch_kernel::seal::{
-        SupplyBeforeSeal, committee_root, seal_body_digest, seal_body_digest_v2, seal_header_id,
-        seal_outcome, verify_seal_shares,
+        SupplyBeforeSeal, committee_root, seal_header, seal_header_id, seal_outcome,
+        verify_seal_shares,
     };
     use xcr_epoch_kernel::seal_chain::ChainTip;
 
@@ -316,29 +316,19 @@ fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_l
         &verified0,
         SecurityEndurancePool::default(),
     );
-    let body0 = if outcome0.uses_supply_line_body_v2 {
-        seal_body_digest_v2(
-            &[],
-            &SealReserves::default(),
-            Amount::ZERO,
-            &shares,
-            outcome0.trailing_fee_ems_after_bits,
-        )
-    } else {
-        seal_body_digest(&[], &SealReserves::default(), Amount::ZERO, &shares)
-    };
     let seats0 = SealLink::seats_of(&outcome0.next_committee);
     assert_eq!(seats0.len(), 16, "all 16 validators elected into committee");
-    let header0 = SealHeader {
-        epoch: EpochId(0),
-        epoch_seed: epoch0_seed,
-        prev_seal_id: Hash32::ZERO,
-        time_unix: 1_700_000_000,
-        body_digest: body0,
-        next_epoch_seed: outcome0.next_epoch_seed,
-        next_committee_root: committee_root(&outcome0.next_committee),
-        endurance_after: outcome0.endurance_after.balance,
-    };
+    let header0 = seal_header(
+        EpochId(0),
+        &epoch0_seed,
+        &Hash32::ZERO,
+        1_700_000_000,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &shares,
+        &outcome0,
+    );
     let mut links = vec![SealLink {
         header: header0,
         proof: SealProof::Genesis(shares),
@@ -366,9 +356,11 @@ fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_l
             prev_seal_id: prev_id,
             time_unix: cur_time,
             body_digest: Hash32::from_bytes([0x55; 32]),
+            cumulative_ponc_work: outcome0.epoch_verified_work_u128,
             next_epoch_seed: next_seed,
             next_committee_root: committee_root(&next_comm),
             endurance_after: outcome0.endurance_after.balance,
+            ..SealHeader::default()
         };
         let seal_id = seal_header_id(&chain, &header);
         let reported_unix = rules

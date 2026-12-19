@@ -56,7 +56,7 @@ fn fresh_dir(name: &str) -> PathBuf {
 fn settlement(epoch: u64, payees: u8) -> WalRecord {
     WalRecord::RecordEpochSettlement {
         epoch: EpochId(epoch),
-        minted_emission: Amount::from_credits(u64::from(payees) + 1).unwrap(),
+        minted_emission: Amount::from_credits(u128::from(payees) + 1).unwrap(),
         worker_fees: Amount::ZERO,
         burned_fees: Amount::ZERO,
         payouts: (0..payees)
@@ -86,7 +86,7 @@ fn write_wal(path: &Path, records: &[WalRecord]) -> (Vec<u8>, Vec<u64>, Vec<Hash
 }
 
 fn records(count: u64) -> Vec<WalRecord> {
-    (0..count).map(|e| settlement(e, (e % 4) as u8)).collect()
+    (1..=count).map(|e| settlement(e, (e % 4) as u8)).collect()
 }
 
 fn assert_refused_untouched(path: &Path, damaged: &[u8], what: &str) -> io::Error {
@@ -262,5 +262,82 @@ fn cut_wal_at_damage_leaves_healthy_and_torn_logs_alone() {
         })
         .count();
     assert_eq!(copies, 0, "no copy is made when nothing is cut");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression lock for `WAL Audit C-2`: a corrupted region larger than `SCAN_WINDOW_BYTES` (1 MiB)
+/// containing forged header bytes inside the first window (triggering candidate seeks) MUST NOT
+/// shift the window reader's file offset, silently truncate valid frames, or loop.
+#[test]
+fn find_intact_frame_survives_false_positive_headers_across_1mib_window_c2() {
+    let dir = fresh_dir("c2_seek");
+    let recs = records(5);
+    let (full, ends, _) = write_wal(&dir.join("full.wal"), &recs);
+
+    // Keep records 1..=2 intact, insert >1.1 MiB of corruption (with forged seq=3 headers inside
+    // the first 1 MiB window that pass cheap header checks and trigger candidate seeks), then
+    // append intact records 3..=5.
+    let split = ends[1] as usize;
+    let gap_len: usize = (1 << 20) + 128 * 1024;
+    let mut damaged = Vec::with_capacity(full.len() + gap_len);
+    damaged.extend_from_slice(&full[..split]);
+
+    let mut gap = vec![0xA5u8; gap_len];
+    // Plant multiple false-positive headers (`seq = 3`, `payload_len = 64`, `tag = 1`) in window 0
+    // so `reader.seek(...)` runs repeatedly inside the first 1 MiB window before the real intact
+    // frame at `split + gap_len` is reached in window 1.
+    for pos in [64usize, 4096, 250_000, 900_000] {
+        gap[pos..pos + 8].copy_from_slice(&3u64.to_le_bytes());
+        gap[pos + 8..pos + 12].copy_from_slice(&64u32.to_le_bytes());
+        gap[pos + 12] = 1;
+    }
+    damaged.extend_from_slice(&gap);
+    let expected_intact_offset = damaged.len() as u64;
+    damaged.extend_from_slice(&full[split..]);
+
+    let case = dir.join("case.wal");
+    let err = assert_refused_untouched(&case, &damaged, "C-2 cross-window seek safety");
+    assert!(
+        err.to_string()
+            .contains(&format!("byte offset {expected_intact_offset}")),
+        "expected intact frame at {expected_intact_offset}, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("seq 3"),
+        "expected intact seq 3, got: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression lock for `WAL Audit H-6`: when an unverified corrupted region exceeds the scan cap
+/// without locating an intact frame inside the bound, recovery MUST fail closed (`InvalidData`)
+/// rather than silently truncating bytes past the scan horizon.
+#[test]
+fn walk_wal_scan_cap_fails_closed_without_truncating_h6() {
+    let dir = fresh_dir("h6_cap");
+    let (full, ends, _) = write_wal(&dir.join("full.wal"), &records(2));
+    let mut damaged = full[..ends[0] as usize].to_vec();
+    damaged.extend(vec![0xEEu8; 32 * 1024]);
+    let case = dir.join("case.wal");
+    fs::write(&case, &damaged).unwrap();
+
+    let file = fs::File::open(&case).unwrap();
+    let err =
+        match crate::wal_damage::walk_wal_with_scan_cap(&file, damaged.len() as u64, 4096, |_| {
+            Ok(())
+        }) {
+            Ok(_) => panic!("scan exceeding cap must fail closed"),
+            Err(e) => e,
+        };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("exceeded maximum scan bound"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read(&case).unwrap().len(),
+        damaged.len(),
+        "file must remain untouched"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

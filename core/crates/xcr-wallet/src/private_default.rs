@@ -46,7 +46,6 @@
 //! A target of 0 turns auto-shield off. The target is kept beside the wallet
 //! (`<wallet>.pooltarget`).
 
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -54,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, sign_parallel_lane_pay};
 use xcr_stark_circuits::pool_tx::SHIELDED_ADDRESS_PREFIX;
 
@@ -62,9 +61,10 @@ use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::pq_wallet::{
     build_spend_tx, cli_pool_scan, cli_pool_shield, consolidate_until_covered, submit,
 };
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 use crate::{
     WalletFile, cli_free_transfer_with_seed, cli_get_balance, cli_get_status, cli_network,
-    cli_sidecar_path, load_wallet_seed,
+    cli_sidecar_path,
 };
 
 /// Said once, before a payment that goes public because the pool does not take deposits yet.
@@ -156,12 +156,16 @@ pub fn pool_target_path(wallet_path: &Path) -> PathBuf {
 /// The private-balance target the user set, in bits; `None` for the default (the Account's
 /// daily limit).
 pub fn load_pool_target(wallet_path: &Path) -> io::Result<Option<Amount>> {
-    match fs::read_to_string(pool_target_path(wallet_path)) {
-        Ok(text) => text
-            .trim()
-            .parse::<u64>()
-            .map(|bits| Some(Amount::from_bits(bits)))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unreadable pool target")),
+    match xcr_sdk::owner_only::read_owner_only_file(&pool_target_path(wallet_path)) {
+        Ok(raw) => {
+            let text = String::from_utf8(raw).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "unreadable pool target")
+            })?;
+            text.trim()
+                .parse::<u128>()
+                .map(|bits| Some(Amount::from_bits(bits)))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unreadable pool target"))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -173,6 +177,28 @@ pub fn save_pool_target(wallet_path: &Path, target: Amount) -> io::Result<()> {
         &pool_target_path(wallet_path),
         format!("{}\n", target.bits()).as_bytes(),
     )
+}
+
+/// Loads the private-balance target for an unlocked `WalletFile`.
+/// Under a duress decoy PIN (`SlotRole::Decoy`), returns `Ok(None)` without reading the real
+/// wallet's `<wallet>.pooltarget` sidecar.
+pub fn cli_load_pool_target(wallet_path: &WalletFile) -> io::Result<Option<Amount>> {
+    let (_seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    if role.is_decoy() {
+        return Ok(None);
+    }
+    load_pool_target(wallet_path.path())
+}
+
+/// Sets the private-balance target for an unlocked `WalletFile`.
+/// Under a duress decoy PIN (`SlotRole::Decoy`), succeeds without modifying the real wallet's
+/// `<wallet>.pooltarget` sidecar.
+pub fn cli_save_pool_target(wallet_path: &WalletFile, target: Amount) -> io::Result<()> {
+    let (_seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    if role.is_decoy() {
+        return Ok(());
+    }
+    save_pool_target(wallet_path.path(), target)
 }
 
 /// How much one auto-shield deposit moves (fee included), or `None` when there is nothing
@@ -229,7 +255,12 @@ pub fn cli_auto_shield(
     if !cli_pool_deposits_open(node_addr)? {
         return Ok(AutoShield::PoolClosed);
     }
-    let target = load_pool_target(wallet_path)?;
+    let (_seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let target = if role.is_decoy() {
+        None
+    } else {
+        load_pool_target(wallet_path)?
+    };
     if target.is_some_and(|t| t.is_zero()) {
         return Ok(AutoShield::Off);
     }
@@ -322,6 +353,7 @@ fn parse_public_account_target<'a>(
 fn pay_public_account_direct(
     wallet_path: &WalletFile,
     seed: &[u8; 32],
+    record_history: bool,
     recipient_text: &str,
     target_addr: Address,
     shield_to: &crate::recipient_shield::ShieldTo<'_>,
@@ -346,14 +378,16 @@ fn pay_public_account_direct(
         } = &free_resp
         {
             crate::recipient_shield::remember_paid(seed, shield_to);
-            EncryptedActivityLog::append_and_persist(
-                &cli_sidecar_path(wallet_path, "history"),
-                seed,
-                "sent",
-                amount,
-                contract_id.to_hex(),
-                memo,
-            );
+            if record_history {
+                EncryptedActivityLog::append_and_persist(
+                    &cli_sidecar_path(wallet_path, "history"),
+                    seed,
+                    "sent",
+                    amount,
+                    contract_id.to_hex(),
+                    memo,
+                );
+            }
         }
         // NEVER fall through to ParallelLanePay after signing & submitting a FreeDailyTransfer,
         // because an untrusted RPC could broadcast the free transfer while returning rejected.
@@ -390,7 +424,7 @@ fn pay_public_account_direct(
             "unexpected GetDeedsAndEndorsements reply",
         ));
     };
-    let lane_fee = Amount::from_bits(fee.bits().max(MIN_BASE_FEE_BITS));
+    let lane_fee = Amount::from_bits(fee.bits().max(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS));
     let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::cli_chain(),
         seed,
@@ -423,14 +457,16 @@ fn pay_public_account_direct(
     } = &lane_resp
     {
         crate::recipient_shield::remember_paid(seed, shield_to);
-        EncryptedActivityLog::append_and_persist(
-            &cli_sidecar_path(wallet_path, "history"),
-            seed,
-            "sent",
-            amount,
-            contract_id.to_hex(),
-            memo,
-        );
+        if record_history {
+            EncryptedActivityLog::append_and_persist(
+                &cli_sidecar_path(wallet_path, "history"),
+                seed,
+                "sent",
+                amount,
+                contract_id.to_hex(),
+                memo,
+            );
+        }
     }
     Ok(lane_resp)
 }
@@ -452,17 +488,18 @@ pub fn cli_pay(
         if let Some((target_addr, rcpt_text, final_amount, final_memo)) =
             parse_public_account_target(to, amount, memo)?
         {
-            let seed = load_wallet_seed(wallet_path)?;
+            let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
             let shield_to = crate::recipient_shield::ShieldTo {
                 text: Some(to.trim()),
                 private: None,
                 address: Some(target_addr),
             };
-            crate::recipient_shield::gate(&seed, &shield_to, final_amount)?;
+            crate::recipient_shield::gate(seed.as_bytes(), &shield_to, final_amount)?;
             let started = Instant::now();
             let answer = pay_public_account_direct(
                 wallet_path,
-                &seed,
+                seed.as_bytes(),
+                !role.is_decoy(),
                 &rcpt_text,
                 target_addr,
                 &shield_to,
@@ -494,18 +531,19 @@ pub fn cli_pay(
             confirmed_in: started.elapsed(),
         });
     }
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let shield_to = crate::recipient_shield::ShieldTo::text(to);
-    crate::recipient_shield::gate(&seed, &shield_to, amount)?;
+    crate::recipient_shield::gate(seed.as_bytes(), &shield_to, amount)?;
     let shield = cli_auto_shield(wallet_path, fee, node_addr)?;
-    if let AutoShield::Shielded {
-        amount: shielded_amt,
-        tx_id,
-    } = &shield
+    if !role.is_decoy()
+        && let AutoShield::Shielded {
+            amount: shielded_amt,
+            tx_id,
+        } = &shield
     {
         EncryptedActivityLog::append_and_persist(
             &cli_sidecar_path(wallet_path, "history"),
-            &seed,
+            seed.as_bytes(),
             xcr_sdk::KIND_TO_PRIVATE,
             *shielded_amt,
             tx_id.to_hex(),
@@ -542,15 +580,17 @@ pub fn cli_pay(
         ..
     } = &answer
     {
-        crate::recipient_shield::remember_paid(&seed, &shield_to);
-        EncryptedActivityLog::append_and_persist(
-            &cli_sidecar_path(wallet_path, "history"),
-            &seed,
-            xcr_sdk::KIND_SENT,
-            amount,
-            contract_id.to_hex(),
-            memo,
-        );
+        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to);
+        if !role.is_decoy() {
+            EncryptedActivityLog::append_and_persist(
+                &cli_sidecar_path(wallet_path, "history"),
+                seed.as_bytes(),
+                xcr_sdk::KIND_SENT,
+                amount,
+                contract_id.to_hex(),
+                memo,
+            );
+        }
     }
     Ok(PaySent {
         route,
@@ -563,6 +603,7 @@ pub fn cli_pay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const SHIELDED: &str = "address/shielded:00";
     const PUBLIC: &str = "xcr:stealth:00";
@@ -594,9 +635,8 @@ mod tests {
                 why: Some(PUBLIC_UNTIL_POOL_OPENS)
             })
         );
-        // Mainnet takes no deposits at genesis, so its payments stay public there; the
-        // practice network and devnets take them.
-        assert!(!pool_deposits_open(NetworkProfile::Mainnet, EpochId(0)));
+        // Both Mainnet and devnets take shielded-pool deposits from genesis.
+        assert!(pool_deposits_open(NetworkProfile::Mainnet, EpochId(0)));
         assert!(pool_deposits_open(NetworkProfile::LocalDevnet, EpochId(0)));
     }
 
@@ -718,7 +758,7 @@ mod tests {
                             message: "accepted".to_owned(),
                         }
                     }
-                    NodeRpcRequest::AnnounceStealthOutputV2 { .. } => {
+                    NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
                         NodeRpcResponse::AckStealthAnnounce
                     }
                     other => panic!("unexpected RPC in cli_pay routing test: {other:?}"),
@@ -731,7 +771,7 @@ mod tests {
             if let Ok((src, pkt)) = server.recv_packet()
                 && matches!(
                     NodeRpcRequest::decode(&pkt.frame.payload),
-                    Some(NodeRpcRequest::AnnounceStealthOutputV2 { .. })
+                    Some(NodeRpcRequest::AnnounceStealthOutputV3 { .. })
                 )
             {
                 let _ = server.send_1rtt_raw(

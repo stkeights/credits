@@ -155,15 +155,15 @@ const MAINNET: [(&str, &str); 13] = [
     ),
     (
         "stealth URI sha256",
-        "6213fa1a17b1c0400c1fee92192dd8b3167582a29b9903b644abf0e3c5de586c",
+        "ff5d20b31c111ddd9537573690b7aabe2f1815520d5d7f9798942d0ec4eba235",
     ),
     (
         "stealth view key URI sha256",
-        "48b63bfd4043bf79d63045ce99544a6f50f5e1b71809e1ec04d1c0a5e01483ec",
+        "8463ea08a20d2186714f90ad0cfd3112484e48a0398cab21c688a246cf9cc7b5",
     ),
     (
         "guardian (WOTS+) root",
-        "e8fd805515ad1f91e2cdf97afb87d26577d4daa8b9b4188eacf1dc3f62492184",
+        "34e4d8634dc591d4ce944db99ca68fd0730822c7aacdf9a8174d1c8bb1f874d2",
     ),
     (
         "escape (FORS) root",
@@ -211,15 +211,15 @@ const PRACTICE: [(&str, &str); 13] = [
     ),
     (
         "stealth URI sha256",
-        "41d35f37bf50e427852fbffbbca8bb4b977364fd84c70835c05b80af8fa88831",
+        "60583d0100e8933a34165b05f8d372ba6d2bf092b99fbc5523023aea99a63509",
     ),
     (
         "stealth view key URI sha256",
-        "24542a39174f5eee1a65a783351f8b66c94b684bfe453805d9e839831bd64aa0",
+        "ee3e60d89796bf3259931f1a459871c39418e1e145f86347383a0aa2202159a4",
     ),
     (
         "guardian (WOTS+) root",
-        "ac12730fdb5686aa8997d256f2b80ed74ac93ce9ff86332c2d898af7940bc4fc",
+        "59185cc5a4465623a3e5d423b51f106c0855a405f9c23ff08f9551f6d85e1b70",
     ),
     (
         "escape (FORS) root",

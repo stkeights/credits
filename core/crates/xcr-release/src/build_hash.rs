@@ -35,111 +35,22 @@
 //! The build hash of a release file: its SHA-256 as it was built, before any Authenticode
 //! signature was added (`docs/REPRODUCIBLE_BUILDS.md`).
 //!
-//! Independent builders rebuild a release in the locked environment of `contrib/repro/` and sign
-//! the SHA-256 of every file they get. Windows executables are then signed with the project's
-//! Authenticode certificate, which changes their bytes: the signature is appended at an 8-byte
-//! boundary, a header entry points at it, and the PE checksum is rewritten. A signature can't be
-//! reproduced, so reproducibility is defined on the file before signing, and [`unsigned_form`]
-//! takes a signed file back to that form. `contrib/repro/build-inside.sh` leaves every built
-//! `.exe` with a zero checksum and a length that is a multiple of 8, so the unsigned build and
-//! the same build signed and then stripped are byte-for-byte equal.
+//! Frozen pure logic lives in `xcr_wire_protocol::release_wire`; this module re-exports it for
+//! `xcr-core` callers.
 //!
-//! `contrib/repro/strip-authenticode.py` does the same in a few lines of standard-library Python,
-//! for anyone who wants to check a release without running a program this project built.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[UPGRADE-ABI-FROZEN]`: Reproducible-build SHA-256 hashing and PE Authenticode stripping
+//!   (`unsigned_form`) define the build hash signed in manifests and miner signals; altering it breaks verification.
 
-use std::borrow::Cow;
-
-use xcr_crypto::sha256;
-
-/// Why a file that looks like a PE executable can't be put in its unsigned form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnsignedFormError {
-    /// The optional header is neither PE32 nor PE32+, or is cut short.
-    BadHeader,
-    /// The certificate table is not the last thing in the file, is not 8-byte aligned, or
-    /// overlaps the headers: not a signature `signtool` would have added.
-    UnexpectedCertificateTable,
-}
-
-impl std::fmt::Display for UnsignedFormError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::BadHeader => "the file's PE header is damaged or of an unknown kind",
-            Self::UnexpectedCertificateTable => {
-                "the file's certificate table is not at its end, so its signature can't be removed"
-            }
-        })
-    }
-}
-
-impl std::error::Error for UnsignedFormError {}
-
-const PE32_MAGIC: u16 = 0x10b;
-const PE32_PLUS_MAGIC: u16 = 0x20b;
-/// Index of the certificate table among the optional header's data directories.
-const SECURITY_DIRECTORY: usize = 4;
-
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
-/// `bytes` without an Authenticode signature, with the PE checksum cleared and padded to a
-/// multiple of 8 bytes. A file that is not a PE executable is returned unchanged, and so is a
-/// built `.exe` from `contrib/repro`, which is already in this form.
-pub fn unsigned_form(bytes: &[u8]) -> Result<Cow<'_, [u8]>, UnsignedFormError> {
-    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let Some(pe) = u32_at(bytes, 60).map(|v| v as usize) else {
-        return Ok(Cow::Borrowed(bytes));
-    };
-    if bytes.get(pe..pe.saturating_add(4)) != Some(b"PE\0\0".as_slice()) {
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let opt = pe + 24;
-    let dirs = match u16_at(bytes, opt).ok_or(UnsignedFormError::BadHeader)? {
-        PE32_MAGIC => opt + 96,
-        PE32_PLUS_MAGIC => opt + 112,
-        _ => return Err(UnsignedFormError::BadHeader),
-    };
-    if bytes.len() < dirs {
-        return Err(UnsignedFormError::BadHeader);
-    }
-    let count = u32_at(bytes, dirs - 4).ok_or(UnsignedFormError::BadHeader)? as usize;
-    let checksum = opt + 64;
-    let mut out = bytes.to_vec();
-    out[checksum..checksum + 4].fill(0);
-    if count > SECURITY_DIRECTORY {
-        let entry = dirs + SECURITY_DIRECTORY * 8;
-        let offset = u32_at(bytes, entry).ok_or(UnsignedFormError::BadHeader)? as usize;
-        let size = u32_at(bytes, entry + 4).ok_or(UnsignedFormError::BadHeader)? as usize;
-        if size != 0 {
-            if !offset.is_multiple_of(8)
-                || offset.checked_add(size) != Some(bytes.len())
-                || offset < entry + 8
-            {
-                return Err(UnsignedFormError::UnexpectedCertificateTable);
-            }
-            out.truncate(offset);
-        }
-        out[entry..entry + 8].fill(0);
-    }
-    out.resize(out.len().next_multiple_of(8), 0);
-    Ok(Cow::Owned(out))
-}
-
-/// The SHA-256 of `bytes` in [`unsigned_form`]: what a release's `SHA256SUMS` lists for it.
-pub fn build_sha256(bytes: &[u8]) -> Result<[u8; 32], UnsignedFormError> {
-    Ok(sha256(&unsigned_form(bytes)?))
-}
+pub use xcr_wire_protocol::release_wire::{UnsignedFormError, build_sha256, unsigned_form};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::sha256;
+
+    const PE32_PLUS_MAGIC: u16 = 0x20b;
+    const SECURITY_DIRECTORY: usize = 4;
 
     /// A minimal PE32+ image as `contrib/repro` leaves it: 0x400 bytes of headers and section,
     /// zero checksum, no certificate table.

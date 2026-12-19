@@ -74,7 +74,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             payouts: Vec::new(),
         })
         .unwrap();
-    for (kp, credits) in [(&akp, 50u64), (&bkp, 50u64), (&zkp, 0u64)] {
+    for (kp, credits) in [(&akp, 50u128), (&bkp, 50u128), (&zkp, 0u128)] {
         ledger
             .append(WalRecord::UpsertAccount {
                 address: kp.address(),
@@ -88,8 +88,8 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
     }
 
     let mut swap_offers = BTreeMap::new();
-    let mut unsettled_fees = 0i64;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let mut unsettled_fees = 0i128;
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let initial_accounted = ledger.total_live_accounted_bits();
 
     // 1. Issue tokens `GOLD` (Alice) and `SILVER` (Bob), post bids and asks, then pay a fee in a token and make a converting payment:
@@ -109,7 +109,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             issuer: gold.issuer,
             issuer_pubkey: gold.issuer_pubkey,
             ticker: gold.ticker,
-            total_supply: gold.total_supply,
+            total_supply: gold.total_supply as u64,
             decimals: gold.decimals,
             fee: gold.fee,
             salt: gold.salt,
@@ -159,7 +159,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
         gold.asset_id,
         false,
         100,
-        10_000,
+        10_000_000_000,
         false,
         fee,
         [3u8; 16],
@@ -227,7 +227,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
         &gold.asset_id,
         10,
         None,
-        100_000,
+        100_000_000_000,
         fee,
         [5u8; 16],
     )
@@ -241,7 +241,7 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
             in_asset_id: gold.asset_id,
             max_in_units: 10,
             out_asset_id: None,
-            min_out_amount_or_units: 100_000,
+            min_out_amount_or_units: 100_000_000_000,
             fee,
             salt: [5u8; 16],
             signature_bytes: br_sig,
@@ -665,7 +665,7 @@ fn lane_balance(ledger: &PersistentLedger, seed: &[u8; 32]) -> Amount {
 /// Runs `req` at seal time `now_unix`: `(accepted, changed anything, message)`.
 fn run_lane_op(
     ledger: &mut PersistentLedger,
-    fees: &mut i64,
+    fees: &mut i128,
     req: &NodeRpcRequest,
     now_unix: u64,
 ) -> (bool, bool, String) {
@@ -689,7 +689,7 @@ fn run_lane_op(
 
 /// Alice's lane payment to Bob signed the first way.
 fn lane_pay_v1(lane_id: u32, lane_seq: u64, amount: Amount) -> NodeRpcRequest {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let recipient = lane_addr(&LANE_BOB_SEED);
     let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::test_chain(),
@@ -721,7 +721,7 @@ fn lane_pay_v2(
     amount: Amount,
     not_before_unix: u64,
 ) -> NodeRpcRequest {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let recipient = lane_addr(&LANE_BOB_SEED);
     let (sender, sender_pubkey, tx_id, signature_bytes) =
         xcr_contracts::lanes::sign_parallel_lane_pay_v2(
@@ -750,7 +750,7 @@ fn lane_pay_v2(
 }
 
 fn lane_advance(seed: &[u8; 32], lane_id: u32, new_seq: u64) -> NodeRpcRequest {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let (sender, sender_pubkey, tx_id, signature_bytes) =
         xcr_contracts::lanes::sign_lane_advance(&crate::test_chain(), seed, lane_id, new_seq, fee)
             .unwrap();
@@ -779,7 +779,7 @@ fn op_id(req: &NodeRpcRequest) -> Hash32 {
 #[test]
 fn a_lane_at_its_last_sequence_number_refuses_a_payment() {
     let (mut ledger, dir) = lane_ledger("overflow");
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let alice = lane_addr(&LANE_ALICE_SEED);
     // No request can bring a lane here (an advance stops at 2^62), so the record is written
     // directly.
@@ -812,9 +812,9 @@ fn a_lane_at_its_last_sequence_number_refuses_a_payment() {
 #[test]
 fn a_not_before_payment_is_refused_early_and_accepted_later() {
     let (mut ledger, dir) = lane_ledger("not_before");
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let one = Amount::from_credits(1).unwrap();
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let pay = lane_pay_v2(5, 0, one, 2_000);
     let root = ledger.state_merkle_root();
 
@@ -839,7 +839,7 @@ fn a_not_before_payment_is_refused_early_and_accepted_later() {
 
     let (accepted, mutated, message) = run_lane_op(&mut ledger, &mut fees, &pay, 2_000);
     assert!(accepted && mutated, "{message}");
-    assert!(ledger.spent_nullifiers.contains(&op_id(&pay)));
+    assert!(!run_lane_op(&mut ledger, &mut fees, &pay, 2_000).1);
     assert_eq!(ledger.lane_nonces[&(lane_addr(&LANE_ALICE_SEED), 5)], 1);
     assert_eq!(
         lane_balance(&ledger, &LANE_BOB_SEED),
@@ -872,7 +872,7 @@ fn a_not_before_payment_is_refused_early_and_accepted_later() {
 #[test]
 fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
     let (mut ledger, dir) = lane_ledger("v2_forged");
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let one = Amount::from_credits(1).unwrap();
     let root = ledger.state_merkle_root();
     let good = lane_pay_v2(5, 0, one, 2_000);
@@ -987,9 +987,9 @@ fn a_not_before_payment_with_a_wrong_digest_or_signature_is_refused() {
 #[test]
 fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     let (mut ledger, dir) = lane_ledger("advance");
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let alice = lane_addr(&LANE_ALICE_SEED);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let initial_accounted = ledger.total_live_accounted_bits();
 
     // A subscription of three payments, one every 100 seconds from 1000.
@@ -1067,7 +1067,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     let (accepted, mutated, message) = run_lane_op(&mut ledger, &mut fees, &advance, 1_050);
     assert!(accepted && mutated, "{message}");
     assert_eq!(ledger.lane_nonces[&(alice, 7)], 3);
-    assert!(ledger.spent_nullifiers.contains(&op_id(&advance)));
+    assert!(!run_lane_op(&mut ledger, &mut fees, &advance, 1_050).1);
     // It costs exactly the fee, taken from the owner.
     assert_eq!(
         lane_balance(&ledger, &LANE_ALICE_SEED),
@@ -1075,7 +1075,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     );
     assert_eq!(
         fees - fees_before,
-        xcr_primitives::FeeSplit::compute(fee).unburned().bits() as i64
+        i128::try_from(xcr_primitives::FeeSplit::compute(fee).unburned().bits()).unwrap()
     );
 
     // The two payments below the new number can never be made, however late it is.
@@ -1083,7 +1083,10 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     for cancelled in &payments[1..] {
         let (accepted, mutated, message) = run_lane_op(&mut ledger, &mut fees, cancelled, 9_000);
         assert!(!accepted && !mutated, "{message}");
-        assert!(message.contains("lane sequence"), "{message}");
+        assert!(
+            message.contains("lane sequence") || message.contains("already settled"),
+            "{message}"
+        );
     }
     assert_eq!(lane_balance(&ledger, &LANE_BOB_SEED), bob_before);
 
@@ -1162,7 +1165,7 @@ fn a_lane_advance_cancels_lower_payments_and_cannot_go_back_or_be_replayed() {
     // Three fees were paid (two payments and the advance) and no money was made or lost.
     assert_eq!(
         initial_accounted,
-        ledger.total_live_accounted_bits() + (ledger.total_burned.bits() as u128) + (fees as u128)
+        ledger.total_live_accounted_bits() + ledger.total_burned.bits() + (fees as u128)
     );
 
     // Replaying the log gives the same state, and so does a compacted log.

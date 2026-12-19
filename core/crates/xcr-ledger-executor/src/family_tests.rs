@@ -44,12 +44,12 @@ use xcr_sdk::{
     family_accounts::sign_family_spend,
 };
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(32 * MIN_BASE_FEE_BITS)
 }
 
 fn ledger_with(tag: &str, seeds: &[[u8; 32]]) -> PersistentLedger {
@@ -60,6 +60,15 @@ fn ledger_with(tag: &str, seeds: &[[u8; 32]]) -> PersistentLedger {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut ledger = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId(1),
+            minted_emission: xcr(50 * seeds.len() as u128),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
     for seed in seeds {
         let kp = xcr_contracts::keys::account_keypair(seed);
         ledger
@@ -76,7 +85,7 @@ fn ledger_with(tag: &str, seeds: &[[u8; 32]]) -> PersistentLedger {
 /// Runs `req` through the node's contract dispatch: `(accepted, changed_state, message)`.
 fn run(ledger: &mut PersistentLedger, req: &NodeRpcRequest) -> (bool, bool, String) {
     let mut offers = BTreeMap::new();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let (resp, changed) =
         crate::contracts::execute_contract_rpc(req, ledger, &mut offers, &mut fees).unwrap();
     match resp {
@@ -102,6 +111,7 @@ fn spend(
         grant,
         to,
         amount,
+        fee(),
         [salt; 16],
     )
     .unwrap();

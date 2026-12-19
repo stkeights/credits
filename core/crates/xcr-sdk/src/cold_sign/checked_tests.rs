@@ -250,7 +250,7 @@ fn a_changed_recipient_or_amount_is_refused() {
     assert_eq!(refused(&r), ColdSignError::AmountMismatch);
     // An amount and fee that overflow.
     let mut r = request.clone();
-    r.transfer.fee = Amount::from_bits(u64::MAX);
+    r.transfer.fee = Amount::from_bits(u128::MAX);
     assert_eq!(refused(&r), ColdSignError::AmountOverflow);
 
     // The fee is in the signed transfer itself: changing it changes what is signed, and the
@@ -287,7 +287,7 @@ fn a_changed_recipient_or_amount_is_refused() {
 fn an_old_request_still_signs_but_says_the_recipient_was_not_checked() {
     let request = cold_request();
     let v1 = request.transfer.to_uri();
-    assert_eq!(v1.len(), 255);
+    assert_eq!(v1.len(), 287);
     let read = scan_request(std::slice::from_ref(&v1));
     assert_eq!(
         read,
@@ -340,7 +340,7 @@ fn network_outputs() -> Vec<(StealthOutput, Amount)> {
                 meta(&MALLORY_SEED)
             };
             let out = derive_stealth_output(&to, &[0xE0 + i; 32]).unwrap().0;
-            (out, Amount::from_chips(100 * (u64::from(i) + 1)).unwrap())
+            (out, Amount::from_chips(100 * (u128::from(i) + 1)).unwrap())
         })
         .collect()
 }
@@ -350,7 +350,7 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
     // Once: the view key crosses to the online device.
     let view_uri = view_key_to_uri(&stealth_view_key(&COLD_SEED));
     assert!(view_uri.starts_with(VIEW_KEY_PREFIX));
-    assert_eq!(view_uri.len(), 9 + 256);
+    assert_eq!(view_uri.len(), 9 + 320);
     let view = view_key_from_uri(&view_uri).unwrap();
     assert_eq!(view.meta_address(), meta(&COLD_SEED));
 
@@ -395,12 +395,12 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
     };
     assert_eq!(signed.request_id(), request.id());
     let reply_parts = signed.to_qr_parts();
-    assert_eq!(reply_parts.len(), 27);
+    assert_eq!(reply_parts.len(), 12);
 
     // Online: collect the parts in any order; every signature is what a node accepts.
-    let spend_pub = view.spend_pub();
+    let spend_schnorr_pk = view.meta_address().spend_schnorr_pk;
     let mut collector =
-        ColdClaimReplyCollector::new(crate::TEST_CHAIN, request.clone(), spend_pub).unwrap();
+        ColdClaimReplyCollector::new(crate::TEST_CHAIN, request.clone(), spend_schnorr_pk).unwrap();
     let mut done = None;
     for p in reply_parts.iter().rev() {
         if let ColdClaimReplyProgress::Complete(v) = collector.add(p).unwrap() {
@@ -410,13 +410,12 @@ fn a_watch_only_device_prepares_claims_and_the_offline_device_signs_them() {
     let verified = done.expect("every part was scanned");
     assert_eq!(verified.len(), 3);
     for v in &verified {
+        let parsed = xcr_crypto::StealthClaim::from_bytes(&v.signature).unwrap();
         assert!(verify_stealth_claim(
             &crate::TEST_CHAIN,
             &v.claim.one_time_address,
             &own_account,
-            &spend_pub,
-            &v.claim.stealth_tweak,
-            &v.signature
+            &parsed,
         ));
     }
     assert_eq!(
@@ -472,7 +471,12 @@ fn claims_into_another_account_or_of_other_payments_are_refused() {
         Err(ColdSignError::NotYourPayment)
     );
     assert_eq!(
-        ColdClaimReplyCollector::new(crate::TEST_CHAIN, not_mine, view.spend_pub()).unwrap_err(),
+        ColdClaimReplyCollector::new(
+            crate::TEST_CHAIN,
+            not_mine,
+            view.meta_address().spend_schnorr_pk,
+        )
+        .unwrap_err(),
         ColdSignError::NotYourPayment
     );
 
@@ -503,8 +507,12 @@ fn claims_into_another_account_or_of_other_payments_are_refused() {
     )
     .unwrap();
     let other_reply = other.sign_offline(&crate::TEST_CHAIN, &COLD_SEED).unwrap();
-    let mut c =
-        ColdClaimReplyCollector::new(crate::TEST_CHAIN, one.clone(), view.spend_pub()).unwrap();
+    let mut c = ColdClaimReplyCollector::new(
+        crate::TEST_CHAIN,
+        one.clone(),
+        view.meta_address().spend_schnorr_pk,
+    )
+    .unwrap();
     assert_eq!(
         c.add(&other_reply.to_qr_parts()[0]),
         Err(ColdSignError::DifferentClaimRequest)

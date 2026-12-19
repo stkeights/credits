@@ -34,6 +34,11 @@
 
 //! Real OS `std::net::UdpSocket` datagram transport (`XQ02`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: `XQ02` 1-RTT datagram framing, `XCR1` outer wire envelope dispatch,
+//!   and `MAX_DATAGRAM_BYTES` MTU rules live in `xcr_wire_protocol::transport_frame` and are
+//!   re-exported/delegated here; breaking edits partition the mesh.
+//!
 //! Every packet is one `XCR1` [`WireFrame`](crate::WireFrame) behind a small header (magic,
 //! packet type, connection id, packet number). There is one packet type, the 1-RTT datagram:
 //! delivery is best effort and whatever must arrive is retried above the transport (gossip
@@ -57,18 +62,17 @@ pub use fragments::*;
 pub use retry_cookie::*;
 pub use xq02_header::*;
 
-/// 4-byte transport header magic (`"XQ02"`). `"XQ01"`, the header with acknowledgement fields,
-/// is retired.
-pub const QUIC_UDP_MAGIC: [u8; 4] = *b"XQ02";
+pub use xcr_wire_protocol::transport_frame::QUIC_UDP_MAGIC;
 
-/// The one packet type: an unacknowledged 1-RTT datagram carrying one frame.
-const FLAG_DATAGRAM_1RTT: u8 = 0x01;
-
-const HEADER_LEN: usize = 21; // 4 magic + 1 packet type + 8 conn_id + 8 pkt_num
+const HEADER_LEN: usize = xcr_wire_protocol::transport_frame::XQ02_HEADER_LEN;
 
 /// Maximum peer sessions tracked concurrently by [`DatagramEndpoint`] before the oldest idle one
 /// is evicted (an unauthenticated one first).
 pub const MAX_TRACKED_PEERS: usize = 4_096;
+
+/// Maximum unauthenticated return-routability cookie entries cached outside `DatagramEndpoint::peers`
+/// so spoofed `XQF2`/`XQR1` UDP probes can never allocate or evict established P2P peer slots.
+pub const MAX_PREAUTH_COOKIES: usize = 2_048;
 
 /// Rotation window (`60s`) for [`StatelessCookieGuard`] return-routability secrets.
 pub const COOKIE_ROTATION_WINDOW: Duration = Duration::from_secs(60);

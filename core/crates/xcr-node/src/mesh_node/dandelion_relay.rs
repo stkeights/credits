@@ -214,6 +214,7 @@ impl NodeState {
     /// Routes a locally originated contract or shielded-pool gossip message through a single
     /// outbound peer when `>= 2` outbound peers are connected, arming a `350 ms` fallback full
     /// broadcast (`SR-21`).
+    #[allow(deprecated)]
     pub(super) fn relay_local_gossip(&mut self, id: Hash32, msg: P2pMessage) {
         let now = Instant::now();
         let outbound = outbound_relay_peers(&self.sessions);
@@ -270,6 +271,7 @@ impl NodeState {
 
     /// Broadcasts any locally originated messages whose `350 ms` single-peer relay window elapsed
     /// without confirmation (`SR-21`).
+    #[allow(deprecated)]
     pub(super) fn flush_private_relay(&mut self, now: Instant) {
         if self.private_relay.is_empty() {
             return;
@@ -293,6 +295,7 @@ impl NodeState {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

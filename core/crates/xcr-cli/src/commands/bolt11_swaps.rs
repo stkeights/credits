@@ -35,7 +35,6 @@
 //! Lightning BOLT-11 swap, Bitcoin P2WSH HTLC script, and non-custodial `swap-maker` commands
 //! (`ln-gen-invoice`, `ln-decode`, `ln-swap-lock`, `btc-htlc-script`, `swap-maker`).
 
-use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -50,8 +49,8 @@ use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
 
-use crate::passphrase_input::PassphraseInput;
-use crate::{CliOpts, fail};
+use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
+use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 /// `xcr-cli ln-gen-invoice`.
 pub(crate) fn cmd_ln_gen_invoice(opts: &CliOpts) {
@@ -93,10 +92,10 @@ pub(crate) fn cmd_ln_decode(opts: &CliOpts) {
     let CliOpts { invoice_id, .. } = opts.clone();
     match cli_decode_bolt11(&invoice_id) {
         Ok(inv) => {
-            println!("Network HRP    : {}", inv.network);
+            println!("Network HRP    : {}", clean_term(&inv.network));
             println!("Amount (msat)  : {:?}", inv.amount_msat);
             println!("Payment Hash   : {}", inv.payment_hash);
-            println!("Description    : {}", inv.description);
+            println!("Description    : {}", clean_term(&inv.description));
             println!("Expiry (secs)  : {}", inv.expiry_secs);
         }
         Err(e) => fail(&format!("ln-decode failed: {e}")),
@@ -145,13 +144,13 @@ pub(crate) fn cmd_ln_swap_lock(opts: &CliOpts) {
                     message,
                 },
             )) => {
-                println!("LN Swap Locked : {accepted} ({message})");
+                println!("LN Swap Locked : {accepted} ({})", clean_term(&message));
                 println!("Escrow ID      : {contract_id}");
                 println!("Payment Hash   : {}", inv.payment_hash);
                 println!("Locked XCR     : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("ln-swap-lock failed: {e}")),
         }
     }
@@ -203,7 +202,7 @@ pub(crate) struct SwapMakerCliArgs {
     pub min_spread_bps: u16,
     pub htlc_timelock_secs: u64,
     pub lnd_rest: Option<String>,
-    pub macaroon_hex: Option<String>,
+    pub macaroon_hex: Option<ZeroizingString>,
     pub macaroon_file: Option<PathBuf>,
     pub max_requests: Option<usize>,
 }
@@ -223,7 +222,7 @@ impl SwapMakerCliArgs {
         let mut min_spread_bps = defaults.min_spread_bps;
         let mut htlc_timelock_secs = defaults.htlc_timelock_secs;
         let mut lnd_rest: Option<String> = None;
-        let mut macaroon_hex: Option<String> = None;
+        let mut macaroon_hex: Option<ZeroizingString> = None;
         let mut macaroon_file: Option<PathBuf> = None;
         let mut max_requests: Option<usize> = None;
 
@@ -327,7 +326,7 @@ impl SwapMakerCliArgs {
                                 })?;
                         }
                         "--lnd-rest" => lnd_rest = Some(val.clone()),
-                        "--macaroon-hex" => macaroon_hex = Some(val.clone()),
+                        "--macaroon-hex" => macaroon_hex = Some(ZeroizingString::new(val.clone())),
                         "--macaroon-file" => macaroon_file = Some(PathBuf::from(val)),
                         "--max-requests" => {
                             max_requests = Some(
@@ -387,14 +386,14 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     let parsed = match SwapMakerCliArgs::parse(&args[1..]) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             return Some(2);
         }
     };
     Some(match run_swap_maker_cli(parsed) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: swap-maker failed: {e}");
+            eprintln!("error: swap-maker failed: {}", clean_term_multiline(&e));
             1
         }
     })
@@ -439,19 +438,31 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
 
     if let Some(host_port) = parsed.lnd_rest {
         let mac_hex = if let Some(ref mf) = parsed.macaroon_file {
-            fs::read_to_string(mf)
+            let raw = xcr_secrets::read_owner_only_file(mf)
+                .map_err(|e| format!("could not read {}: {e}", mf.display()))?;
+            ZeroizingBytes::from_vec(raw)
+                .into_zeroizing_string()
                 .map_err(|e| format!("could not read {}: {e}", mf.display()))?
-                .trim()
-                .to_owned()
+                .trimmed_owned()
         } else {
             let raw_mac = parsed.macaroon_hex.unwrap_or_default();
+            if raw_mac.as_str() != "-" && !raw_mac.as_str().starts_with('@') && !raw_mac.is_empty()
+            {
+                eprintln!(
+                    "warning: passing --macaroon-hex directly on the command line exposes secrets in process listings; prefer `--macaroon-hex -` (stdin), `--macaroon-hex @<owner-only-file>`, or `--macaroon-file <owner-only-file>`."
+                );
+            }
             input
-                .resolve_secret_arg("--macaroon-hex", &raw_mac)
+                .resolve_secret_arg("--macaroon-hex", raw_mac.as_str())
                 .map_err(|e| e.to_string())?
         };
-        let mut backend = LndRestBackend::new(host_port.clone(), mac_hex, Duration::from_secs(8))
-            .map_err(|e| e.to_string())?;
-        println!("Lightning Backend  : LND REST ({host_port})");
+        let mut backend = LndRestBackend::new(
+            host_port.clone(),
+            mac_hex.as_str().to_owned(),
+            Duration::from_secs(8),
+        )
+        .map_err(|e| e.to_string())?;
+        println!("Lightning Backend  : LND REST ({})", clean_term(&host_port));
         let bound = run_swap_maker_http_once_or_loop(
             parsed.bind_addr,
             &wallet,

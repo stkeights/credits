@@ -369,27 +369,206 @@ pub fn cli_chain() -> xcr_primitives::ChainDomain {
     cli_network().chain_domain()
 }
 
-/// The node a wallet at `wallet_path` talks to on this run's network, from its own list of nodes
-/// saved beside the wallet (`peers-<network>.txt`, [`xcr_p2p::PeerBook`]). The network's
-/// built-in seeds only introduce the wallet to other nodes; they answer requests only while the
-/// wallet knows nothing else.
-pub fn cli_wallet_node(wallet_path: &Path) -> SocketAddr {
+/// Where a wallet at `wallet_path` saves its peer list on the active network (`peers-<network>.txt`).
+pub fn cli_wallet_peer_book_path(wallet_path: &Path) -> PathBuf {
     let network = cli_network();
     let dir = wallet_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let file = dir.join(format!("peers-{}.txt", network_file_name(network)));
-    // Open with saved peers first so a wallet that already knows community nodes never touches
-    // DNS seeds or hardcoded fallback hints.
+    dir.join(format!("peers-{}.txt", network_file_name(network)))
+}
+
+const MAX_WALLET_PEER_PROBES_PER_PASS: usize = 6;
+const WALLET_PEER_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Picks a live peer from `book` using deterministic failover ordering
+/// ([`xcr_p2p::PeerBook::candidate_peers`]), persisting `succeeded`/`failed` outcomes via
+/// [`xcr_p2p::PeerBook::save`] and triggering `reintroduce` if every cached candidate fails so
+/// short-lived CLI wallets never get permanently trapped on dead peers (`H11`).
+pub fn select_live_peer_from_book<F, I>(
+    book: &mut xcr_p2p::PeerBook,
+    entropy: &[u8; 32],
+    mut probe: F,
+    mut reintroduce: I,
+) -> Option<SocketAddr>
+where
+    F: FnMut(SocketAddr) -> bool,
+    I: FnMut(&mut xcr_p2p::PeerBook) -> usize,
+{
+    let candidates = book.candidate_peers(entropy);
+    let mut probed_failed = Vec::new();
+    for addr in candidates.into_iter().take(MAX_WALLET_PEER_PROBES_PER_PASS) {
+        if probe(addr) {
+            book.succeeded(addr);
+            book.save();
+            return Some(addr);
+        }
+        book.failed(addr);
+        probed_failed.push(addr);
+    }
+
+    // Every cached peer tried in pass 1 failed: evict dead introduced peers from disk and
+    // trigger fresh re-introduction before retrying new candidates.
+    if !probed_failed.is_empty() {
+        for &addr in &probed_failed {
+            // Confirm consecutive failure threshold so dead introduced peers are dropped from
+            // `peers-<network>.txt` instead of reloading fresh on the next CLI invocation.
+            book.failed(addr);
+            book.failed(addr);
+        }
+        book.save();
+    }
+
+    let _ = reintroduce(book);
+    let refreshed = book.candidate_peers(entropy);
+    for addr in refreshed
+        .into_iter()
+        .filter(|a| !probed_failed.contains(a))
+        .take(MAX_WALLET_PEER_PROBES_PER_PASS)
+    {
+        if probe(addr) {
+            book.succeeded(addr);
+            book.save();
+            return Some(addr);
+        }
+        book.failed(addr);
+    }
+    book.save();
+    book.current(entropy)
+}
+
+fn reintroduce_peer_book(
+    book: &mut xcr_p2p::PeerBook,
+    file: &Path,
+    network: NetworkProfile,
+) -> usize {
+    let seeds = xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(1_500));
+    if seeds.is_empty() {
+        return book.introduce_over_rpc(Duration::from_secs(2));
+    }
+    let mut fresh = xcr_p2p::PeerBook::open(Some(file.to_path_buf()), &seeds);
+    let learned = fresh.introduce_over_rpc(Duration::from_secs(2));
+    *book = fresh;
+    learned
+}
+
+/// Returns candidate nodes for `wallet_path` in failover priority order from its persisted
+/// [`xcr_p2p::PeerBook`], running bootstrap introduction first when the book is short on peers.
+pub fn cli_wallet_candidate_nodes(wallet_path: &Path) -> Vec<SocketAddr> {
+    let network = cli_network();
+    let file = cli_wallet_peer_book_path(wallet_path);
     let mut book = xcr_p2p::PeerBook::open(Some(file.clone()), &[]);
     if book.needs_introductions() {
-        let seeds = xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(1_500));
-        book = xcr_p2p::PeerBook::open(Some(file), &seeds);
-        book.introduce_over_rpc(Duration::from_secs(2));
+        let _ = reintroduce_peer_book(&mut book, &file, network);
     }
-    book.current(&xcr_crypto::os_random_32())
-        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9400)))
+    book.candidate_peers(&xcr_crypto::os_random_32())
+}
+
+/// Records an RPC peer outcome (`succeeded` or `failed`) in `wallet_path`'s persisted
+/// [`xcr_p2p::PeerBook`] and saves it atomically (`H11`).
+pub fn record_wallet_peer_outcome(wallet_path: &Path, addr: SocketAddr, succeeded: bool) {
+    let file = cli_wallet_peer_book_path(wallet_path);
+    let mut book = xcr_p2p::PeerBook::open(Some(file), &[]);
+    if succeeded {
+        book.succeeded(addr);
+    } else {
+        book.failed(addr);
+    }
+    book.save();
+}
+
+/// Executes `call` across candidate peers from `wallet_path`'s [`xcr_p2p::PeerBook`], recording
+/// `succeeded`/`failed` outcomes to disk and triggering bootstrap re-introduction if all cached
+/// peers fail (`H11`).
+pub fn cli_wallet_call_with_failover<T, F>(
+    wallet_path: &Path,
+    mut call: F,
+) -> io::Result<(SocketAddr, T)>
+where
+    F: FnMut(SocketAddr) -> io::Result<T>,
+{
+    let network = cli_network();
+    let file = cli_wallet_peer_book_path(wallet_path);
+    let mut book = xcr_p2p::PeerBook::open(Some(file.clone()), &[]);
+    if book.needs_introductions() {
+        let _ = reintroduce_peer_book(&mut book, &file, network);
+    }
+    let entropy = xcr_crypto::os_random_32();
+    let mut last_err: Option<io::Error> = None;
+    let mut tried = Vec::new();
+    for addr in book
+        .candidate_peers(&entropy)
+        .into_iter()
+        .take(MAX_WALLET_PEER_PROBES_PER_PASS)
+    {
+        match call(addr) {
+            Ok(val) => {
+                book.succeeded(addr);
+                book.save();
+                return Ok((addr, val));
+            }
+            Err(e) => {
+                book.failed(addr);
+                tried.push(addr);
+                last_err = Some(e);
+            }
+        }
+    }
+    for &addr in &tried {
+        book.failed(addr);
+        book.failed(addr);
+    }
+    book.save();
+    let _ = reintroduce_peer_book(&mut book, &file, network);
+    for addr in book
+        .candidate_peers(&entropy)
+        .into_iter()
+        .filter(|a| !tried.contains(a))
+        .take(MAX_WALLET_PEER_PROBES_PER_PASS)
+    {
+        match call(addr) {
+            Ok(val) => {
+                book.succeeded(addr);
+                book.save();
+                return Ok((addr, val));
+            }
+            Err(e) => {
+                book.failed(addr);
+                last_err = Some(e);
+            }
+        }
+    }
+    book.save();
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            "no reachable peers in wallet peer book",
+        )
+    }))
+}
+
+/// The node a wallet at `wallet_path` talks to on this run's network, from its own list of nodes
+/// saved beside the wallet (`peers-<network>.txt`, [`xcr_p2p::PeerBook`]). Tries multiple
+/// candidate peers, records live/dead outcomes to disk, and triggers re-introduction when all
+/// cached peers fail (`H11`).
+pub fn cli_wallet_node(wallet_path: &Path) -> SocketAddr {
+    let network = cli_network();
+    let file = cli_wallet_peer_book_path(wallet_path);
+    // Open with saved peers first so a wallet that already knows live community nodes never
+    // touches bootstrap discovery unnecessarily.
+    let mut book = xcr_p2p::PeerBook::open(Some(file.clone()), &[]);
+    if book.needs_introductions() {
+        let _ = reintroduce_peer_book(&mut book, &file, network);
+    }
+    let entropy = xcr_crypto::os_random_32();
+    select_live_peer_from_book(
+        &mut book,
+        &entropy,
+        |addr| rpc_call(addr, &NodeRpcRequest::GetStatus, WALLET_PEER_PROBE_TIMEOUT).is_ok(),
+        |b| reintroduce_peer_book(b, &file, network),
+    )
+    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9400)))
 }
 
 /// Picks a bootstrap/community node for `network` using DNS seeds first (plus shuffled fallback
@@ -437,20 +616,31 @@ pub fn cli_keys_seed(master_seed: &[u8; 32]) -> [u8; 32] {
     *seed.as_bytes()
 }
 
+/// Like [`load_wallet_seed_zeroizing`], also returning the unlocked [`SlotRole`] (`Alone`,
+/// `Guarded`, or `Decoy`) so callers can isolate decoy sessions from real wallet sidecars (`H3`).
+pub fn load_wallet_seed_with_role_zeroizing<W: WalletSource + ?Sized>(
+    wallet: &W,
+) -> io::Result<(ZeroizingSeed, SlotRole)> {
+    let path = wallet.wallet_path();
+    let (master, role) = load_master_seed_with_role_zeroizing(wallet)?;
+    let seed = xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), cli_network());
+    if !role.is_decoy() {
+        crate::recipient_shield::register_shield_store(
+            seed.as_bytes(),
+            crate::recipient_shield::cli_co_pilot_path_for(path, seed.as_bytes()),
+        );
+    }
+    // Every wallet, the same call: see `silent_sos::arm`.
+    crate::silent_sos::arm(&crate::silent_sos::sos_kit_path(path), seed.as_bytes());
+    Ok((seed, role))
+}
+
 /// [`load_wallet_seed`] kept in a [`ZeroizingSeed`]. The master seed it is derived from is wiped
 /// before this returns.
 pub fn load_wallet_seed_zeroizing<W: WalletSource + ?Sized>(
     wallet: &W,
 ) -> io::Result<ZeroizingSeed> {
-    let path = wallet.wallet_path();
-    let master = load_master_seed_zeroizing(wallet)?;
-    let seed = xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), cli_network());
-    crate::recipient_shield::register_shield_store(
-        seed.as_bytes(),
-        crate::recipient_shield::cli_co_pilot_path_for(path, seed.as_bytes()),
-    );
-    // Every wallet, the same call: see `silent_sos::arm`.
-    crate::silent_sos::arm(&crate::silent_sos::sos_kit_path(path), seed.as_bytes());
+    let (seed, _role) = load_wallet_seed_with_role_zeroizing(wallet)?;
     Ok(seed)
 }
 
@@ -469,6 +659,17 @@ pub fn load_wallet_seed<W: WalletSource + ?Sized>(wallet: &W) -> io::Result<[u8;
     Ok(*seed.as_bytes())
 }
 
+/// The wallet file's master seed and unlocked [`SlotRole`], wiped when dropped (`H3`).
+///
+/// Callers that inspect or mutate wallet sidecars MUST check `role.is_decoy()` and never read or
+/// overwrite the real wallet's sidecars during a duress/decoy session.
+pub fn load_master_seed_with_role_zeroizing<W: WalletSource + ?Sized>(
+    wallet: &W,
+) -> io::Result<(ZeroizingSeed, SlotRole)> {
+    let opened = open_wallet_file(wallet)?;
+    Ok((opened.seed, opened.role))
+}
+
 /// The wallet file's master seed, the same on every network, wiped when dropped.
 ///
 /// For the recovery words, backups and the release key only; keys come from [`load_wallet_seed`].
@@ -476,8 +677,8 @@ pub fn load_wallet_seed<W: WalletSource + ?Sized>(wallet: &W) -> io::Result<[u8;
 pub fn load_master_seed_zeroizing<W: WalletSource + ?Sized>(
     wallet: &W,
 ) -> io::Result<ZeroizingSeed> {
-    let opened = open_wallet_file(wallet)?;
-    Ok(opened.seed)
+    let (seed, _role) = load_master_seed_with_role_zeroizing(wallet)?;
+    Ok(seed)
 }
 
 /// The wallet file's master seed, the same on every network. For the recovery words, backups and
@@ -569,8 +770,13 @@ pub fn cli_decrypt_wallet_file(wallet: &WalletFile, out: &Path) -> io::Result<()
 }
 
 /// Reads and decrypts the local AEAD-encrypted `<wallet>.history` receipt log.
+/// When opened under a duress PIN (`SlotRole::Decoy`), returns an empty log without touching the
+/// real wallet's sidecar (`H3`).
 pub fn cli_read_activity_history(wallet_path: &WalletFile) -> io::Result<Vec<ActivityEntry>> {
-    let master = load_wallet_seed_zeroizing(wallet_path)?;
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    if role.is_decoy() {
+        return Ok(Vec::new());
+    }
     let log =
         EncryptedActivityLog::load(&cli_sidecar_path(wallet_path, "history"), master.as_bytes());
     Ok(log.entries().to_vec())
@@ -831,6 +1037,154 @@ mod tests {
         let err = read_wallet_file(&newer_path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
         assert_eq!(fs::read(&newer_path).unwrap(), newer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoy_slot_role_propagates_and_isolates_real_wallet_sidecars() {
+        let dir = scratch("decoy-isolation");
+        let path = dir.join("guarded.wallet");
+        let real_seed = xcr_sdk::new_master_seed();
+        let real_wallet = WalletFile::with_passphrase(
+            &path,
+            ZeroizingPassphrase::new("real-strong-passphrase".to_owned()),
+        );
+        save_wallet_seed(&real_wallet, &real_seed).unwrap();
+        let decoy_seed =
+            crate::duress_pin::set_duress_pin(&path, "real-strong-passphrase", "98765432", None)
+                .unwrap();
+        let decoy_wallet =
+            WalletFile::with_passphrase(&path, ZeroizingPassphrase::new("98765432".to_owned()));
+
+        let (loaded_real, real_role) = load_master_seed_with_role_zeroizing(&real_wallet).unwrap();
+        assert_eq!(loaded_real.as_bytes(), &real_seed);
+        assert_eq!(real_role, SlotRole::Guarded);
+
+        let (loaded_decoy, decoy_role) =
+            load_master_seed_with_role_zeroizing(&decoy_wallet).unwrap();
+        assert_eq!(loaded_decoy.as_bytes(), &decoy_seed);
+        assert_eq!(decoy_role, SlotRole::Decoy);
+
+        // Seed real wallet history, pooltarget, and handlepins sidecars.
+        let (real_net, _) = load_wallet_seed_with_role_zeroizing(&real_wallet).unwrap();
+        let hist_path = cli_sidecar_path(&path, "history");
+        EncryptedActivityLog::append_and_persist(
+            &hist_path,
+            real_net.as_bytes(),
+            "received",
+            Amount::from_credits(77).unwrap(),
+            "ref-real-1",
+            "secret salary",
+        );
+        let hist_before = fs::read(&hist_path).unwrap();
+
+        crate::private_default::cli_save_pool_target(
+            &real_wallet,
+            Amount::from_credits(50).unwrap(),
+        )
+        .unwrap();
+        let target_before = fs::read(crate::private_default::pool_target_path(&path)).unwrap();
+
+        let alice_uri = xcr_sdk::stealth_keypair(&[0x44; 32])
+            .meta_address()
+            .to_uri();
+        crate::handles::check_or_record_handle_tofu_pin(
+            &path,
+            "alice",
+            &Address::from_bytes([0x12; 32]),
+            &alice_uri,
+            5,
+        )
+        .unwrap();
+        let pins_before = fs::read(crate::handles::handle_pins_path(&path)).unwrap();
+
+        // Decoy session must neither expose nor overwrite real wallet sidecars.
+        assert!(cli_read_activity_history(&decoy_wallet).unwrap().is_empty());
+        assert_eq!(
+            crate::private_default::cli_load_pool_target(&decoy_wallet).unwrap(),
+            None
+        );
+        crate::private_default::cli_save_pool_target(
+            &decoy_wallet,
+            Amount::from_credits(1).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            crate::handles::cli_load_handle_pins(&decoy_wallet)
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(fs::read(&hist_path).unwrap(), hist_before);
+        assert_eq!(
+            fs::read(crate::private_default::pool_target_path(&path)).unwrap(),
+            target_before
+        );
+        assert_eq!(
+            fs::read(crate::handles::handle_pins_path(&path)).unwrap(),
+            pins_before
+        );
+
+        // Real wallet still sees its intact sidecars.
+        assert_eq!(cli_read_activity_history(&real_wallet).unwrap().len(), 1);
+        assert_eq!(
+            crate::private_default::cli_load_pool_target(&real_wallet).unwrap(),
+            Some(Amount::from_credits(50).unwrap())
+        );
+        assert_eq!(
+            crate::handles::cli_load_handle_pins(&real_wallet)
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_book_failover_evicts_dead_peers_and_reintroduces_live_peer() {
+        let dir = scratch("peer-failover");
+        let file = dir.join("peers-mainnet.txt");
+        let seed_a: SocketAddr = "127.0.0.1:19501".parse().unwrap();
+        let dead_1: SocketAddr = "127.0.0.1:19502".parse().unwrap();
+        let dead_2: SocketAddr = "127.0.0.1:19503".parse().unwrap();
+        let live_3: SocketAddr = "127.0.0.1:19504".parse().unwrap();
+
+        let mut book = xcr_p2p::PeerBook::open(Some(file.clone()), &[seed_a]);
+        book.introduce(|_| Some(vec![dead_1, dead_2]));
+        assert!(book.known().iter().any(|(a, _)| *a == dead_1));
+        assert!(book.known().iter().any(|(a, _)| *a == dead_2));
+
+        let mut reintroduced = false;
+        let picked = select_live_peer_from_book(
+            &mut book,
+            &[0x42; 32],
+            |addr| addr == live_3,
+            |b| {
+                reintroduced = true;
+                b.introduce(|_| Some(vec![live_3]))
+            },
+        );
+        assert!(
+            reintroduced,
+            "expected re-introduction after all cached peers failed"
+        );
+        assert_eq!(picked, Some(live_3));
+
+        // Reload from disk: dead introduced peers were evicted and the live peer persisted.
+        let reloaded = xcr_p2p::PeerBook::open(Some(file), &[]);
+        let known: Vec<SocketAddr> = reloaded.known().into_iter().map(|(a, _)| a).collect();
+        assert!(
+            !known.contains(&dead_1),
+            "dead_1 should be evicted: {known:?}"
+        );
+        assert!(
+            !known.contains(&dead_2),
+            "dead_2 should be evicted: {known:?}"
+        );
+        assert!(
+            known.contains(&live_3),
+            "live_3 should be persisted: {known:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

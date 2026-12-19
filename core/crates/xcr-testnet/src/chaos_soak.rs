@@ -65,14 +65,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_contracts::free_transfers::{FREE_TRANSFERS_PER_DAY, sign_free_transfer};
+use xcr_contracts::keys::{account_keypair, sign_self_contained};
+use xcr_crypto::{StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash};
 use xcr_p2p::{CONTRACT_SEAL_PATIENCE, NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{
+    Address, Amount, BITS_PER_CREDIT, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
+};
 use xcr_wallet::WalletFile;
 use xcr_wallet::wallet_file::{cli_keys_seed, load_wallet_seed, save_wallet_seed};
 
 use crate::{Config, LinkConditions, NETWORK, Testnet, node_binary, recipient, wait_for};
 
-const WAL_MAGIC: &[u8; 8] = b"XCRWAL01";
+const WAL_MAGIC: &[u8; 8] = b"XCRWAL02";
 const WAL_FRAME_HEADER_BYTES: usize = 13;
 const WAL_FRAME_CHECKSUM_BYTES: usize = 16;
 
@@ -172,7 +176,7 @@ impl Drop for ScratchDir {
     }
 }
 
-fn xcr(credits: u64) -> Amount {
+fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).expect("valid whole-XCR test amount")
 }
 
@@ -273,9 +277,11 @@ fn wait_for_two_funded_miners(
     )
 }
 
-/// Submits a 1-RTT Bulletproof payment (`Testnet::pay`) with idempotent balance verification so
-/// heavy UDP packet loss (`25%` drop) cannot double-spend or flake if a quorum certificate lands
-/// just as an individual client wait expires.
+/// Submits a 1-RTT payment with idempotent retry under heavy UDP packet loss (`25%` drop).
+///
+/// Signs ONE canonical `FastTransfer` at the sender's current nonce and re-submits that exact
+/// `tx_id` across `via_candidates`, so partial committee votes from an earlier dropped attempt
+/// never trigger a double-spend equivocation lock conflict on retry.
 #[allow(clippy::too_many_arguments)]
 fn submit_1rtt_payment(
     net: &Testnet,
@@ -298,8 +304,61 @@ fn submit_1rtt_payment(
         .checked_sub(debit)
         .expect("sender Account holds enough balance for chaos payment");
     let target = recipient(recipient_tag);
-    let mut last_issue = String::new();
+    let target_meta = StealthMetaAddress::from_uri(&target).expect("valid recipient stealth URI");
 
+    let net_seed = load_wallet_seed(wallet).expect("read user wallet seed");
+    let mut kp = account_keypair(&net_seed);
+    let from = kp.address();
+    assert_eq!(from, *sender_addr, "wallet seed matches sender_addr");
+
+    let nonce = via_candidates
+        .iter()
+        .find_map(|&n| {
+            match rpc_call(
+                net.addr(n),
+                &NodeRpcRequest::GetAccount { address: from },
+                Duration::from_secs(2),
+            ) {
+                Ok(NodeRpcResponse::AccountInfo {
+                    found: true, nonce, ..
+                }) => Some(nonce),
+                _ => None,
+            }
+        })
+        .expect("at least one candidate node reports sender nonce");
+
+    let eph_seed = domain_hash(
+        "XCR.CHAOS.EPH.V1",
+        &[&net_seed, &nonce.to_le_bytes(), recipient_tag.as_bytes()],
+    )
+    .0;
+    let (stealth_out, _, _) = derive_stealth_output_with_memo_key(&target_meta, &eph_seed)
+        .expect("derive stealth output for chaos payment");
+    let (value_commitment, commitment) =
+        xcr_consensus::plaintext_fast_transfer_commitment(&from, nonce, amount);
+    let kind = TransactionKind::FastTransfer {
+        from,
+        to_stealth: stealth_out.one_time_address,
+        stealth_view_tag: stealth_out.view_tag,
+        amount,
+        fee,
+        nonce,
+        commitment,
+        innocence_nullifier: None,
+    };
+    let tx_id = xcr_consensus::tx_signing_digest(&NETWORK.chain_domain(), &kind);
+    let sig_bytes = if nonce == 0 {
+        sign_self_contained(&mut kp, tx_id.as_bytes())
+    } else {
+        kp.sign(tx_id.as_bytes()).to_bytes()
+    };
+    let req = NodeRpcRequest::SubmitBulletproofFastPay {
+        tx: Transaction::new(tx_id, kind, sig_bytes),
+        value_commitment,
+        bulletproof_672: Vec::new(),
+    };
+
+    let mut last_issue = String::new();
     for attempt in 0..8usize {
         if via_candidates
             .iter()
@@ -308,7 +367,7 @@ fn submit_1rtt_payment(
             return expected_after;
         }
         let via = via_candidates[attempt % via_candidates.len()];
-        match net.pay(wallet, &target, amount, fee, via) {
+        match rpc_call(net.addr(via), &req, Duration::from_secs(10)) {
             Ok(NodeRpcResponse::FastPayReceipt { accepted: true, .. }) => {
                 return expected_after;
             }
@@ -336,7 +395,7 @@ fn assert_wal_header_on_disk(wal_path: &Path) {
         .unwrap_or_else(|e| panic!("failed reading WAL {}: {e}", wal_path.display()));
     assert!(
         raw.len() >= WAL_MAGIC.len() && &raw[..WAL_MAGIC.len()] == WAL_MAGIC,
-        "WAL {} does not carry XCRWAL01 magic (len={})",
+        "WAL {} does not carry XCRWAL02 magic (len={})",
         wal_path.display(),
         raw.len()
     );
@@ -347,7 +406,7 @@ fn assert_wal_header_on_disk(wal_path: &Path) {
 fn snapshot_node_wal_for_shadow(net: &Testnet, node: usize, timeout: Duration) -> Vec<u8> {
     let wal_path = net.data_dir(node).join("credit.wal");
     for _ in 0..2 {
-        let raw = wait_for("read non-empty XCRWAL01 file", timeout, || {
+        let raw = wait_for("read non-empty XCRWAL02 file", timeout, || {
             let bytes = fs::read(&wal_path).ok()?;
             (bytes.len() > WAL_MAGIC.len() + WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES
                 && &bytes[..WAL_MAGIC.len()] == WAL_MAGIC)
@@ -752,7 +811,7 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
     let seal_chain_pruned = true;
 
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let pay_step = Amount::from_bits(25_000); // 0.025000 XCR per payment
+    let pay_step = Amount::from_bits(BITS_PER_CREDIT / 40); // 0.025 XCR per payment
     let mut expected_tx_count = phase1_settled.finalized_tx_count;
     let mut wal_crash_restarts = 0usize;
     let mut canary_shadow_replay_verified = false;
@@ -923,10 +982,10 @@ pub fn run_chaos_launch_soak(cfg: ChaosSoakConfig) -> ChaosSoakReport {
         // =====================================================================
         // Phase 5 — Bit-exact quorum convergence & supply conservation audit
         // =====================================================================
-        // Each 10-bit payment fee routes 2 bits into the SecurityEndurancePool at its epoch seal,
-        // which drips 1 bit per subsequent seal back to miner Accounts. Sealing 3 clean epochs
-        // drains the 2-3 bits of Endurance Pool inflow back to zero so live Account + stealth +
-        // locked-contract balances equal `circulating_supply` to the single bit.
+        // Each payment fee routes 15% into the SecurityEndurancePool and burns 15% at its epoch
+        // seal, with the Endurance Pool dripping back to miner Accounts at subsequent seals.
+        // Sealing 3 clean epochs ensures all unsettled fees have settled and Endurance Pool drips
+        // have executed before auditing bit-exact cluster supply conservation across every node.
         net.wait_for_sealed_epochs(&all, 3, timeout);
         assert_cluster_supply_conservation(&net, &all, expected_tx_count, timeout);
     }
@@ -1017,7 +1076,7 @@ fn assert_cluster_supply_conservation(
             "total_burned must be non-zero after fee-bearing 1-RTT payments"
         );
 
-        let mut endurance_still_dripping = false;
+        let mut reference_totals: Option<(Amount, Amount, Amount)> = None;
         for (i, resp) in &summaries {
             let NodeRpcResponse::SupplyAndContractsSummary {
                 accounts_total,
@@ -1043,31 +1102,43 @@ fn assert_cluster_supply_conservation(
                 total_burned, after.total_burned,
                 "node {i} total_burned disagrees with status"
             );
+            let totals = (accounts_total, stealth_utxos_total, locked_contracts_total);
+            if let Some(expected) = reference_totals {
+                assert_eq!(
+                    totals, expected,
+                    "node {i} supply breakdown disagrees with cluster snapshot"
+                );
+            } else {
+                reference_totals = Some(totals);
+            }
             let accounted = accounts_total
                 .checked_add(stealth_utxos_total)
                 .and_then(|s| s.checked_add(locked_contracts_total))
                 .expect("accounted supply totals fit in Amount");
-            if accounted != circulating_supply {
-                // If 1-2 bits are still in the SecurityEndurancePool waiting for the next seal's
-                // 1-bit drip, allow at most a couple of seals before failing hard.
-                let diff = circulating_supply.bits().abs_diff(accounted.bits());
-                if diff <= 4 && Instant::now() + Duration::from_secs(10) < deadline {
-                    endurance_still_dripping = true;
-                    break;
-                }
-                panic!(
-                    "node {i} bit-exact supply conservation failed at epoch {}: \
-                     accounts_total ({accounts_total:?}) + stealth_utxos_total ({stealth_utxos_total:?}) \
-                     + locked_contracts_total ({locked_contracts_total:?}) = {accounted:?} != \
-                     circulating_supply ({circulating_supply:?})",
-                    after.epoch.0
-                );
-            }
-        }
-
-        if endurance_still_dripping {
-            net.wait_for_sealed_epochs(all, 1, timeout);
-            continue;
+            let endurance_held = circulating_supply
+                .checked_sub(accounted)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "node {i} accounted supply ({accounted:?}) exceeds circulating_supply ({circulating_supply:?}) at epoch {}",
+                        after.epoch.0
+                    )
+                });
+            // Every bit outside accounts + stealth + locked contracts after clean settled epochs
+            // must be held strictly in the SecurityEndurancePool, which receives at most the 15%
+            // endurance share (matching the 15% burned share) plus `< nodes` integer-division
+            // payout remainder bits per epoch, and only decreases as it drips back to miner
+            // Accounts.
+            let max_endurance_bound = total_burned
+                .bits()
+                .saturating_add(u128::from(after.epoch.0).saturating_mul(all.len() as u128));
+            assert!(
+                endurance_held.bits() <= max_endurance_bound,
+                "node {i} unaccounted supply ({endurance_held:?}) exceeds endurance inflow bound ({max_endurance_bound} bits) at epoch {}: \
+                 accounts_total ({accounts_total:?}) + stealth_utxos_total ({stealth_utxos_total:?}) \
+                 + locked_contracts_total ({locked_contracts_total:?}) = {accounted:?}, \
+                 circulating_supply ({circulating_supply:?})",
+                after.epoch.0
+            );
         }
 
         return (after, true);

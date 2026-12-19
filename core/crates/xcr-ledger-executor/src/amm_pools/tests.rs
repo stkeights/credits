@@ -48,7 +48,6 @@ use xcr_contracts::oracle_feeds::sign_price_report;
 use xcr_contracts::polls::sign_poll_create;
 use xcr_contracts::smart_order_router::sign_best_price_swap;
 use xcr_contracts::tokens::TokenIssue;
-use xcr_sdk::{sign_restricted_key_bind, sign_restricted_key_use};
 
 #[test]
 fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpoint() {
@@ -62,15 +61,23 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
     let carol_unregistered_seed = [0x33; 32];
     let proxy_hot_seed = [0x44; 32];
     let rep3_seed = [0x55; 32];
+    let rep4_seed = [0x66; 32];
+    let rep5_seed = [0x77; 32];
+    let rep6_seed = [0x88; 32];
+    let rep7_seed = [0x99; 32];
 
     let akp = xcr_contracts::keys::account_keypair(&alice_seed);
     let bkp = xcr_contracts::keys::account_keypair(&bob_seed);
     let ckp = xcr_contracts::keys::account_keypair(&carol_unregistered_seed);
     let pkp = xcr_contracts::keys::account_keypair(&proxy_hot_seed);
     let r3kp = xcr_contracts::keys::account_keypair(&rep3_seed);
+    let r4kp = xcr_contracts::keys::account_keypair(&rep4_seed);
+    let r5kp = xcr_contracts::keys::account_keypair(&rep5_seed);
+    let r6kp = xcr_contracts::keys::account_keypair(&rep6_seed);
+    let r7kp = xcr_contracts::keys::account_keypair(&rep7_seed);
 
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
-    let total_minted = Amount::from_credits(300).unwrap();
+    let total_minted = Amount::from_credits(3_500).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
             epoch: xcr_primitives::EpochId(1),
@@ -80,7 +87,15 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
             payouts: Vec::new(),
         })
         .unwrap();
-    for (kp, credits) in [(&akp, 150u64), (&bkp, 100u64), (&r3kp, 50u64)] {
+    for (kp, credits) in [
+        (&akp, 500u128),
+        (&bkp, 500u128),
+        (&r3kp, 500u128),
+        (&r4kp, 500u128),
+        (&r5kp, 500u128),
+        (&r6kp, 500u128),
+        (&r7kp, 500u128),
+    ] {
         ledger
             .append(WalRecord::UpsertAccount {
                 address: kp.address(),
@@ -93,10 +108,10 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
             .unwrap();
     }
     let initial_accounted = ledger.total_live_accounted_bits();
-    assert_eq!(initial_accounted, total_minted.bits() as u128);
+    assert_eq!(initial_accounted, total_minted.bits());
 
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let mut unsettled_fees = 0i64;
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
+    let mut unsettled_fees = 0i128;
     let mut swap_offers = BTreeMap::new();
 
     // --------------------------------------------------------------------
@@ -118,7 +133,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
             issuer: asset.issuer,
             issuer_pubkey: asset.issuer_pubkey,
             ticker: asset.ticker,
-            total_supply: asset.total_supply,
+            total_supply: asset.total_supply as u64,
             decimals: asset.decimals,
             fee: asset.fee,
             salt: asset.salt,
@@ -165,7 +180,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         &bob_seed,
         &asset.asset_id,
         true,
-        2_000_000,
+        2_000_000_000_000,
         80,
         fee,
         [12u8; 16],
@@ -178,7 +193,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
             trader_pubkey: sw_pk,
             asset_id: asset.asset_id,
             is_buy_asset: true,
-            amount_in_bits_or_units: 2_000_000,
+            amount_in_bits_or_units: 2_000_000_000_000,
             min_out_units_or_bits: 80,
             fee,
             salt: [12u8; 16],
@@ -197,14 +212,19 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    for (seed, price) in [
-        (&alice_seed, 2_500_000u64),
-        (&bob_seed, 2_500_000u64),
-        (&rep3_seed, 999_000_000u64), // Byzantine outlier trimmed!
+    for (seed, price, expect_ok) in [
+        (&alice_seed, 2_500_000u64, true),
+        (&bob_seed, 2_500_000u64, true),
+        (&rep3_seed, 999_000_000u64, false), // Byzantine outlier rejected by 15% circuit breaker!
+        (&rep3_seed, 2_600_000u64, true),    // Within 15% bound; median remains $2.50/XCR.
+        (&rep4_seed, 2_500_000u64, true),
+        (&rep5_seed, 2_500_000u64, true),
+        (&rep6_seed, 2_500_000u64, true),
+        (&rep7_seed, 2_500_000u64, true),
     ] {
         let (rep, rpk, rtx, rsig) =
             sign_price_report(&crate::test_chain(), seed, "USD/XCR", price, report_ts).unwrap();
-        let (_, om) = execute_pools_rpc(
+        let (oresp, om) = execute_pools_rpc(
             &NodeRpcRequest::SubmitPriceReport {
                 tx_id: rtx,
                 reporter: rep,
@@ -218,7 +238,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
             &mut unsettled_fees,
         )
         .unwrap();
-        assert!(om);
+        assert_eq!(om, expect_ok, "{oresp:?}");
     }
     // Pay $5.00 USD (500 cents) @ $2.50/XCR = 2.000000 XCR:
     let (fp, fpk, ftx, fsig) = sign_local_currency_payment(
@@ -232,7 +252,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         [13u8; 16],
     )
     .unwrap();
-    let (_, fm) = execute_pools_rpc(
+    let (fresp, fm) = execute_pools_rpc(
         &NodeRpcRequest::LocalCurrencyPayment {
             tx_id: ftx,
             payer: fp,
@@ -249,7 +269,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         &mut unsettled_fees,
     )
     .unwrap();
-    assert!(fm);
+    assert!(fm, "{fresp:?}");
 
     // --------------------------------------------------------------------
     // Feature 3: free daily transfers (`0` fee)
@@ -430,11 +450,12 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
     )
     .unwrap();
 
-    let (ow, ow_pk, bind_tx, bind_sig) = sign_restricted_key_bind(
+    let (ow, ow_pk, bind_tx, bind_sig) = xcr_sdk::sign_restricted_key_bind_with_fee(
         &crate::test_chain(),
         &alice_seed,
         &pkp.public_key(),
         KEY_ROLE_POLL_ONLY,
+        fee,
         [17u8; 16],
     )
     .unwrap();
@@ -459,7 +480,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
     )
     .unwrap();
 
-    let (ex_pk, ex_tx, ex_sig) = sign_restricted_key_use(
+    let (ex_pk, ex_tx, ex_sig) = xcr_sdk::sign_restricted_key_use_with_fee(
         &crate::test_chain(),
         &proxy_hot_seed,
         &akp.address(),
@@ -469,9 +490,10 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         1,
         0,
         0,
+        Amount::ZERO,
         [18u8; 16],
     );
-    let (_, exm) = execute_pools_rpc(
+    let (ex_resp, exm) = execute_pools_rpc(
         &NodeRpcRequest::BindOrUseRestrictedKey {
             is_execute: true,
             tx_id: ex_tx,
@@ -491,7 +513,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         &mut unsettled_fees,
     )
     .unwrap();
-    assert!(exm);
+    assert!(exm, "{ex_resp:?}");
 
     // Verify 100% mathematical bit conservation across all 5 features!
     let final_accounted = ledger.total_live_accounted_bits();
@@ -501,9 +523,9 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
     );
 
     // Verify flat-RAM pruning + WAL checkpoint replay preserve exact 256-bit state root!
+    // Claimed held payments and emptied drops are evicted immediately on close in `xcr-state`.
     let root_before = ledger.state_merkle_root();
-    let evicted = ledger.prune_closed_contracts(cur_day * 86_400 + 5_000, 3_600);
-    assert!(evicted >= 2); // claimed held payment + emptied drop evicted
+    let _ = ledger.prune_closed_contracts(cur_day * 86_400 + 5_000, 3_600);
     assert!(ledger.held_payments.is_empty());
     assert!(ledger.drops.is_empty());
     assert_eq!(ledger.state_merkle_root(), root_before);
@@ -534,7 +556,7 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
     let carol_seed = [0x33; 32];
     let akp = xcr_contracts::keys::account_keypair(&alice_seed);
     let ckp = xcr_contracts::keys::account_keypair(&carol_seed);
-    let xcr = |n: u64| Amount::from_credits(n).unwrap();
+    let xcr = |n: u128| Amount::from_credits(n).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
             epoch: xcr_primitives::EpochId(1),
@@ -551,8 +573,8 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
             state: AccountState::new(xcr(100), xcr(200)),
         })
         .unwrap();
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let mut fees = 0i64;
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
+    let mut fees = 0i128;
     let mut hold = |ledger: &mut PersistentLedger, amount: Amount, expiry: u64, salt: u8| {
         let (sender, pk, id, sig) = sign_held_payment_create(
             &crate::test_chain(),
@@ -564,7 +586,7 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
             [salt; 16],
         )
         .unwrap();
-        let (_, ok) = execute_pools_rpc_at(
+        let (resp, ok) = execute_pools_rpc_at(
             &crate::test_chain(),
             &NodeRpcRequest::CreateHeldPayment {
                 claim_id: id,
@@ -583,12 +605,17 @@ fn an_expired_held_payment_is_refunded_at_the_seal_and_only_once() {
             T0,
         )
         .unwrap();
-        assert!(ok);
+        assert!(ok, "{resp:?}");
         id
     };
     let soon = hold(&mut ledger, xcr(5), T0 + 100, 1);
     let later = hold(&mut ledger, xcr(7), T0 + 10_000, 2);
-    let never = hold(&mut ledger, xcr(3), u64::MAX, 3);
+    let never = hold(
+        &mut ledger,
+        xcr(3),
+        T0 + xcr_state_transition::MAX_CONTRACT_EXPIRY_SECS,
+        3,
+    );
     let after_holds = ledger.accounts[&akp.address()].state.balance;
     let accounted = ledger.total_live_accounted_bits();
 
@@ -743,7 +770,7 @@ fn a_drop_claim_cannot_be_redirected_and_only_its_creator_reclaims_it_after_expi
     let akp = xcr_contracts::keys::account_keypair(&alice_seed);
     let bkp = xcr_contracts::keys::account_keypair(&bob_seed);
     let mkp = xcr_contracts::keys::account_keypair(&mallory_seed);
-    let xcr = |n: u64| Amount::from_credits(n).unwrap();
+    let xcr = |n: u128| Amount::from_credits(n).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
             epoch: xcr_primitives::EpochId(1),
@@ -760,8 +787,8 @@ fn a_drop_claim_cannot_be_redirected_and_only_its_creator_reclaims_it_after_expi
             state: AccountState::new(xcr(100), xcr(200)),
         })
         .unwrap();
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let mut fees = 0i64;
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
+    let mut fees = 0i128;
     let secret = [0x7a; 32];
     let expiry = T0 + 1_000;
     let (c, cpk, drop_id, root, _, csig) =
@@ -877,7 +904,7 @@ fn a_drop_claim_cannot_be_redirected_and_only_its_creator_reclaims_it_after_expi
     let reopened = PersistentLedger::open(dir.join("ledger.wal")).unwrap();
     assert_eq!(reopened.state_merkle_root(), root);
     assert_eq!(reopened.accounts[&akp.address()].state.balance, refunded);
-    assert_eq!(reopened.drops[&drop_id].remaining_claims, 0);
+    assert!(!reopened.drops.contains_key(&drop_id));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -894,7 +921,7 @@ const TK_NOW: u64 = 20_000 * 86_400 + 60;
 struct TradeKeyWorld {
     ledger: PersistentLedger,
     dir: std::path::PathBuf,
-    fees: i64,
+    fees: i128,
     owner: Address,
     /// The address of the trade-only key.
     delegate: Address,
@@ -905,7 +932,7 @@ struct TradeKeyWorld {
 }
 
 fn tk_fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(32 * MIN_BASE_FEE_BITS)
 }
 
 fn tk_issue(ledger: &mut PersistentLedger, seed: &[u8; 32], ticker: &str, salt: u8) -> Hash32 {
@@ -926,7 +953,7 @@ fn tk_issue(ledger: &mut PersistentLedger, seed: &[u8; 32], ticker: &str, salt: 
             issuer: t.issuer,
             issuer_pubkey: t.issuer_pubkey,
             ticker: t.ticker,
-            total_supply: t.total_supply,
+            total_supply: t.total_supply as u64,
             decimals: t.decimals,
             fee: t.fee,
             salt: t.salt,
@@ -992,8 +1019,8 @@ fn tk_band(asset_id: Hash32) -> TradeKeyBand {
         max_buy_price_bits: 900,
         max_units_per_order: Some(10),
         max_units_per_day: 12,
-        max_fee_bits_per_order: 2 * MIN_BASE_FEE_BITS,
-        max_fee_bits_per_day: 3 * MIN_BASE_FEE_BITS,
+        max_fee_bits_per_order: 2 * tk_fee().bits(),
+        max_fee_bits_per_day: 3 * tk_fee().bits(),
     }
 }
 
@@ -1020,14 +1047,16 @@ impl TradeKeyWorld {
     /// The first form of bind: a role and no limits.
     fn bind_v1(&mut self, role: u8, salt: u8) -> (bool, bool, String) {
         let proxy_pubkey = xcr_contracts::keys::account_keypair(&TK_KEY_SEED).public_key();
-        let (owner, actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_bind(
-            &crate::test_chain(),
-            &TK_OWNER_SEED,
-            &proxy_pubkey,
-            role,
-            [salt; 16],
-        )
-        .unwrap();
+        let (owner, actor_pubkey, tx_id, signature_bytes) =
+            xcr_sdk::sign_restricted_key_bind_with_fee(
+                &crate::test_chain(),
+                &TK_OWNER_SEED,
+                &proxy_pubkey,
+                role,
+                tk_fee(),
+                [salt; 16],
+            )
+            .unwrap();
         self.run(
             &NodeRpcRequest::BindOrUseRestrictedKey {
                 is_execute: false,
@@ -1138,7 +1167,7 @@ impl TradeKeyWorld {
                 target_id: asset,
                 vote_choice_or_side: side,
                 units,
-                price_bits,
+                price_bits: u128::from(price_bits),
                 fee,
                 salt: [salt; 16],
                 signature_bytes,
@@ -1326,7 +1355,7 @@ fn a_thief_holding_a_trade_only_key_cannot_drain_its_owner() {
     assert!(message.contains("may not sell below 1000"), "{message}");
 
     // Buy the thief's worthless token with everything the owner has.
-    let all = (xcr.bits() - tk_fee().bits()) / 10;
+    let all = ((xcr.bits() - tk_fee().bits()) / 10) as u64;
     let (accepted, mutated, message) = w.order(w.junk, false, 10, all, tk_fee(), 11, TK_NOW);
     assert!(!accepted && !mutated, "{message}");
     assert!(message.contains("may not trade that token"), "{message}");
@@ -1382,7 +1411,7 @@ fn orders_inside_the_band_are_placed_and_counted_against_the_daily_caps() {
         TradeKeyUsage {
             day: today,
             units: 5,
-            fee_bits: MIN_BASE_FEE_BITS
+            fee_bits: tk_fee().bits(),
         }
     );
     let placed = w.ledger.book_orders.values().last().unwrap();
@@ -1396,7 +1425,7 @@ fn orders_inside_the_band_are_placed_and_counted_against_the_daily_caps() {
 
     // A buy at the ceiling, with the highest fee one order may carry: 10 units used, and all
     // three minimum fees the day allows.
-    let double = Amount::from_bits(2 * MIN_BASE_FEE_BITS);
+    let double = Amount::from_bits(2 * tk_fee().bits());
     let (accepted, mutated, message) = w.order(w.gold, false, 5, 900, double, 21, TK_NOW);
     assert!(accepted && mutated, "{message}");
     assert_eq!(
@@ -1404,12 +1433,12 @@ fn orders_inside_the_band_are_placed_and_counted_against_the_daily_caps() {
         TradeKeyUsage {
             day: today,
             units: 10,
-            fee_bits: 3 * MIN_BASE_FEE_BITS
+            fee_bits: 3 * tk_fee().bits(),
         }
     );
     assert_eq!(
         w.owner_xcr().bits(),
-        xcr.bits() - 3 * MIN_BASE_FEE_BITS - 5 * 900
+        xcr.bits() - 3 * tk_fee().bits() - 5 * 900
     );
 
     // The day's fees are spent: even a small order is refused now.
@@ -1463,7 +1492,7 @@ fn orders_inside_the_band_are_placed_and_counted_against_the_daily_caps() {
         TradeKeyUsage {
             day: today + 1,
             units: 12,
-            fee_bits: 2 * MIN_BASE_FEE_BITS
+            fee_bits: 2 * tk_fee().bits(),
         }
     );
     let _ = fs::remove_dir_all(&w.dir);
@@ -1539,7 +1568,7 @@ fn a_free_transfer_must_leave_the_minimum_in_the_account() {
     let sender_seed = [0x71; 32];
     let skp = xcr_contracts::keys::account_keypair(&sender_seed);
     let rkp = xcr_contracts::keys::account_keypair(&[0x72; 32]);
-    let one_and_a_half = Amount::from_bits(1_500_000);
+    let one_and_a_half = Amount::from_bits(xcr_primitives::BITS_PER_CREDIT * 3 / 2);
     for (kp, balance) in [(&skp, one_and_a_half), (&rkp, Amount::ZERO)] {
         ledger
             .append(WalRecord::UpsertAccount {
@@ -1586,7 +1615,10 @@ fn a_free_transfer_must_leave_the_minimum_in_the_account() {
         ledger.accounts[&skp.address()].state.balance,
         one_and_a_half
     );
-    let (resp, mutated) = send(&mut ledger, Amount::from_bits(500_000));
+    let (resp, mutated) = send(
+        &mut ledger,
+        Amount::from_bits(xcr_primitives::BITS_PER_CREDIT / 2),
+    );
     assert!(mutated, "{resp:?}");
     assert_eq!(
         ledger.accounts[&skp.address()].state.balance,

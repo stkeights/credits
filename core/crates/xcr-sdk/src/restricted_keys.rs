@@ -111,7 +111,7 @@ pub fn sign_restricted_key_use_with_fee(
         target_id,
         vote_choice_or_side,
         units,
-        price_bits,
+        u128::from(price_bits),
         &salt,
     );
     let sign_msg = restricted_key_signing_digest(chain, &tx_id, fee);

@@ -99,7 +99,10 @@ pub fn accept_receipt(
             false
         }
     };
-    let mut book = ReceiptBook::load(book_path, seed);
+    let _lock = ReceiptBook::lock_file(book_path)
+        .map_err(|e| format!("Couldn't lock the receipt book: {e}"))?;
+    let mut book = ReceiptBook::load(book_path, seed)
+        .map_err(|e| format!("Couldn't open the receipt book: {e}"))?;
     if let Some(existing) = book.find(&tx_id) {
         return Ok(existing.row());
     }
@@ -127,7 +130,10 @@ pub fn refund_receipt(
     _now_unix: u64,
     node: SocketAddr,
 ) -> Result<String, String> {
-    let mut book = ReceiptBook::load(book_path, seed);
+    let _lock = ReceiptBook::lock_file(book_path)
+        .map_err(|e| format!("Couldn't lock the receipt book: {e}"))?;
+    let mut book = ReceiptBook::load(book_path, seed)
+        .map_err(|e| format!("Couldn't open the receipt book: {e}"))?;
     let idx = book
         .records
         .iter()

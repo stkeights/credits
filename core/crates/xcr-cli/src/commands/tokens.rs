@@ -38,7 +38,7 @@ use xcr_cli::{cli_issue_token, cli_list_tokens, cli_send_token};
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli token-issue`.
 pub(crate) fn cmd_token_issue(opts: &CliOpts) {
@@ -62,11 +62,11 @@ pub(crate) fn cmd_token_issue(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Asset Minted   : {accepted} ({message})");
+                println!("Asset Minted   : {accepted} ({})", clean_term(&message));
                 println!("Asset ID       : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("token-issue failed: {e}")),
         }
     }
@@ -102,11 +102,11 @@ pub(crate) fn cmd_token_send(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Asset Sent     : {accepted} ({message})");
+                println!("Asset Sent     : {accepted} ({})", clean_term(&message));
                 println!("Transfer ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("token-send failed: {e}")),
         }
     }
@@ -125,6 +125,7 @@ pub(crate) fn cmd_token_list(opts: &CliOpts) {
             Ok(list) => {
                 println!("Native Bearer Multi-Assets ({} assets):", list.len());
                 for (aid, ticker, sup, dec, bal) in list {
+                    let ticker = clean_term(&ticker);
                     println!(
                         "  {ticker:<12} | balance={bal:<8} / supply={sup:<8} (dec={dec}) | id={aid}"
                     );

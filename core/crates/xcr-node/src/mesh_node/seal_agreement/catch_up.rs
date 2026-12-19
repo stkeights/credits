@@ -52,7 +52,10 @@ impl NodeState {
         self.seal
             .last_reply
             .retain(|_, at| now.saturating_duration_since(*at) < SEAL_REPLY_EVERY);
-        if self.standby_locked || self.seal.last_reply.contains_key(&src) {
+        if self.standby_locked
+            || self.seal.last_reply.contains_key(&src)
+            || !self.p2p_request_budget.allow_request(src, now)
+        {
             return Ok(Flow::Continue);
         }
         let any = seal_id == Hash32::from_bytes([0u8; 32]);
@@ -149,12 +152,16 @@ impl NodeState {
                         .or_else(|| self.seal_chain.bundles.get(&addr))
                         .cloned()
                     {
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
+                        let msg = P2pMessage::ValidatorKeyBundle { bundle };
+                        if !self.p2p_request_budget.allow_response_bytes(
                             src,
-                            &P2pMessage::ValidatorKeyBundle { bundle },
-                        );
+                            msg.encoded_size_hint(),
+                            false,
+                            now,
+                        ) {
+                            break;
+                        }
+                        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &msg);
                         sent_bundles += 1;
                     }
                 }
@@ -162,6 +169,14 @@ impl NodeState {
             self.seal.last_reply.insert(src, now);
         }
         for reply in &replies {
+            if !self.p2p_request_budget.allow_response_bytes(
+                src,
+                reply.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                break;
+            }
             let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, reply);
         }
         Ok(Flow::Continue)

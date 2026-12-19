@@ -154,9 +154,10 @@ fn the_workspace_has_no_third_party_crates_and_the_documents_count_it_right() {
     }
 }
 
-/// Proves CLAIM-INV-06: every crate forbids `unsafe` code except the two that call the operating
-/// system and `xcr-secrets`, which denies it and allows it on its Windows access-control module
-/// only; and the README counts them right.
+/// Proves CLAIM-INV-06: every crate forbids `unsafe` code except `xcr-gpu-sys` and the crates
+/// that deny it and scope it to explicit modules (`xcr-secrets` for Windows ACLs,
+/// `xcr-net-socket` for dual-stack UDP FFI, and `xcr-crypto-simd` for `core::arch` SIMD
+/// intrinsics); and the README counts them right.
 #[test]
 fn only_the_two_operating_system_crates_may_use_unsafe_code() {
     let manifest = read_text(root().join("Cargo.toml"));
@@ -179,12 +180,17 @@ fn only_the_two_operating_system_crates_may_use_unsafe_code() {
     allowed.sort();
     denied.sort();
     assert_eq!(allowed, ["xcr-gpu-sys"]);
-    assert_eq!(denied, ["xcr-net-socket", "xcr-secrets"]);
-    // In `xcr-secrets` exactly one item allows it (`owner_only::windows_acl`), and in
-    // `xcr-net-socket` only the Windows, Unix, and test dual-stack UDP FFI modules allow it (3 items).
+    assert_eq!(denied, ["xcr-crypto-simd", "xcr-net-socket", "xcr-secrets"]);
+    // In `xcr-secrets` exactly one item allows it (`owner_only::windows_acl`), in `xcr-net-socket`
+    // only the Windows, Unix, and test dual-stack UDP FFI modules allow it (3 items), and in
+    // `xcr-crypto-simd` only the `x86_64` and `aarch64` `core::arch` modules allow it (2 items).
     let owner_only = read_text(root().join("crates/xcr-secrets/src/owner_only.rs"));
     assert!(owner_only.contains("#[cfg(windows)]\n#[allow(unsafe_code)]\nmod windows_acl;"));
-    for (crate_name, expected_allows) in [("xcr-secrets", 1usize), ("xcr-net-socket", 3usize)] {
+    for (crate_name, expected_allows) in [
+        ("xcr-crypto-simd", 2usize),
+        ("xcr-secrets", 1usize),
+        ("xcr-net-socket", 3usize),
+    ] {
         let mut dirs = vec![root().join("crates").join(crate_name).join("src")];
         let mut allows = 0;
         while let Some(dir) = dirs.pop() {
@@ -574,5 +580,440 @@ fn no_hardcoded_public_ipv4_addresses_in_production_code() {
         violations.is_empty(),
         "hardcoded public IPv4 addresses found in production code (use LAN broadcast + Mainline DHT instead):\n{}",
         violations.join("\n")
+    );
+}
+
+/// Strips a trailing `// ...` line comment outside double-quoted string literals.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            return line[..i].trim_end();
+        } else {
+            i += 1;
+        }
+    }
+    line.trim_end()
+}
+
+/// Counts net `{` / `}` brace balance on a single line of comment-stripped Rust code, ignoring
+/// braces inside double-quoted strings and single-quoted char literals.
+fn brace_delta(code: &str) -> (isize, bool) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut delta = 0isize;
+    let mut saw_open = false;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'\'' => {
+                // Skip simple char literals like `'{'`, `'}'`, `'\''`, `'\\'`, without
+                // misinterpreting lifetimes like `'a`.
+                if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                    i += 3;
+                } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                delta += 1;
+                saw_open = true;
+                i += 1;
+            }
+            b'}' => {
+                delta -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (delta, saw_open)
+}
+
+/// Returns `(1-based line number, trimmed non-comment code)` for production lines, skipping any
+/// `#[cfg(test)]`-annotated item (whether a `mod tests { ... }` block or a single `#[cfg(test)]`
+/// helper method inside an `impl`).
+fn production_code_lines(src: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut skipping_test_item = false;
+    let mut skip_depth = 0isize;
+    let mut skip_saw_brace = false;
+    for (idx, raw) in src.lines().enumerate() {
+        let trimmed = raw.trim();
+        let code = strip_line_comment(trimmed);
+        if code.is_empty() {
+            continue;
+        }
+        if !skipping_test_item && code.starts_with("#[cfg(test)]") {
+            skipping_test_item = true;
+            skip_depth = 0;
+            skip_saw_brace = false;
+            // Handle inline `#[cfg(test)] fn ... { ... }` on the same line if present.
+            let rest = code["#[cfg(test)]".len()..].trim();
+            if !rest.is_empty() {
+                let (d, opened) = brace_delta(rest);
+                skip_depth += d;
+                if opened {
+                    skip_saw_brace = true;
+                }
+                if (skip_saw_brace && skip_depth <= 0) || (!skip_saw_brace && rest.ends_with(';')) {
+                    skipping_test_item = false;
+                }
+            }
+            continue;
+        }
+        if skipping_test_item {
+            let (d, opened) = brace_delta(code);
+            skip_depth += d;
+            if opened {
+                skip_saw_brace = true;
+            }
+            if (skip_saw_brace && skip_depth <= 0) || (!skip_saw_brace && code.ends_with(';')) {
+                skipping_test_item = false;
+            }
+            continue;
+        }
+        out.push((idx + 1, code));
+    }
+    out
+}
+
+/// Strips all ASCII whitespace from `s` so formatting variations cannot bypass token checks.
+fn compact_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+/// Extracts the brace-delimited body of a function starting at the first production line
+/// containing `signature_needle`.
+fn extract_fn_body(src: &str, signature_needle: &str) -> String {
+    let lines = production_code_lines(src);
+    let start_idx = lines
+        .iter()
+        .position(|(_, line)| line.contains(signature_needle))
+        .unwrap_or_else(|| panic!("expected function matching `{signature_needle}`"));
+    let mut depth = 0isize;
+    let mut started = false;
+    let mut out = Vec::new();
+    for (_, line) in &lines[start_idx..] {
+        out.push(*line);
+        let (d, opened) = brace_delta(line);
+        depth += d;
+        if opened {
+            started = true;
+        }
+        if started && depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        started && depth == 0,
+        "unbalanced braces while extracting `{signature_needle}`"
+    );
+    out.join("\n")
+}
+
+/// Permanent regression guard #1: `xcr-node/src/` must never manually override
+/// `min_base_fee_bits = 1`; sealed execution must delegate to
+/// `xcr_state_transition::sealed_execution_rules` / `Ctx::for_sealed_execution`.
+#[test]
+fn regression_guard_no_manual_min_base_fee_bits_one_override_in_xcr_node() {
+    let node_src = root().join("crates/xcr-node/src");
+    let mut files = Vec::new();
+    collect_rs_src_files(&node_src, &mut files);
+    assert!(!files.is_empty(), "xcr-node/src has no production files");
+
+    let mut violations = Vec::new();
+    let mut delegates_to_sealed_rules = false;
+    for path in files {
+        let text = read_text(&path);
+        for (line_no, code) in production_code_lines(&text) {
+            if code.contains("xcr_state_transition::sealed_execution_rules")
+                || code.contains("Ctx::for_sealed_execution")
+            {
+                delegates_to_sealed_rules = true;
+            }
+            let compact = compact_ws(code);
+            let mut rest = compact.as_str();
+            while let Some(pos) = rest.find("min_base_fee_bits=1") {
+                let after = &rest[pos + "min_base_fee_bits=1".len()..];
+                let next_is_digit = after
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_digit() || *b == b'_');
+                if !next_is_digit {
+                    violations.push(format!("{}:{line_no}: {code}", path.display()));
+                }
+                rest = after;
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "forbidden manual `min_base_fee_bits = 1` override(s) in xcr-node/src (delegate to `xcr_state_transition::sealed_execution_rules` / `Ctx::for_sealed_execution`):\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        delegates_to_sealed_rules,
+        "xcr-node/src must delegate sealed execution rules to `xcr_state_transition::sealed_execution_rules` or `Ctx::for_sealed_execution`"
+    );
+}
+
+/// Permanent regression guard #2: privileged loopback checks in `xcr-node/src/` must use
+/// `admin_received_on_loopback`, never raw `src.ip().is_loopback()` or `peer.ip().is_loopback()`.
+#[test]
+fn regression_guard_no_privileged_raw_src_loopback_checks_in_xcr_node() {
+    let node_src = root().join("crates/xcr-node/src");
+    let mut files = Vec::new();
+    collect_rs_src_files(&node_src, &mut files);
+    assert!(!files.is_empty(), "xcr-node/src has no production files");
+
+    let mut violations = Vec::new();
+    for path in &files {
+        let text = read_text(path);
+        let is_peer_handlers = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "peer_handlers.rs");
+        for (line_no, code) in production_code_lines(&text) {
+            let compact = compact_ws(code);
+            let has_raw_loopback = compact.contains("src.ip().is_loopback()")
+                || compact.contains("peer.ip().is_loopback()");
+            if !has_raw_loopback {
+                continue;
+            }
+            // The only permitted non-privileged occurrences are peer-gossip SSRF address-family
+            // filters in `peer_handlers.rs` (rejecting loopback peer suggestions from non-loopback
+            // peers). Every privilege, admin, or rate-limit exemption must use
+            // `admin_received_on_loopback`.
+            let is_ssrf_filter = is_peer_handlers
+                && (compact.contains("(!canon.ip().is_loopback()||src.ip().is_loopback())")
+                    || compact.contains("(!addr.ip().is_loopback()||src.ip().is_loopback())"));
+            if !is_ssrf_filter {
+                violations.push(format!("{}:{line_no}: {code}", path.display()));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "forbidden raw `src.ip().is_loopback()` / `peer.ip().is_loopback()` check(s) in xcr-node/src (must use `admin_received_on_loopback`):\n{}",
+        violations.join("\n")
+    );
+
+    for rel in [
+        "crates/xcr-node/src/mesh_node/client_rpc.rs",
+        "crates/xcr-node/src/mesh_node/contract_ops.rs",
+        "crates/xcr-node/src/mesh_node/genesis.rs",
+        "crates/xcr-node/src/mesh_node/peer_handlers.rs",
+        "crates/xcr-node/src/mesh_node/pool_spend_handlers.rs",
+        "crates/xcr-node/src/mesh_node/stealth_handlers.rs",
+    ] {
+        let text = read_text(root().join(rel));
+        let uses_strict = production_code_lines(&text)
+            .iter()
+            .any(|(_, code)| code.contains("admin_received_on_loopback("));
+        assert!(
+            uses_strict,
+            "{rel} must enforce strict loopback checks via `admin_received_on_loopback`"
+        );
+    }
+}
+
+/// Permanent regression guard #3: DHT/LAN-discovered peers must stay in
+/// `DiscoveredCandidatePool` and never mutate `self.cfg.seed_peers` in `peers.rs`.
+#[test]
+fn regression_guard_dht_and_lan_peers_never_mutate_seed_peers() {
+    let peers_path = root().join("crates/xcr-node/src/mesh_node/peers.rs");
+    let text = read_text(&peers_path);
+    let prod = production_code_lines(&text);
+
+    let mut violations = Vec::new();
+    for (line_no, code) in &prod {
+        let compact = compact_ws(code);
+        if compact.contains("self.cfg.seed_peers.push")
+            || compact.contains("self.cfg.seed_peers.extend")
+            || compact.contains("self.cfg.seed_peers.append")
+            || compact.contains("self.cfg.seed_peers.insert")
+        {
+            violations.push(format!("{}:{line_no}: {code}", peers_path.display()));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "forbidden mutation of `self.cfg.seed_peers` in peers.rs (DHT/LAN peers must stay in `DiscoveredCandidatePool`):\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        prod.iter()
+            .any(|(_, code)| code.contains("struct DiscoveredCandidatePool")),
+        "peers.rs must define `DiscoveredCandidatePool`"
+    );
+    let absorb = extract_fn_body(&text, "fn absorb_resolved_seeds(");
+    assert!(
+        compact_ws(&absorb).contains("self.discovered_candidates.insert("),
+        "`absorb_resolved_seeds` must route discovered peers into `self.discovered_candidates`"
+    );
+}
+
+/// Permanent regression guard #4: non-test `xcr-wal-store/src/ledger.rs` must never perform a
+/// full `self.state.clone()` (must use `O(k)` `LedgerUndoLog`).
+#[test]
+fn regression_guard_no_full_state_clone_in_wal_ledger() {
+    let ledger_path = root().join("crates/xcr-wal-store/src/ledger.rs");
+    let text = read_text(&ledger_path);
+    let prod = production_code_lines(&text);
+
+    let mut violations = Vec::new();
+    for (line_no, code) in &prod {
+        if compact_ws(code).contains("self.state.clone()") {
+            violations.push(format!("{}:{line_no}: {code}", ledger_path.display()));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "forbidden full `self.state.clone()` in non-test xcr-wal-store/src/ledger.rs (use `LedgerUndoLog`):\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        prod.iter().any(|(_, code)| code.contains("LedgerUndoLog"))
+            && prod
+                .iter()
+                .any(|(_, code)| code.contains("self.state.begin_undo_log()")),
+        "xcr-wal-store/src/ledger.rs must use `LedgerUndoLog` / `self.state.begin_undo_log()`"
+    );
+}
+
+/// Permanent regression guard #5: `xcr-self-update/src/rollout.rs` must never allow
+/// unauthenticated `peers_ahead * 3` (or any `peers_ahead` check in `ready_to_apply`) to bypass
+/// `AutoUpdateMode::LockedIn`.
+#[test]
+fn regression_guard_no_unauthenticated_peers_ahead_rollout_bypass() {
+    let rollout_path = root().join("crates/xcr-self-update/src/rollout.rs");
+    let text = read_text(&rollout_path);
+    let prod = production_code_lines(&text);
+
+    let mut violations = Vec::new();
+    for (line_no, code) in &prod {
+        let compact = compact_ws(code);
+        if compact.contains("peers_ahead*3") || compact.contains("3*peers_ahead") {
+            violations.push(format!("{}:{line_no}: {code}", rollout_path.display()));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "forbidden unauthenticated `peers_ahead * 3` rollout bypass in rollout.rs:\n{}",
+        violations.join("\n")
+    );
+
+    let ready_body = extract_fn_body(&text, "pub fn ready_to_apply(");
+    assert!(
+        !ready_body.contains("peers_ahead"),
+        "`ready_to_apply` must not use unauthenticated `peers_ahead` counts:\n{ready_body}"
+    );
+    assert!(
+        ready_body.contains("AutoUpdateMode::LockedIn"),
+        "`ready_to_apply` must still enforce `AutoUpdateMode::LockedIn`"
+    );
+}
+
+/// Permanent regression guard #6: Linux ARM/ARM64/PowerPC `O_NOFOLLOW` must be `0x8000`
+/// (octal `0100000`), never `0x10000` (`O_DIRECT` on ARM/ARM64) or `0x100000` (`__O_SYNC` on
+/// PowerPC), in both `xcr-durable-fs/src/lib.rs` and `xcr-secrets/src/owner_only.rs`.
+#[test]
+fn regression_guard_linux_arm_powerpc_o_nofollow_is_0x8000() {
+    const FORBIDDEN_HEX: [&str; 6] = [
+        "0x10000",
+        "0x10_000",
+        "0x0001_0000",
+        "0x100000",
+        "0x100_000",
+        "0x0010_0000",
+    ];
+
+    for rel in [
+        "crates/xcr-durable-fs/src/lib.rs",
+        "crates/xcr-secrets/src/owner_only.rs",
+    ] {
+        let text = read_text(root().join(rel));
+        let body = extract_fn_body(&text, "const fn unix_o_nofollow(");
+        let compact = compact_ws(&body);
+        for bad in FORBIDDEN_HEX {
+            assert!(
+                !compact.contains(bad),
+                "{rel} `unix_o_nofollow` contains wrong Linux O_NOFOLLOW constant `{bad}`:\n{body}"
+            );
+        }
+        // Verify the Linux/Android ARM/ARM64/PowerPC cfg arm directly returns `Some(0x8000)`.
+        for arch in ["arm", "aarch64", "powerpc", "powerpc64"] {
+            let needle = format!("target_arch=\"{arch}\"");
+            assert!(
+                compact.contains(&needle),
+                "{rel} `unix_o_nofollow` is missing `{needle}`:\n{body}"
+            );
+        }
+        let arm_start = compact
+            .find("target_arch=\"arm\"")
+            .expect("arm branch in unix_o_nofollow");
+        let after_arm = &compact[arm_start..];
+        let block_start = after_arm
+            .find('{')
+            .expect("opening brace for arm/aarch64/powerpc cfg block");
+        let block_end = after_arm[block_start..]
+            .find('}')
+            .expect("closing brace for arm/aarch64/powerpc cfg block");
+        let arm_block = &after_arm[block_start..=block_start + block_end];
+        assert!(
+            arm_block == "{Some(0x8000)}"
+                || arm_block == "{Some(0o100000)}"
+                || arm_block == "{Some(0o100_000)}",
+            "{rel} Linux ARM/ARM64/PowerPC `unix_o_nofollow` arm must return `Some(0x8000)`, got `{arm_block}`"
+        );
+    }
+
+    // Also verify `xcr-durable-fs`'s architecture lookup table returns `Some(0x8000)` and never
+    // `0x10000` / `0x100000`.
+    let durable = read_text(root().join("crates/xcr-durable-fs/src/lib.rs"));
+    let table_body = extract_fn_body(&durable, "fn linux_o_nofollow_for_arch(");
+    let table_compact = compact_ws(&table_body);
+    for bad in FORBIDDEN_HEX {
+        assert!(
+            !table_compact.contains(bad),
+            "xcr-durable-fs `linux_o_nofollow_for_arch` contains wrong constant `{bad}`:\n{table_body}"
+        );
+    }
+    assert!(
+        table_compact.contains("\"arm\"|\"aarch64\"|\"powerpc\"|\"powerpc64\"")
+            && table_compact.contains("=>Some(0x8000)"),
+        "xcr-durable-fs `linux_o_nofollow_for_arch` must map arm/aarch64/powerpc/powerpc64 to `Some(0x8000)`:\n{table_body}"
     );
 }

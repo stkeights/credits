@@ -42,7 +42,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli order-place`.
 pub(crate) fn cmd_order_place(opts: &CliOpts) {
@@ -78,11 +78,11 @@ pub(crate) fn cmd_order_place(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Order placed   : {accepted} ({message})");
+                println!("Order placed   : {accepted} ({})", clean_term(&message));
                 println!("Order ID       : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("order-place failed: {e}")),
         }
     }
@@ -104,11 +104,11 @@ pub(crate) fn cmd_order_cancel(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Order cancelled: {accepted} ({message})");
+            println!("Order cancelled: {accepted} ({})", clean_term(&message));
             println!("Order ID       : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("order-cancel failed: {e}")),
     };
 }
@@ -164,7 +164,8 @@ pub(crate) fn cmd_pay_converting(opts: &CliOpts) {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
         let min_target = if out_asset_hex.is_empty() {
-            resolved_amount().bits()
+            u64::try_from(resolved_amount().bits())
+                .unwrap_or_else(|_| fail("amount exceeds u64 bit limit"))
         } else {
             min_out_units
         };
@@ -185,11 +186,11 @@ pub(crate) fn cmd_pay_converting(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Bridged Pay    : {accepted} ({message})");
+                println!("Bridged Pay    : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("pay-converting failed: {e}")),
         }
     }
@@ -227,11 +228,14 @@ pub(crate) fn cmd_token_send_fee_in_token(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Token sent (fee in token): {accepted} ({message})");
+                println!(
+                    "Token sent (fee in token): {accepted} ({})",
+                    clean_term(&message)
+                );
                 println!("Transfer ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("token-send-fee-in-token failed: {e}")),
         }
     }

@@ -15,6 +15,7 @@ xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-sdk = { path = "../xcr-sdk" }
+xcr-secrets = { path = "../xcr-secrets" }
 xcr-wallet = { path = "../xcr-wallet" }
 xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 

@@ -61,53 +61,59 @@ pub(crate) fn slip(bps: u64) -> u128 {
 /// Sells up to `units` into `bids` (highest first), as the node does: each bid fills as far
 /// as it can at its own price. Returns `(units_sold, xcr_bits_raised)`.
 pub fn bid_proceeds(bids: &[BookLevel], units: u64) -> (u64, u64) {
-    let (mut left, mut bits) = (units, 0u64);
+    let (mut left, mut bits) = (units, 0u128);
     for b in bids {
         if left == 0 {
             break;
         }
         let take = left.min(b.remaining_units);
-        bits = bits.saturating_add(take.saturating_mul(b.price_bits_per_unit));
+        bits = bits.saturating_add(u128::from(take).saturating_mul(b.price_bits_per_unit));
         left -= take;
     }
-    (units - left, bits)
+    (units - left, u64::try_from(bits).unwrap_or(u64::MAX))
 }
 
 /// Fewest units that raise at least `target_bits` from `bids`; `None` if the book is too thin.
 pub fn units_to_raise(bids: &[BookLevel], target_bits: u64) -> Option<u64> {
-    let (mut units, mut bits) = (0u64, 0u64);
+    let target = u128::from(target_bits);
+    let (mut units, mut bits) = (0u64, 0u128);
     for b in bids {
-        if bits >= target_bits {
+        if bits >= target {
             break;
         }
         if b.price_bits_per_unit == 0 {
             continue;
         }
-        let want = (target_bits - bits).div_ceil(b.price_bits_per_unit);
-        let take = want.min(b.remaining_units);
+        let want = (target - bits).div_ceil(b.price_bits_per_unit);
+        let take = u64::try_from(want)
+            .unwrap_or(u64::MAX)
+            .min(b.remaining_units);
         units = units.checked_add(take)?;
-        bits = bits.saturating_add(take.saturating_mul(b.price_bits_per_unit));
+        bits = bits.saturating_add(u128::from(take).saturating_mul(b.price_bits_per_unit));
     }
-    (bits >= target_bits && target_bits > 0).then_some(units)
+    (bits >= target && target_bits > 0).then_some(units)
 }
 
 /// Buys from `asks` (cheapest first) with `budget_bits` and no cap on units, as the node does
 /// for the second leg of a converting payment. Returns `(units_bought, xcr_bits_spent)`.
 pub fn ask_fill_for_budget(asks: &[BookLevel], budget_bits: u64) -> (u64, u64) {
-    let (mut units, mut spent) = (0u64, 0u64);
+    let budget = u128::from(budget_bits);
+    let (mut units, mut spent) = (0u64, 0u128);
     for a in asks {
         if a.price_bits_per_unit == 0 {
             continue;
         }
-        let affordable = (budget_bits - spent) / a.price_bits_per_unit;
+        let affordable = (budget - spent) / a.price_bits_per_unit;
         if affordable == 0 {
             break;
         }
-        let take = affordable.min(a.remaining_units);
+        let take = u64::try_from(affordable)
+            .unwrap_or(u64::MAX)
+            .min(a.remaining_units);
         units = units.saturating_add(take);
-        spent += take * a.price_bits_per_unit;
+        spent += u128::from(take) * a.price_bits_per_unit;
     }
-    (units, spent)
+    (units, u64::try_from(spent).unwrap_or(u64::MAX))
 }
 
 /// XCR needed to buy exactly `units` from `asks`, and the highest price it touches.
@@ -122,8 +128,9 @@ pub fn ask_cost(asks: &[BookLevel], units: u64) -> Option<(u64, u64)> {
         if take == 0 {
             continue;
         }
-        bits = bits.checked_add(LimitOrder::checked_quote_bits(take, a.price_bits_per_unit)?)?;
-        worst = worst.max(a.price_bits_per_unit);
+        let quote = LimitOrder::checked_quote_bits(take, a.price_bits_per_unit)?;
+        bits = bits.checked_add(u64::try_from(quote).ok()?)?;
+        worst = worst.max(u64::try_from(a.price_bits_per_unit).ok()?);
         left -= take;
     }
     (left == 0 && units > 0).then_some((bits, worst))
@@ -141,8 +148,9 @@ pub fn bid_fill(bids: &[BookLevel], units: u64) -> Option<(u64, u64)> {
         if take == 0 {
             continue;
         }
-        bits = bits.checked_add(LimitOrder::checked_quote_bits(take, b.price_bits_per_unit)?)?;
-        worst = worst.min(b.price_bits_per_unit);
+        let quote = LimitOrder::checked_quote_bits(take, b.price_bits_per_unit)?;
+        bits = bits.checked_add(u64::try_from(quote).ok()?)?;
+        worst = worst.min(u64::try_from(b.price_bits_per_unit).ok()?);
         left -= take;
     }
     (left == 0 && units > 0).then_some((bits, worst))
@@ -219,15 +227,15 @@ impl ConvertingQuote {
     /// What the recipient gets, for the review's headline. `out_ticker` is `None` for XCR.
     pub fn headline(&self, out_ticker: Option<&str>) -> String {
         match out_ticker {
-            None => Amount::from_bits(self.min_out).format_display(),
-            Some(t) => format!("{} {t}", group_thousands(self.min_out)),
+            None => Amount::from_bits(u128::from(self.min_out)).format_display(),
+            Some(t) => format!("{} {t}", group_thousands(u128::from(self.min_out))),
         }
     }
 
     /// The review screen's lines, the same in both apps (the app adds the recipient, the
     /// network fee and the network). `out_ticker` is `None` for XCR.
     pub fn review_lines(&self, in_ticker: &str, out_ticker: Option<&str>) -> Vec<(String, String)> {
-        let units = |u: u64, t: &str| format!("{} {t}", group_thousands(u));
+        let units = |u: u64, t: &str| format!("{} {t}", group_thousands(u128::from(u)));
         let mut lines = Vec::with_capacity(4);
         let (receive, rate) = match out_ticker {
             None => (
@@ -236,7 +244,7 @@ impl ConvertingQuote {
                     "1 {in_ticker} ≈ {} XCR",
                     ratio_text(
                         u128::from(self.via_xcr_bits),
-                        u128::from(self.needed_in_units) * u128::from(BITS_PER_CREDIT)
+                        u128::from(self.needed_in_units) * BITS_PER_CREDIT
                     )
                 ),
             ),
@@ -245,7 +253,7 @@ impl ConvertingQuote {
                     format!(
                         "At least {} (about {})",
                         units(self.min_out, t),
-                        group_thousands(self.expected_out)
+                        group_thousands(u128::from(self.expected_out))
                     )
                 } else {
                     format!("At least {}", units(self.min_out, t))
@@ -265,7 +273,7 @@ impl ConvertingQuote {
         if self.expected_change_bits > 0 {
             lines.push((
                 String::from("Back to you in XCR (about)"),
-                Amount::from_bits(self.expected_change_bits).format_display(),
+                Amount::from_bits(u128::from(self.expected_change_bits)).format_display(),
             ));
         }
         lines
@@ -287,11 +295,7 @@ pub fn ratio_text(num: u128, den: u128) -> String {
     if whole == 0 {
         format!("0.{frac:04}")
     } else {
-        format!(
-            "{}.{:02}",
-            group_thousands(u64::try_from(whole).unwrap_or(u64::MAX)),
-            frac / 100
-        )
+        format!("{}.{:02}", group_thousands(whole), frac / 100)
     }
 }
 
@@ -301,9 +305,9 @@ mod tests {
 
     fn lvl(price: u64, units: u64) -> BookLevel {
         BookLevel {
-            price_bits_per_unit: price,
+            price_bits_per_unit: u128::from(price),
             remaining_units: units,
-            escrowed_xcr_bits: price * units,
+            escrowed_xcr_bits: u128::from(price) * u128::from(units),
         }
     }
 
@@ -370,8 +374,8 @@ mod tests {
 
     #[test]
     fn review_lines_say_what_each_side_gets() {
-        let bids = [lvl(500_000, 10), lvl(400_000, 100)];
-        let q = quote_converting_payment(&bids, None, 7_000_000, 1_000).unwrap();
+        let bids = [lvl(500_000_000_000, 10), lvl(400_000_000_000, 100)];
+        let q = quote_converting_payment(&bids, None, 7_000_000_000_000, 1_000).unwrap();
         assert_eq!(q.headline(None), "7.00 XCR");
         let lines = q.review_lines("USDX", None);
         let get = |k: &str| lines.iter().find(|(l, _)| l == k).map(|(_, v)| v.as_str());

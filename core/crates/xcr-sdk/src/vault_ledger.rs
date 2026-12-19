@@ -60,10 +60,10 @@ use xcr_primitives::{
 /// Version byte of the sealed ledger's plain body.
 const SEALED_VERSION: u8 = 1;
 /// One pending withdrawal: id, amount, unlock time.
-const PENDING_LEN: usize = 8 + 8 + 8;
+const PENDING_LEN: usize = 8 + 16 + 8;
 /// The sealed ledger's plain body: always this long, padded with zeros.
 pub const VAULT_LEDGER_PLAIN_LEN: usize =
-    1 + 8 + 8 + 1 + MAX_PENDING_VAULT_WITHDRAWALS * PENDING_LEN;
+    1 + 16 + 8 + 1 + MAX_PENDING_VAULT_WITHDRAWALS * PENDING_LEN;
 /// A sealed ledger file: nonce, sealed body, tag.
 pub const VAULT_LEDGER_SEALED_LEN: usize = 12 + VAULT_LEDGER_PLAIN_LEN + 16;
 /// The AEAD purpose (and associated data) of the sealed ledger.
@@ -89,15 +89,15 @@ pub enum VaultLedgerRead {
 pub fn seal_vault_ledger(seed: &[u8; 32], vault: &VaultState) -> Vec<u8> {
     let mut plain = vec![0u8; VAULT_LEDGER_PLAIN_LEN];
     plain[0] = SEALED_VERSION;
-    plain[1..9].copy_from_slice(&vault.balance.bits().to_le_bytes());
-    plain[9..17].copy_from_slice(&vault.next_withdrawal_id.to_le_bytes());
+    plain[1..17].copy_from_slice(&vault.balance.bits().to_le_bytes());
+    plain[17..25].copy_from_slice(&vault.next_withdrawal_id.to_le_bytes());
     let pending = &vault.pending[..vault.pending.len().min(MAX_PENDING_VAULT_WITHDRAWALS)];
-    plain[17] = pending.len() as u8;
+    plain[25] = pending.len() as u8;
     for (i, w) in pending.iter().enumerate() {
-        let at = 18 + i * PENDING_LEN;
+        let at = 26 + i * PENDING_LEN;
         plain[at..at + 8].copy_from_slice(&w.id.to_le_bytes());
-        plain[at + 8..at + 16].copy_from_slice(&w.amount.bits().to_le_bytes());
-        plain[at + 16..at + 24].copy_from_slice(&w.unlock_at_ms.to_le_bytes());
+        plain[at + 8..at + 24].copy_from_slice(&w.amount.bits().to_le_bytes());
+        plain[at + 24..at + 32].copy_from_slice(&w.unlock_at_ms.to_le_bytes());
     }
     let sealed = crate::payment_receipts::seal_for_wallet(
         seed,
@@ -142,20 +142,21 @@ fn apply_sealed_body(vault: &mut VaultState, plain: &[u8]) -> bool {
         return false;
     }
     let u64_at = |at: usize| u64::from_le_bytes(plain[at..at + 8].try_into().expect("8 bytes"));
-    let count = usize::from(plain[17]);
+    let u128_at = |at: usize| u128::from_le_bytes(plain[at..at + 16].try_into().expect("16 bytes"));
+    let count = usize::from(plain[25]);
     if count > MAX_PENDING_VAULT_WITHDRAWALS {
         return false;
     }
-    vault.balance = Amount::from_bits(u64_at(1));
-    vault.next_withdrawal_id = u64_at(9).max(1);
+    vault.balance = Amount::from_bits(u128_at(1));
+    vault.next_withdrawal_id = u64_at(17).max(1);
     vault.pending = (0..count)
         .map(|i| {
-            let at = 18 + i * PENDING_LEN;
+            let at = 26 + i * PENDING_LEN;
             PendingWithdrawal {
                 id: u64_at(at),
                 destination: Address::default(),
-                amount: Amount::from_bits(u64_at(at + 8)),
-                unlock_at_ms: u64_at(at + 16),
+                amount: Amount::from_bits(u128_at(at + 8)),
+                unlock_at_ms: u64_at(at + 24),
             }
         })
         .collect();
@@ -291,9 +292,9 @@ mod tests {
     #[test]
     fn sealed_ledgers_are_the_same_size_whatever_they_hold() {
         let seed = [7u8; 32];
-        let mut full = VaultState::new(Amount::from_bits(u64::MAX / 2), 1, 2, Hash32::ZERO);
+        let mut full = VaultState::new(Amount::from_bits(u128::MAX / 2), 1, 2, Hash32::ZERO);
         for i in 0..MAX_PENDING_VAULT_WITHDRAWALS {
-            full.queue_withdrawal(Address::default(), Amount::from_bits(1 + i as u64), 1)
+            full.queue_withdrawal(Address::default(), Amount::from_bits(1 + i as u128), 1)
                 .unwrap();
         }
         let a = seal_vault_ledger(&seed, &empty());

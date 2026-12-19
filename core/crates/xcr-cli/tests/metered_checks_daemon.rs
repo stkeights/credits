@@ -113,7 +113,7 @@ fn spawn_daemon(data_dir: &Path) -> DaemonGuard {
     }
 }
 
-fn balance(addr: Address, node: SocketAddr) -> u64 {
+fn balance(addr: Address, node: SocketAddr) -> u128 {
     match rpc_call(
         node,
         &NodeRpcRequest::GetAccount { address: addr },
@@ -130,7 +130,7 @@ fn balance(addr: Address, node: SocketAddr) -> u64 {
     }
 }
 
-const FEE: u64 = MIN_BASE_FEE_BITS;
+const FEE: u128 = MIN_BASE_FEE_BITS;
 
 fn hex(a: &Address) -> String {
     xcr_sdk::format_payable_address(a)
@@ -414,12 +414,26 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. })
         )
     };
+    let d_before_plain = balance(driver, node);
+    assert_eq!(d_before_plain, d0 - bits("3.5") - 2 * FEE);
     assert!(cashed(cli_check_cash(
         &WalletFile::new(&station_w),
         &plain,
         take,
         node
     )));
+    let d_after_plain = balance(driver, node);
+    let plain_total_debit = d_before_plain
+        .checked_sub(d_after_plain)
+        .expect("driver debited on plain cheque cash");
+    let plain_fee = plain_total_debit
+        .checked_sub(bits("0.75"))
+        .expect("driver debited at least cheque face value");
+    // Plain hybrid `DigitalCheque` cashing pays the protocol weight-scaled minimum fee (>= 1x FEE).
+    assert!(
+        (FEE..=32 * FEE).contains(&plain_fee) && plain_fee.is_multiple_of(FEE),
+        "unexpected plain cheque weight-scaled fee: {plain_fee} (base FEE={FEE})"
+    );
     assert!(!cashed(cli_check_cash(
         &WalletFile::new(&station_w),
         &plain,
@@ -427,10 +441,7 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
         node
     )));
     assert_eq!(balance(station, node), s0 + bits("3.5") + bits("0.75"));
-    assert_eq!(
-        balance(driver, node),
-        d0 - bits("3.5") - bits("0.75") - 3 * FEE
-    );
+    assert_eq!(balance(driver, node), d_after_plain);
 
     assert_eq!(
         cli_shutdown_daemon(node).unwrap(),

@@ -54,9 +54,9 @@ use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
 /// Default `undo_window_secs` when opening a recurring mandate (`24 hours` = `86,400 seconds`).
 pub const DEFAULT_MANDATE_UNDO_WINDOW_SECS: u64 = 86_400;
 
-/// Weight-scaled fee (`12 * MIN_BASE_FEE_BITS` = `120 bits`) covering `~5.5 KB` hybrid-signed
+/// Weight-scaled fee (`12 * MIN_BASE_FEE_BITS`) covering `~5.5 KB` hybrid-signed
 /// recurring mandate requests (`11` 512-byte weight units at Epoch 0).
-const HYBRID_MANDATE_OP_FEE_BITS: u64 = MIN_BASE_FEE_BITS * 12;
+const HYBRID_MANDATE_OP_FEE_BITS: u128 = MIN_BASE_FEE_BITS * 12;
 
 fn parse_mandate_id_hex(mandate_id_hex: &str) -> io::Result<Hash32> {
     decode_hex32_cli(mandate_id_hex)

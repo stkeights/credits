@@ -142,7 +142,7 @@ fn maybe_run_child() -> bool {
         .map(|s| s.parse().expect("seed address"))
         .collect();
     run_mesh_peer(MeshPeerConfig {
-        network: xcr_node::NetworkProfile::TestnetBeta,
+        network: xcr_node::NetworkProfile::LocalDevnet,
         bind_addr: env::var(ENV_BIND).unwrap().parse().unwrap(),
         data_dir: PathBuf::from(dir),
         seed_peers,

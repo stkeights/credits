@@ -87,7 +87,7 @@ pub(super) fn set_aside(s: &mut Session<'_>, amount: Amount, days: u64) -> Resul
         amount,
     )
     .map_err(|e| e.to_string())?;
-    let fee = Amount::from_bits(s.rules.min_base_fee_bits);
+    let fee = Amount::from_bits(s.rules.min_base_fee_bits.saturating_mul(12));
     let salt = xcr_sdk::random_salt16("XCR.OFFLINE.SALT.V1");
     let (terms, sig) = sign_allowance_open(
         &crate::cli_chain(),

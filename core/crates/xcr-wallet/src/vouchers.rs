@@ -41,73 +41,104 @@ use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
-use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo};
+use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Transaction, TransactionKind};
-use xcr_sdk::{BearerVoucher, EncryptedActivityLog};
+use xcr_sdk::{BearerVoucher, EncryptedActivityLog, ZeroizingSeed};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::wallet_file::{cli_keys_seed, cli_sidecar_path, load_wallet_seed, save_wallet_seed};
+use crate::wallet_file::{
+    cli_keys_seed, cli_sidecar_path, load_wallet_seed_with_role_zeroizing, save_wallet_seed,
+};
 
 /// Locks `amount` from `wallet_path` into a shareable `xcr://claim#<64-hex>` Bearer Cash Voucher
 /// and returns `(voucher_uri, terminal_qr_string, FastPayReceipt)`.
 pub fn cli_create_bearer_voucher(
     wallet_path: &WalletFile,
-    voucher_entropy: [u8; 32],
+    mut voucher_entropy: [u8; 32],
     amount: Amount,
     fee: Amount,
     memo: &str,
     node_addr: SocketAddr,
 ) -> io::Result<(String, String, NodeRpcResponse)> {
-    let master = load_wallet_seed(wallet_path)?;
+    let (master, role) = match load_wallet_seed_with_role_zeroizing(wallet_path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            zeroize_bytes(&mut voucher_entropy);
+            return Err(e);
+        }
+    };
     // A voucher pays whoever holds its link.
-    crate::recipient_shield::gate(
-        &master,
+    if let Err(e) = crate::recipient_shield::gate(
+        master.as_bytes(),
         &crate::recipient_shield::ShieldTo::nobody(),
         amount,
-    )?;
-    let mut kp = xcr_sdk::account_keypair(&master);
+    ) {
+        zeroize_bytes(&mut voucher_entropy);
+        return Err(e);
+    }
+    let mut kp = xcr_sdk::account_keypair(master.as_bytes());
     let from = kp.address();
 
     let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
-    } = rpc_call(
+    } = (match rpc_call(
         node_addr,
         &NodeRpcRequest::GetAccount { address: from },
         DEFAULT_RPC_TIMEOUT,
-    )?
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            zeroize_bytes(&mut voucher_entropy);
+            return Err(e);
+        }
+    })
     else {
+        zeroize_bytes(&mut voucher_entropy);
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "wallet Pocket is not registered on target node",
         ));
     };
 
-    let voucher_secret = domain_hash(
+    let mut voucher_secret = domain_hash(
         "XCR.CLI.VOUCHER_SK.V1",
-        &[&master, &nonce.to_le_bytes(), &voucher_entropy],
+        &[master.as_bytes(), &nonce.to_le_bytes(), &voucher_entropy],
     )
     .0;
+    zeroize_bytes(&mut voucher_entropy);
     let memo_opt = if memo.trim().is_empty() {
         None
     } else {
         Some(memo.trim().to_owned())
     };
     let voucher = BearerVoucher::new(voucher_secret, Some(amount), memo_opt);
-    let (stealth_out, _stealth_tweak, _, _) = voucher.derive_claim_material();
+    zeroize_bytes(&mut voucher_secret);
+    let (stealth_out, mut stealth_tweak, _, _) = voucher.derive_claim_material();
+    zeroize_bytes(&mut stealth_tweak);
     // Not from `stealth_tweak`: the claim publishes it (XCR-07).
-    let memo_key = voucher.claim_memo_key();
+    let mut memo_key = voucher.claim_memo_key();
 
     let gamma = Scalar::hash_from_parts(
         "XCR.CLI.VOUCHER_GAMMA.V2",
         &[&memo_key, &nonce.to_le_bytes()],
     );
-    let bp_seed = domain_hash("XCR.CLI.VOUCHER_BP.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
-    let (v_commit, bp_proof) = BulletproofRange64::prove(amount, gamma, 64, &bp_seed)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Bulletproof prove failed"))?;
+    let mut bp_seed = domain_hash("XCR.CLI.VOUCHER_BP.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
+    let bp_res = BulletproofRange64::prove(amount, gamma, 64, &bp_seed);
+    zeroize_bytes(&mut bp_seed);
+    let (v_commit, bp_proof) = match bp_res {
+        Some(pair) => pair,
+        None => {
+            zeroize_bytes(&mut memo_key);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Bulletproof prove failed",
+            ));
+        }
+    };
     let bp_bytes = bp_proof.to_bytes();
 
-    let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
+    let commitment_hash = xcr_sdk::fast_transfer_commit_tag(&v_commit.to_bytes());
     let kind = TransactionKind::FastTransfer {
         from,
         to_stealth: stealth_out.one_time_address,
@@ -120,42 +151,44 @@ pub fn cli_create_bearer_voucher(
     };
     let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
 
-    let resp = rpc_call(
+    let resp = match rpc_call(
         node_addr,
         &NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction {
-                id: tx_id,
-                kind,
-                signature_bytes: sig_bytes,
-            },
+            tx: Transaction::new(tx_id, kind, sig_bytes),
             value_commitment: v_commit.to_bytes(),
             bulletproof_672: bp_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            zeroize_bytes(&mut memo_key);
+            return Err(e);
+        }
+    };
     let uri = voucher.to_uri();
     if matches!(resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }) {
         let encrypted_memo = seal_stealth_memo(&memo_key, memo);
         let _ = rpc_call(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV2 {
-                one_time_address: stealth_out.one_time_address,
-                ephemeral_pub: stealth_out.ephemeral_pub,
-                view_tag: stealth_out.view_tag,
+            &NodeRpcRequest::AnnounceStealthOutputV3 {
+                output_bytes: stealth_out.to_bytes(),
                 encrypted_memo,
-                kem_ciphertext: stealth_out.kem_ciphertext.clone(),
             },
             Duration::from_millis(2_500),
         );
-        EncryptedActivityLog::append_and_persist(
-            &cli_sidecar_path(wallet_path, "history"),
-            &master,
-            "voucher_out",
-            amount,
-            &uri,
-            memo,
-        );
+        if !role.is_decoy() {
+            EncryptedActivityLog::append_and_persist(
+                &cli_sidecar_path(wallet_path, "history"),
+                master.as_bytes(),
+                "voucher_out",
+                amount,
+                &uri,
+                memo,
+            );
+        }
     }
+    zeroize_bytes(&mut memo_key);
     let qr_str = xcr_sdk::qr::QrCode::encode_str(&voucher.to_uri())
         .map(|q| q.to_terminal_unicode())
         .unwrap_or_default();
@@ -167,25 +200,34 @@ pub fn cli_create_bearer_voucher(
 pub fn cli_claim_bearer_voucher(
     wallet_path: &WalletFile,
     voucher_uri: &str,
-    fallback_new_wallet_seed: [u8; 32],
+    mut fallback_new_wallet_seed: [u8; 32],
     node_addr: SocketAddr,
 ) -> io::Result<(Address, Option<String>, NodeRpcResponse)> {
-    let voucher = BearerVoucher::parse(voucher_uri).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid `xcr://claim#<64-hex>` voucher URI",
-        )
-    })?;
-    let master = if wallet_path.exists() {
-        load_wallet_seed(wallet_path)?
-    } else {
-        save_wallet_seed(wallet_path, &fallback_new_wallet_seed)?;
-        cli_keys_seed(&fallback_new_wallet_seed)
+    let voucher = match BearerVoucher::parse(voucher_uri) {
+        Some(v) => v,
+        None => {
+            zeroize_bytes(&mut fallback_new_wallet_seed);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid `xcr://claim#<64-hex>` voucher URI",
+            ));
+        }
     };
-    let account_kp = xcr_sdk::account_keypair(&master);
+    let (master, is_decoy) = if wallet_path.exists() {
+        zeroize_bytes(&mut fallback_new_wallet_seed);
+        let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+        (seed, role.is_decoy())
+    } else {
+        let save_res = save_wallet_seed(wallet_path, &fallback_new_wallet_seed);
+        let derived = ZeroizingSeed::new(cli_keys_seed(&fallback_new_wallet_seed));
+        zeroize_bytes(&mut fallback_new_wallet_seed);
+        save_res?;
+        (derived, false)
+    };
+    let account_kp = xcr_sdk::account_keypair(master.as_bytes());
     let account_addr = account_kp.address();
 
-    let (one_time_address, spend_pub, stealth_tweak, claim_signature) =
+    let (one_time_address, spend_pub, mut stealth_tweak, claim_signature) =
         voucher.sign_claim_for(&crate::cli_chain(), &account_addr);
     let resp = rpc_call(
         node_addr,
@@ -198,16 +240,19 @@ pub fn cli_claim_bearer_voucher(
             claim_signature,
         },
         DEFAULT_RPC_TIMEOUT,
-    )?;
-    if let NodeRpcResponse::StealthClaimReceipt {
-        accepted: true,
-        claimed_amount,
-        ..
-    } = &resp
+    );
+    zeroize_bytes(&mut stealth_tweak);
+    let resp = resp?;
+    if !is_decoy
+        && let NodeRpcResponse::StealthClaimReceipt {
+            accepted: true,
+            claimed_amount,
+            ..
+        } = &resp
     {
         EncryptedActivityLog::append_and_persist(
             &cli_sidecar_path(wallet_path, "history"),
-            &master,
+            master.as_bytes(),
             "voucher_in",
             *claimed_amount,
             one_time_address.short_hex(),

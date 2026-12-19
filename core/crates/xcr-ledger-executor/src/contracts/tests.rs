@@ -74,12 +74,12 @@ fn a_closed_channel_cannot_be_reopened_by_sending_its_request_again() {
             .unwrap();
     }
     let mut offers = BTreeMap::new();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let deposit = Amount::from_credits(5).unwrap();
     let (payer, payer_pk, cid, ch_sig) = sign_paychan_open(
         &crate::test_chain(),
@@ -112,14 +112,13 @@ fn a_closed_channel_cannot_be_reopened_by_sending_its_request_again() {
     };
     assert!(run(&open, &mut ledger).1);
     assert!(run(&close, &mut ledger).1);
-    assert!(ledger.pay_channels[&cid].closed);
+    assert!(!ledger.pay_channels.contains_key(&cid));
     let alice_after = ledger.accounts[&alice_kp.address()].state.balance;
     let bob_after = ledger.accounts[&bob_kp.address()].state.balance;
     assert_eq!(bob_after, Amount::from_credits(15).unwrap());
 
-    // While the closed channel is still on record, the request is answered as done.
+    // Even immediately after close (evicted from `pay_channels`), reopening is refused.
     assert!(!run(&open, &mut ledger).1);
-    // Once it has been cleared away, the request is refused, and so is the voucher.
     ledger.prune_closed_contracts(now + 3_600 + 31 * 86_400, 3_600);
     assert!(!ledger.pay_channels.contains_key(&cid));
     let (answer, changed) = run(&open, &mut ledger);
@@ -188,7 +187,7 @@ fn htlc_paychan_check_and_swap_offer_end_to_end_wal_persistence() {
         .unwrap();
 
     let mut offers = BTreeMap::new();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -196,7 +195,7 @@ fn htlc_paychan_check_and_swap_offer_end_to_end_wal_persistence() {
 
     // 1. HTLC Lock + Preimage Claim:
     let (preimage, hashlock) = generate_htlc_secret(&[0x55; 32]);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(32 * MIN_BASE_FEE_BITS);
     let (snd, snd_pk, eid, signature_bytes) = sign_htlc_lock(
         &crate::test_chain(),
         &alice_master,
@@ -238,7 +237,7 @@ fn htlc_paychan_check_and_swap_offer_end_to_end_wal_persistence() {
     )
     .unwrap();
     assert!(m2 && matches!(r2, NodeRpcResponse::ContractReceipt { accepted: true, .. }));
-    assert_eq!(ledger.htlcs[&eid].revealed_preimage, Some(preimage));
+    assert!(!ledger.htlcs.contains_key(&eid));
 
     // 2. PayChan Open -> Off-Chain Tick -> Close (settles 1.25 XCR, refunds 3.75 XCR):
     let (payer, payer_pk, cid, ch_sig) = sign_paychan_open(
@@ -485,6 +484,15 @@ fn cashing_a_cheque_opens_the_payees_account_in_the_same_record() {
     let payee = xcr_contracts::keys::account_keypair(&payee_master).address();
     let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
     ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId(1),
+            minted_emission: Amount::from_credits(50).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+    ledger
         .append(WalRecord::UpsertAccount {
             address: drawer.address(),
             public_key: drawer.public_key(),
@@ -551,6 +559,15 @@ fn mainnet_lists_bitcoin_and_lightning_swaps() {
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
     let rules = crate::test_genesis_rules();
     let now = 1_900_000_000;
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId(1),
+            minted_emission: Amount::from_credits(1_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
     let maker_kp = xcr_contracts::keys::account_keypair(&[0x33; 32]);
     let maker_addr = maker_kp.address();
     let maker_pk = maker_kp.public_key();
@@ -583,7 +600,8 @@ fn mainnet_lists_bitcoin_and_lightning_swaps() {
         )
         .unwrap();
         let mut offers = BTreeMap::new();
-        let mut fees = 0i64;
+        let mut fees = 0i128;
+        let offers_before = ledger.swap_offers.len();
         let (resp, _) = execute_contract_rpc_at(
             &chain,
             &NodeRpcRequest::PostSwapOffer {
@@ -603,7 +621,11 @@ fn mainnet_lists_bitcoin_and_lightning_swaps() {
             panic!("a receipt");
         };
         assert_eq!(accepted, listed, "{network:?} {asset}: {message}");
-        assert_eq!(offers.len(), usize::from(listed), "{network:?} {asset}");
+        assert_eq!(
+            ledger.swap_offers.len() - offers_before,
+            usize::from(listed),
+            "{network:?} {asset}"
+        );
         if !listed {
             assert!(message.contains("reviewed"), "{message}");
         }
@@ -622,8 +644,16 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     let mut ledger = PersistentLedger::open(&wal_path).unwrap();
     let rules = crate::test_genesis_rules();
     let chain = crate::test_chain();
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId(1),
+            minted_emission: Amount::from_credits(1_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
     let now = 1_900_000_000u64;
-    let min_fee = Amount::from_bits(rules.min_base_fee_bits);
 
     let (_, hl1) = generate_htlc_secret(&[0x11; 32]);
     let (_, hl2) = generate_htlc_secret(&[0x22; 32]);
@@ -642,7 +672,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     )
     .unwrap();
     let mut offers = BTreeMap::new();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let (resp, mutated) = execute_contract_rpc_at(
         &chain,
         &NodeRpcRequest::PostSwapOffer {
@@ -687,7 +717,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
         "0.0005",
         hl1,
         3_600,
-        now + crate::contracts::swaps::MAX_SWAP_OFFER_TTL_SECS + 1,
+        now + xcr_state_transition::MAX_CONTRACT_EXPIRY_SECS + 1,
     )
     .unwrap();
     let (resp, mutated) = execute_contract_rpc_at(
@@ -723,11 +753,14 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
         now + 600,
     )
     .unwrap();
+    let post1 = NodeRpcRequest::PostSwapOffer {
+        offer_bytes: offer1.to_bytes(),
+    };
+    let expected_fee =
+        xcr_state_transition::weight_min_fee(&post1, &xcr_state_transition::Ctx::new(&rules, now));
     let (resp, mutated) = execute_contract_rpc_at(
         &chain,
-        &NodeRpcRequest::PostSwapOffer {
-            offer_bytes: offer1.to_bytes(),
-        },
+        &post1,
         &mut ledger,
         &mut offers,
         &mut fees,
@@ -742,7 +775,11 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     ));
     assert_eq!(
         ledger.accounts[&maker_addr].state.balance,
-        initial_bal.checked_sub(min_fee).unwrap()
+        initial_bal
+            .checked_sub(offer1.xcr_amount)
+            .unwrap()
+            .checked_sub(expected_fee)
+            .unwrap()
     );
 
     // Re-submitting the identical offer is idempotent and charges no second fee:
@@ -811,7 +848,7 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
     let offer3 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
         &chain,
         &maker_seed,
-        Amount::from_credits(10).unwrap(),
+        Amount::from_credits(4).unwrap(),
         "BTC-LN",
         "0.001",
         hl3,
@@ -850,8 +887,15 @@ fn post_swap_offer_charges_fee_enforces_backing_prunes_expired_and_never_evicts_
         restarted_ledger.state_merkle_root()
     );
     assert_eq!(fees, restarted_fees);
-    assert_eq!(offers.len(), 1);
-    assert!(offers.contains_key(&offer3.offer_id));
+    assert_eq!(
+        ledger
+            .swap_offers
+            .values()
+            .filter(|o| o.expiry_unix > now + 601)
+            .count(),
+        1
+    );
+    assert!(ledger.swap_offers.contains_key(&offer3.offer_id));
 
     let _ = std::fs::remove_file(&wal_path_restarted);
 

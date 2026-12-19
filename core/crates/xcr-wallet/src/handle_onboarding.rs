@@ -348,7 +348,7 @@ mod tests {
                     },
                     NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
                         found: true,
-                        balance: Amount::from_bits(bal_srv.load(Ordering::SeqCst)),
+                        balance: Amount::from_bits(u128::from(bal_srv.load(Ordering::SeqCst))),
                         nonce: 0,
                         daily_limit: Amount::from_credits(250).unwrap(),
                     },
@@ -389,7 +389,10 @@ mod tests {
 
         // 2. Fund Account with 1.000000 XCR (>= 0.10 XCR fee + MIN_BASE_FEE_BITS) -> auto-claims
         // and clears `<wallet>.pending_handle`:
-        live_balance_bits.store(Amount::from_credits(1).unwrap().bits(), Ordering::SeqCst);
+        live_balance_bits.store(
+            Amount::from_credits(1).unwrap().bits() as u64,
+            Ordering::SeqCst,
+        );
         let claimed = cli_try_auto_claim_pending_handle(&wallet, node_addr)
             .unwrap()
             .expect("expected auto-claim once funded");

@@ -63,6 +63,7 @@ fn an_unreadable_packet_prompts_a_handshake_only_toward_a_known_silent_peer() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches() {
     let dir = std::env::temp_dir().join(format!("xcr_sketch_frames_ifr20_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

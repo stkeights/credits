@@ -136,12 +136,12 @@ fn account(wallet: &Path, node: SocketAddr) -> (Amount, u64) {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(500)
+    Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
 }
 
 fn accepted(resp: &NodeRpcResponse) -> bool {

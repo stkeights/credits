@@ -42,7 +42,7 @@ use xcr_crypto::{Keypair, SignatureScheme};
 use xcr_primitives::{AccountState, EpochId};
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn temp_wal(name: &str) -> std::path::PathBuf {
@@ -107,7 +107,7 @@ fn record_round_trips_and_rejects_unknown_status() {
     assert_eq!(tag, 44);
     assert_eq!(out.len(), rec.payload_size_hint());
     assert_eq!(WalRecord::decode(tag, &out), Some(rec));
-    out[144] = 3;
+    out[152] = 3;
     assert_eq!(WalRecord::decode(tag, &out), None);
     assert!(super::super::is_known_wal_tag(44));
 }
@@ -130,10 +130,7 @@ fn pending_send_survives_restart_and_compaction_then_settles() {
             fee_burned: fee,
         })
         .unwrap();
-    assert_eq!(
-        ledger.total_live_accounted_bits(),
-        before - fee.bits() as u128
-    );
+    assert_eq!(ledger.total_live_accounted_bits(), before - fee.bits());
     let root = ledger.state_merkle_root();
     assert_eq!(ledger.pending_cancellable_sends_for(&bob).len(), 1);
     assert_eq!(ledger.pending_cancellable_sends_for(&alice).len(), 1);
@@ -151,10 +148,7 @@ fn pending_send_survives_restart_and_compaction_then_settles() {
     drop(ledger);
     let mut ledger = PersistentLedger::open(&path).unwrap();
     assert_eq!(ledger.state_merkle_root(), root);
-    assert_eq!(
-        ledger.total_live_accounted_bits(),
-        before - fee.bits() as u128
-    );
+    assert_eq!(ledger.total_live_accounted_bits(), before - fee.bits());
     assert!(ledger.cancellable_sends[&pending.send_id].is_pending());
 
     let settled = StoredCancellableSend {
@@ -171,10 +165,7 @@ fn pending_send_survives_restart_and_compaction_then_settles() {
         })
         .unwrap();
     assert_eq!(ledger.accounts[&bob].state.balance, xcr(140));
-    assert_eq!(
-        ledger.total_live_accounted_bits(),
-        before - fee.bits() as u128
-    );
+    assert_eq!(ledger.total_live_accounted_bits(), before - fee.bits());
     assert!(ledger.pending_cancellable_sends_for(&bob).is_empty());
     let settled_root = ledger.state_merkle_root();
     assert_ne!(settled_root, root);

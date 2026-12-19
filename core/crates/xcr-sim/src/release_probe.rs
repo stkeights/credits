@@ -23,7 +23,7 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     ])
 }
 
-fn demand(scenario: Scenario, year: u64, bits: u64) -> Result<(), String> {
+fn demand(scenario: Scenario, year: u64, bits: u128) -> Result<(), String> {
     let got = scenario.demand_bits(year);
     if got == bits {
         Ok(())
@@ -139,7 +139,7 @@ fn economy_lines() -> Result<String, String> {
 fn report_lines() -> Result<String, String> {
     let row = YearRow {
         year: 1,
-        minted_bits: u128::from(BITS_PER_CREDIT) * 2,
+        minted_bits: BITS_PER_CREDIT * 2,
         burned_bits: 0,
         pool_bits: 0,
         circulating_bits: 0,

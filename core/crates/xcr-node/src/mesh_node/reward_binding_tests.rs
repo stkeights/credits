@@ -90,7 +90,7 @@ fn seal(
     let (mut epoch, mut epoch_seed) = (EpochId(0), m.seed);
     let mut dag = new_share_dag(&m.rules, epoch, epoch_seed);
     let mut meta = BTreeMap::new();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let mut pool = SecurityEndurancePool::new();
     let mut committee = None;
     let mut started = Instant::now();

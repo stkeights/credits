@@ -42,14 +42,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
-use std::process::Command;
+use std::net::{IpAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use xcr_crypto::StealthMetaAddress;
 
+use crate::http_client::{
+    is_literal_loopback_host, reject_private_ip, resolve_socket_addrs_timeout,
+};
 use crate::payment_uri::url_encode;
+
+/// Maximum byte size accepted for a `.well-known/xcr-pay.json` handle resolution response.
+const MAX_HANDLE_RESPONSE_BYTES: usize = 16_384;
 
 pub use xcr_contracts::handles::*;
 
@@ -218,15 +224,22 @@ pub fn resolve_remote_handle_for_network(
                 }
             }
         };
-        let sock_addr: SocketAddr = addr_spec.to_socket_addrs()?.next().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "could not resolve handle host")
-        })?;
-        if !sock_addr.ip().to_canonical().is_loopback() {
+        let addrs = resolve_socket_addrs_timeout(&addr_spec, timeout)?;
+        if addrs.is_empty() {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "plaintext HTTP handle resolution is restricted to loopback; remote handles require HTTPS",
+                io::ErrorKind::NotFound,
+                "could not resolve handle host",
             ));
         }
+        for sa in &addrs {
+            if !sa.ip().to_canonical().is_loopback() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "plaintext HTTP handle resolution is restricted to loopback; remote handles require HTTPS",
+                ));
+            }
+        }
+        let sock_addr = addrs[0];
         let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
@@ -239,14 +252,14 @@ pub fn resolve_remote_handle_for_network(
         stream.flush()?;
 
         let mut raw = Vec::with_capacity(2048);
-        let mut chunk = [0u8; 1024];
-        while raw.len() < 16_384 {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
+        stream
+            .take((MAX_HANDLE_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_HANDLE_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP handle response exceeded 16 KiB limit",
+            ));
         }
         let text = String::from_utf8_lossy(&raw);
         let (_, b) = text.split_once("\r\n\r\n").ok_or_else(|| {
@@ -260,45 +273,77 @@ pub fn resolve_remote_handle_for_network(
                 "remote @handle resolution refuses plaintext port 80; use HTTPS",
             ));
         }
-        let secs = timeout.as_secs().clamp(1, 15).to_string();
+        let https_port = port.unwrap_or(443);
+        let addr_spec = if host_only.contains(':') {
+            format!("[{host_only}]:{https_port}")
+        } else {
+            format!("{host_only}:{https_port}")
+        };
+        let addrs = resolve_socket_addrs_timeout(&addr_spec, timeout)?;
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "could not resolve remote handle host",
+            ));
+        }
+        for sa in &addrs {
+            reject_private_ip(sa.ip())?;
+        }
+        let pinned_ip = addrs[0].ip().to_canonical();
+        let curl_path = find_system_curl().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HTTPS handle resolution failed (system curl binary not found)",
+            )
+        })?;
         let url = format!(
             "https://{host_port}/.well-known/xcr-pay.json?user={}",
             url_encode(user)
         );
-        let out = Command::new("curl")
-            .args([
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--tlsv1.2",
-                "--max-redirs",
-                "0",
-                "--globoff",
-                "-fsS",
-                "--max-filesize",
-                "16384",
-                "--max-time",
-                &secs,
-                "-H",
-                "Accept: application/json",
-                "--",
-                &url,
-            ])
-            .output()
+        let args = build_hardened_curl_args(host_only, https_port, pinned_ip, timeout, &url);
+        let mut child = Command::new(&curl_path)
+            .args(&args)
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env_remove("CURL_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("HTTPS handle resolution failed (curl unavailable): {e}"),
                 )
             })?;
-        if !out.status.success() {
+        let stdout = child.stdout.take().ok_or_else(|| {
+            io::Error::other("HTTPS handle resolution failed (missing curl stdout pipe)")
+        })?;
+        let mut buf = Vec::new();
+        let read_res = stdout
+            .take((MAX_HANDLE_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        if buf.len() > MAX_HANDLE_RESPONSE_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTPS handle response exceeded 16 KiB limit",
+            ));
+        }
+        let status = child.wait()?;
+        read_res?;
+        if !status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("HTTPS handle lookup failed for {host_port}"),
             ));
         }
-        String::from_utf8(out.stdout).map_err(|_| {
+        String::from_utf8(buf).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTPS handle response")
         })?
     };
@@ -334,20 +379,91 @@ pub fn resolve_remote_handle_for_network(
     })
 }
 
-fn is_literal_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+/// Looks up the OS-installed `curl` binary from fixed system paths only (never searching the
+/// current working directory or arbitrary untrusted relative PATH entries).
+fn find_system_curl() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let candidate = root.join("System32").join("curl.exe");
+        fs::symlink_metadata(&candidate)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .map(|_| candidate)
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            let candidate = Path::new(dir).join("curl");
+            if fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
 }
 
+/// Builds the hardened `curl` argument list for remote HTTPS handle resolution:
+/// - `-q` (`--disable`) MUST be the very first argument so `~/.curlrc` / `_curlrc` is never read.
+/// - `--noproxy *` prevents proxy-based SSRF or `--resolve` bypass.
+/// - `--resolve host:port:ip` pins the pre-validated public IP (blocking DNS rebinding).
+fn build_hardened_curl_args(
+    host_only: &str,
+    https_port: u16,
+    pinned_ip: IpAddr,
+    timeout: Duration,
+    url: &str,
+) -> Vec<String> {
+    let secs = timeout.as_secs().clamp(1, 15).to_string();
+    let mut args = vec![
+        String::from("-q"),
+        String::from("--noproxy"),
+        String::from("*"),
+        String::from("--proto"),
+        String::from("=https"),
+        String::from("--proto-redir"),
+        String::from("=https"),
+        String::from("--tlsv1.2"),
+        String::from("--max-redirs"),
+        String::from("0"),
+        String::from("--globoff"),
+        String::from("-fsS"),
+        String::from("--max-filesize"),
+        MAX_HANDLE_RESPONSE_BYTES.to_string(),
+        String::from("--connect-timeout"),
+        secs.clone(),
+        String::from("--max-time"),
+        secs,
+    ];
+    if host_only.parse::<IpAddr>().is_err() {
+        let pin = match pinned_ip {
+            IpAddr::V4(v4) => format!("{host_only}:{https_port}:{v4}"),
+            IpAddr::V6(v6) => format!("{host_only}:{https_port}:[{v6}]"),
+        };
+        args.push(String::from("--resolve"));
+        args.push(pin);
+    }
+    args.push(String::from("-H"));
+    args.push(String::from("Accept: application/json"));
+    args.push(String::from("--"));
+    args.push(url.to_owned());
+    args
+}
+
+/// Maps exact canonical Credits network names and chain IDs to their canonical family.
+/// Never uses substring `.contains(...)` matching (so e.g. `"testnet-not-mainnet"` never matches
+/// `"mainnet"`).
 fn canonical_network_family(name: &str) -> Option<&'static str> {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.contains("mainnet") {
-        Some("mainnet")
-    } else if lower.contains("testnet") || lower.contains("p2p mesh") {
-        Some("testnet")
-    } else if lower.contains("devnet") {
-        Some("devnet")
-    } else {
-        None
+    match name.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "xcr-mainnet" | "xcr-mainnet-v1" | "xcr-mainnet-2027" => Some("mainnet"),
+        "testnet" | "testnet-beta" | "global public testnet" | "xcr-testnet-beta-2027" => {
+            Some("testnet")
+        }
+        "devnet" | "local-devnet" | "local devnet" | "xcr-devnet-local" => Some("devnet"),
+        _ => None,
     }
 }
 
@@ -548,6 +664,67 @@ mod tests {
             )
             .unwrap(),
             meta
+        );
+    }
+
+    #[test]
+    fn handle_networks_match_rejects_substring_spoofing_and_hardens_curl_args() {
+        assert!(!handle_networks_match(
+            "xcr-mainnet-2027",
+            "testnet-not-mainnet"
+        ));
+        assert!(!handle_networks_match("xcr-mainnet-2027", "fake-mainnet"));
+        assert!(!handle_networks_match("xcr-mainnet-2027", "xcr-mainnet-v1"));
+        assert!(!handle_networks_match(
+            "xcr-testnet-beta-2027",
+            "devnet-testnet"
+        ));
+        assert!(!handle_networks_match("Mainnet", "not-mainnet"));
+        assert!(handle_networks_match("xcr-mainnet-2027", "Mainnet"));
+        assert!(handle_networks_match("xcr-devnet-local", "Local Devnet"));
+
+        // Verify `-q` is the VERY FIRST arg, `--noproxy *` & `--resolve` pin are present.
+        let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        let args = build_hardened_curl_args(
+            "pay.example.com",
+            443,
+            public_v6,
+            Duration::from_secs(5),
+            "https://pay.example.com/.well-known/xcr-pay.json?user=alice",
+        );
+        assert_eq!(args.first().map(String::as_str), Some("-q"));
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "--resolve",
+                "pay.example.com:443:[2606:2800:220:1:248:1893:25c8:1946]",
+            ]
+        }));
+
+        // Direct private/metadata remote handles are rejected before spawning curl.
+        for ssrf in [
+            "alice@169.254.169.254",
+            "alice@10.0.0.1",
+            "alice@[fc00::1]",
+            "alice@[64:ff9b::7f00:1]",
+            "alice@[2002:7f00:1::1]",
+            "alice@[fec0::1]",
+        ] {
+            let err = resolve_remote_handle(ssrf, Duration::from_millis(200)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "expected SSRF rejection for {ssrf}"
+            );
+        }
+        // Dotted-quad embedded IPv6 inside brackets is rejected at authority parsing.
+        assert_eq!(
+            resolve_remote_handle("alice@[64:ff9b::127.0.0.1]", Duration::from_millis(200))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
         );
     }
 }

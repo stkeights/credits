@@ -34,15 +34,20 @@
 
 //! Release signing, verification and node update commands.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use xcr_cli::node_update_cli::{
+    VerifiedReleaseBinary, cli_node_release_sign_verified,
+    cli_node_release_sign_verified_with_seed, snapshot_release_binaries,
+};
 use xcr_cli::{
     ReleaseArtifact, ReleaseDetails, cli_release_sign_manifest, cli_release_sign_manifest_with_seed,
 };
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 fn prompt_launch_signing_seed(opts: &CliOpts) -> xcr_sdk::ZeroizingSeed {
     let phrase = opts
@@ -346,7 +351,7 @@ pub(crate) fn cmd_release_cosign(opts: &CliOpts) {
     match res {
         Ok((description, share_uri)) => {
             println!("Signed as a member of the release policy:");
-            println!("{description}");
+            println!("{}", clean_term_multiline(&description));
             println!("Authorisation key (send to the combiner): {share_uri}");
         }
         Err(e) => fail(&format!("release-cosign failed: {e}")),
@@ -372,87 +377,224 @@ pub(crate) fn cmd_release_combine(opts: &CliOpts) {
     }
 }
 
-/// Binaries this signing names. A list of `platform=path` uses those paths. Otherwise the
-/// one bundle path.
-fn binaries_to_sign(target: &str, default_binary: &Path) -> Vec<PathBuf> {
-    let trimmed = target.trim();
-    if trimmed.contains('=') {
-        trimmed
-            .split(',')
-            .filter_map(|item| {
-                item.split_once('=')
-                    .map(|(_, path)| PathBuf::from(path.trim()))
-            })
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect()
-    } else {
-        vec![default_binary.to_path_buf()]
+/// Disposable owner-only temp sandbox for executing `--release-suite` on a verified binary
+/// snapshot (`H9`). Cleans up automatically on drop.
+struct TempReleaseSandbox {
+    root: PathBuf,
+    home_dir: PathBuf,
+    tmp_dir: PathBuf,
+    bin_dir: PathBuf,
+    exec_path: Option<PathBuf>,
+}
+
+impl TempReleaseSandbox {
+    fn create() -> Result<Self, String> {
+        let mut nonce = [0u8; 16];
+        xcr_crypto::os_random_fill(&mut nonce);
+        let hi = u64::from_le_bytes(nonce[..8].try_into().expect("8 bytes"));
+        let lo = u64::from_le_bytes(nonce[8..].try_into().expect("8 bytes"));
+        let root = std::env::temp_dir().join(format!(
+            "xcr-release-suite-{}-{hi:016x}{lo:016x}",
+            std::process::id()
+        ));
+        let home_dir = root.join("home");
+        let tmp_dir = root.join("tmp");
+        let bin_dir = root.join("bin");
+        for dir in [&root, &home_dir, &tmp_dir, &bin_dir] {
+            xcr_secrets::create_owner_only_dir(dir).map_err(|e| {
+                format!(
+                    "failed to create isolated release-suite sandbox {}: {e}",
+                    dir.display()
+                )
+            })?;
+        }
+        Ok(Self {
+            root,
+            home_dir,
+            tmp_dir,
+            bin_dir,
+            exec_path: None,
+        })
+    }
+
+    fn write_snapshot_executable(
+        &mut self,
+        snap: &VerifiedReleaseBinary,
+    ) -> Result<PathBuf, String> {
+        if xcr_crypto::sha256(&snap.bytes) != snap.sha256 {
+            return Err(format!(
+                "pre-hashed binary snapshot digest mismatch for {}",
+                snap.source_path.display()
+            ));
+        }
+        let file_name = snapshot_exec_filename(&snap.source_path);
+        let exec_path = self.bin_dir.join(file_name);
+        {
+            let mut file = xcr_secrets::create_new_owner_only_file(&exec_path).map_err(|e| {
+                format!(
+                    "failed to create isolated snapshot executable {}: {e}",
+                    exec_path.display()
+                )
+            })?;
+            file.write_all(&snap.bytes).map_err(|e| {
+                format!(
+                    "failed to write verified binary bytes to {}: {e}",
+                    exec_path.display()
+                )
+            })?;
+            file.sync_all().map_err(|e| {
+                format!(
+                    "failed to sync isolated snapshot executable {}: {e}",
+                    exec_path.display()
+                )
+            })?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o500)).map_err(
+                |e| format!("failed to mark isolated snapshot executable read+execute only: {e}"),
+            )?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = std::fs::metadata(&exec_path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = std::fs::set_permissions(&exec_path, perms);
+            }
+        }
+        self.exec_path = Some(exec_path.clone());
+        Ok(exec_path)
     }
 }
 
-/// The release suite must pass on a binary before its bytes are signed.
-fn release_suite_must_pass(binary: &Path) -> Result<(), String> {
-    let mut command = Command::new(binary);
-    // The same short list the node's trial uses (`self_update::trial`). The signing
-    // tool does not link the node.
+impl Drop for TempReleaseSandbox {
+    fn drop(&mut self) {
+        if let Some(ref exec_path) = self.exec_path {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(exec_path, std::fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
+            {
+                if let Ok(meta) = std::fs::metadata(exec_path) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(exec_path, perms);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn snapshot_exec_filename(source_path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(ext) = source_path.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(lower.as_str(), "exe" | "cmd" | "bat") {
+                return format!("candidate.{lower}");
+            }
+        }
+        "candidate.exe".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = source_path;
+        "candidate".to_owned()
+    }
+}
+
+/// Builds the isolated `--release-suite` invocation command with `env_clear()`, minimal safe
+/// system variables, and ALL home/profile/config/data/temp directories pointed at an empty
+/// disposable sandbox (`H9`).
+fn build_isolated_release_suite_command(exec_path: &Path, sandbox: &TempReleaseSandbox) -> Command {
+    let mut command = Command::new(exec_path);
     command.env_clear();
-    for key in [
-        "PATH",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "TEMP",
-        "TMP",
-        "HOME",
-        "USERPROFILE",
-        "LANG",
-        "LC_ALL",
-    ] {
+    command.current_dir(&sandbox.home_dir);
+    for key in ["PATH", "LANG", "LC_ALL"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
     }
-    let output = command
+    #[cfg(windows)]
+    for key in ["PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        command.env(key, &sandbox.home_dir);
+    }
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        command.env(key, &sandbox.tmp_dir);
+    }
+    command
         .arg("--release-suite")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| {
-            format!(
-                "the release suite must pass before this binary is signed, and {} did not start: {e}",
-                binary.display()
-            )
-        })?;
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Executes `--release-suite` on a read-only temporary copy of the already-hashed binary snapshot
+/// inside an isolated empty `HOME` sandbox so a compromised binary can neither exfiltrate signer
+/// keys nor overwrite itself between verification and signing (`H9`).
+pub(crate) fn release_suite_must_pass_snapshot(snap: &VerifiedReleaseBinary) -> Result<(), String> {
+    let mut sandbox = TempReleaseSandbox::create()?;
+    let exec_path = sandbox.write_snapshot_executable(snap)?;
+    let mut command = build_isolated_release_suite_command(&exec_path, &sandbox);
+    let output = command.output().map_err(|e| {
+        format!(
+            "the release suite must pass before this binary is signed, and {} did not start: {e}",
+            snap.source_path.display()
+        )
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() && stdout.lines().any(|line| line == "RELEASE_SUITE_OK") {
         return Ok(());
     }
     Err(format!(
-        "the release suite failed for {}:\n{stdout}{stderr}",
-        binary.display()
+        "the release suite failed for {}:\n{}{}",
+        snap.source_path.display(),
+        clean_term_multiline(&stdout),
+        clean_term_multiline(&stderr)
     ))
 }
 
 pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
-    for binary in binaries_to_sign(&opts.target_arg, &opts.bundle_path) {
-        if let Err(err) = release_suite_must_pass(&binary) {
+    // H9: Read & SHA-256 hash every candidate binary FIRST (regular files only, never symlinks),
+    // execute `--release-suite` against an isolated read-only temp snapshot with empty `HOME`, and
+    // sign those exact in-memory pre-hashed bytes without ever re-reading disk.
+    let snapshots = snapshot_release_binaries(&opts.target_arg, &opts.bundle_path, &opts.query_arg)
+        .unwrap_or_else(|e| fail(&format!("node-release-sign failed reading binary: {e}")));
+    for snap in &snapshots {
+        if let Err(err) = release_suite_must_pass_snapshot(snap) {
             fail(&err);
         }
     }
     let CliOpts {
         wallet_path,
         from_phrase,
-        bundle_path,
-        target_arg,
         param_key_override,
         param_value_override,
         protocol_version_arg,
         required_by_epoch_arg,
         grace_epochs_override,
-        query_arg,
         memo,
         out_path,
         manifest_path,
@@ -465,29 +607,25 @@ pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
     let window = grace_epochs_override.unwrap_or(1_440);
     let res = if from_phrase {
         let seed = prompt_launch_signing_seed(opts);
-        xcr_cli::node_update_cli::cli_node_release_sign_with_seed(
+        cli_node_release_sign_verified_with_seed(
             seed.as_bytes(),
-            &bundle_path,
-            &target_arg,
+            &snapshots,
             ver,
             bnum,
             protocol_version_arg,
             required_by_epoch_arg,
             window,
-            &query_arg,
             &memo,
         )
     } else {
-        xcr_cli::node_update_cli::cli_node_release_sign(
+        cli_node_release_sign_verified(
             &wallet_path,
-            &bundle_path,
-            &target_arg,
+            &snapshots,
             ver,
             bnum,
             protocol_version_arg,
             required_by_epoch_arg,
             window,
-            &query_arg,
             &memo,
         )
     };
@@ -558,7 +696,7 @@ pub(crate) fn cmd_node_release_seed(opts: &CliOpts) {
     {
         for peer in targets {
             match xcr_cli::node_update_cli::cli_release_document_seed(&text, peer) {
-                Ok(msg) => println!("Handed {} to {peer}: {msg}", mpath.display()),
+                Ok(msg) => println!("Handed {} to {peer}: {}", mpath.display(), clean_term(&msg)),
                 Err(e) => fail(&format!("node-release-seed to {peer} failed: {e}")),
             }
         }
@@ -573,7 +711,9 @@ pub(crate) fn cmd_node_release_seed(opts: &CliOpts) {
         ) {
             Ok((build, tgt, chunks, msg)) => {
                 println!(
-                    "Seeded Node Release -> {peer} : build {build} [{tgt}] ({chunks} x 32 KiB chunks) — {msg}"
+                    "Seeded Node Release -> {peer} : build {build} [{}] ({chunks} x 32 KiB chunks) — {}",
+                    clean_term(&tgt),
+                    clean_term(&msg)
                 );
             }
             Err(e) => fail(&format!("node-release-seed to {peer} failed: {e}")),
@@ -629,15 +769,22 @@ pub(crate) fn cmd_node_update_status(opts: &CliOpts) {
         Ok(st) => {
             println!(
                 "Running Version / Build : {} (build {}, protocol v{}, max known v{})",
-                st.current_version, st.current_build, st.protocol_version, st.max_known_version
+                clean_term(&st.current_version),
+                st.current_build,
+                st.protocol_version,
+                st.max_known_version
             );
             println!("Active Epoch            : {}", st.active_epoch);
-            println!("Auto-Update Mode        : {}", st.auto_update_mode);
+            println!(
+                "Auto-Update Mode        : {}",
+                clean_term(&st.auto_update_mode)
+            );
             if st.latest_seen_build > 0 {
                 println!("Latest Seen Release     : build {}", st.latest_seen_build);
                 println!(
                     "Canary Wave / Unlock    : {} (unlocks at epoch {})",
-                    st.canary_wave, st.rollout_unlock_epoch
+                    clean_term(&st.canary_wave),
+                    st.rollout_unlock_epoch
                 );
             } else {
                 println!("Latest Seen Release     : none announced on mesh");
@@ -653,7 +800,10 @@ pub(crate) fn cmd_node_update_status(opts: &CliOpts) {
                 st.peers_ahead_count, st.total_peers
             );
             if !st.signalled_summary.is_empty() {
-                println!("Phase B Compute Signals : {}", st.signalled_summary);
+                println!(
+                    "Phase B Compute Signals : {}",
+                    clean_term(&st.signalled_summary)
+                );
             }
         }
         Err(e) => fail(&format!("node-update-status failed: {e}")),
@@ -716,7 +866,7 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
                 i += 1;
             }
             other => {
-                eprintln!("unknown option `{other}` for {cmd}");
+                eprintln!("unknown option `{}` for {cmd}", clean_term(other));
                 return 2;
             }
         }
@@ -742,7 +892,7 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
                 return 1;
             }
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", clean_term_multiline(&e.to_string()));
                 return 1;
             }
         }
@@ -767,12 +917,118 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
     };
     match res {
         Ok(msg) => {
-            println!("{msg}");
+            println!("{}", clean_term_multiline(&msg));
             0
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e.to_string()));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_suite_sandbox_isolates_home_env_and_prevents_toctou_before_signing() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_release_h9_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a >= 4 KiB candidate script that verifies:
+        // 1. `--release-suite` was passed;
+        // 2. HOME, USERPROFILE, XDG_DATA_HOME, XDG_CONFIG_HOME, APPDATA, LOCALAPPDATA are set to
+        //    an isolated empty directory (NOT the parent's real HOME / USERPROFILE).
+        #[cfg(windows)]
+        let (candidate_path, script_body) = {
+            let real_home = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .unwrap_or_default();
+            let mut body = format!(
+                "@echo off\r\n\
+                 if not \"%1\"==\"--release-suite\" exit /b 2\r\n\
+                 if \"%HOME%\"==\"\" exit /b 3\r\n\
+                 if \"%USERPROFILE%\"==\"\" exit /b 4\r\n\
+                 if \"%XDG_DATA_HOME%\"==\"\" exit /b 5\r\n\
+                 if \"%XDG_CONFIG_HOME%\"==\"\" exit /b 6\r\n\
+                 if \"%APPDATA%\"==\"\" exit /b 7\r\n\
+                 if \"%LOCALAPPDATA%\"==\"\" exit /b 8\r\n\
+                 if /I \"%HOME%\"==\"{real_home}\" exit /b 9\r\n\
+                 if /I \"%USERPROFILE%\"==\"{real_home}\" exit /b 10\r\n\
+                 if not \"%HOME%\"==\"%USERPROFILE%\" exit /b 11\r\n\
+                 echo RELEASE_SUITE_OK\r\n"
+            );
+            while body.len() < 4_200 {
+                body.push_str(":: padding for release binary minimum size check\r\n");
+            }
+            (dir.join("candidate.cmd"), body)
+        };
+        #[cfg(not(windows))]
+        let (candidate_path, script_body) = {
+            let real_home = std::env::var("HOME").unwrap_or_default();
+            let mut body = format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = \"--release-suite\" ] || exit 2\n\
+                 [ -n \"$HOME\" ] || exit 3\n\
+                 [ -n \"$USERPROFILE\" ] || exit 4\n\
+                 [ -n \"$XDG_DATA_HOME\" ] || exit 5\n\
+                 [ -n \"$XDG_CONFIG_HOME\" ] || exit 6\n\
+                 [ -n \"$APPDATA\" ] || exit 7\n\
+                 [ -n \"$LOCALAPPDATA\" ] || exit 8\n\
+                 [ \"$HOME\" != \"{real_home}\" ] || exit 9\n\
+                 [ \"$HOME\" = \"$USERPROFILE\" ] || exit 10\n\
+                 [ -z \"$(ls -A \"$HOME\")\" ] || exit 11\n\
+                 echo RELEASE_SUITE_OK\n"
+            );
+            while body.len() < 4_200 {
+                body.push_str("# padding for release binary minimum size check\n");
+            }
+            (dir.join("candidate.sh"), body)
+        };
+
+        std::fs::write(&candidate_path, script_body.as_bytes()).unwrap();
+        let expected_sha = xcr_crypto::sha256(script_body.as_bytes());
+
+        // Step 1: Read & hash BEFORE executing `--release-suite`.
+        let snapshots = snapshot_release_binaries("windows-x86_64", &candidate_path, "").unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].sha256, expected_sha);
+
+        // Step 2: Execute `--release-suite` in isolated empty-HOME sandbox.
+        release_suite_must_pass_snapshot(&snapshots[0]).expect("isolated release suite must pass");
+
+        // Step 3: Simulate TOCTOU mutation on disk AFTER execution, BEFORE signing!
+        let tampered = vec![0xDEu8; 8_192];
+        std::fs::write(&candidate_path, &tampered).unwrap();
+
+        // Step 4: Sign the pre-verified snapshot -> MUST commit to original bytes, NOT disk bytes!
+        let seed = xcr_sdk::new_master_seed();
+        let summary = cli_node_release_sign_verified_with_seed(
+            &seed,
+            &snapshots,
+            "0.7.0.test",
+            701,
+            2,
+            None,
+            60,
+            "toctou-proof",
+        )
+        .unwrap();
+        let art = summary
+            .manifest
+            .artifacts
+            .get(&xcr_sdk::PlatformTarget::WindowsX86_64)
+            .unwrap();
+        assert_eq!(art.sha256, expected_sha);
+        assert!(art.verify_complete_binary(script_body.as_bytes()));
+        assert!(!art.verify_complete_binary(&tampered));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

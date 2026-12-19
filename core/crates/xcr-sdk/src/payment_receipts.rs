@@ -507,21 +507,30 @@ fn write_output(out: &mut Vec<u8>, o: &StealthOutput) {
     out.extend_from_slice(o.one_time_address.as_bytes());
     out.extend_from_slice(&o.ephemeral_pub);
     out.push(o.view_tag);
+    out.extend_from_slice(&o.janus_tag);
     push_bytes16(out, &o.kem_ciphertext);
+    push_bytes16(out, &o.out_ciphertext);
 }
 
 fn read_output(r: &mut Reader<'_>) -> Result<StealthOutput, ReceiptError> {
     let one_time_address = Address(r.array::<32>()?);
     let ephemeral_pub = r.array::<32>()?;
     let view_tag = r.u8()?;
+    let janus_tag = r.array::<16>()?;
     let kem_ciphertext = r.bytes16()?;
     if kem_ciphertext.len() > 2_048 {
+        return Err(ReceiptError::Malformed);
+    }
+    let out_ciphertext = r.bytes16()?;
+    if out_ciphertext.len() > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
         return Err(ReceiptError::Malformed);
     }
     Ok(StealthOutput {
         ephemeral_pub,
         kem_ciphertext,
         view_tag,
+        janus_tag,
+        out_ciphertext,
         one_time_address,
     })
 }
@@ -642,8 +651,8 @@ impl PaymentEvidence {
         match r.u8()? {
             1 => Ok(Self::Private {
                 from: Address(r.array::<32>()?),
-                amount: Amount::from_bits(r.u64()?),
-                fee: Amount::from_bits(r.u64()?),
+                amount: Amount::from_bits(r.u128()?),
+                fee: Amount::from_bits(r.u128()?),
                 nonce: r.u64()?,
                 commitment: Hash32(r.array::<32>()?),
                 output: read_output(r)?,
@@ -652,7 +661,7 @@ impl PaymentEvidence {
                 tx_id: Hash32(r.array::<32>()?),
                 from: Address(r.array::<32>()?),
                 to: Address(r.array::<32>()?),
-                amount: Amount::from_bits(r.u64()?),
+                amount: Amount::from_bits(r.u128()?),
             }),
             _ => Err(ReceiptError::Malformed),
         }
@@ -956,6 +965,9 @@ impl<'a> Reader<'a> {
     }
     fn u64(&mut self) -> Result<u64, ReceiptError> {
         Ok(u64::from_le_bytes(self.array()?))
+    }
+    fn u128(&mut self) -> Result<u128, ReceiptError> {
+        Ok(u128::from_le_bytes(self.array()?))
     }
     fn str8(&mut self) -> Result<String, ReceiptError> {
         let n = self.u8()? as usize;

@@ -51,7 +51,7 @@ const DAY: u64 = 20_500;
 /// The seal of epoch 5 closes at this time; nodes see it at other moments of their own clocks.
 const SEAL_TIME: u64 = DAY * 86_400 + 3_000;
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -85,6 +85,7 @@ fn world(name: &str) -> (PersistentLedger, std::path::PathBuf) {
             .unwrap();
     }
     let policy = LegacySplitPolicy {
+        version: 1,
         owner: addr(&BOB),
         allocations: vec![build_direct_legacy_allocation(addr(&ALICE), 10_000).unwrap()],
         inactivity_epochs: 1_000,
@@ -110,11 +111,11 @@ fn bob_payment() -> Transaction {
         commitment: Hash32::ZERO,
         innocence_nullifier: None,
     };
-    Transaction {
-        id: tx_signing_digest(&crate::test_chain(), &kind),
+    Transaction::new(
+        tx_signing_digest(&crate::test_chain(), &kind),
         kind,
-        signature_bytes: Vec::new(),
-    }
+        Vec::new(),
+    )
 }
 
 fn apply_bob_payment(ledger: &mut PersistentLedger) {
@@ -174,9 +175,8 @@ fn apply_seal_5(ledger: &mut PersistentLedger) {
         })
         .unwrap();
     assert!(run_op(ledger, &free_transfer(xcr(3), 0)).unwrap());
-    // 3 spent today, 10 allowed: 8 more is refused, whole, by the ledger itself.
-    let over = run_op(ledger, &free_transfer(xcr(8), 1)).unwrap_err();
-    assert_eq!(xcr_wal_store::over_daily_limit(&over), Some(addr(&ALICE)));
+    // 3 spent today, 10 allowed: 8 more is refused cleanly by the state transition.
+    assert!(!run_op(ledger, &free_transfer(xcr(8), 1)).unwrap());
     ledger
         .append_nosync(WalRecord::RecordEpochSettlement {
             epoch: EpochId(5),
@@ -231,7 +231,7 @@ fn a_contract_spend_over_the_daily_limit_is_refused_and_the_next_seal_day_resets
     let refused = ledger.with_seal_clock(EpochId(6), SEAL_TIME + 60, |l| {
         l.preflight(|l| run_op(l, &free_transfer(xcr(8), 1)))
     });
-    assert!(xcr_wal_store::over_daily_limit(&refused.0.unwrap_err()).is_some());
+    assert!(!refused.0.unwrap());
     // A seal on the next day: the limit is fresh.
     ledger
         .append(WalRecord::OpenSeal {
@@ -296,16 +296,12 @@ fn a_free_transfer_runs_only_in_a_seal_of_its_own_day() {
         .unwrap();
     for day in [DAY - 1, DAY + 1] {
         let records = ledger.record_count();
-        let refused = run_op(&mut ledger, &free_transfer_on(day, xcr(1), 0)).unwrap_err();
-        assert_eq!(
-            xcr_wal_store::free_transfer_off_seal_day(&refused),
-            Some(addr(&ALICE))
-        );
+        assert!(!run_op(&mut ledger, &free_transfer_on(day, xcr(1), 0)).unwrap());
         assert_eq!(ledger.record_count(), records, "nothing is written");
     }
     // The dry run a node makes before listing the operation sees the same refusal.
     let checked = ledger.preflight(|l| run_op(l, &free_transfer_on(DAY + 1, xcr(1), 0)));
-    assert!(xcr_wal_store::free_transfer_off_seal_day(&checked.0.unwrap_err()).is_some());
+    assert!(!checked.0.unwrap());
     for slot in 0..3 {
         assert!(run_op(&mut ledger, &free_transfer(xcr(1), slot)).unwrap());
     }

@@ -87,7 +87,9 @@ pub fn journal_entries_for(
 /// Notes deeds that are now held but that the journal doesn't yet show arriving: deeds sent to
 /// this wallet by someone else. Returns how many were new.
 pub fn journal_note_held(path: &std::path::Path, seed: &[u8; 32], held: &[Hash32]) -> usize {
-    let log = crate::history::EncryptedActivityLog::load(path, seed);
+    let Ok(log) = crate::history::EncryptedActivityLog::load_checked(path, seed) else {
+        return 0;
+    };
     let mut new = 0;
     for id in held {
         let hex = id.to_hex();

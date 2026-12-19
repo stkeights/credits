@@ -43,7 +43,7 @@ use xcr_cli::{
 };
 use xcr_p2p::NodeRpcResponse;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli status`.
 pub(crate) fn cmd_status(opts: &CliOpts) {
@@ -92,7 +92,7 @@ pub(crate) fn cmd_status(opts: &CliOpts) {
             println!("Finalized Txs     : {finalized_tx_count}");
             println!("WAL State Root    : {state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("status RPC failed: {e}")),
     };
 }
@@ -124,7 +124,7 @@ pub(crate) fn cmd_shutdown(opts: &CliOpts) {
         Ok(NodeRpcResponse::AckShutdown) => {
             println!("Daemon at {node_addr} acknowledged shutdown.")
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("shutdown failed: {e}")),
     };
 }
@@ -165,7 +165,7 @@ pub(crate) fn cmd_supply_check(opts: &CliOpts) {
             println!("Active GroupPledges      : {}", group_pledges.len());
             println!("Delta Conservation OK : {delta_conserved}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("supply-check failed: {e}")),
     };
 }
@@ -189,7 +189,7 @@ pub(crate) fn cmd_unlock_genesis(opts: &CliOpts) {
             println!("Genesis Unlocked : {unlocked}");
             println!("Active Epoch     : {}", active_epoch.0);
             println!("Epoch 0 Seed     : {epoch0_seed}");
-            println!("Status Message   : {message}");
+            println!("Status Message   : {}", clean_term(&message));
             if !unlocked {
                 process::exit(3);
             }
@@ -226,7 +226,10 @@ pub(crate) fn cmd_unlock_genesis_headers(opts: &CliOpts) {
             epoch0_seed,
             message,
         }) => {
-            println!("Unlock Genesis With Bitcoin Headers : {unlocked} ({message})");
+            println!(
+                "Unlock Genesis With Bitcoin Headers : {unlocked} ({})",
+                clean_term(&message)
+            );
             println!("Active Epoch                        : {}", active_epoch.0);
             println!("Epoch 0 Seed                        : {epoch0_seed}");
             if !unlocked {

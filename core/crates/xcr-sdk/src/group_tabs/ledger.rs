@@ -115,7 +115,7 @@ impl TabLedger {
         let mut changed: Vec<(Address, i128)> = Vec::new();
         let mut owed_to_payer: i128 = 0;
         for (debtor, share) in e.debtors()? {
-            let share = i128::from(share.bits());
+            let share = i128::try_from(share.bits()).map_err(|_| TabError::Overflow)?;
             let now = self.net.get(&debtor).copied().unwrap_or(0);
             changed.push((debtor, now.checked_sub(share).ok_or(TabError::Overflow)?));
             owed_to_payer = owed_to_payer.checked_add(share).ok_or(TabError::Overflow)?;

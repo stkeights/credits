@@ -35,6 +35,10 @@
 //! Sealing Epoch 0, which has no committee: authors that run a node take turns, and the seal is
 //! valid by the work it carries.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Epoch 0 sealing windows, author turn ordering, and rival-genesis
+//!   abandonment rules fix the genesis seal; unilateral edits split initial chain agreement.
+//!
 //! Nodes that start a network together must end on one Epoch 0 (`docs/CONSENSUS_PONC.md` §4.2,
 //! "Epoch 0"). Three rules see to it:
 //!
@@ -82,7 +86,7 @@ impl NodeState {
         }
         self.epoch_started_at.elapsed()
             >= self.cfg.epoch_interval
-                + Duration::from_secs((rank as u64).saturating_mul(GENESIS_TURN_STAGGER_SECS))
+                + Duration::from_secs(xcr_epoch_kernel::genesis_turn_delay_secs(rank))
     }
 
     /// Seals Epoch 0 once this node holds work from enough distinct authors and its turn has
@@ -90,9 +94,17 @@ impl NodeState {
     /// fees.
     pub(super) fn try_genesis_seal(&mut self) -> io::Result<()> {
         let needed = self.cfg.min_quorum_peers.max(1);
+        let max_settle_wait = known_work_grace(self.cfg.epoch_interval)
+            .saturating_mul(4)
+            .max(Duration::from_secs(2));
+        let now = Instant::now();
         if self.share_meta.len() < needed
             || !self.genesis_seal_turn()
-            || !(self.runs_alone() || self.seal.known_work.all_settled())
+            || !(self.runs_alone()
+                || self
+                    .seal
+                    .known_work
+                    .all_settled_or_expired(needed, now, max_settle_wait))
             || self.seal.proven_behind.is_some()
             || self.wan_sync.peer.is_some()
         {
@@ -134,6 +146,7 @@ impl NodeState {
             Amount::ZERO,
             shares,
             verified,
+            None,
         );
         let id = seal_header_id(&self.chain, &header);
         let link = SealLink {

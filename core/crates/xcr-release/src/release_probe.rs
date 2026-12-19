@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme, schnorr_sign, sha256};
-use xcr_primitives::{Address, Hash32};
+use xcr_primitives::{Address, EpochId, Hash32};
 
 use crate::{
     ArchiveCheckError, ArchiveExpectation, BinaryChunkTree, CanaryWave, ComputeAttestedRelease,
@@ -1276,15 +1276,17 @@ fn succession() -> Result<(), String> {
         "xcr-release.succession a rotation from outside the chain was added",
         chain.extend(stray.clone(), 0) == Err(RotationRefused::DoesNotExtend),
     )?;
-    let rebuilt = ReleaseAuthorityChain::rebuild(
+    let rebuilt = ReleaseAuthorityChain::rebuild_at_epoch(
         founder,
         ReleaseAuthorityChain::parse_stored(&chain.to_text()),
+        EpochId(0),
     );
     decision(
         "xcr-release.succession a chain did not rebuild from its text",
         rebuilt.head() == chain.head() && rebuilt.rotations().len() == chain.rotations().len(),
     )?;
-    let stopped = ReleaseAuthorityChain::rebuild(founder, vec![rotation.clone(), stray]);
+    let stopped =
+        ReleaseAuthorityChain::rebuild_at_epoch(founder, vec![rotation.clone(), stray], EpochId(0));
     decision(
         "xcr-release.succession a chain kept going after a rotation that does not extend it",
         stopped.rotations().len() == 1 && stopped.head() == chain.head(),

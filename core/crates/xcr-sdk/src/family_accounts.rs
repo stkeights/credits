@@ -213,11 +213,16 @@ pub fn issue_family_grant(
         salt,
         owner_signature_bytes,
         session_secret: None,
+        allowed_opcodes: Vec::new(),
+        per_asset_caps: Vec::new(),
+        allowed_recipients: None,
+        p256_webauthn_pk: None,
     })
 }
 
 /// The child signs a payment from the Family Account. Returns `(spend_id, signature)` for
 /// `ExecuteLimitedKey`.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_family_spend(
     chain: &ChainDomain,
     child_seed: &[u8; 32],
@@ -225,14 +230,21 @@ pub fn sign_family_spend(
     grant: &LimitedKeyGrant,
     recipient: Address,
     amount: Amount,
+    fee_cap: Amount,
     spend_salt: [u8; 16],
 ) -> Result<(Hash32, Vec<u8>), &'static str> {
     let mut kp = key.keypair(child_seed);
     if kp.public_key() != grant.session_pubkey {
         return Err("this Family Pocket belongs to another key");
     }
-    let spend_id =
-        limited_key_spend_digest(chain, &grant.session_id, &recipient, amount, &spend_salt);
+    let spend_id = limited_key_spend_digest(
+        chain,
+        &grant.session_id,
+        &recipient,
+        amount,
+        fee_cap,
+        &spend_salt,
+    );
     let sig = sign_self_contained(&mut kp, spend_id.as_bytes());
     Ok((spend_id, sig))
 }
@@ -352,8 +364,10 @@ impl FamilyAsk {
             .ok()?
             .to_owned();
         let mut pos = 34 + r_len;
-        let amount = Amount::from_bits(u64::from_le_bytes(raw.get(pos..pos + 8)?.try_into().ok()?));
-        pos += 8;
+        let amount = Amount::from_bits(u128::from_le_bytes(
+            raw.get(pos..pos + 16)?.try_into().ok()?,
+        ));
+        pos += 16;
         let n = *raw.get(pos)? as usize;
         pos += 1;
         if n > MAX_ASK_NOTE_BYTES {
@@ -387,7 +401,7 @@ impl FamilyAsk {
 mod tests {
     use super::*;
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
@@ -431,6 +445,7 @@ mod tests {
         assert!(public.session_secret.is_none());
 
         let shop = Address::from_bytes([9; 32]);
+        let fee_cap = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
         let (spend_id, sig) = sign_family_spend(
             &crate::TEST_CHAIN,
             &child,
@@ -438,6 +453,7 @@ mod tests {
             &public,
             shop,
             xcr(2),
+            fee_cap,
             [1; 16],
         )
         .unwrap();
@@ -451,6 +467,7 @@ mod tests {
                 &public,
                 shop,
                 xcr(2),
+                fee_cap,
                 [1; 16]
             )
             .is_err()

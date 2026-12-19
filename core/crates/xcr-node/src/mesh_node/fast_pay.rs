@@ -33,8 +33,14 @@
 // ============================================================================================== //
 
 //! Instant payments: checking a fast transfer against the ledger, the RPC that submits one and writing a finalized one to the log.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure instant-payment state validation, signature checks, and finalized
+//!   WAL record construction delegate to `xcr_state_transition::fast_pay`; this module retains
+//!   local WAL persistence and RPC ingress/verifier-pool orchestration.
 
 use super::*;
+pub(super) use xcr_state_transition::fast_pay::check_fast_transfer_signature;
 
 /// The quick checks of a payment against the ledger: not a duplicate, the commitment and fee
 /// are right, no conflicting lock, and the sender can afford it. The signature is checked
@@ -48,244 +54,26 @@ pub(super) fn validate_fast_transfer_state(
     ledger: &PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
     record_lock: bool,
-    min_fee_bits: u64,
+    min_fee_bits: u128,
     active_epoch: EpochId,
     day: u64,
     frozen_accounts: Option<&BTreeSet<Address>>,
     frozen_stealth: Option<&BTreeSet<Address>>,
 ) -> Result<(), PaymentRejection> {
-    if ledger.finalized_txs.contains(&tx.id) {
-        return Err(PaymentRejection::Duplicate);
-    }
-    tx.check_expiry_at(active_epoch)
-        .map_err(PaymentRejection::Expired)?;
-
-    match &tx.kind {
-        TransactionKind::FastTransfer {
-            from,
-            amount,
-            fee,
-            nonce,
-            commitment,
-            ..
-        } => {
-            if amount.checked_add(*fee).is_none() {
-                return Err(PaymentRejection::AmountOverflow);
-            }
-            if bulletproof_672.is_empty() {
-                let (expected_vc, expected_commit) =
-                    xcr_consensus::plaintext_fast_transfer_commitment(from, *nonce, *amount);
-                if *value_commitment != expected_vc || *commitment != expected_commit {
-                    return Err(PaymentRejection::CommitmentMismatch);
-                }
-            } else {
-                let expected_commitment = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[value_commitment]);
-                if *commitment != expected_commitment {
-                    return Err(PaymentRejection::CommitmentMismatch);
-                }
-            }
-            if fee.bits() < tx.required_min_fee_bits(min_fee_bits) {
-                return Err(PaymentRejection::FeeTooLow);
-            }
-            if let Some(&locked) = locks.get(&(*from, *nonce))
-                && locked != tx.id
-            {
-                return Err(PaymentRejection::EquivocationLock);
-            }
-            // This validator voted for a seal that reserves the sender's Account: it votes for
-            // none of the Account's payments until the epoch is sealed (`payment_guards`, rule 2).
-            if frozen_accounts.is_some_and(|frozen| frozen.contains(from)) {
-                return Err(PaymentRejection::HeldForSeal);
-            }
-            let stored = ledger
-                .accounts
-                .get(from)
-                .ok_or(PaymentRejection::UnknownSender)?;
-            if tx.id != tx_signing_digest(chain, &tx.kind) {
-                return Err(PaymentRejection::InvalidSignature);
-            }
-            let mut dry_run = stored.state.clone();
-            let debit = amount
-                .checked_add(*fee)
-                .ok_or(PaymentRejection::AmountOverflow)?;
-            dry_run
-                .spend_fast(debit, *nonce, day)
-                .map_err(PaymentRejection::Account)?;
-            if record_lock {
-                locks.insert((*from, *nonce), tx.id);
-            }
-            Ok(())
-        }
-        TransactionKind::BatchFastTransfer {
-            from, fee, nonce, ..
-        } => {
-            if !bulletproof_672.is_empty() {
-                return Err(PaymentRejection::InvalidBulletproof);
-            }
-            let total_out = tx
-                .checked_output_sum()
-                .ok_or(PaymentRejection::AmountOverflow)?;
-            if total_out.checked_add(*fee).is_none() {
-                return Err(PaymentRejection::AmountOverflow);
-            }
-            if *value_commitment != xcr_consensus::plain_wire_value_commitment(&tx.id) {
-                return Err(PaymentRejection::CommitmentMismatch);
-            }
-            if fee.bits() < tx.required_min_fee_bits(min_fee_bits) {
-                return Err(PaymentRejection::FeeTooLow);
-            }
-            if let Some(&locked) = locks.get(&(*from, *nonce))
-                && locked != tx.id
-            {
-                return Err(PaymentRejection::EquivocationLock);
-            }
-            if frozen_accounts.is_some_and(|frozen| frozen.contains(from)) {
-                return Err(PaymentRejection::HeldForSeal);
-            }
-            let stored = ledger
-                .accounts
-                .get(from)
-                .ok_or(PaymentRejection::UnknownSender)?;
-            if tx.id != tx_signing_digest(chain, &tx.kind) {
-                return Err(PaymentRejection::InvalidSignature);
-            }
-            let mut dry_run = stored.state.clone();
-            let debit = total_out
-                .checked_add(*fee)
-                .ok_or(PaymentRejection::AmountOverflow)?;
-            dry_run
-                .spend_fast(debit, *nonce, day)
-                .map_err(PaymentRejection::Account)?;
-            if record_lock {
-                locks.insert((*from, *nonce), tx.id);
-            }
-            Ok(())
-        }
-        TransactionKind::DirectStealthTransfer {
-            input_one_time_address,
-            input_amount,
-            spend_pub,
-            stealth_tweak,
-            fee,
-            ..
-        } => {
-            if !bulletproof_672.is_empty() {
-                return Err(PaymentRejection::InvalidBulletproof);
-            }
-            if input_amount.is_zero() {
-                return Err(PaymentRejection::AmountOverflow);
-            }
-            let total_out = tx
-                .checked_output_sum()
-                .ok_or(PaymentRejection::AmountOverflow)?;
-            let total_spent = total_out
-                .checked_add(*fee)
-                .ok_or(PaymentRejection::AmountOverflow)?;
-            if total_spent != *input_amount {
-                return Err(PaymentRejection::Account(
-                    AccountError::InsufficientBalance {
-                        available: *input_amount,
-                        requested: total_spent,
-                    },
-                ));
-            }
-            if *value_commitment != xcr_consensus::plain_wire_value_commitment(&tx.id) {
-                return Err(PaymentRejection::CommitmentMismatch);
-            }
-            if fee.bits() < tx.required_min_fee_bits(min_fee_bits) {
-                return Err(PaymentRejection::FeeTooLow);
-            }
-            if let Some(&locked) = locks.get(&(*input_one_time_address, 0))
-                && locked != tx.id
-            {
-                return Err(PaymentRejection::EquivocationLock);
-            }
-            if frozen_stealth.is_some_and(|frozen| frozen.contains(input_one_time_address)) {
-                return Err(PaymentRejection::HeldForSeal);
-            }
-            let held = ledger
-                .stealth_utxos
-                .get(input_one_time_address)
-                .copied()
-                .filter(|a| !a.is_zero())
-                .ok_or(PaymentRejection::UnknownSender)?;
-            if held != *input_amount {
-                return Err(PaymentRejection::Account(
-                    AccountError::InsufficientBalance {
-                        available: held,
-                        requested: *input_amount,
-                    },
-                ));
-            }
-            if xcr_crypto::one_time_address_for(spend_pub, stealth_tweak) != *input_one_time_address
-                || tx.id != tx_signing_digest(chain, &tx.kind)
-            {
-                return Err(PaymentRejection::InvalidSignature);
-            }
-            if record_lock {
-                locks.insert((*input_one_time_address, 0), tx.id);
-            }
-            Ok(())
-        }
-        _ => Err(PaymentRejection::NotFastTransfer),
-    }
-}
-
-/// Checks a payment's sender or stealth-spend signature. Hybrid accounts verify against the key
-/// bundle on record, or must publish it with their first spend (D4); direct stealth spends verify
-/// `(input_one_time_address, spend_pub, stealth_tweak)` and the hybrid spend signature (`IFR-10`).
-pub(super) fn check_fast_transfer_signature(
-    chain: &ChainDomain,
-    tx: &Transaction,
-    sender: &SenderKey,
-) -> Verdict {
-    if let TransactionKind::DirectStealthTransfer {
-        input_one_time_address,
-        spend_pub,
-        stealth_tweak,
-        ..
-    } = &tx.kind
-    {
-        if tx.signature_bytes.len() > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
-            return Err(PaymentRejection::MalformedSignature);
-        }
-        if Signature::from_bytes(&tx.signature_bytes).is_none() {
-            return Err(PaymentRejection::MalformedSignature);
-        }
-        let digest = tx_signing_digest(chain, &tx.kind);
-        if tx.id != digest
-            || sender.public_key.scheme != SignatureScheme::HybridSchnorr25519MlDsa65
-            || sender.public_key.merkle_root != Hash32(*spend_pub)
-            || !xcr_crypto::verify_stealth_claim(
-                chain,
-                input_one_time_address,
-                &Address(digest.0),
-                spend_pub,
-                stealth_tweak,
-                &tx.signature_bytes,
-            )
-        {
-            return Err(PaymentRejection::InvalidSignature);
-        }
-        return Ok(());
-    }
-    let sig =
-        Signature::from_bytes(&tx.signature_bytes).ok_or(PaymentRejection::MalformedSignature)?;
-    let digest = tx_signing_digest(chain, &tx.kind);
-    if tx.id != digest {
-        return Err(PaymentRejection::InvalidSignature);
-    }
-    verify_account_spend(
-        &sender.public_key,
-        digest.as_bytes(),
-        &sig,
-        sender.bundle.as_ref(),
+    xcr_state_transition::fast_pay::validate_fast_transfer_state(
+        chain,
+        tx,
+        value_commitment,
+        bulletproof_672,
+        ledger,
+        locks,
+        record_lock,
+        min_fee_bits,
+        active_epoch,
+        day,
+        frozen_accounts,
+        frozen_stealth,
     )
-    .map_err(|e| match e {
-        SpendSignatureError::Invalid => PaymentRejection::InvalidSignature,
-        SpendSignatureError::KeyBundleRequired => PaymentRejection::KeyBundleRequired(e),
-    })
-    .map(|_| ())
 }
 
 /// Writes a certified payment to the log. `epoch` is the epoch it was certified in and `day`
@@ -305,181 +93,25 @@ pub(super) fn apply_finalized_tx_to_wal(
     ledger: &mut PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
 ) -> io::Result<bool> {
-    if ledger.finalized_txs.contains(&tx.id) || tx.check_expiry_at(epoch).is_err() {
+    let Some(applied) = xcr_state_transition::fast_pay::apply_fast_transfer_records(
+        tx,
+        epoch,
+        day,
+        legacy_supply_floor_bps,
+        ledger,
+    ) else {
         return Ok(false);
+    };
+    if matches!(tx.kind, TransactionKind::FastTransfer { .. }) {
+        locks.insert(applied.lock_slot, tx.id);
+        for rec in applied.records {
+            ledger.append_nosync(rec)?;
+        }
+    } else {
+        ledger.append_batch(applied.records)?;
+        locks.insert(applied.lock_slot, tx.id);
     }
-    match &tx.kind {
-        TransactionKind::FastTransfer {
-            from,
-            to_stealth,
-            amount,
-            fee,
-            nonce,
-            innocence_nullifier,
-            ..
-        } => {
-            let Some(stored) = ledger.accounts.get(from) else {
-                return Ok(false);
-            };
-            let split = crate::charge_split(legacy_supply_floor_bps, *fee);
-            let mut next_state = stored.state.clone();
-            let Some(debit) = amount.checked_add(*fee) else {
-                return Ok(false);
-            };
-            if next_state.spend_fast(debit, *nonce, day).is_err() {
-                return Ok(false);
-            }
-            locks.insert((*from, *nonce), tx.id);
-            let sig = Signature::from_bytes(&tx.signature_bytes);
-            if let Some(bundle) = sig.as_ref().and_then(Signature::hybrid_key_bundle)
-                && ledger.key_bundle_fits(from, bundle)
-            {
-                ledger.append_nosync(WalRecord::PublishKeyBundle {
-                    address: *from,
-                    bundle: bundle.clone(),
-                })?;
-            }
-            ledger.append_nosync(WalRecord::RecordFastFinality {
-                tx_id: tx.id,
-                sender: *from,
-                new_nonce: next_state.nonce,
-                new_balance: next_state.balance,
-                new_daily_spent: next_state.daily_spent,
-                day_index: next_state.current_day,
-                recipient_stealth: *to_stealth,
-                stealth_amount: *amount,
-                fee_worker: split.worker_reward,
-                fee_burned: split.burned,
-                nullifier: *innocence_nullifier,
-                epoch,
-            })?;
-            Ok(true)
-        }
-        TransactionKind::BatchFastTransfer {
-            from,
-            outputs,
-            fee,
-            nonce,
-            ..
-        } => {
-            let Some(total_out) = tx.checked_output_sum() else {
-                return Ok(false);
-            };
-            let Some(stored) = ledger.accounts.get(from) else {
-                return Ok(false);
-            };
-            let split = crate::charge_split(legacy_supply_floor_bps, *fee);
-            let mut next_state = stored.state.clone();
-            let Some(debit) = total_out.checked_add(*fee) else {
-                return Ok(false);
-            };
-            if next_state.spend_fast(debit, *nonce, day).is_err() {
-                return Ok(false);
-            }
-            let sig = Signature::from_bytes(&tx.signature_bytes);
-            let mut records = Vec::with_capacity(outputs.len() + 2);
-            if let Some(bundle) = sig.as_ref().and_then(Signature::hybrid_key_bundle)
-                && ledger.key_bundle_fits(from, bundle)
-            {
-                records.push(WalRecord::PublishKeyBundle {
-                    address: *from,
-                    bundle: bundle.clone(),
-                });
-            }
-            let recipient_stealth = outputs.first().map_or(Address::ZERO, |o| o.to_stealth);
-            let stealth_amount = outputs.first().map_or(Amount::ZERO, |o| o.amount);
-            records.push(WalRecord::RecordFastFinality {
-                tx_id: tx.id,
-                sender: *from,
-                new_nonce: next_state.nonce,
-                new_balance: next_state.balance,
-                new_daily_spent: next_state.daily_spent,
-                day_index: next_state.current_day,
-                recipient_stealth,
-                stealth_amount,
-                fee_worker: split.worker_reward,
-                fee_burned: split.burned,
-                nullifier: None,
-                epoch,
-            });
-            for extra in outputs.iter().skip(1) {
-                records.push(WalRecord::KeepStealthRemainder {
-                    one_time_address: extra.to_stealth,
-                    amount: extra.amount,
-                });
-            }
-            ledger.append_batch(records)?;
-            locks.insert((*from, *nonce), tx.id);
-            Ok(true)
-        }
-        TransactionKind::DirectStealthTransfer {
-            input_one_time_address,
-            input_amount,
-            spend_pub,
-            stealth_tweak,
-            outputs,
-            fee,
-            ..
-        } => {
-            if input_amount.is_zero()
-                || xcr_crypto::one_time_address_for(spend_pub, stealth_tweak)
-                    != *input_one_time_address
-            {
-                return Ok(false);
-            }
-            let Some(total_out) = tx.checked_output_sum() else {
-                return Ok(false);
-            };
-            if total_out.checked_add(*fee) != Some(*input_amount) {
-                return Ok(false);
-            }
-            if ledger.stealth_utxos.get(input_one_time_address).copied() != Some(*input_amount) {
-                return Ok(false);
-            }
-            let base_nullifier = domain_hash(
-                "XCR.STEALTH.CLAIM_NULL.V1",
-                &[input_one_time_address.as_bytes()],
-            );
-            let mut wave = 0u64;
-            let claim_nullifier = loop {
-                let nf = if wave == 0 {
-                    base_nullifier
-                } else {
-                    domain_hash(
-                        "XCR.STEALTH.CLAIM_NULL.V2",
-                        &[input_one_time_address.as_bytes(), &wave.to_le_bytes()],
-                    )
-                };
-                if !ledger.spent_nullifiers.contains(&nf) {
-                    break nf;
-                }
-                wave += 1;
-                if wave > 1024 {
-                    return Ok(false);
-                }
-            };
-            let split = crate::charge_split(legacy_supply_floor_bps, *fee);
-            let mut records = Vec::with_capacity(outputs.len() + 1);
-            records.push(WalRecord::ClaimStealthUtxo {
-                tx_id: tx.id,
-                one_time_address: *input_one_time_address,
-                claimant_account: Address::ZERO,
-                new_account_balance: Amount::ZERO,
-                fee_burned: split.burned,
-                claim_nullifier,
-            });
-            for out in outputs {
-                records.push(WalRecord::KeepStealthRemainder {
-                    one_time_address: out.to_stealth,
-                    amount: out.amount,
-                });
-            }
-            ledger.append_batch(records)?;
-            locks.insert((*input_one_time_address, 0), tx.id);
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
+    Ok(true)
 }
 
 impl NodeState {
@@ -498,8 +130,7 @@ impl NodeState {
         };
         {
             if self.standby_locked {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: false,
@@ -518,11 +149,12 @@ impl NodeState {
             }
             if self.ledger.finalized_txs.contains(&tx.id) {
                 let fs = crate::charge_split(
-                    effective_legacy_floor_bps(self.rules.rules_at(self.active_epoch)),
+                    self.rules
+                        .rules_at(self.active_epoch)
+                        .effective_legacy_floor_bps(),
                     tx.fee(),
                 );
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: true,
@@ -537,8 +169,7 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             if self.committee.is_none() {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: false,
@@ -563,12 +194,11 @@ impl NodeState {
                 false,
                 min_fee_bits,
                 self.active_epoch,
-                self.seal.last_seal_time_unix / 86_400,
+                xcr_state_transition::day_index(self.seal.last_seal_time_unix),
                 self.payment_guards.frozen_in(self.active_epoch),
                 self.payment_guards.frozen_stealth_in(self.active_epoch),
             ) {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: false,
@@ -583,8 +213,7 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             let Some(sender) = SenderKey::of(&tx, &self.ledger) else {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: false,
@@ -601,8 +230,7 @@ impl NodeState {
             // `NODE-10`: Verify account signature BEFORE inserting into `in_flight_client_txs` or
             // queuing expensive Bulletproof verification, and enforce bounded queue + per-(sender, nonce) dedup.
             if let Err(reason) = check_fast_transfer_signature(&self.chain, &tx, &sender) {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: false,
@@ -625,8 +253,7 @@ impl NodeState {
             if self.in_flight_client_txs.len() >= MAX_PENDING_BP_VERIFY_JOBS
                 || self.in_flight_sender_nonces.contains(&sender_nonce)
             {
-                let _ = send_rpc_reply(
-                    &mut self.endpoint,
+                let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
                         accepted: false,
@@ -647,14 +274,14 @@ impl NodeState {
                 sender,
                 value_commitment,
                 bulletproof_672,
+                signature_preverified: true,
             }) {
                 Ok(()) => {
                     self.in_flight_client_txs.insert(tx.id);
                     self.in_flight_sender_nonces.insert(sender_nonce);
                 }
                 Err(_) => {
-                    let _ = send_rpc_reply(
-                        &mut self.endpoint,
+                    let _ = self.send_rpc_reply_budgeted(
                         src,
                         &NodeRpcResponse::FastPayReceipt {
                             accepted: false,
@@ -678,8 +305,8 @@ mod tests {
     use super::*;
     use xcr_crypto::{StealthKeypair, derive_stealth_output};
     use xcr_primitives::{
-        DEFAULT_ACCOUNT_DAILY_LIMIT, MAX_BATCH_FAST_OUTPUTS, MAX_TX_EXPIRY_HORIZON_EPOCHS,
-        MIN_BASE_FEE_BITS, StealthTransferOutput,
+        AccountError, DEFAULT_ACCOUNT_DAILY_LIMIT, MAX_BATCH_FAST_OUTPUTS,
+        MAX_TX_EXPIRY_HORIZON_EPOCHS, MIN_BASE_FEE_BITS, StealthTransferOutput,
     };
 
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -698,10 +325,11 @@ mod tests {
         balance: Amount,
     ) -> Keypair {
         let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, seed);
+        let seed_epoch = EpochId(ledger.latest_epoch.0 + 1);
         ledger
             .append_batch(vec![
                 WalRecord::RecordEpochSettlement {
-                    epoch: EpochId(0),
+                    epoch: seed_epoch,
                     minted_emission: balance,
                     worker_fees: Amount::ZERO,
                     burned_fees: Amount::ZERO,
@@ -729,11 +357,7 @@ mod tests {
         } else {
             kp.sign(id.as_bytes())
         };
-        Transaction {
-            id,
-            kind,
-            signature_bytes: sig.to_bytes(),
-        }
+        Transaction::new(id, kind, sig.to_bytes())
     }
 
     fn sign_direct_stealth_tx(
@@ -744,23 +368,22 @@ mod tests {
         let id = tx_signing_digest(chain, &kind);
         let TransactionKind::DirectStealthTransfer {
             input_one_time_address,
+            stealth_tweak,
             ..
         } = &kind
         else {
             panic!("expected DirectStealthTransfer");
         };
         let stealth_kp = xcr_crypto::StealthKeypair::from_seed(stealth_seed);
-        let signature_bytes = stealth_kp.sign_claim(chain, input_one_time_address, &Address(id.0));
-        Transaction {
-            id,
-            kind,
-            signature_bytes,
-        }
+        let signature_bytes = stealth_kp
+            .sign_claim(chain, input_one_time_address, &Address(id.0), stealth_tweak)
+            .to_bytes();
+        Transaction::new(id, kind, signature_bytes)
     }
 
     fn assert_supply_conserved(
         ledger: &PersistentLedger,
-        unsettled_fee_bits: i64,
+        unsettled_fee_bits: i128,
         before_supply: Amount,
         before_burned: Amount,
     ) {
@@ -773,7 +396,7 @@ mod tests {
         );
         assert_eq!(
             ledger.total_live_accounted_bits() + unsettled_fee_bits as u128,
-            ledger.circulating_supply.bits() as u128,
+            ledger.circulating_supply.bits(),
             "live account + stealth + unsettled fees must equal circulating_supply"
         );
     }
@@ -837,6 +460,7 @@ mod tests {
                 sender: SenderKey::of(&tx, &ledger).unwrap(),
                 value_commitment: vc,
                 bulletproof_672: Vec::new(),
+                signature_preverified: false,
             })
             .unwrap();
         let (_, verdict) = pool
@@ -872,6 +496,7 @@ mod tests {
                 sender: SenderKey::of(&tx, &ledger).unwrap(),
                 value_commitment: wrong_vc,
                 bulletproof_672: Vec::new(),
+                signature_preverified: false,
             })
             .unwrap();
         let (_, bad_verdict) = pool.done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -910,7 +535,7 @@ mod tests {
         );
 
         // 4. WAL application credits stealth output and conserves supply:
-        let mut unsettled = 0i64;
+        let mut unsettled = 0i128;
         assert!(
             apply_finalized_tx_to_wal(&tx, EpochId(1), 100, 0, &mut ledger, &mut locks).unwrap()
         );
@@ -938,17 +563,18 @@ mod tests {
             .map(|i| StealthTransferOutput {
                 to_stealth: Address::from_bytes([(i as u8) + 0x50; 32]),
                 stealth_view_tag: i as u8,
-                amount: Amount::from_bits(1_000_000 * (i as u64 + 1)),
+                amount: Amount::from_bits(1_000_000 * (i as u128 + 1)),
             })
             .collect();
-        // 8 outputs => 1x + 7 * 0.5x = 45 bits when MIN_BASE_FEE_BITS = 10:
-        let min_batch_fee = Amount::from_bits(45);
+        // 8 outputs => 1x + 7 * 0.5x = 4.5x MIN_BASE_FEE_BITS:
+        let min_batch_fee_bits = MIN_BASE_FEE_BITS + 7 * MIN_BASE_FEE_BITS.div_ceil(2);
+        let min_batch_fee = Amount::from_bits(min_batch_fee_bits);
 
-        // 1. Fee below `45` bits is rejected with `FeeTooLow`:
+        // 1. Fee below the required minimum is rejected with `FeeTooLow`:
         let underpaid_kind = TransactionKind::BatchFastTransfer {
             from: alice.address(),
             outputs: outputs.clone(),
-            fee: Amount::from_bits(44),
+            fee: Amount::from_bits(min_batch_fee_bits - 1),
             nonce: 0,
             expires_epoch: EpochId(20),
         };
@@ -1065,13 +691,14 @@ mod tests {
                 sender: SenderKey::of(&batch_tx, &ledger).unwrap(),
                 value_commitment: batch_vc,
                 bulletproof_672: Vec::new(),
+                signature_preverified: false,
             })
             .unwrap();
         let (_, verdict) = pool.done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(verdict, Ok(()));
 
         // Certified in epoch 15 (`<= expires_epoch = 15`), applied on a catching-up peer:
-        let mut unsettled = 0i64;
+        let mut unsettled = 0i128;
         assert!(
             apply_finalized_tx_to_wal(&batch_tx, EpochId(15), 100, 0, &mut ledger, &mut locks)
                 .unwrap()
@@ -1227,7 +854,7 @@ mod tests {
             Ok(())
         );
         let mut locks = BTreeMap::new();
-        let mut unsettled = 0i64;
+        let mut unsettled = 0i128;
         assert!(
             apply_finalized_tx_to_wal(&fund_tx, EpochId(2), 100, 0, &mut ledger, &mut locks)
                 .unwrap()
@@ -1245,8 +872,8 @@ mod tests {
         let (bob_change_out, bob_change_tweak) =
             derive_stealth_output(&bob_stealth.meta_address(), &[0x93; 32]).unwrap();
 
-        // 2 outputs => required fee = 1.5x base fee = 15 bits:
-        let direct_fee = Amount::from_bits(15);
+        // 2 outputs => required fee = 1.5x base fee:
+        let direct_fee = Amount::from_bits(MIN_BASE_FEE_BITS + MIN_BASE_FEE_BITS.div_ceil(2));
         let pay_carol = Amount::from_credits(6).unwrap();
         let bob_change = input_amount
             .checked_sub(pay_carol)
@@ -1391,6 +1018,7 @@ mod tests {
                 sender: direct_sender,
                 value_commitment: direct_vc,
                 bulletproof_672: Vec::new(),
+                signature_preverified: false,
             })
             .unwrap();
         let (_, verdict) = pool.done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1653,6 +1281,7 @@ mod tests {
                 sender: SenderKey::of(&legacy_tx, &ledger).unwrap(),
                 value_commitment: vc_bytes,
                 bulletproof_672: bp_bytes.clone(),
+                signature_preverified: false,
             })
             .unwrap();
         let (_, legacy_ok) = pool.done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1668,6 +1297,7 @@ mod tests {
                 sender: SenderKey::of(&legacy_tx, &ledger).unwrap(),
                 value_commitment: vc_bytes,
                 bulletproof_672: corrupted_bp,
+                signature_preverified: false,
             })
             .unwrap();
         let (_, legacy_bad) = pool.done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1688,10 +1318,10 @@ mod tests {
             .map(|i| StealthTransferOutput {
                 to_stealth: Address::from_bytes([0xB0 + i; 32]),
                 stealth_view_tag: i,
-                amount: Amount::from_bits(1_000 * (u64::from(i) + 1)),
+                amount: Amount::from_bits(1_000 * (u128::from(i) + 1)),
             })
             .collect();
-        let fee = Amount::from_bits(20);
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS + 2 * MIN_BASE_FEE_BITS.div_ceil(2));
         let kind = TransactionKind::BatchFastTransfer {
             from: alice.address(),
             outputs: outputs.clone(),
@@ -1769,7 +1399,7 @@ mod tests {
         let bob_seed = [0x82u8; 32];
         let bob = StealthKeypair::from_seed(&bob_seed);
         let (bob_in, bob_tweak) = derive_stealth_output(&bob.meta_address(), &[0x91; 32]).unwrap();
-        let input_amount = Amount::from_bits(10_000);
+        let input_amount = Amount::from_credits(10).unwrap();
         ledger
             .append_batch(vec![WalRecord::KeepStealthRemainder {
                 one_time_address: bob_in.one_time_address,
@@ -1780,8 +1410,8 @@ mod tests {
         let carol = StealthKeypair::from_seed(&[0x83; 32]);
         let (carol_out, _) = derive_stealth_output(&carol.meta_address(), &[0x92; 32]).unwrap();
         let (change_out, _) = derive_stealth_output(&bob.meta_address(), &[0x93; 32]).unwrap();
-        let fee = Amount::from_bits(15);
-        let pay = Amount::from_bits(6_000);
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS + MIN_BASE_FEE_BITS.div_ceil(2));
+        let pay = Amount::from_credits(6).unwrap();
         let change = input_amount
             .checked_sub(pay)
             .unwrap()

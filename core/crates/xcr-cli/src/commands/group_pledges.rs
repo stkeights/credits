@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli group-pledge-create`.
 pub(crate) fn cmd_group_pledge_create(opts: &CliOpts) {
@@ -80,11 +80,11 @@ pub(crate) fn cmd_group_pledge_create(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("GroupPledge Open  : {accepted} ({message})");
+                println!("GroupPledge Open  : {accepted} ({})", clean_term(&message));
                 println!("GroupPledge ID    : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("group-pledge-create failed: {e}")),
         }
     }
@@ -123,12 +123,12 @@ pub(crate) fn cmd_group_pledge_join(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Pledge Accepted: {accepted} ({message})");
+                println!("Pledge Accepted: {accepted} ({})", clean_term(&message));
                 println!("GroupPledge ID    : {contract_id}");
                 println!("Total Pledged  : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("group-pledge-join failed: {e}")),
         }
     }
@@ -149,12 +149,12 @@ pub(crate) fn cmd_group_pledge_finalize(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("GroupPledge Closed: {accepted} ({message})");
+            println!("GroupPledge Closed: {accepted} ({})", clean_term(&message));
             println!("GroupPledge ID    : {contract_id}");
             println!("Settled Amount : {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("group-pledge-finalize failed: {e}")),
     };
 }

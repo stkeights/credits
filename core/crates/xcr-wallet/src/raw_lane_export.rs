@@ -41,7 +41,7 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::Keypair;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{hex_encode, sign_parallel_lane_pay};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
@@ -77,7 +77,7 @@ pub fn cli_export_signed_raw_lane_hex(
     else {
         return Err(io::Error::other("failed to query lane sequence"));
     };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
         &crate::cli_chain(),
         &seed,

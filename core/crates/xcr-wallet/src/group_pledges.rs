@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{sign_group_pledge_create, sign_group_pledge_join};
 
 use crate::helpers::decode_hex32_cli;
@@ -59,6 +59,7 @@ pub fn cli_create_group_pledge(
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
     let beneficiary = cli_resolve_account_address(beneficiary_str, node_addr)?;
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_group_pledge_create(
         &crate::cli_chain(),
         &seed,
@@ -66,7 +67,7 @@ pub fn cli_create_group_pledge(
         title,
         goal_amount,
         deadline_unix,
-        Amount::from_bits(MIN_BASE_FEE_BITS),
+        fee,
         salt,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -80,7 +81,7 @@ pub fn cli_create_group_pledge(
             title: title.trim().to_owned(),
             goal_amount,
             deadline_unix,
-            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+            fee,
             salt,
             signature_bytes,
         },
@@ -104,7 +105,7 @@ pub fn cli_join_group_pledge(
             )
         })?);
     crate::recipient_shield::gate(&seed, &crate::recipient_shield::ShieldTo::nobody(), amount)?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (backer, backer_pubkey, pledge_id, signature_bytes) = sign_group_pledge_join(
         &crate::cli_chain(),
         &seed,

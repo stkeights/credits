@@ -493,7 +493,7 @@ fn account_balance(address: &Address, node: SocketAddr) -> Result<Amount, String
 /// What one SOS to `guardians` guardians costs whoever pays for it.
 pub fn sos_cost(guardians: usize) -> Amount {
     let each = SOS_CARRIER_AMOUNT.saturating_add(sos_carrier_fee());
-    Amount::from_bits(each.bits().saturating_mul(guardians as u64))
+    Amount::from_bits(each.bits().saturating_mul(guardians as u128))
 }
 
 /// The courier's address and what it holds.
@@ -711,7 +711,7 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
     ),
     ("VaultEmergencyCancel", "returns money to the vault"),
     (
-        "AnnounceStealthOutputV2",
+        "AnnounceStealthOutputV3",
         "the notice of a payment already counted",
     ),
     ("ClaimStealthUtxo", "receives"),
@@ -785,7 +785,6 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
         "keeps the wallet's own money where it is",
     ),
     ("ShutdownDaemon", "node administration"),
-    ("UnlockMainnetGenesis", "node administration"),
     ("UnlockGenesisWithHeaders", "node administration"),
     ("WithAdminToken", "node administration"),
 ];
@@ -1101,21 +1100,25 @@ pub struct WatchReport {
 /// Every note of a payment to this wallet that the node still lists as unclaimed.
 fn unclaimed_notes(seed: &[u8; 32], node: SocketAddr) -> io::Result<Vec<String>> {
     let kp = xcr_sdk::stealth_keypair(seed);
-    let outputs = xcr_p2p::fetch_all_stealth_outputs(node, Duration::from_millis(2_500))?;
+    let outputs = xcr_p2p::fetch_all_stealth_outputs_v3(node, Duration::from_millis(2_500))?;
     let candidates: Vec<StealthOutput> = outputs
         .iter()
-        .map(|(addr, _, eph, tag, _, kem)| StealthOutput {
-            ephemeral_pub: *eph,
-            kem_ciphertext: kem.clone(),
-            view_tag: *tag,
-            one_time_address: *addr,
-        })
+        .map(
+            |(addr, _, eph, tag, _, kem, janus_tag, out_ct)| StealthOutput {
+                ephemeral_pub: *eph,
+                kem_ciphertext: kem.clone(),
+                view_tag: *tag,
+                janus_tag: *janus_tag,
+                out_ciphertext: out_ct.clone(),
+                one_time_address: *addr,
+            },
+        )
         .collect();
     Ok(kp
         .scan_and_open_many_with_memo_key(&candidates)
         .into_iter()
         .zip(&outputs)
-        .filter_map(|(opened, (.., sealed, _))| {
+        .filter_map(|(opened, (.., sealed, _, _, _))| {
             let (_stealth_tweak, memo_key) = opened?;
             open_sos_memo(&memo_key, sealed)
         })
@@ -1360,37 +1363,43 @@ mod tests {
     #[test]
     fn setup_needs_the_real_password_and_the_duress_pin_and_refuses_everything_else_alike() {
         let dir = temp("setup");
-        let (path, decoy) = paired_wallet(&dir, "hunter22", Some("2580"));
+        let (path, decoy) = paired_wallet(&dir, "hunter22", Some("25809999"));
         assert_eq!(
-            decoy_seed_for_setup(&path, Some("hunter22"), "2580"),
+            decoy_seed_for_setup(&path, Some("hunter22"), "25809999"),
             Ok(cli_keys_seed(&decoy))
         );
         let refused = Err(SOS_SETUP_REFUSED.to_owned());
         // Opened with the duress PIN: the decoy can't set anything up, whatever it offers.
-        assert_eq!(decoy_seed_for_setup(&path, Some("2580"), "2580"), refused);
         assert_eq!(
-            decoy_seed_for_setup(&path, Some("2580"), "hunter22"),
+            decoy_seed_for_setup(&path, Some("25809999"), "25809999"),
             refused
         );
         assert_eq!(
-            decoy_seed_for_setup(&path, Some("hunter22"), "0000"),
+            decoy_seed_for_setup(&path, Some("25809999"), "hunter22"),
+            refused
+        );
+        assert_eq!(
+            decoy_seed_for_setup(&path, Some("hunter22"), "00009999"),
             refused
         );
         assert_eq!(
             decoy_seed_for_setup(&path, Some("hunter22"), "hunter22"),
             refused
         );
-        assert_eq!(decoy_seed_for_setup(&path, None, "2580"), refused);
-        assert_eq!(decoy_seed_for_setup(&path, Some("wrong"), "2580"), refused);
+        assert_eq!(decoy_seed_for_setup(&path, None, "25809999"), refused);
+        assert_eq!(
+            decoy_seed_for_setup(&path, Some("wrong"), "25809999"),
+            refused
+        );
         // A wallet with no decoy says the same.
         let lone = temp("setup-lone");
         let (lone_path, _) = paired_wallet(&lone, "hunter22", None);
         assert_eq!(
-            decoy_seed_for_setup(&lone_path, Some("hunter22"), "2580"),
+            decoy_seed_for_setup(&lone_path, Some("hunter22"), "25809999"),
             refused
         );
         assert_eq!(
-            decoy_seed_for_setup(&lone.join("none"), Some("hunter22"), "2580"),
+            decoy_seed_for_setup(&lone.join("none"), Some("hunter22"), "25809999"),
             refused
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1727,9 +1736,9 @@ mod tests {
 
     fn fast_pay(from: Address, amount: Amount) -> NodeRpcRequest {
         NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: xcr_primitives::Transaction {
-                id: xcr_primitives::Hash32([1; 32]),
-                kind: xcr_primitives::TransactionKind::FastTransfer {
+            tx: xcr_primitives::Transaction::new(
+                xcr_primitives::Hash32([1; 32]),
+                xcr_primitives::TransactionKind::FastTransfer {
                     from,
                     to_stealth: Address([2; 32]),
                     stealth_view_tag: 0,
@@ -1739,8 +1748,8 @@ mod tests {
                     commitment: xcr_primitives::Hash32([3; 32]),
                     innocence_nullifier: None,
                 },
-                signature_bytes: vec![0; 5_000],
-            },
+                vec![0; 5_000],
+            ),
             value_commitment: [0; 32],
             bulletproof_672: vec![0; 672],
         }

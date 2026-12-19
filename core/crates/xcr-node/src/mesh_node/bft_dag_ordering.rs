@@ -34,6 +34,13 @@
 
 //! Live three-round pipelined BFT DAG ordering for shared contract state (`CLAIM-CONS-01`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure `SealDagOrderRef` commitments, wave flattening, and prefix/order/
+//!   anti-omission validation delegate to `xcr_epoch_kernel::bft_dag_order`; this module retains
+//!   live P2P vertex/vote gossip, timers, and `dag_votes.bin` filesystem orchestration.
+//! - `[CUSTODY-STORAGE-FROZEN]`: Persistent `dag_votes.bin` anti-equivocation log format must
+//!   remain backwards-readable across upgrades and fail closed on corruption.
+//!
 //! Design invariants:
 //! 1. **Zero overhead when idle**: When an epoch has no pending eligible contract operations and
 //!    no peer has started a DAG round for the epoch, no vertices are authored, no signatures are
@@ -60,7 +67,14 @@ use std::time::{Duration, Instant};
 
 use xcr_consensus::{
     BftDagEngine, CommittedDagWave, DagOrderCertificate, DagOrderVote, DagSafetyState, DagVertex,
-    MAX_DAG_VERTEX_PARENTS, QuorumCommittee, compute_batch_digest, dag_order_vote_message,
+    MAX_DAG_VERTEX_PARENTS, QuorumCommittee, dag_order_vote_message,
+};
+use xcr_epoch_kernel::bft_dag_order::{
+    DagOrderRefCheck, check_seal_dag_order_ref, verify_certified_wave,
+};
+pub(super) use xcr_epoch_kernel::bft_dag_order::{
+    MAX_DAG_ROUNDS_PER_EPOCH, MAX_DAG_WAVES_PER_EPOCH, compute_dag_order_ref,
+    flatten_certified_ops, verify_certified_op_order,
 };
 use xcr_epoch_kernel::seal::Verdict;
 use xcr_p2p::p2p::{MAX_SEAL_OPS, SealDagOrderRef};
@@ -69,10 +83,6 @@ use super::*;
 
 /// Durable validator anti-equivocation file beside `seal_votes.bin` (`CLAIM-CONS-01`).
 pub(super) const DAG_VOTES_FILE: &str = "dag_votes.bin";
-/// Maximum number of pipelined BFT DAG waves permitted in one epoch (24 rounds = 8 waves).
-pub(super) const MAX_DAG_WAVES_PER_EPOCH: u64 = 8;
-/// Maximum BFT DAG round authored in one epoch (`3 * MAX_DAG_WAVES_PER_EPOCH`).
-pub(super) const MAX_DAG_ROUNDS_PER_EPOCH: u64 = MAX_DAG_WAVES_PER_EPOCH * 3;
 /// Maximum out-of-order verified vertices buffered while awaiting missing parent vertices.
 const MAX_ORPHAN_VERTICES: usize = 256;
 /// Maximum seen vertex IDs tracked per epoch for gossip deduplication.
@@ -114,121 +124,6 @@ pub(super) fn load_dag_safety_state(data_dir: &Path) -> io::Result<Option<DagSaf
             format!("corrupt {DAG_VOTES_FILE} validator safety file"),
         )
     })
-}
-
-/// Computes the canonical [`SealDagOrderRef`] committing to all non-empty certified waves in
-/// ascending `wave` order (`CLAIM-CONS-01`). Returns `None` when no non-empty certified waves exist.
-pub(super) fn compute_dag_order_ref(
-    epoch: EpochId,
-    certified_waves: &BTreeMap<u64, (DagOrderCertificate, Vec<Hash32>)>,
-) -> Option<SealDagOrderRef> {
-    let mut wave_count = 0u32;
-    let mut unique_ops = BTreeSet::new();
-    let mut payload = Vec::new();
-    for (&wave, (cert, ordered_ops)) in certified_waves {
-        if ordered_ops.is_empty() {
-            continue;
-        }
-        wave_count = wave_count.saturating_add(1);
-        for &op_id in ordered_ops {
-            if unique_ops.len() < MAX_SEAL_OPS {
-                unique_ops.insert(op_id);
-            }
-        }
-        payload.extend_from_slice(&wave.to_le_bytes());
-        payload.extend_from_slice(cert.anchor_id.as_bytes());
-        payload.extend_from_slice(cert.batch_digest.as_bytes());
-    }
-    if wave_count == 0 {
-        return None;
-    }
-    let op_count = unique_ops.len() as u32;
-    let digest = domain_hash(
-        "XCR.SEAL.BFTDAG.ORDER.V1",
-        &[
-            &epoch.0.to_le_bytes(),
-            &wave_count.to_le_bytes(),
-            &op_count.to_le_bytes(),
-            &payload,
-        ],
-    );
-    Some(SealDagOrderRef {
-        digest,
-        wave_count,
-        op_count,
-    })
-}
-
-/// Flattens certified wave operations in strict `(wave asc, position asc)` order, deduplicated and
-/// capped at [`MAX_SEAL_OPS`].
-pub(super) fn flatten_certified_ops(
-    certified_waves: &BTreeMap<u64, (DagOrderCertificate, Vec<Hash32>)>,
-) -> Vec<Hash32> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (_, ordered_ops) in certified_waves.values() {
-        for &op_id in ordered_ops {
-            if out.len() >= MAX_SEAL_OPS {
-                return out;
-            }
-            if seen.insert(op_id) {
-                out.push(op_id);
-            }
-        }
-    }
-    out
-}
-
-/// Validates that `proposed_ops` respects `certified_ops` (`CLAIM-CONS-01`):
-/// 1. No uncertified op appears before any certified op (prefix property).
-/// 2. All certified ops present in `proposed_ops` appear in their exact certified relative order
-///    (anti-reordering property).
-/// 3. No op in `runnable_certified_ops` is omitted unless `proposed_ops.len() >= MAX_SEAL_OPS`
-///    (anti-omission property).
-pub(super) fn verify_certified_op_order(
-    proposed_ops: &[Hash32],
-    certified_ops: &[Hash32],
-    runnable_certified_ops: &BTreeSet<Hash32>,
-) -> bool {
-    if certified_ops.is_empty() {
-        return true;
-    }
-    let cert_pos: BTreeMap<Hash32, usize> = certified_ops
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
-
-    let mut seen_uncertified = false;
-    let mut last_cert_idx: Option<usize> = None;
-    let mut present_certified = BTreeSet::new();
-
-    for &op_id in proposed_ops {
-        match cert_pos.get(&op_id) {
-            Some(&idx) => {
-                if seen_uncertified {
-                    return false;
-                }
-                if last_cert_idx.is_some_and(|prev| idx <= prev) {
-                    return false;
-                }
-                last_cert_idx = Some(idx);
-                present_certified.insert(op_id);
-            }
-            None => {
-                seen_uncertified = true;
-            }
-        }
-    }
-
-    if proposed_ops.len() < MAX_SEAL_OPS {
-        for op_id in runnable_certified_ops {
-            if !present_certified.contains(op_id) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// One quorum-certified BFT DAG wave commit together with its linearized op IDs.
@@ -283,11 +178,7 @@ impl BftDagCoordinator {
             Some(saved) if saved.epoch == active_epoch => saved,
             _ => DagSafetyState::new(active_epoch),
         };
-        let last_authored_round = safety
-            .authored_rounds
-            .keys()
-            .next_back()
-            .map(|&r| u64::from(r));
+        let last_authored_round = safety.authored_rounds.keys().next_back().copied();
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             epoch: active_epoch,
@@ -405,19 +296,9 @@ impl BftDagCoordinator {
         cert: DagOrderCertificate,
         ordered_ops: Vec<Hash32>,
     ) -> bool {
-        if cert.epoch != self.epoch
-            || cert.wave >= MAX_DAG_WAVES_PER_EPOCH
-            || ordered_ops.len() > MAX_SEAL_OPS
-            || self.certified_waves.contains_key(&cert.wave)
+        if self.certified_waves.contains_key(&cert.wave)
+            || !verify_certified_wave(self.epoch, chain, committee, &cert, &ordered_ops)
         {
-            return false;
-        }
-        if compute_batch_digest(cert.epoch, cert.wave, cert.anchor_id, &ordered_ops)
-            != cert.batch_digest
-        {
-            return false;
-        }
-        if !cert.verify(chain, committee) {
             return false;
         }
         for &op_id in &ordered_ops {
@@ -454,9 +335,20 @@ impl BftDagCoordinator {
         let missing_parent =
             vround > 0 && vertex.parents.iter().any(|p| engine.vertex(p).is_none());
         if missing_parent {
-            if self.orphan_vertices.len() < MAX_ORPHAN_VERTICES {
-                self.orphan_vertices.insert(vid, vertex);
+            if self.orphan_vertices.len() >= MAX_ORPHAN_VERTICES
+                && let Some((&evict_id, evict_round)) = self
+                    .orphan_vertices
+                    .iter()
+                    .min_by_key(|(_, ov)| ov.round)
+                    .map(|(k, ov)| (k, ov.round))
+            {
+                if evict_round < vround {
+                    self.orphan_vertices.remove(&evict_id);
+                } else {
+                    return (false, Vec::new(), Vec::new());
+                }
             }
+            self.orphan_vertices.insert(vid, vertex);
             return (false, Vec::new(), Vec::new());
         }
         if !engine.insert_vertex(vertex) {
@@ -641,11 +533,10 @@ impl BftDagCoordinator {
         shared_tx_ids: Vec<Hash32>,
         keypair: &mut Keypair,
     ) -> Option<(DagVertex, Vec<CommittedDagWave>, Vec<CertifiedDagBatch>)> {
-        let round_u32 = u32::try_from(round).ok()?;
         let author = keypair.address();
         let id =
             DagVertex::compute_id(&chain, self.epoch, round, &author, &parents, &shared_tx_ids)?;
-        if !self.safety.record_authored_round(round_u32, id) {
+        if !self.safety.record_authored_round(round, id) {
             return None;
         }
         if let Err(e) = save_dag_safety_state(&self.data_dir, &self.safety) {
@@ -880,12 +771,7 @@ impl NodeState {
         }
 
         for vertex in new_vertices {
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                None,
-                &P2pMessage::BftDagVertex { vertex },
-            );
+            self.broadcast_to_committee(None, &P2pMessage::BftDagVertex { vertex });
         }
         self.handle_assembled_dag_certs(&committee, new_certs);
         self.process_newly_committed_dag_waves(&committee, new_waves);
@@ -933,20 +819,10 @@ impl NodeState {
                     .collect(),
             };
             for vertex in vertices {
-                broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    None,
-                    &P2pMessage::BftDagVertex { vertex },
-                );
+                self.broadcast_to_committee(None, &P2pMessage::BftDagVertex { vertex });
             }
             for vote in votes {
-                broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    None,
-                    &P2pMessage::BftDagOrderVote { vote },
-                );
+                self.broadcast_to_committee(None, &P2pMessage::BftDagOrderVote { vote });
             }
         }
     }
@@ -997,10 +873,23 @@ impl NodeState {
             .sessions
             .iter()
             .filter(|&(&sock, p)| {
-                sock != src && p.hello.is_some() && Some(p.address) != origin_author
+                sock != src
+                    && p.hello.is_some()
+                    && Some(p.address) != origin_author
+                    && committee.get_member(&p.address).is_some()
             })
             .map(|(&sock, _)| sock)
             .collect();
+        if peers.is_empty() {
+            peers = self
+                .sessions
+                .iter()
+                .filter(|&(&sock, p)| {
+                    sock != src && p.hello.is_some() && Some(p.address) != origin_author
+                })
+                .map(|(&sock, _)| sock)
+                .collect();
+        }
         if peers.len() <= max_fanout {
             return peers;
         }
@@ -1026,9 +915,7 @@ impl NodeState {
                 xcr_consensus::wave_leader(committee, self.active_epoch_seed, cert.wave)
                     == Some(self.local_address);
             if is_wave_leader {
-                broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                self.broadcast_to_committee(
                     None,
                     &P2pMessage::BftDagOrderCommit { cert, ordered_ops },
                 );
@@ -1061,12 +948,7 @@ impl NodeState {
             }
         }
         for vote in to_broadcast_votes {
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                None,
-                &P2pMessage::BftDagOrderVote { vote },
-            );
+            self.broadcast_to_committee(None, &P2pMessage::BftDagOrderVote { vote });
         }
         self.handle_assembled_dag_certs(committee, to_broadcast_commits);
     }
@@ -1250,7 +1132,11 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || !self.rules.rules_at(epoch).certified_bft_dag_ordering {
+        let now = Instant::now();
+        if self.standby_locked
+            || !self.rules.rules_at(epoch).certified_bft_dag_ordering
+            || !self.p2p_request_budget.allow_request(src, now)
+        {
             return Ok(Flow::Continue);
         }
         let replies: Vec<(DagOrderCertificate, Vec<Hash32>)> =
@@ -1275,12 +1161,16 @@ impl NodeState {
                 Vec::new()
             };
         for (cert, ordered_ops) in replies {
-            let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+            let reply = P2pMessage::BftDagOrderCommit { cert, ordered_ops };
+            if !self.p2p_request_budget.allow_response_bytes(
                 src,
-                &P2pMessage::BftDagOrderCommit { cert, ordered_ops },
-            );
+                reply.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                break;
+            }
+            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
         }
         Ok(Flow::Continue)
     }
@@ -1295,12 +1185,7 @@ impl NodeState {
             .cloned()
             .collect();
         for (cert, ordered_ops) in commits {
-            broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                None,
-                &P2pMessage::BftDagOrderCommit { cert, ordered_ops },
-            );
+            self.broadcast_to_committee(None, &P2pMessage::BftDagOrderCommit { cert, ordered_ops });
         }
     }
 
@@ -1369,27 +1254,19 @@ impl NodeState {
         seal_time_unix: u64,
         from: Option<SocketAddr>,
     ) -> Option<Verdict> {
-        if !self.rules.rules_at(epoch).certified_bft_dag_ordering {
-            return reserves.dag_batches.is_some().then_some(Verdict::Invalid);
-        }
-
-        let local_ref = compute_dag_order_ref(epoch, &self.bft_dag.certified_waves);
-
-        // If the proposal declares certified DAG batches, validate bounds and fetch any waves we
-        // do not yet hold before making a final decision.
-        if let Some(claimed_ref) = reserves.dag_batches {
-            if claimed_ref.wave_count == 0
-                || u64::from(claimed_ref.wave_count) > MAX_DAG_WAVES_PER_EPOCH
-                || claimed_ref.op_count as usize > MAX_SEAL_OPS
-            {
-                return Some(Verdict::Invalid);
+        let certified_ops = match check_seal_dag_order_ref(
+            self.rules.rules_at(epoch).certified_bft_dag_ordering,
+            epoch,
+            reserves,
+            &self.bft_dag.certified_waves,
+        ) {
+            DagOrderRefCheck::ValidNoWaves => return None,
+            DagOrderRefCheck::Invalid => return Some(Verdict::Invalid),
+            DagOrderRefCheck::AwaitingWaves(claimed_ref) => {
+                self.request_missing_dag_batches(epoch, &claimed_ref, from);
+                return Some(Verdict::AwaitingOps);
             }
-            if local_ref != Some(claimed_ref) {
-                let local_waves = local_ref.map_or(0, |r| r.wave_count);
-                if local_waves < claimed_ref.wave_count {
-                    self.request_missing_dag_batches(epoch, &claimed_ref, from);
-                    return Some(Verdict::AwaitingOps);
-                }
+            DagOrderRefCheck::MismatchNeedsSync(claimed_ref) => {
                 // We hold at least as many certified waves as claimed, yet the digest differs:
                 // request any wave the proposer knows that we missed, share our certified waves,
                 // and reject the mismatched proposal so the next round converges on the union.
@@ -1397,27 +1274,21 @@ impl NodeState {
                 self.broadcast_certified_dag_waves();
                 return Some(Verdict::Invalid);
             }
-        }
-
-        // Enforce anti-omission, prefix, and exact-order invariants for every certified wave we hold.
-        let certified_ops = flatten_certified_ops(&self.bft_dag.certified_waves);
-        if certified_ops.is_empty() {
-            return None;
-        }
-        if reserves.dag_batches.is_none() {
-            // Proposer omitted our certified wave commitment entirely.
-            self.broadcast_certified_dag_waves();
-            return Some(Verdict::Invalid);
-        }
+            DagOrderRefCheck::MissingCommitment => {
+                // Proposer omitted our certified wave commitment entirely.
+                self.broadcast_certified_dag_waves();
+                return Some(Verdict::Invalid);
+            }
+            DagOrderRefCheck::CheckOps { certified_ops } => certified_ops,
+        };
 
         // Check which certified ops are genuinely runnable and reservable on this validator's ledger.
         let mut runnable_certified = BTreeSet::new();
         for &op_id in &certified_ops {
-            let Some((encoded_len, req)) = self
-                .contract_ops
-                .body(&op_id)
-                .and_then(|enc| decode_contract_op_for_dag(enc).map(|r| (enc.len(), r)))
-            else {
+            let Some((encoded_len, req)) = self.contract_ops.body(&op_id).and_then(|enc| {
+                xcr_state_transition::epoch_ordering::decode_contract_op(enc)
+                    .map(|r| (enc.len(), r))
+            }) else {
                 // Ask for missing certified op body before judging.
                 self.request_missing_ops(&[op_id], from);
                 return Some(Verdict::AwaitingOps);
@@ -1444,10 +1315,6 @@ impl NodeState {
     }
 }
 
-fn decode_contract_op_for_dag(encoded: &[u8]) -> Option<NodeRpcRequest> {
-    NodeRpcRequest::decode(encoded).filter(is_contract_operation)
-}
-
 /// Deterministic release-suite probe for `mesh.bft_dag_ordering`.
 pub(super) fn release_probe_line() -> String {
     let op_a = Hash32([0x11; 32]);
@@ -1467,7 +1334,7 @@ pub(super) fn release_probe_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_consensus::QuorumMember;
+    use xcr_consensus::{QuorumMember, compute_batch_digest};
 
     fn test_committee(
         epoch: EpochId,
@@ -1594,8 +1461,8 @@ mod tests {
         let (admitted_equiv, _, _) =
             coord1.ingest_vertex_and_linearize(chain, &comm, &bundles, epoch_seed, v0_equiv);
         assert!(
-            !admitted_equiv,
-            "conflicting second vertex must be rejected"
+            admitted_equiv,
+            "Mysticeti-C retains conflicting second vertex by id for liveness while recording equivocation"
         );
         assert!(
             coord1

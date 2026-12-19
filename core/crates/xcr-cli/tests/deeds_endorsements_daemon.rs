@@ -169,7 +169,7 @@ fn fee() -> Amount {
     Amount::from_bits(MIN_BASE_FEE_BITS)
 }
 
-fn balance(wallet: &Path, node: SocketAddr) -> u64 {
+fn balance(wallet: &Path, node: SocketAddr) -> u128 {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::AccountInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),

@@ -116,7 +116,7 @@ fn now() -> u64 {
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(MIN_BASE_FEE_BITS * 12)
 }
 
 fn salt(n: u8) -> [u8; 16] {
@@ -278,8 +278,8 @@ fn trade_keys_on_a_real_daemon() {
         max_buy_price_bits: 900,
         max_units_per_order: Some(4),
         max_units_per_day: 5,
-        max_fee_bits_per_order: MIN_BASE_FEE_BITS,
-        max_fee_bits_per_day: 100 * MIN_BASE_FEE_BITS,
+        max_fee_bits_per_order: fee().bits(),
+        max_fee_bits_per_day: 100 * fee().bits(),
     };
     // A band that buys above where it sells never reaches the node.
     let mut unsafe_band = band;

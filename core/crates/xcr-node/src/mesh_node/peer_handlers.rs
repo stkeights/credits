@@ -56,10 +56,11 @@ impl NodeState {
     }
 
     /// Admits an authenticated `EstablishedPeer` into `self.sessions` under strict total
-    /// (`<= 2,048`), per-IP (`<= 4`), and per-subnet (`/16` IPv4 / `/48` IPv6
-    /// `<= MAX_PEER_SESSIONS_PER_SUBNET`, `IFR-09`) bounds while deduplicating by `peer.address`
-    /// and protecting `QuorumCommittee` members (`NODE-08`), and binds the secret `SessionCipher`
-    /// fragment key on `self.endpoint` (`NODE-04`).
+    /// (`<= 2,048`), outbound reservation (`25%` reserved for outbound so inbound floods never
+    /// eclipse outbound connectivity, `H-4`), per-IP (`<= 4`), and per-subnet (`/16` IPv4 / `/32`
+    /// IPv6 `<= MAX_PEER_SESSIONS_PER_SUBNET`, `IFR-09`) bounds while deduplicating by
+    /// `peer.address` and protecting `QuorumCommittee` members (`NODE-08`), and binds the secret
+    /// `SessionCipher` fragment key on `self.endpoint` (`NODE-04`).
     pub(super) fn admit_established_session(
         &mut self,
         src: SocketAddr,
@@ -82,7 +83,7 @@ impl NodeState {
         // Those sockets are removed only after this one is admitted. A rejected handshake
         // then leaves the existing session in place.
 
-        // 2a. Enforce `/16` IPv4 (`+ ::ffff:`) and `/48` IPv6 cap (`MAX_PEER_SESSIONS_PER_SUBNET`,
+        // 2a. Enforce `/16` IPv4 (`+ ::ffff:`) and `/32` IPv6 cap (`MAX_PEER_SESSIONS_PER_SUBNET`,
         // `IFR-09`) across inbound and discovered peers (loopback and explicit `seed_peers` exempt):
         if !self.sessions.contains_key(&src)
             && !peer_subnet_admission_allowed(src, self.sessions.keys(), &self.cfg.seed_peers)
@@ -111,8 +112,11 @@ impl NodeState {
             }
         }
 
-        // 2b. Enforce per-IP limit on non-loopback unprotected sessions:
-        if !src.ip().is_loopback() && !protected && !self.sessions.contains_key(&src) {
+        // 2b. Enforce per-IP limit on non-loopback unprotected sessions (`C-5` strict loopback check):
+        if !self.endpoint.admin_received_on_loopback(src)
+            && !protected
+            && !self.sessions.contains_key(&src)
+        {
             let same_ip_count = self.sessions.keys().filter(|s| s.ip() == src.ip()).count();
             if same_ip_count >= MAX_SESSIONS_PER_IP {
                 if !peer.outbound {
@@ -137,15 +141,42 @@ impl NodeState {
             }
         }
 
-        // 3. Enforce global `MAX_ESTABLISHED_SESSIONS = 2_048`, never evicting protected committee peers:
+        // 2c. Reserve `OUTBOUND_SESSION_RESERVE` (25% of `MAX_ESTABLISHED_SESSIONS`) strictly for
+        // outbound sessions so inbound connection floods can never consume 100% of slots (`H-4`):
+        if !peer.outbound && !self.sessions.contains_key(&src) {
+            let inbound_count = self.sessions.values().filter(|p| !p.outbound).count();
+            if inbound_count >= MAX_INBOUND_SESSIONS {
+                let victim = self
+                    .sessions
+                    .iter()
+                    .filter(|(s, p)| {
+                        !p.outbound
+                            && p.address != peer_address
+                            && !self.is_protected_session_peer(s, &p.address)
+                    })
+                    .min_by_key(|(_, p)| (p.hello.is_some(), p.last_heard))
+                    .map(|(&s, _)| s);
+                if let Some(evict) = victim {
+                    self.sessions.remove(&evict);
+                    self.endpoint.clear_peer_session(&evict);
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        // 3. Enforce global `MAX_ESTABLISHED_SESSIONS = 2_048`, never evicting protected committee
+        // peers and evicting unprotected inbound peers before outbound peers:
         while !self.sessions.contains_key(&src) && self.sessions.len() >= MAX_ESTABLISHED_SESSIONS {
             let evict = self
                 .sessions
                 .iter()
                 .filter(|(s, p)| {
-                    p.address != peer_address && !self.is_protected_session_peer(s, &p.address)
+                    p.address != peer_address
+                        && !self.is_protected_session_peer(s, &p.address)
+                        && (peer.outbound || !p.outbound)
                 })
-                .min_by_key(|(_, p)| (p.hello.is_some(), p.outbound, p.last_heard))
+                .min_by_key(|(_, p)| (p.outbound, p.hello.is_some(), p.last_heard))
                 .map(|(&s, _)| s);
             if let Some(victim) = evict {
                 self.sessions.remove(&victim);
@@ -222,10 +253,17 @@ impl NodeState {
             }
             if !self.sessions.is_empty() {
                 self.last_peer_gossip = Instant::now();
-                broadcast_encrypted(
+                // C-2: Replace 1s global `DiscoverPing` fanout across all sessions with
+                // randomized `1..=2` peers per tick so 2,048-peer nodes do not emit O(S)
+                // discovery storms every second.
+                const DISCOVER_PING_PEERS_PER_TICK: usize = 2;
+                let mut ping_pool: Vec<SocketAddr> = self.sessions.keys().copied().collect();
+                xcr_p2p::wallet_peers::shuffle_addrs(&mut ping_pool);
+                let ping_targets = &ping_pool[..ping_pool.len().min(DISCOVER_PING_PEERS_PER_TICK)];
+                broadcast_encrypted_to_targets(
                     &mut self.endpoint,
                     &mut self.sessions,
-                    None,
+                    ping_targets,
                     &P2pMessage::DiscoverPing {
                         target: self.local_address,
                     },
@@ -233,10 +271,10 @@ impl NodeState {
                 if self.alt_transports.has_alt_drivers() {
                     let record_bytes = self.alt_transports.local_record_bytes();
                     if !record_bytes.is_empty() {
-                        broadcast_encrypted(
+                        broadcast_encrypted_to_targets(
                             &mut self.endpoint,
                             &mut self.sessions,
-                            None,
+                            ping_targets,
                             &P2pMessage::AnnounceTransportLocators { record_bytes },
                         );
                     }
@@ -394,7 +432,7 @@ impl NodeState {
                                 outbound: false,
                             };
                             if self.admit_established_session(src, peer) {
-                                self.peers_seen.insert(remote_addr, Instant::now());
+                                self.record_peer_seen(remote_addr, Instant::now());
                                 self.bundle_sent_to.remove(&src);
                                 let reply_payload =
                                     P2pHandshakePacket::ResponderAuth(reply).encode();
@@ -409,15 +447,19 @@ impl NodeState {
                 }
                 // Flight 4: the responder's proof, which completes a handshake we started.
                 P2pHandshakePacket::ResponderAuth(auth) => {
-                    let finished = self
-                        .pending_handshakes
-                        .get(&src)
-                        .map(|(init_state, _)| init_state.finish(&self.identity, &auth));
                     // A flight that isn't for our handshake changes nothing: the real one
                     // can still arrive.
-                    if !matches!(finished, Some(Err(HandshakeAuthError::NotForThisHandshake))) {
-                        self.pending_handshakes.remove(&src);
-                    }
+                    let matches = self
+                        .pending_handshakes
+                        .get(&src)
+                        .is_some_and(|(init_state, _)| init_state.confirms(&auth));
+                    let finished = if matches {
+                        self.pending_handshakes
+                            .remove(&src)
+                            .map(|(init_state, _)| init_state.finish(&self.identity, &auth))
+                    } else {
+                        None
+                    };
                     if let Some(Ok((cipher, remote))) = finished
                         && remote.address() != self.local_address
                     {
@@ -435,7 +477,7 @@ impl NodeState {
                             outbound: true,
                         };
                         if self.admit_established_session(src, peer) {
-                            self.peers_seen.insert(remote_addr, Instant::now());
+                            self.record_peer_seen(remote_addr, Instant::now());
                             self.send_hello(src);
                             let _ = send_encrypted(
                                 &mut self.endpoint,
@@ -472,7 +514,11 @@ impl NodeState {
         }
         peer.hello_sent_at = Instant::now();
         let hello = P2pMessage::Hello {
-            chain_id_hash: hello_chain_id_hash(self.cfg.network.chain_id(), self.cfg.network.run()),
+            chain_id_hash: hello_chain_id_hash(
+                self.cfg.network.chain_id(),
+                self.cfg.network.run(),
+                &self.cfg.network.genesis_hash(),
+            ),
             protocol_version: self.rules.rules_at(self.active_epoch).version,
             max_known_version: self.rules.max_known_version(),
             build_number: xcr_primitives::BUILD_NUMBER,
@@ -511,7 +557,12 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if chain_id_hash != hello_chain_id_hash(self.cfg.network.chain_id(), self.cfg.network.run())
+        if chain_id_hash
+            != hello_chain_id_hash(
+                self.cfg.network.chain_id(),
+                self.cfg.network.run(),
+                &self.cfg.network.genesis_hash(),
+            )
         {
             eprintln!(
                 "[upgrade] {src} is on a different network (chain id mismatch); disconnecting"
@@ -531,11 +582,7 @@ impl NodeState {
             peer.hello_sent = false;
         }
         // Same network and run: now it may be found, dialled again and synced from.
-        let descriptor = PeerDescriptor {
-            address: peer.address,
-            static_x25519: peer.static_x25519,
-            socket_addr: src,
-        };
+        let descriptor = PeerDescriptor::new(peer.address, peer.static_x25519, src);
         let dht_addrs: Vec<SocketAddr> = self
             .dht
             .all_peers()
@@ -684,26 +731,33 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
+            let now = Instant::now();
+            if !self.p2p_request_budget.allow_request(src, now) {
+                return Ok(Flow::Continue);
+            }
             if let Some(target_desc) = self.dht.get_peer(&target_peer)
                 && let Some(caller_session) = self.sessions.get(&src)
             {
-                let caller_desc = PeerDescriptor {
-                    address: caller_session.address,
-                    static_x25519: caller_session.static_x25519,
-                    socket_addr: src,
-                };
+                let caller_desc =
+                    PeerDescriptor::new(caller_session.address, caller_session.static_x25519, src);
                 let target_sock = target_desc.socket_addr;
-                let _ = send_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    src,
-                    &P2pMessage::HolePunchRendezvous { peer: target_desc },
-                );
+                let to_caller = P2pMessage::HolePunchRendezvous { peer: target_desc };
+                let to_target = P2pMessage::HolePunchRendezvous { peer: caller_desc };
+                let total_bytes = to_caller
+                    .encoded_size_hint()
+                    .saturating_add(to_target.encoded_size_hint());
+                if !self
+                    .p2p_request_budget
+                    .allow_response_bytes(src, total_bytes, false, now)
+                {
+                    return Ok(Flow::Continue);
+                }
+                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &to_caller);
                 let _ = send_encrypted(
                     &mut self.endpoint,
                     &mut self.sessions,
                     target_sock,
-                    &P2pMessage::HolePunchRendezvous { peer: caller_desc },
+                    &to_target,
                 );
             }
         }
@@ -813,5 +867,132 @@ impl NodeState {
             let _ = self.endpoint.send_hole_punch_probe(addr, &probe_payload);
         }
         Ok(Flow::Continue)
+    }
+}
+
+#[cfg(test)]
+mod session_reservation_tests {
+    use super::*;
+
+    fn synthetic_peer(seed: u32, outbound: bool, last_heard: Instant) -> EstablishedPeer {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&seed.to_le_bytes());
+        EstablishedPeer {
+            address: Address::from_bytes(id),
+            static_x25519: id,
+            cipher: SessionCipher::new(Hash32::from_bytes(id), [1u8; 32], [2u8; 32]),
+            last_heard,
+            hello: Some((1, 1, 1)),
+            hello_sent: true,
+            hello_sent_at: last_heard,
+            since: last_heard,
+            outbound,
+        }
+    }
+
+    fn distinct_subnet_addr(idx: u32) -> SocketAddr {
+        // Distinct `/32` buckets inside RFC 4193 private IPv6 ULA space (`fd00::/8`), giving
+        // 65,536 independent `IpSubnetBucket::V6Slash32` buckets with zero public IPv4 literals.
+        SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                0xfd00,
+                (idx & 0xffff) as u16,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+            )),
+            9730,
+        )
+    }
+
+    /// Proves H-4 outbound session reservation: an inbound connection flood can NEVER consume
+    /// the reserved 25% (`OUTBOUND_SESSION_RESERVE = 512`) outbound slots or evict outbound peers,
+    /// while outbound dials freely fill all reserved slots up to `MAX_ESTABLISHED_SESSIONS = 2,048`.
+    #[test]
+    fn inbound_flood_preserves_25_percent_outbound_session_reserve() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_h4_outbound_reserve_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut node = build_mesh_node_state(
+            MeshPeerConfig {
+                network: NetworkProfile::LocalDevnet,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.clone(),
+                seed_peers: Vec::new(),
+                min_quorum_peers: 1,
+                epoch_interval: Duration::from_secs(60),
+                rules: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(OUTBOUND_SESSION_RESERVE, MAX_ESTABLISHED_SESSIONS / 4);
+        assert_eq!(
+            MAX_INBOUND_SESSIONS,
+            MAX_ESTABLISHED_SESSIONS - OUTBOUND_SESSION_RESERVE
+        );
+
+        let base_time = Instant::now();
+        // 1. Flood `MAX_INBOUND_SESSIONS + 25` inbound sessions across distinct `/16` subnets.
+        for i in 0..(MAX_INBOUND_SESSIONS as u32 + 25) {
+            let addr = distinct_subnet_addr(i);
+            let peer = synthetic_peer(
+                i + 1,
+                false,
+                base_time + Duration::from_micros(u64::from(i)),
+            );
+            assert!(node.admit_established_session(addr, peer));
+        }
+        let inbound_after_flood = node.sessions.values().filter(|p| !p.outbound).count();
+        assert_eq!(
+            inbound_after_flood, MAX_INBOUND_SESSIONS,
+            "inbound flood must cap strictly at MAX_INBOUND_SESSIONS ({MAX_INBOUND_SESSIONS})"
+        );
+        assert_eq!(node.sessions.len(), MAX_INBOUND_SESSIONS);
+
+        // 2. Now admit `OUTBOUND_SESSION_RESERVE` outbound sessions: every single one must fit
+        // into the reserved 25% slots without evicting any outbound peer.
+        let out_base = 10_000u32;
+        for i in 0..(OUTBOUND_SESSION_RESERVE as u32) {
+            let addr = distinct_subnet_addr(out_base + i);
+            let peer = synthetic_peer(
+                out_base + i + 1,
+                true,
+                base_time + Duration::from_millis(10) + Duration::from_micros(u64::from(i)),
+            );
+            assert!(
+                node.admit_established_session(addr, peer),
+                "outbound peer {i} must be admitted into reserved 25% slots"
+            );
+        }
+        let outbound_count = node.sessions.values().filter(|p| p.outbound).count();
+        let inbound_count = node.sessions.values().filter(|p| !p.outbound).count();
+        assert_eq!(outbound_count, OUTBOUND_SESSION_RESERVE);
+        assert_eq!(inbound_count, MAX_INBOUND_SESSIONS);
+        assert_eq!(node.sessions.len(), MAX_ESTABLISHED_SESSIONS);
+
+        // 3. Another inbound flooder at full capacity must ONLY evict inbound peers and NEVER
+        // reduce the reserved outbound count!
+        let extra_addr = distinct_subnet_addr(20_000);
+        let extra_inbound = synthetic_peer(99_999, false, base_time + Duration::from_secs(1));
+        assert!(node.admit_established_session(extra_addr, extra_inbound));
+        assert_eq!(
+            node.sessions.values().filter(|p| p.outbound).count(),
+            OUTBOUND_SESSION_RESERVE,
+            "inbound arrival must never evict outbound sessions"
+        );
+        assert_eq!(
+            node.sessions.values().filter(|p| !p.outbound).count(),
+            MAX_INBOUND_SESSIONS
+        );
+
+        drop(node);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

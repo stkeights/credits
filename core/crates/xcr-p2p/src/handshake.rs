@@ -34,6 +34,11 @@
 
 //! Inbound transport handshakes that have not proven an identity yet.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: 4-flight hybrid AEAD handshake sequencing and transcript verification
+//!   are live peer wire protocols; pure flight-1 init ID and source-bucket logic live in
+//!   `xcr_wire_protocol::transport_frame`.
+//!
 //! The handshake (`xcr_crypto::aead`, version 2) has four flights. Between answering a
 //! stranger's flight 1 and receiving its flight 3 a responder has to remember a little: its own
 //! fresh keys and the secret both sides now share. [`InboundHandshakes`] is where that lives,
@@ -52,10 +57,11 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{
-    AuthenticatedPeer, HandshakeAuth, HandshakeAuthError, HandshakeInit, HandshakeResp,
-    PeerIdentity, ResponderHandshake, SessionCipher, domain_hash,
+    AuthenticatedPeer, HandshakeAuth, HandshakeInit, HandshakeResp, PeerIdentity,
+    ResponderHandshake, SessionCipher,
 };
 use xcr_primitives::Hash32;
+use xcr_wire_protocol::transport_frame::{handshake_source_bucket, inbound_handshake_init_id};
 
 /// Most inbound handshakes waiting for their flight 3 at once (about 1.3 KB each).
 pub const MAX_INBOUND_HANDSHAKES: usize = 1_024;
@@ -144,14 +150,7 @@ impl InboundHandshakes {
         }
         let src = crate::transport::canonical_peer_addr(src);
         self.expire(now);
-        let init_id = domain_hash(
-            "XCR.NET.INBOUND_HANDSHAKE_ID.V1",
-            &[
-                init.network_id.as_bytes(),
-                &init.ephemeral_pub,
-                &init.kem_encapsulation_key,
-            ],
-        );
+        let init_id = inbound_handshake_init_id(init);
         if let Some(p) = self.pending.get(&src)
             && p.init_id == init_id
         {
@@ -192,17 +191,11 @@ impl InboundHandshakes {
             self.pending.remove(&src);
             return None;
         }
-        match self.pending.get(&src)?.state.finish(local, auth) {
-            Ok(done) => {
-                self.pending.remove(&src);
-                Some(done)
-            }
-            Err(HandshakeAuthError::BadProof) => {
-                self.pending.remove(&src);
-                None
-            }
-            Err(HandshakeAuthError::NotForThisHandshake) => None,
+        if !self.pending.get(&src)?.state.confirms(auth) {
+            return None;
         }
+        let pending = self.pending.remove(&src)?;
+        pending.state.finish(local, auth).ok()
     }
 
     /// Makes room for one more entry from `src`: the oldest from its IPv4 `/32` or IPv6 `/64`
@@ -230,25 +223,6 @@ impl InboundHandshakes {
         };
         if let Some(addr) = evict {
             self.pending.remove(&addr);
-        }
-    }
-}
-
-fn handshake_source_bucket(addr: SocketAddr) -> [u8; 9] {
-    let addr = crate::transport::canonical_peer_addr(addr);
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            [4, o[0], o[1], o[2], o[3], 0, 0, 0, 0]
-        }
-        std::net::IpAddr::V6(v6) => {
-            let o = v6.octets();
-            if v6.is_loopback() {
-                [6, 0, 0, 0, 0, 0, 0, 0, 1]
-            } else {
-                // Group IPv6 clients by `/64` subnet so one `/64` allocation cannot evict global handshakes.
-                [6, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]
-            }
         }
     }
 }
@@ -322,7 +296,7 @@ mod tests {
             .unwrap();
         assert!(inbound.on_auth(&bob, mallory_addr, &flight3, t0).is_none());
         let mut changed = flight3.clone();
-        changed.static_pub[0] ^= 1;
+        changed.ciphertext[0] ^= 1;
         assert!(inbound.on_auth(&bob, alice_addr, &changed, t0).is_none());
         assert!(inbound.contains(&alice_addr, t0));
         assert!(inbound.contains(&mallory_addr, t0));
@@ -461,7 +435,7 @@ mod tests {
             }
             // Nor with any other version in its version byte (after flight 1's cookie).
             let version_at = if tag == 8 { 9 } else { 1 };
-            for version in [0u8, 1, 3] {
+            for version in [0u8, 1, 2, 4] {
                 let mut reversioned = bytes.clone();
                 reversioned[version_at] = version;
                 assert!(P2pHandshakePacket::decode(&reversioned).is_none());

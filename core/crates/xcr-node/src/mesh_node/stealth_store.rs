@@ -33,14 +33,92 @@
 // ============================================================================================== //
 
 //! Stealth announcements, memos and the stealth address directory kept on disk.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `stealth_v3_meta.bin` (`XCR.NODE.STEALTH_V3_META.V1`),
+//!   `stealth_memos.bin`, and `stealth_directory.bin` binary codecs delegate to
+//!   `xcr_state::disk_formats`; this module retains file I/O, compaction triggers, and RPC paging.
 
 use super::*;
-
-/// Maximum distinct candidate announcements retained per funded `one_time_address` (`NODE-03`).
-pub(super) const MAX_STEALTH_CANDIDATES_PER_UTXO: usize = 4;
+pub(super) use xcr_state::disk_formats::{
+    MAX_STEALTH_CANDIDATES_PER_UTXO, MAX_STEALTH_DIRECTORY, STEALTH_DIRECTORY_FILE,
+    STEALTH_V3_META_FILE, StealthV3MetaMap as StealthV3Meta, stealth_v3_meta_key,
+};
+use xcr_state::disk_formats::{
+    STEALTH_MEMO_HEADER_BYTES, STEALTH_MEMOS_FILE, STEALTH_V3_META_HEADER_BYTES,
+    decode_stealth_directory, decode_stealth_memos_bytes, decode_stealth_v3_meta_bytes,
+    encode_stealth_directory, encode_stealth_memo_record_into, encode_stealth_memos_map,
+    encode_stealth_v3_meta_map, encode_stealth_v3_meta_record_into,
+};
 
 /// Extra candidate announcements (`#2..=#4`) per `one_time_address`: `(announcement, encrypted_memo)`.
 pub(super) type StealthExtraCandidates = BTreeMap<Address, Vec<(StealthAnnouncement, Vec<u8>)>>;
+
+/// Paginated unclaimed V3 stealth outputs emitting `(one_time_address, amount, ephemeral_pub,
+/// view_tag, encrypted_memo, kem_ciphertext, janus_tag, out_ciphertext)` for all `1..=4`
+/// candidates per funded `one_time_address`.
+pub(super) fn stealth_output_page_v3_with_candidates(
+    ledger: &PersistentLedger,
+    announcements: &BTreeMap<Address, StealthAnnouncement>,
+    extra_candidates: &StealthExtraCandidates,
+    memos: &BTreeMap<Address, Vec<u8>>,
+    v3_meta: &StealthV3Meta,
+    after: Option<Address>,
+) -> Vec<xcr_p2p::StealthOutputRecordV3> {
+    use std::ops::Bound;
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let mut out = Vec::with_capacity(xcr_p2p::STEALTH_OUTPUTS_PER_PAGE);
+    for (&addr, &amt) in ledger.stealth_utxos.range((from, Bound::Unbounded)) {
+        if amt.is_zero() {
+            continue;
+        }
+        let Some((eph, vt, kem_ct)) = announcements.get(&addr) else {
+            continue;
+        };
+        let extras = extra_candidates.get(&addr).map_or(&[][..], Vec::as_slice);
+        let needed = 1 + extras.len().min(MAX_STEALTH_CANDIDATES_PER_UTXO - 1);
+        if !out.is_empty() && out.len() + needed > xcr_p2p::STEALTH_OUTPUTS_PER_PAGE {
+            break;
+        }
+        let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
+        let (janus_tag, out_ct) = v3_meta
+            .get(&(addr, stealth_v3_meta_key(eph, *vt, kem_ct)))
+            .cloned()
+            .unwrap_or(([0u8; 16], Vec::new()));
+        out.push((
+            addr,
+            amt,
+            *eph,
+            *vt,
+            primary_memo,
+            kem_ct.clone(),
+            janus_tag,
+            out_ct,
+        ));
+        for ((ex_eph, ex_vt, ex_ct), ex_memo) in
+            extras.iter().take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
+        {
+            let (ex_janus, ex_out_ct) = v3_meta
+                .get(&(addr, stealth_v3_meta_key(ex_eph, *ex_vt, ex_ct)))
+                .cloned()
+                .unwrap_or(([0u8; 16], Vec::new()));
+            out.push((
+                addr,
+                amt,
+                *ex_eph,
+                *ex_vt,
+                ex_memo.clone(),
+                ex_ct.clone(),
+                ex_janus,
+                ex_out_ct,
+            ));
+        }
+        if out.len() >= xcr_p2p::STEALTH_OUTPUTS_PER_PAGE {
+            break;
+        }
+    }
+    out
+}
 
 /// One page of unclaimed stealth outputs, in address order, starting after `after` (or from the
 /// first). At most `STEALTH_OUTPUTS_PER_PAGE`, about 80 KB.
@@ -149,34 +227,17 @@ pub(super) fn load_stealth_announcements_with_extras(
     (map, extras)
 }
 
-/// Most published stealth addresses a node keeps (about 125 MB at 1,248 bytes each).
-pub(super) const MAX_STEALTH_DIRECTORY: usize = 100_000;
-pub(super) const STEALTH_DIRECTORY_FILE: &str = "stealth_directory.bin";
-
 pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8>> {
-    let mut map = BTreeMap::new();
     let path = data_dir.join(STEALTH_DIRECTORY_FILE);
     let Ok(raw) = fs::read(&path) else {
-        return map;
+        return BTreeMap::new();
     };
-    let clean_len = (raw.len() / STEALTH_META_ADDRESS_BYTES) * STEALTH_META_ADDRESS_BYTES;
+    let (map, clean_len) = decode_stealth_directory(&raw);
     if clean_len < raw.len()
         && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
     {
         let _ = f.set_len(clean_len as u64);
         let _ = f.sync_all();
-    }
-    for rec in raw[..clean_len].as_chunks::<STEALTH_META_ADDRESS_BYTES>().0 {
-        if StealthMetaAddress::from_bytes(rec).is_some() {
-            let id = stealth_address_id(rec);
-            if !map.contains_key(&id)
-                && map.len() >= MAX_STEALTH_DIRECTORY
-                && let Some(evict) = map.keys().next().copied()
-            {
-                map.remove(&evict);
-            }
-            map.insert(id, rec.to_vec());
-        }
     }
     // H-6: Compact on load if evicted/duplicate records bloated the file past 2x live entries.
     let live_bytes = map.len().saturating_mul(STEALTH_META_ADDRESS_BYTES);
@@ -189,12 +250,7 @@ pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8
 /// Rewrites `stealth_directory.bin` atomically via `replace_file_durably` with only live entries
 /// (`H-6`), reclaiming space left by evictions or duplicate records.
 pub(crate) fn compact_stealth_directory(data_dir: &Path, directory: &BTreeMap<Hash32, Vec<u8>>) {
-    let mut buf = Vec::with_capacity(directory.len().saturating_mul(STEALTH_META_ADDRESS_BYTES));
-    for meta in directory.values() {
-        if meta.len() == STEALTH_META_ADDRESS_BYTES {
-            buf.extend_from_slice(meta);
-        }
-    }
+    let buf = encode_stealth_directory(directory);
     let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_DIRECTORY_FILE), &buf);
 }
 
@@ -250,8 +306,14 @@ pub(crate) fn accept_stealth_address_ordered(
 /// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_memos.bin`, and
 /// `stealth_directory.bin` once per batch interval instead of per packet (`NODE-03`, `NODE-17`).
 pub(super) fn sync_stealth_files(data_dir: &Path) {
-    xcr_ledger_executor::sync_stealth_announcements_file(data_dir);
-    for name in [STEALTH_DIRECTORY_FILE, "stealth_memos.bin"] {
+    if let Err(err) = xcr_ledger_executor::sync_stealth_announcements_file(data_dir) {
+        eprintln!("[stealth] failed to sync stealth announcements file: {err}");
+    }
+    for name in [
+        STEALTH_DIRECTORY_FILE,
+        STEALTH_MEMOS_FILE,
+        STEALTH_V3_META_FILE,
+    ] {
         if let Ok(f) = fs::OpenOptions::new().write(true).open(data_dir.join(name)) {
             let _ = f.sync_data();
         }
@@ -259,24 +321,15 @@ pub(super) fn sync_stealth_files(data_dir: &Path) {
 }
 
 pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> {
-    let mut map = BTreeMap::new();
-    let path = data_dir.join("stealth_memos.bin");
+    let path = data_dir.join(STEALTH_MEMOS_FILE);
     let Ok(raw) = fs::read(&path) else {
-        return map;
+        return BTreeMap::new();
     };
-    let mut pos = 0usize;
-    while pos + 33 <= raw.len() {
-        let mut addr = [0u8; 32];
-        addr.copy_from_slice(&raw[pos..pos + 32]);
-        let len = raw[pos + 32] as usize;
-        pos += 33;
-        if len > 80 || pos + len > raw.len() {
-            break;
-        }
-        map.insert(Address::from_bytes(addr), raw[pos..pos + len].to_vec());
-        pos += len;
-    }
-    let live_bytes: usize = map.values().map(|v| 33 + v.len()).sum();
+    let map = decode_stealth_memos_bytes(&raw);
+    let live_bytes: usize = map
+        .values()
+        .map(|v| STEALTH_MEMO_HEADER_BYTES + v.len())
+        .sum();
     if raw.len() > live_bytes.saturating_mul(2) && !map.is_empty() {
         compact_stealth_memos(data_dir, &map);
     }
@@ -284,16 +337,8 @@ pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> 
 }
 
 fn compact_stealth_memos(data_dir: &Path, memos: &BTreeMap<Address, Vec<u8>>) {
-    let total: usize = memos.values().map(|v| 33 + v.len()).sum();
-    let mut out = Vec::with_capacity(total);
-    for (addr, memo) in memos {
-        if !memo.is_empty() && memo.len() <= xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
-            out.extend_from_slice(addr.as_bytes());
-            out.push(memo.len() as u8);
-            out.extend_from_slice(memo);
-        }
-    }
-    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join("stealth_memos.bin"), &out);
+    let out = encode_stealth_memos_map(memos);
+    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_MEMOS_FILE), &out);
 }
 
 /// Appends a single framed stealth memo record (`32 B addr || 1 B len || memo`) without rewriting
@@ -303,11 +348,11 @@ pub(super) fn append_stealth_memo(
     one_time_address: &Address,
     encrypted_memo: &[u8],
 ) {
-    if encrypted_memo.is_empty() || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
-    {
+    let mut rec = Vec::with_capacity(STEALTH_MEMO_HEADER_BYTES + encrypted_memo.len());
+    if encode_stealth_memo_record_into(one_time_address, encrypted_memo, &mut rec).is_err() {
         return;
     }
-    let path = data_dir.join("stealth_memos.bin");
+    let path = data_dir.join(STEALTH_MEMOS_FILE);
     let mut opts = fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -316,10 +361,59 @@ pub(super) fn append_stealth_memo(
         opts.mode(0o600);
     }
     if let Ok(mut f) = opts.open(&path) {
-        let mut rec = Vec::with_capacity(33 + encrypted_memo.len());
-        rec.extend_from_slice(one_time_address.as_bytes());
-        rec.push(encrypted_memo.len() as u8);
-        rec.extend_from_slice(encrypted_memo);
+        let _ = f.write_all(&rec);
+    }
+}
+
+pub(super) fn load_stealth_v3_meta(data_dir: &Path) -> StealthV3Meta {
+    let path = data_dir.join(STEALTH_V3_META_FILE);
+    let Ok(raw) = fs::read(&path) else {
+        return StealthV3Meta::new();
+    };
+    let map = decode_stealth_v3_meta_bytes(&raw);
+    let live_bytes: usize = map
+        .values()
+        .map(|(_, ct)| STEALTH_V3_META_HEADER_BYTES + ct.len())
+        .sum();
+    if raw.len() > live_bytes.saturating_mul(2) && !map.is_empty() {
+        compact_stealth_v3_meta(data_dir, &map);
+    }
+    map
+}
+
+fn compact_stealth_v3_meta(data_dir: &Path, meta: &StealthV3Meta) {
+    let out = encode_stealth_v3_meta_map(meta);
+    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_V3_META_FILE), &out);
+}
+
+pub(super) fn append_stealth_v3_meta(
+    data_dir: &Path,
+    one_time_address: &Address,
+    key: &Hash32,
+    janus_tag: &[u8; 16],
+    out_ciphertext: &[u8],
+) {
+    let mut rec = Vec::with_capacity(STEALTH_V3_META_HEADER_BYTES + out_ciphertext.len());
+    if encode_stealth_v3_meta_record_into(
+        one_time_address,
+        key,
+        janus_tag,
+        out_ciphertext,
+        &mut rec,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let path = data_dir.join(STEALTH_V3_META_FILE);
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
         let _ = f.write_all(&rec);
     }
 }

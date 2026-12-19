@@ -41,10 +41,10 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     KEY_ROLE_POLL_ONLY, KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, TradeKeyBand,
-    sign_restricted_key_bind, sign_restricted_key_use, sign_restricted_key_use_with_fee,
+    sign_restricted_key_bind_with_fee, sign_restricted_key_use, sign_restricted_key_use_with_fee,
     sign_trade_key_bind,
 };
 
@@ -114,7 +114,7 @@ pub fn cli_bind_trade_key(
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed(wallet_path)?;
     let proxy_pubkey = parse_proxy_pubkey(proxy_pubkey_hex66)?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (owner, owner_pubkey, tx_id, signature_bytes) =
         sign_trade_key_bind(&crate::cli_chain(), &seed, &proxy_pubkey, band, fee, salt).map_err(
             |e| {
@@ -160,7 +160,7 @@ pub fn cli_restricted_key_trade(
         io::Error::new(io::ErrorKind::InvalidInput, "asset must be 64 hex chars")
     })?);
     let side = u8::from(is_sell);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let bind_id = bind_in_force(&proxy_seed, &owner, KEY_ROLE_TRADE_ONLY, node_addr)?;
     let (actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_use_with_fee(
         &crate::cli_chain(),
@@ -187,7 +187,7 @@ pub fn cli_restricted_key_trade(
             target_id: asset_id,
             vote_choice_or_side: side,
             units,
-            price_bits,
+            price_bits: u128::from(price_bits),
             fee,
             salt,
             signature_bytes,
@@ -216,10 +216,16 @@ pub fn cli_bind_restricted_key(
         }
         role => role,
     };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (owner, actor_pubkey, tx_id, signature_bytes) =
-        sign_restricted_key_bind(&crate::cli_chain(), &seed, &proxy_pubkey, role, salt)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
+    let (owner, actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_bind_with_fee(
+        &crate::cli_chain(),
+        &seed,
+        &proxy_pubkey,
+        role,
+        fee,
+        salt,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     rpc_call(
         node_addr,
         &NodeRpcRequest::BindOrUseRestrictedKey {
@@ -342,7 +348,7 @@ pub fn restricted_key_info(
             band: xcr_sdk::TradeKeyBand::decode(&band_bytes),
             day,
             units_today,
-            fee_bits_today,
+            fee_bits_today: u64::try_from(fee_bits_today).unwrap_or(u64::MAX),
         })),
         other => Err(io::Error::other(format!("unexpected reply: {other:?}"))),
     }

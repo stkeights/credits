@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{AssetWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{TokenIssue, sign_token_send};
 
 use crate::helpers::decode_hex32_cli;
@@ -66,12 +66,12 @@ pub fn cli_issue_token_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let mint = TokenIssue::sign_new(
         &crate::cli_chain(),
         seed,
         ticker,
-        total_supply,
+        u128::from(total_supply),
         0,
         fee,
         salt,
@@ -84,7 +84,7 @@ pub fn cli_issue_token_with_seed(
             issuer: mint.issuer,
             issuer_pubkey: mint.issuer_pubkey,
             ticker: mint.ticker,
-            total_supply: mint.total_supply,
+            total_supply: u64::try_from(mint.total_supply).unwrap_or(u64::MAX),
             decimals: mint.decimals,
             fee: mint.fee,
             salt: mint.salt,
@@ -118,13 +118,13 @@ pub fn cli_send_token_with_seed(
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
     let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (sender, sender_pubkey, xfer_id, signature_bytes) = sign_token_send(
         &crate::cli_chain(),
         seed,
         &asset_id,
         &recipient,
-        units,
+        u128::from(units),
         fee,
         salt,
     );

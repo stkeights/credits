@@ -85,9 +85,10 @@ impl NodeState {
         }
     }
 
-    /// Reads and applies every datagram already waiting, up to one round of a large committee.
+    /// Reads and applies waiting datagrams, bounded to `64` per tick (`H-2`) so heavy inbound
+    /// bursts can never starve seal round timers or maintenance.
     fn drain_waiting_datagrams(&mut self) -> io::Result<Flow> {
-        for _ in 0..128 {
+        for _ in 0..64 {
             if !self.endpoint.has_pending_datagram() {
                 break;
             }
@@ -119,6 +120,7 @@ impl NodeState {
             ChannelTag::P2pHandshake => self.on_handshake(src, frame),
             ChannelTag::P2pEncryptedMesh => self.on_mesh_frame(src, frame),
             ChannelTag::ClientRpcRequest => self.on_client_rpc(src, frame),
+            ChannelTag::ClientRpcResponse => self.on_peer_rpc_response(src, frame),
             _ => Ok(Flow::Continue),
         }
     }
@@ -140,8 +142,7 @@ impl NodeState {
                         self.in_flight_sender_nonces.remove(&slot);
                     }
                     if let Err(reason) = verdict {
-                        let _ = send_rpc_reply(
-                            &mut self.endpoint,
+                        let _ = self.send_rpc_reply_budgeted(
                             client_addr,
                             &NodeRpcResponse::FastPayReceipt {
                                 accepted: false,
@@ -163,11 +164,12 @@ impl NodeState {
 
                     if self.ledger.finalized_txs.contains(&tx.id) {
                         let fs = crate::charge_split(
-                            effective_legacy_floor_bps(self.rules.rules_at(self.active_epoch)),
+                            self.rules
+                                .rules_at(self.active_epoch)
+                                .effective_legacy_floor_bps(),
                             tx.fee(),
                         );
-                        let _ = send_rpc_reply(
-                            &mut self.endpoint,
+                        let _ = self.send_rpc_reply_budgeted(
                             client_addr,
                             &NodeRpcResponse::FastPayReceipt {
                                 accepted: true,
@@ -182,8 +184,7 @@ impl NodeState {
                         continue;
                     }
                     let Some(comm) = &self.committee else {
-                        let _ = send_rpc_reply(
-                            &mut self.endpoint,
+                        let _ = self.send_rpc_reply_budgeted(
                             client_addr,
                             &NodeRpcResponse::FastPayReceipt {
                                 accepted: false,
@@ -208,12 +209,11 @@ impl NodeState {
                         true,
                         min_fee_bits,
                         self.active_epoch,
-                        self.seal.last_seal_time_unix / 86_400,
+                        xcr_state_transition::day_index(self.seal.last_seal_time_unix),
                         self.payment_guards.frozen_in(self.active_epoch),
                         self.payment_guards.frozen_stealth_in(self.active_epoch),
                     ) {
-                        let _ = send_rpc_reply(
-                            &mut self.endpoint,
+                        let _ = self.send_rpc_reply_budgeted(
                             client_addr,
                             &NodeRpcResponse::FastPayReceipt {
                                 accepted: false,
@@ -236,20 +236,21 @@ impl NodeState {
                     self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
                     let req_id = self.next_vote_req_id;
                     self.next_vote_req_id += 1;
+                    let now_inst = Instant::now();
                     // Our own vote is a real signature like everyone else's (§3.3): queue it
                     // for the next batch instead of counting our weight unsigned.
                     if votes_itself {
-                        self.vote_queue.push(QueuedVote {
-                            reply_to: None,
-                            request_id: req_id,
-                            tx_id: tx.id,
-                        });
-                        self.vote_queue_since.get_or_insert_with(Instant::now);
+                        let _ = self.push_vote_queue(
+                            QueuedVote {
+                                reply_to: None,
+                                request_id: req_id,
+                                tx_id: tx.id,
+                            },
+                            now_inst,
+                        );
                     }
                     if has_peers {
-                        broadcast_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
+                        self.broadcast_to_committee(
                             None,
                             &P2pMessage::QuorumVoteRequest {
                                 request_id: req_id,
@@ -259,7 +260,16 @@ impl NodeState {
                             },
                         );
                     }
-                    let now_inst = Instant::now();
+                    const MAX_PENDING_VOTES: usize = 4_096;
+                    if self.pending_votes.len() >= MAX_PENDING_VOTES
+                        && let Some(oldest_id) = self
+                            .pending_votes
+                            .iter()
+                            .min_by_key(|(_, p)| p.started_at)
+                            .map(|(&id, _)| id)
+                    {
+                        self.pending_votes.remove(&oldest_id);
+                    }
                     self.pending_votes.insert(
                         req_id,
                         PendingQuorumRequest {
@@ -314,7 +324,7 @@ impl NodeState {
                             true,
                             min_fee_bits,
                             self.active_epoch,
-                            self.seal.last_seal_time_unix / 86_400,
+                            xcr_state_transition::day_index(self.seal.last_seal_time_unix),
                             self.payment_guards.frozen_in(self.active_epoch),
                             self.payment_guards.frozen_stealth_in(self.active_epoch),
                         )
@@ -323,20 +333,24 @@ impl NodeState {
                         self.remember_locked_payment(&tx, value_commitment, &bulletproof_672);
                     }
                     if applied || votable {
+                        let now_q = Instant::now();
                         for (wait_peer, wait_req_id) in waiters {
-                            self.vote_queue.push(QueuedVote {
-                                reply_to: Some(wait_peer),
-                                request_id: wait_req_id,
-                                tx_id: tx.id,
-                            });
-                            self.maybe_issue_relay_ack(
-                                wait_peer,
-                                xcr_ponc::RelayTrafficKind::FastPayment,
-                                1,
-                                &tx.id,
-                            );
+                            if self.push_vote_queue(
+                                QueuedVote {
+                                    reply_to: Some(wait_peer),
+                                    request_id: wait_req_id,
+                                    tx_id: tx.id,
+                                },
+                                now_q,
+                            ) {
+                                self.maybe_issue_relay_ack(
+                                    wait_peer,
+                                    xcr_ponc::RelayTrafficKind::FastPayment,
+                                    1,
+                                    &tx.id,
+                                );
+                            }
                         }
-                        self.vote_queue_since.get_or_insert_with(Instant::now);
                     }
                 }
             }
@@ -515,35 +529,49 @@ impl NodeState {
         );
     }
 
-    /// Pays out what has fallen due by `time_unix`: cancellable sends whose window has passed,
-    /// held payments that expired unclaimed (back to their senders), Safety Vault withdrawals
-    /// that have matured, and milestone pledges' due tranches and refunds. `time_unix` is a
-    /// seal's time, so every node pays out the same things at the same point in the order.
+    /// Pays out what has fallen due by `time_unix` in canonical [`xcr_epoch_kernel::DUE_CONTRACT_SWEEP_ORDER`]:
+    /// cancellable sends whose window has passed, held payments that expired unclaimed (back to
+    /// their senders), Safety Vault withdrawals that have matured, and milestone pledges' due
+    /// tranches and refunds. `time_unix` is a seal's time, so every node pays out the same things
+    /// at the same point in the order (`Boundary Audit P0.3`).
     pub(super) fn settle_due_contracts(&mut self, time_unix: u64) -> io::Result<()> {
-        if !self.ledger.cancellable_sends.is_empty() {
-            crate::cancellable_sends::settle_due_cancellable_sends(
-                &mut self.ledger,
-                self.rules.rules_at(self.active_epoch),
-                time_unix,
-            )?;
-        }
-        if !self.ledger.held_payments.is_empty() {
-            crate::held_payments::refund_expired_held_payments(
-                &self.chain,
-                &mut self.ledger,
-                time_unix,
-            )?;
-        }
-        if !self.ledger.vaults.is_empty() {
-            crate::vault::settle_matured_vault_withdrawals(
-                &mut self.ledger,
-                time_unix.saturating_mul(1_000),
-            )?;
-        }
-        if !self.ledger.milestone_pledges.is_empty() {
-            crate::contracts::settle_milestone_pledges(&mut self.ledger, time_unix)?;
-        }
-        Ok(())
+        xcr_epoch_kernel::run_due_contract_sweep_order(time_unix, |step, t| match step {
+            xcr_epoch_kernel::DueContractSweepStep::SettleDueCancellableSends => {
+                if !self.ledger.cancellable_sends.is_empty() {
+                    crate::cancellable_sends::settle_due_cancellable_sends(
+                        &mut self.ledger,
+                        self.rules.rules_at(self.active_epoch),
+                        t,
+                    )?;
+                }
+                Ok(())
+            }
+            xcr_epoch_kernel::DueContractSweepStep::RefundExpiredHeldPayments => {
+                if !self.ledger.held_payments.is_empty() {
+                    crate::held_payments::refund_expired_held_payments(
+                        &self.chain,
+                        &mut self.ledger,
+                        t,
+                    )?;
+                }
+                Ok(())
+            }
+            xcr_epoch_kernel::DueContractSweepStep::SettleMaturedVaultWithdrawals => {
+                if !self.ledger.vaults.is_empty() {
+                    crate::vault::settle_matured_vault_withdrawals(
+                        &mut self.ledger,
+                        t.saturating_mul(1_000),
+                    )?;
+                }
+                Ok(())
+            }
+            xcr_epoch_kernel::DueContractSweepStep::SettleMilestonePledges => {
+                if !self.ledger.milestone_pledges.is_empty() {
+                    crate::contracts::settle_milestone_pledges(&mut self.ledger, t)?;
+                }
+                Ok(())
+            }
+        })
     }
 
     /// Re-send unacknowledged state gossip, and dial discovered peers.
@@ -553,72 +581,132 @@ impl NodeState {
             let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &msg);
         }
 
-        // 1. Dial discovered DHT peers not yet connected (expiring unanswered handshakes after 1.5s),
-        // applying exponential failure backoff and evicting dead non-seed/non-anchor targets (`NODE-07`):
+        // 1. Dial discovered DHT peers not yet connected (expiring unanswered handshakes and
+        // unanswered cookie requests after 1.5s), applying exponential failure backoff and
+        // evicting dead non-seed/non-anchor targets (`NODE-07`, `H-4`):
         let now_dial = Instant::now();
+        let max_dial_failures = MAX_KNOWN_TARGETS.saturating_mul(2);
+        let record_dial_failure = |dial_failures: &mut BTreeMap<SocketAddr, (u32, Instant)>,
+                                   addr: SocketAddr| {
+            if !dial_failures.contains_key(&addr)
+                && dial_failures.len() >= max_dial_failures
+                && let Some(oldest) = dial_failures
+                    .iter()
+                    .min_by_key(|(_, (_, t))| *t)
+                    .map(|(&k, _)| k)
+            {
+                dial_failures.remove(&oldest);
+            }
+            let entry = dial_failures.entry(addr).or_insert((0, now_dial));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now_dial;
+        };
         self.pending_handshakes.retain(|addr, (_, t)| {
             if t.elapsed() < Duration::from_millis(1_500) {
                 true
             } else {
-                let entry = self.dial_failures.entry(*addr).or_insert((0, now_dial));
-                entry.0 = entry.0.saturating_add(1);
-                entry.1 = now_dial;
+                record_dial_failure(&mut self.dial_failures, *addr);
+                false
+            }
+        });
+        // H-4: Cookie requests only count as a dial failure once they actually time out without a
+        // cookie reply (never double-counted on the initial send).
+        let sessions = &self.sessions;
+        let pending_handshakes = &self.pending_handshakes;
+        let endpoint = &self.endpoint;
+        let dial_failures = &mut self.dial_failures;
+        self.cookie_requested_at.retain(|addr, t| {
+            if sessions.contains_key(addr)
+                || pending_handshakes.contains_key(addr)
+                || endpoint.peer_cookie(addr).is_some()
+            {
+                return false;
+            }
+            if t.elapsed() < Duration::from_millis(1_500) {
+                true
+            } else {
+                record_dial_failure(dial_failures, *addr);
                 false
             }
         });
         self.poll_peer_discovery_refresh();
         let targets: Vec<SocketAddr> = self.known_targets.iter().copied().collect();
-        for target_addr in targets {
-            if self.sessions.contains_key(&target_addr) {
-                self.dial_failures.remove(&target_addr);
-                continue;
-            }
-            if let Some(&(fails, last_try)) = self.dial_failures.get(&target_addr) {
-                let is_pinned = self.anchors.contains(&target_addr)
-                    || self
-                        .cfg
-                        .seed_peers
-                        .iter()
-                        .any(|&s| xcr_p2p::canonical_peer_addr(s) == target_addr);
-                if !is_pinned && fails >= MAX_TARGET_DIAL_FAILURES {
-                    self.known_targets.remove(&target_addr);
+        // H-4: Pace outbound dialing to at most `MAX_DIALS_PER_TICK` peers per maintenance tick,
+        // rotating fairly via `self.dial_cursor` so large target sets never burst-flood UDP.
+        const MAX_DIALS_PER_TICK: usize = 8;
+        if !targets.is_empty() {
+            let total = targets.len();
+            let start = self.dial_cursor % total;
+            let mut dialed = 0usize;
+            let mut examined = 0usize;
+            for offset in 0..total {
+                if dialed >= MAX_DIALS_PER_TICK {
+                    break;
+                }
+                examined = offset + 1;
+                let target_addr = targets[(start + offset) % total];
+                if self.sessions.contains_key(&target_addr) {
                     self.dial_failures.remove(&target_addr);
+                    self.cookie_requested_at.remove(&target_addr);
                     continue;
                 }
-                let backoff = Duration::from_secs(1u64 << fails.min(5));
-                if now_dial.saturating_duration_since(last_try) < backoff {
+                if self.cookie_requested_at.contains_key(&target_addr) {
                     continue;
                 }
-            }
-            if target_addr != self.actual_bind
-                && self.endpoint.can_dial(&target_addr)
-                && peer_subnet_admission_allowed(
-                    target_addr,
-                    self.sessions.keys(),
-                    &self.cfg.seed_peers,
-                )
-                && !self.pending_handshakes.contains_key(&target_addr)
-                && !self.inbound_handshakes.contains(&target_addr, now_dial)
-                && !self.hello_backoff.contains_key(&target_addr)
-            {
-                let had_cookie = self.endpoint.peer_cookie(&target_addr).is_some();
-                let _ = initiate_handshake(
-                    &mut self.endpoint,
-                    &self.identity,
-                    self.inbound_handshakes.network_id(),
-                    target_addr,
-                    &mut self.pending_handshakes,
-                    &mut self.handshake_counter,
-                );
-                if !had_cookie {
-                    let entry = self
-                        .dial_failures
-                        .entry(target_addr)
-                        .or_insert((0, now_dial));
-                    entry.0 = entry.0.saturating_add(1);
-                    entry.1 = now_dial;
+                if let Some(&(fails, last_try)) = self.dial_failures.get(&target_addr) {
+                    let is_pinned = self.anchors.contains(&target_addr)
+                        || self
+                            .cfg
+                            .seed_peers
+                            .iter()
+                            .any(|&s| xcr_p2p::canonical_peer_addr(s) == target_addr);
+                    if !is_pinned && fails >= MAX_TARGET_DIAL_FAILURES {
+                        self.known_targets.remove(&target_addr);
+                        self.dial_failures.remove(&target_addr);
+                        continue;
+                    }
+                    let backoff = Duration::from_secs(1u64 << fails.min(5));
+                    if now_dial.saturating_duration_since(last_try) < backoff {
+                        continue;
+                    }
+                }
+                if target_addr != self.actual_bind
+                    && self.endpoint.can_dial(&target_addr)
+                    && peer_subnet_admission_allowed(
+                        target_addr,
+                        self.sessions.keys(),
+                        &self.cfg.seed_peers,
+                    )
+                    && !self.pending_handshakes.contains_key(&target_addr)
+                    && !self.inbound_handshakes.contains(&target_addr, now_dial)
+                    && !self.hello_backoff.contains_key(&target_addr)
+                {
+                    let had_cookie = self.endpoint.peer_cookie(&target_addr).is_some();
+                    let _ = initiate_handshake(
+                        &mut self.endpoint,
+                        &self.identity,
+                        self.inbound_handshakes.network_id(),
+                        target_addr,
+                        &mut self.pending_handshakes,
+                        &mut self.handshake_counter,
+                    );
+                    dialed += 1;
+                    if !had_cookie {
+                        if !self.cookie_requested_at.contains_key(&target_addr)
+                            && self.cookie_requested_at.len() >= MAX_KNOWN_TARGETS
+                            && let Some(oldest) = self
+                                .cookie_requested_at
+                                .iter()
+                                .min_by_key(|(_, t)| **t)
+                                .map(|(&k, _)| k)
+                        {
+                            self.cookie_requested_at.remove(&oldest);
+                        }
+                        self.cookie_requested_at.insert(target_addr, now_dial);
+                    }
                 }
             }
+            self.dial_cursor = (start + examined) % total;
         }
 
         Ok(())
@@ -635,7 +723,7 @@ impl NodeState {
             // During live catch-up under transient jitter, rotate away briefly instead of locking
             // out all peers for 120s (invalid/uncertified sync streams still get the full 120s ban).
             if self.awaiting_initial_sync {
-                self.failed_sync_peers.insert(stalled_peer, Instant::now());
+                self.record_failed_sync_peer(stalled_peer, Instant::now());
             } else {
                 self.back_off_sync_peer(stalled_peer, Duration::from_secs(5));
             }
@@ -673,9 +761,18 @@ impl NodeState {
                 self.failed_sync_peers.clear();
             }
         }
-        if let Some(sync_peer) = self.wan_sync.peer {
-            for request in self.wan_sync.requests_due(Instant::now()) {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, sync_peer, &request);
+        if self.wan_sync.peer.is_some() {
+            let eligible = self.eligible_sync_peers();
+            for (target_peer, request) in self
+                .wan_sync
+                .requests_due_multi_peer(Instant::now(), &eligible)
+            {
+                let _ = send_encrypted(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    target_peer,
+                    &request,
+                );
             }
         }
 

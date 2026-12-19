@@ -94,7 +94,7 @@ impl AlertState {
         Some(match r.u8()? {
             0 => Self::Waiting,
             1 => Self::Cancelled {
-                restored: Amount::from_bits(r.u64()?),
+                restored: Amount::from_bits(r.u128()?),
             },
             2 => Self::NotQueued,
             3 => Self::NoTicket,

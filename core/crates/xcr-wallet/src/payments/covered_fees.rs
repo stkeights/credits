@@ -61,16 +61,19 @@ pub(super) fn build_fee_cover_request(
         amount,
     )
     .map_err(|e| e.to_string())?;
-    FeeCoverRequest::build(
+    let mut entropy = xcr_crypto::os_random_32();
+    let res = FeeCoverRequest::build(
         &crate::cli_chain(),
         seed,
         recipient,
         amount,
         invoice,
         ctx.now_unix,
-        xcr_crypto::os_random_32(),
+        entropy,
     )
-    .map_err(str::to_owned)
+    .map_err(str::to_owned);
+    xcr_sdk::zeroize_bytes(&mut entropy);
+    res
 }
 
 /// The recipient part of an `xcr:` link (`xcr:<recipient>?…`), or the text itself.
@@ -94,6 +97,7 @@ pub struct CoveredLink {
 pub fn read_covered_link(link: &str) -> Result<CoveredLink, String> {
     let url = fee_cover_url(link)
         .ok_or_else(|| String::from("This link doesn't offer to cover the fee."))?;
+    xcr_sdk::http_client::require_https_for_non_loopback(&url).map_err(|e| e.to_string())?;
     let parsed = xcr_sdk::parse_recipient(link).map_err(|e| e.to_string())?;
     if !matches!(
         parsed.recipient,
@@ -132,11 +136,18 @@ pub(super) fn pay_with_covered_fee(
     let seed = need_seed(ctx)?;
     let url = fee_cover_url(link)
         .ok_or_else(|| String::from("This link doesn't offer to cover the fee."))?;
+    xcr_sdk::http_client::require_https_for_non_loopback(&url).map_err(|e| e.to_string())?;
     let invoice = xcr_sdk::merchant_checkout::link_param(link, "inv")
         .or_else(|| xcr_sdk::merchant_checkout::link_param(link, "invoice"))
         .unwrap_or_default();
     let invoice: String = invoice.chars().take(32).collect();
-    let req = build_fee_cover_request(ctx, &seed, &link_recipient(link), amount, &invoice)?;
+    let req = build_fee_cover_request(
+        ctx,
+        seed.as_bytes(),
+        &link_recipient(link),
+        amount,
+        &invoice,
+    )?;
     let (status, body) =
         xcr_sdk::http_client::http_request("POST", &url, Some(&req.to_code()), COVER_HTTP_TIMEOUT)
             .map_err(|e| format!("Couldn't reach the shop: {e}"))?;
@@ -164,26 +175,24 @@ pub fn cover_fee_with_seed(
 ) -> Result<String, String> {
     req.check(&crate::cli_chain(), now_unix)
         .map_err(|e| format!("Can't cover this request: {e}."))?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let spend_id = req.spend_id(&crate::cli_chain());
+    let grant_bytes = req.grant.to_bytes();
+    let fee = req.fee_cap;
     let sponsor = xcr_sdk::sign_covered_fee(&crate::cli_chain(), coverer_seed, &spend_id, fee);
-    let res = rpc_call(
-        node,
-        &NodeRpcRequest::ExecuteLimitedKey {
-            is_revoke: false,
-            grant_bytes: req.grant.to_bytes(),
-            session_id: req.grant.session_id,
-            spend_id,
-            recipient: req.recipient,
-            amount: req.amount,
-            fee,
-            spend_salt: req.spend_salt,
-            actor_pubkey: req.grant.session_pubkey,
-            actor_signature_bytes: req.spend_sig.clone(),
-            sponsor: Some(sponsor),
-        },
-        RPC_TIMEOUT,
-    );
+    let rpc_req = NodeRpcRequest::ExecuteLimitedKey {
+        is_revoke: false,
+        grant_bytes,
+        session_id: req.grant.session_id,
+        spend_id,
+        recipient: req.recipient,
+        amount: req.amount,
+        fee,
+        spend_salt: req.spend_salt,
+        actor_pubkey: req.grant.session_pubkey,
+        actor_signature_bytes: req.spend_sig.clone(),
+        sponsor: Some(sponsor),
+    };
+    let res = rpc_call(node, &rpc_req, RPC_TIMEOUT);
     receipt(res)?;
     Ok(format!(
         "Covered the fee: {} went from {} to {}.",

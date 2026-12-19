@@ -246,7 +246,7 @@ pub fn run(
         }
         PaymentsAction::RefreshLimitedKeys => {
             let seed = need_seed(ctx)?;
-            view.limited_keys = load_issued_keys(ctx, &seed, true);
+            view.limited_keys = load_issued_keys(ctx, seed.as_bytes(), true);
             Ok(String::new())
         }
         PaymentsAction::PayWithCoveredFee { link, amount } => {
@@ -254,7 +254,7 @@ pub fn run(
         }
         PaymentsAction::MakeFeeCoverRequest { to, amount } => {
             let seed = need_seed(ctx)?;
-            let req = build_fee_cover_request(ctx, &seed, &to, amount, "")?;
+            let req = build_fee_cover_request(ctx, seed.as_bytes(), &to, amount, "")?;
             view.fee_cover_request = req.to_code();
             Ok(String::from(
                 "Request ready. Share it with whoever covers the fee: it works for an hour.",
@@ -269,7 +269,7 @@ pub fn run(
             let req = FeeCoverRequest::from_code(&crate::cli_chain(), &code).ok_or_else(|| {
                 String::from("That isn't a covered-fee request (xcrfeecover1_…).")
             })?;
-            cover_fee_with_seed(&seed, &req, ctx.now_unix, ctx.node)
+            cover_fee_with_seed(seed.as_bytes(), &req, ctx.now_unix, ctx.node)
         }
         PaymentsAction::PreparePresigned { from, to, amount } => {
             let t = prepare_presigned(ctx, &from, &to, amount)?;
@@ -285,16 +285,18 @@ pub fn run(
             let t = read_presigned_unsigned(&unsigned)?;
             // Signing is what authorises the payment; anyone can send it afterwards.
             crate::recipient_shield::gate(
-                &seed,
+                seed.as_bytes(),
                 &crate::recipient_shield::ShieldTo::address(t.recipient),
                 t.amount,
             )
             .map_err(|e| e.to_string())?;
-            let (pk, sig) = t.sign_offline(&crate::cli_chain(), &seed).map_err(|_| {
-                String::from(
-                    "This transfer is from another wallet. Sign it on the wallet it's from.",
-                )
-            })?;
+            let (pk, sig) = t
+                .sign_offline(&crate::cli_chain(), seed.as_bytes())
+                .map_err(|_| {
+                    String::from(
+                        "This transfer is from another wallet. Sign it on the wallet it's from.",
+                    )
+                })?;
             view.presigned_signed = t.signed_code(&pk, &sig);
             view.presigned_unsigned.clear();
             Ok(String::from(
@@ -342,8 +344,9 @@ pub fn run(
     }
 }
 
-pub(super) fn need_seed(ctx: &PaymentsCtx<'_>) -> Result<[u8; 32], String> {
+pub(super) fn need_seed(ctx: &PaymentsCtx<'_>) -> Result<xcr_sdk::ZeroizingSeed, String> {
     ctx.seed
+        .map(xcr_sdk::ZeroizingSeed::new)
         .ok_or_else(|| String::from("Unlock your wallet first."))
 }
 

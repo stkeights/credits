@@ -135,6 +135,7 @@ impl CoPilotBook {
 
     pub(super) fn decode(text: &str) -> Option<Self> {
         let num = |s: &str| s.parse::<u64>().ok();
+        let num128 = |s: &str| s.parse::<u128>().ok();
         let opt = |s: &str| -> Option<Option<u64>> {
             if s == "-" {
                 Some(None)
@@ -158,7 +159,7 @@ impl CoPilotBook {
                     "0" => false,
                     _ => return None,
                 },
-                threshold: Amount::from_bits(num(bits)?),
+                threshold: Amount::from_bits(num128(bits)?),
                 window_secs: num(window)?,
             })
         };
@@ -220,7 +221,7 @@ impl CoPilotBook {
                     send_id: id(send)?,
                     recipient: addr(to)?,
                     to_text: unesc(text)?,
-                    amount: Amount::from_bits(num(bits)?),
+                    amount: Amount::from_bits(num128(bits)?),
                     created_unix: num(created)?,
                     cancel_until_unix: num(until)?,
                     note_parts_sent: sent.parse().ok()?,
@@ -235,7 +236,7 @@ impl CoPilotBook {
                 ["note", send, bits, until, to, token, received, ward, asked] => {
                     book.notes.push(ReceivedNote {
                         send_id: id(send)?,
-                        amount: Amount::from_bits(num(bits)?),
+                        amount: Amount::from_bits(num128(bits)?),
                         cancel_until_unix: num(until)?,
                         recipient: opt_addr(to)?,
                         undo_token: if *token == "-" {

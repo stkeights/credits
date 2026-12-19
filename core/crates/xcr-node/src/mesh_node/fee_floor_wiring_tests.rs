@@ -92,7 +92,7 @@ fn seal_one_epoch(node: &mut NodeState, time_unix: u64) {
     )
     .unwrap();
     let reserves = SealReserves::default();
-    let settled_fees = Amount::from_bits(node.unsettled_fee_bits.max(0) as u64);
+    let settled_fees = Amount::from_bits(node.unsettled_fee_bits.max(0) as u128);
     let (header, next_committee) = seal_agreement::header_of(
         &node.seal_place(),
         time_unix,
@@ -101,6 +101,7 @@ fn seal_one_epoch(node: &mut NodeState, time_unix: u64) {
         settled_fees,
         &shares,
         &verified,
+        None,
     );
     let seal_id = seal_header_id(&node.chain, &header);
     let proof = if epoch == EpochId(0) {
@@ -157,8 +158,8 @@ fn seal_one_epoch(node: &mut NodeState, time_unix: u64) {
 fn signed_fast_transfer(
     chain: &ChainDomain,
     sender_kp: &mut Keypair,
-    amount_bits: u64,
-    fee_bits: u64,
+    amount_bits: u128,
+    fee_bits: u128,
     nonce: u64,
 ) -> (Transaction, [u8; 32], Vec<u8>) {
     let blind = xcr_crypto::Scalar::hash_from_parts("XCR.TEST.FEE_FLOOR.BP", &[&[0x42; 32]]);
@@ -182,15 +183,7 @@ fn signed_fast_transfer(
         .sign_publishing_key_bundle(id.as_bytes())
         .unwrap()
         .to_bytes();
-    (
-        Transaction {
-            id,
-            kind,
-            signature_bytes: sig,
-        },
-        vc,
-        proof,
-    )
+    (Transaction::new(id, kind, sig), vc, proof)
 }
 
 /// Proves CLAIM-SAFE-05.
@@ -203,16 +196,24 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
 
     // Prepare Alice & Bob keys, a 1-bit fast transfer, and a contract op paying 1 bit/weight-unit
     // (`SR-19`: non-safety contract ops scale `contract_min_fee_bits()` by `operation_weight_units`).
+    let elastic_floor = xcr_primitives::ELASTIC_FEE_FLOOR_BITS;
+    let elastic_floor_u64 = u64::try_from(elastic_floor).unwrap();
     let alice_seed = [0xA5u8; 32];
     let mut alice_kp = xcr_contracts::keys::account_keypair(&alice_seed);
     let bob_kp = xcr_contracts::keys::account_keypair(&[0xB5u8; 32]);
-    let (tx_1bit, vc_1bit, bp_1bit) = signed_fast_transfer(&chain, &mut alice_kp, 1_000, 1, 0);
-    let make_contract_op = |fee_bits: u64, salt_byte: u8| -> (NodeRpcRequest, usize) {
+    let (tx_1bit, vc_1bit, bp_1bit) = signed_fast_transfer(
+        &chain,
+        &mut alice_kp,
+        1_000 * elastic_floor,
+        elastic_floor,
+        0,
+    );
+    let make_contract_op = |fee_bits: u128, salt_byte: u8| -> (NodeRpcRequest, usize) {
         let send = sign_cancellable_send(
             &chain,
             &alice_seed,
             &bob_kp.address(),
-            Amount::from_bits(5_000),
+            Amount::from_bits(5_000 * elastic_floor),
             base_time + 7_200,
             Amount::from_bits(fee_bits),
             [salt_byte; 16],
@@ -232,24 +233,27 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
         let len = req.encode().len();
         (req, len)
     };
-    let (op_probe, op_probe_len) = make_contract_op(1, 0x20);
+    let (op_probe, op_probe_len) = make_contract_op(elastic_floor, 0x20);
     let contract_weight_units =
         xcr_state_transition::operation_weight_units(&op_probe, op_probe_len);
-    let (op_1bit, op_1bit_len) = make_contract_op(contract_weight_units, 0x21);
+    let (op_1bit, op_1bit_len) =
+        make_contract_op(u128::from(contract_weight_units) * elastic_floor, 0x21);
     assert_eq!(op_1bit_len, op_probe_len);
 
-    // 1. Epoch 0 starts at 10 bits (CLAIM-GEN-03) across all 3 rooms, rejecting 1-bit txs.
-    assert_eq!(node.fast_pay_min_fee_bits(), 10);
-    assert_eq!(node.contract_min_fee_bits(), 10);
-    assert_eq!(node.pool_room_min_fee_bits(), 10);
+    // 1. Epoch 0 starts at MIN_BASE_FEE_BITS across all 3 rooms, rejecting 1-bit txs.
+    let base_fee = xcr_primitives::MIN_BASE_FEE_BITS;
+    let base_fee_u64 = u64::try_from(base_fee).unwrap();
+    assert_eq!(node.fast_pay_min_fee_bits(), base_fee);
+    assert_eq!(node.contract_min_fee_bits(), base_fee);
+    assert_eq!(node.pool_room_min_fee_bits(), base_fee);
     assert_eq!(
         rpc_round_trip(&mut node, &NodeRpcRequest::GetFeeMarket),
         NodeRpcResponse::FeeMarketInfo {
             epoch: EpochId(0),
             elastic_active: true,
-            fast_pay_min_fee_bits: 10,
-            contract_min_fee_bits: 10,
-            pool_min_fee_bits: 10,
+            fast_pay_min_fee_bits: base_fee,
+            contract_min_fee_bits: base_fee,
+            pool_min_fee_bits: base_fee,
         }
     );
     let mut locks = BTreeMap::new();
@@ -318,9 +322,10 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
     // then fund Alice & Bob and create a shielded-pool deposit for the 1-bit pool spend check.
     seal_one_epoch(&mut node, base_time + 60);
     assert_eq!(node.active_epoch, EpochId(1));
-    assert_eq!(node.fast_pay_min_fee_bits(), 8);
-    assert_eq!(node.contract_min_fee_bits(), 8);
-    assert_eq!(node.pool_room_min_fee_bits(), 8);
+    let expected_ep1_floor = base_fee - (base_fee / 8).max(1);
+    assert_eq!(node.fast_pay_min_fee_bits(), expected_ep1_floor);
+    assert_eq!(node.contract_min_fee_bits(), expected_ep1_floor);
+    assert_eq!(node.pool_room_min_fee_bits(), expected_ep1_floor);
 
     node.ledger
         .append_batch(vec![
@@ -346,8 +351,8 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
     // Seed a shielded-pool deposit so we can validate a 1-bit shielded pool spend.
     let alice_sk = SpendingKey::from_seed(&[0xC5u8; 32]);
     let mut note_tree = NoteTree::new();
-    let dep_amount = 100_000u64;
-    let dep_fee = 10u64;
+    let dep_amount = 100_000_000u64;
+    let dep_fee = base_fee_u64;
     let dep_note =
         create_note(&alice_sk.address(), dep_amount - dep_fee, b"", &[0x11; 32]).unwrap();
     let mut dep_tx = build_pool_tx(
@@ -383,24 +388,30 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
     .unwrap()
     .unwrap();
     assert!(applied);
-    let note_pos = note_tree.append(dep_tx.outputs[0].cm);
+    let note_pos = note_tree.append(dep_tx.outputs[0].cm).unwrap();
     record_seal_anchor(&mut node.ledger).unwrap();
 
     let enc_note = note_from_bytes(&node.ledger.pq_pool_notes[note_pos as usize]).unwrap();
     let decrypted = alice_sk.incoming_viewing_key().decrypt(&enc_note).unwrap();
-    let out_1bit = create_note(&alice_sk.address(), decrypted.value - 1, b"", &[0x31; 32]).unwrap();
+    let out_1bit = create_note(
+        &alice_sk.address(),
+        decrypted.value - elastic_floor_u64,
+        b"",
+        &[0x31; 32],
+    )
+    .unwrap();
     let pool_tx_1bit = build_pool_tx(
         &chain,
         note_tree.root(),
         &[SpendInput {
-            position: note_pos,
+            position: note_pos as u32,
             path: note_tree.path(note_pos).unwrap(),
             ask: alice_sk.ask,
             nk: alice_sk.nk,
             note: decrypted,
         }],
         &[out_1bit],
-        1,
+        elastic_floor_u64,
         None,
         None,
         [0x32; 32],
@@ -423,23 +434,29 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
         "Epoch 1 8-bit floor must reject 1-bit pool spend"
     );
 
-    // Finish the remaining 7 quiet seals (Epoch 1..=7 -> Epoch 8; 8 total quiet seals):
-    // all 3 rooms step down 10->8->7->6->5->4->3->2->1.
-    for i in 1..8u64 {
-        seal_one_epoch(&mut node, base_time + (i + 1) * 60);
+    // Finish enough quiet seals until all 3 rooms step down to `ELASTIC_FEE_FLOOR_BITS`.
+    let mut quiet_epoch = 1u64;
+    while node.fast_pay_min_fee_bits() > elastic_floor {
+        quiet_epoch += 1;
+        seal_one_epoch(&mut node, base_time + quiet_epoch * 60);
+        assert!(
+            quiet_epoch <= 64,
+            "fee floor must reach elastic floor cleanly"
+        );
     }
-    assert_eq!(node.active_epoch, EpochId(8));
-    assert_eq!(node.fast_pay_min_fee_bits(), 1);
-    assert_eq!(node.contract_min_fee_bits(), 1);
-    assert_eq!(node.pool_room_min_fee_bits(), 1);
+    let floor_epoch = node.active_epoch;
+    let floor_time = base_time + floor_epoch.0 * 60;
+    assert_eq!(node.fast_pay_min_fee_bits(), elastic_floor);
+    assert_eq!(node.contract_min_fee_bits(), elastic_floor);
+    assert_eq!(node.pool_room_min_fee_bits(), elastic_floor);
     assert_eq!(
         rpc_round_trip(&mut node, &NodeRpcRequest::GetFeeMarket),
         NodeRpcResponse::FeeMarketInfo {
-            epoch: EpochId(8),
+            epoch: floor_epoch,
             elastic_active: true,
-            fast_pay_min_fee_bits: 1,
-            contract_min_fee_bits: 1,
-            pool_min_fee_bits: 1,
+            fast_pay_min_fee_bits: elastic_floor,
+            contract_min_fee_bits: elastic_floor,
+            pool_min_fee_bits: elastic_floor,
         }
     );
 
@@ -455,7 +472,7 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
         false,
         node.fast_pay_min_fee_bits(),
         node.active_epoch,
-        (base_time + 480) / 86_400,
+        floor_time / 86_400,
         None,
         None,
     )
@@ -463,7 +480,7 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
 
     assert!(
         matches!(
-            node.check_contract_op_at(&op_1bit, op_1bit_len, base_time + 480)
+            node.check_contract_op_at(&op_1bit, op_1bit_len, floor_time)
                 .unwrap(),
             contract_ops::OpCheck::WouldRun { .. }
         ),
@@ -495,7 +512,7 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
             bulletproof_672: bp_1bit.clone(),
             votes: Vec::new(),
             signed_weight: 0,
-            votes_epoch: EpochId(7), // stale previous epoch -> triggers re-vote!
+            votes_epoch: EpochId(floor_epoch.0 - 1), // stale previous epoch -> triggers re-vote!
             started_at: Instant::now(),
             last_retry: Instant::now() - Duration::from_secs(1),
         },
@@ -511,17 +528,17 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
     // 4. Congestion in ONE room (`fast_pay` > 50% of 8,672) raises ONLY `fast_pay` above 1 bit
     // and rejects 1-bit fast transfers, while idle `contract_seal` and `shielded_pool` stay at 1 bit!
     node.fee_rooms.on_epoch_sealed(6_000, 0, 0);
-    assert!(node.fast_pay_min_fee_bits() >= 2);
-    assert_eq!(node.contract_min_fee_bits(), 1);
-    assert_eq!(node.pool_room_min_fee_bits(), 1);
+    assert!(node.fast_pay_min_fee_bits() > elastic_floor);
+    assert_eq!(node.contract_min_fee_bits(), elastic_floor);
+    assert_eq!(node.pool_room_min_fee_bits(), elastic_floor);
     assert_eq!(
         rpc_round_trip(&mut node, &NodeRpcRequest::GetFeeMarket),
         NodeRpcResponse::FeeMarketInfo {
-            epoch: EpochId(8),
+            epoch: floor_epoch,
             elastic_active: true,
             fast_pay_min_fee_bits: node.fast_pay_min_fee_bits(),
-            contract_min_fee_bits: 1,
-            pool_min_fee_bits: 1,
+            contract_min_fee_bits: elastic_floor,
+            pool_min_fee_bits: elastic_floor,
         }
     );
     let mut locks_cong = BTreeMap::new();
@@ -535,25 +552,25 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
         false,
         node.fast_pay_min_fee_bits(),
         node.active_epoch,
-        (base_time + 480) / 86_400,
+        floor_time / 86_400,
         None,
         None,
     )
     .unwrap_err();
     assert!(matches!(cong_err, PaymentRejection::FeeTooLow));
     assert!(matches!(
-        node.check_contract_op_at(&op_1bit, op_1bit_len, base_time + 480)
+        node.check_contract_op_at(&op_1bit, op_1bit_len, floor_time)
             .unwrap(),
         contract_ops::OpCheck::WouldRun { .. }
     ));
 
-    // Congesting `contract_seal` (>50% of 256) raises `contract_min_fee_bits()` above 1 bit and
-    // rejects the 1-bit/unit contract op while keeping idle `shielded_pool` at 1 bit.
+    // Congesting `contract_seal` (>50% of 256) raises `contract_min_fee_bits()` above the elastic
+    // floor and rejects the floor-priced contract op while keeping idle `shielded_pool` at floor.
     node.fee_rooms.on_epoch_sealed(0, 200, 0);
-    assert!(node.contract_min_fee_bits() >= 2);
-    assert_eq!(node.pool_room_min_fee_bits(), 1);
+    assert!(node.contract_min_fee_bits() > elastic_floor);
+    assert_eq!(node.pool_room_min_fee_bits(), elastic_floor);
     match node
-        .check_contract_op_at(&op_1bit, op_1bit_len, base_time + 480)
+        .check_contract_op_at(&op_1bit, op_1bit_len, floor_time)
         .unwrap()
     {
         contract_ops::OpCheck::Answer(NodeRpcResponse::ContractReceipt {
@@ -575,17 +592,17 @@ fn elastic_fee_rooms_drop_to_one_bit_accept_rollover_and_isolate_congestion() {
     for i in 0..10u64 {
         seal_one_epoch(&mut fixed, base_time + (i + 1) * 60);
     }
-    assert_eq!(fixed.fast_pay_min_fee_bits(), 10);
-    assert_eq!(fixed.contract_min_fee_bits(), 10);
-    assert_eq!(fixed.pool_room_min_fee_bits(), 10);
+    assert_eq!(fixed.fast_pay_min_fee_bits(), base_fee);
+    assert_eq!(fixed.contract_min_fee_bits(), base_fee);
+    assert_eq!(fixed.pool_room_min_fee_bits(), base_fee);
     assert_eq!(
         rpc_round_trip(&mut fixed, &NodeRpcRequest::GetFeeMarket),
         NodeRpcResponse::FeeMarketInfo {
             epoch: EpochId(10),
             elastic_active: false,
-            fast_pay_min_fee_bits: 10,
-            contract_min_fee_bits: 10,
-            pool_min_fee_bits: 10,
+            fast_pay_min_fee_bits: base_fee,
+            contract_min_fee_bits: base_fee,
+            pool_min_fee_bits: base_fee,
         }
     );
 

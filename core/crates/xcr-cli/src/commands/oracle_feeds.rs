@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli price-report`.
 pub(crate) fn cmd_price_report(opts: &CliOpts) {
@@ -60,11 +60,11 @@ pub(crate) fn cmd_price_report(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("Price report   : {accepted} ({message})");
+                println!("Price report   : {accepted} ({})", clean_term(&message));
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("price-report failed: {e}")),
         }
     }
@@ -107,12 +107,12 @@ pub(crate) fn cmd_pay_local_currency(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Fiat Invoice   : {accepted} ({message})");
+                println!("Fiat Invoice   : {accepted} ({})", clean_term(&message));
                 println!("Settled XCR    : {}", amount.format_symbolic());
                 println!("Tx ID          : {contract_id}");
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("pay-local-currency failed: {e}")),
         }
     }

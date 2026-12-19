@@ -69,10 +69,9 @@ use xcr_consensus::{
     tx_signing_digest,
 };
 use xcr_crypto::{
-    HandshakeAuthError, HybridKeyBundle, InitiatorHandshake, Keypair, PeerIdentity, PublicKey,
-    STEALTH_KEM_CT_BYTES, STEALTH_META_ADDRESS_BYTES, SessionCipher, Signature, SignatureScheme,
-    SpendSignatureError, StealthMetaAddress, domain_hash, handshake_network_id, stealth_address_id,
-    verify_account_spend,
+    HybridKeyBundle, InitiatorHandshake, Keypair, PeerIdentity, PublicKey, STEALTH_KEM_CT_BYTES,
+    STEALTH_META_ADDRESS_BYTES, SessionCipher, SignatureScheme, StealthMetaAddress, domain_hash,
+    handshake_network_id, stealth_address_id,
 };
 use xcr_epoch_kernel::seal_chain::{SealLink, SealProof};
 #[cfg(test)]
@@ -96,8 +95,8 @@ use xcr_ponc::{
 #[cfg(test)]
 use xcr_primitives::AccountState;
 use xcr_primitives::{
-    AccountError, Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool,
-    Transaction, TransactionKind,
+    Address, Amount, ChainDomain, EpochId, Hash32, SecurityEndurancePool, Transaction,
+    TransactionKind,
 };
 use xcr_wal_store::{PersistentLedger, StoredAccount, WalRecord};
 
@@ -223,7 +222,10 @@ struct NodeState {
     committee_history: VecDeque<QuorumCommittee>,
     consensus_clock: xcr_consensus::bft_median_clock::ConsensusClock,
     dht: KademliaRoutingTable,
+    dial_cursor: usize,
     dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
+    cookie_requested_at: BTreeMap<SocketAddr, Instant>,
+    discovered_candidates: DiscoveredCandidatePool,
     endpoint: DatagramEndpoint,
     endurance_pool: SecurityEndurancePool,
     epoch_start_tx_count: usize,
@@ -326,6 +328,12 @@ struct NodeState {
     share_dag: EpochShareDag,
     share_meta: BTreeMap<Address, (PublicKey, PublicKey)>,
     sketch_tracker: xcr_p2p::GossipSketchTracker,
+    sketch_peer_cursor: usize,
+    last_sketch_flush: Instant,
+    sketch_peer_sent: BTreeMap<SocketAddr, (EpochId, usize, usize, u64, u64)>,
+    inbound_sketch_limits: BTreeMap<SocketAddr, (Instant, u32)>,
+    rpc_rate_limiter: RpcRateLimiter,
+    p2p_request_budget: P2pRequestBudget,
     standby_locked: bool,
     stark_pool: PoolStarkVerifierPool,
     stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
@@ -335,6 +343,7 @@ struct NodeState {
     stealth_extra_candidates: StealthExtraCandidates,
     stealth_id_requests: BTreeMap<Hash32, Instant>,
     stealth_memos: BTreeMap<Address, Vec<u8>>,
+    stealth_v3_meta: StealthV3Meta,
     swap_offers: BTreeMap<Hash32, (u64, Vec<u8>)>,
     /// Contract operations waiting for a seal, and the receipts of those that ran.
     contract_ops: contract_ops::ContractOps,
@@ -346,7 +355,7 @@ struct NodeState {
     last_reserve_request: Option<Instant>,
     swarm_updater: crate::self_update::NodeSwarmUpdater,
     sync_snapshots: SyncSnapshotCache<SyncSnapshotKey, SyncPages>,
-    unsettled_fee_bits: i64,
+    unsettled_fee_bits: i128,
     validator_bundles: BTreeMap<Address, HybridKeyBundle>,
     verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)>,
     vote_cache: VerifiedVoteCache,
@@ -357,13 +366,74 @@ struct NodeState {
     wan_sync: InFlightWanSync,
 }
 
-/// Effective floor value passed to `charge_split`: when `rules.supply_line` is enabled,
-/// fees never burn at charge time (leaving 100% of fees for the epoch seal to split).
-pub(super) const fn effective_legacy_floor_bps(rules: &ProtocolRules) -> u16 {
-    if rules.supply_line { 1 } else { 0 }
-}
-
 impl NodeState {
+    /// Returns active committee member sessions (excluding `exclude`), falling back to a bounded
+    /// epidemic subset of sessions only when no committee member session is mapped (`C-2`).
+    pub(super) fn committee_or_mesh_targets(
+        &mut self,
+        exclude: Option<SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        if let Some(comm) = &self.committee {
+            let comm_targets: Vec<SocketAddr> = self
+                .sessions
+                .iter()
+                .filter(|&(&sock, peer)| {
+                    Some(sock) != exclude
+                        && peer.hello.is_some()
+                        && comm.get_member(&peer.address).is_some()
+                })
+                .map(|(&sock, _)| sock)
+                .collect();
+            if !comm_targets.is_empty() {
+                return comm_targets;
+            }
+        }
+        select_epidemic_targets(
+            &self.sessions,
+            exclude,
+            EPIDEMIC_GOSSIP_FANOUT,
+            &mut self.gossip_outbox.broadcast_cursor,
+        )
+    }
+
+    /// Routes a committee consensus message (`SealProposal`, `SealVote`, `SealCommit`, BFT DAG
+    /// vertex/vote/cert, quorum/pool vote requests) strictly to active committee sessions, falling
+    /// back to bounded eager mesh only when committee mapping is missing (`C-2`).
+    pub(super) fn broadcast_to_committee(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
+        let targets = self.committee_or_mesh_targets(exclude);
+        broadcast_encrypted_to_targets(&mut self.endpoint, &mut self.sessions, &targets, msg);
+    }
+
+    /// Records `addr` in `self.peers_seen` under a strict `MAX_PEERS_SEEN` cap (`H-4`).
+    pub(super) fn record_peer_seen(&mut self, addr: Address, now: Instant) {
+        const MAX_PEERS_SEEN: usize = 16_384;
+        if !self.peers_seen.contains_key(&addr) && self.peers_seen.len() >= MAX_PEERS_SEEN {
+            self.peers_seen
+                .retain(|_, t| now.saturating_duration_since(*t) < PEER_SEEN_WINDOW);
+            if self.peers_seen.len() >= MAX_PEERS_SEEN
+                && let Some(oldest) = self
+                    .peers_seen
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(&k, _)| k)
+            {
+                self.peers_seen.remove(&oldest);
+            }
+        }
+        self.peers_seen.insert(addr, now);
+    }
+
+    /// Pushes a vote onto `self.vote_queue` under a strict `MAX_VOTE_QUEUE` bound (`H-4`).
+    pub(super) fn push_vote_queue(&mut self, vote: QueuedVote, now: Instant) -> bool {
+        const MAX_VOTE_QUEUE: usize = 4_096;
+        if self.vote_queue.len() >= MAX_VOTE_QUEUE {
+            return false;
+        }
+        self.vote_queue.push(vote);
+        self.vote_queue_since.get_or_insert(now);
+        true
+    }
+
     /// Re-evaluates `pay_to.policy` and `pay_to.pub` against `self.ledger` for `self.active_epoch`
     /// whenever this epoch has not yet committed a local share into `self.share_dag`.
     pub(super) fn refresh_reward_pubkey(&mut self) -> bool {
@@ -384,7 +454,7 @@ impl NodeState {
         }
     }
 
-    pub(super) fn fast_pay_min_fee_bits(&self) -> u64 {
+    pub(super) fn fast_pay_min_fee_bits(&self) -> u128 {
         let r = self.rules.rules_at(self.active_epoch);
         if r.elastic_fee_rooms {
             self.fee_rooms.fast_pay.base_fee().bits()
@@ -393,7 +463,7 @@ impl NodeState {
         }
     }
 
-    pub(super) fn contract_min_fee_bits(&self) -> u64 {
+    pub(super) fn contract_min_fee_bits(&self) -> u128 {
         let r = self.rules.rules_at(self.active_epoch);
         if r.elastic_fee_rooms {
             self.fee_rooms.contract_seal.base_fee().bits()
@@ -402,7 +472,7 @@ impl NodeState {
         }
     }
 
-    pub(super) fn pool_room_min_fee_bits(&self) -> u64 {
+    pub(super) fn pool_room_min_fee_bits(&self) -> u128 {
         let r = self.rules.rules_at(self.active_epoch);
         if r.elastic_fee_rooms {
             self.fee_rooms.shielded_pool.base_fee().bits()

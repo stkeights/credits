@@ -34,27 +34,21 @@
 
 //! `xcrunsigned2_`: a cold transfer request the offline device checks before it signs.
 //!
-//! An `xcrunsigned1_` request names only the one-time address the payment goes to, which nobody
-//! can tell apart from any other: the offline device signs whatever the online device prepared.
-//! A [`ColdTransferRequest`] also carries what that address was made from (the recipient's
-//! private address and the 32 bytes of randomness the online device drew), the amount, fee and
-//! note, so the offline device works the output out again itself
-//! ([`derive_cold_payment_output`]: the one-time address, its view tag and the amount's value
-//! commitment) and refuses the request if any of it differs from what it would sign.
-//!
-//! What is signed is unchanged: the same [`UnsignedColdTransfer`] and the same signing digest as
-//! an `xcrunsigned1_` request for the same transfer, so nodes, replies and multisig shares are
-//! exactly as before.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: Pure `xcrunsigned2_` URI/QR framing and memo normalization now delegate
+//!   to `xcr-protocol` (`xcr_wire_protocol::cold_sign_wire`), while Pedersen commitment /
+//!   Bulletproof output derivation and offline signing remain here.
 
 use xcr_bulletproofs::PedersenCommitment;
 use xcr_crypto::{
-    MAX_STEALTH_MEMO_BYTES, STEALTH_META_ADDRESS_BYTES, Scalar, StealthMetaAddress, StealthOutput,
-    derive_stealth_output_with_memo_key, domain_hash,
+    Scalar, StealthMetaAddress, StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_wire_protocol::cold_sign_wire as wire;
+
+pub use xcr_wire_protocol::cold_sign_wire::cold_memo;
 
 use super::{ColdSignError, SignedColdTransfer, UnsignedColdTransfer};
-use crate::multipart_qr::{QR_PART_CHARS, b64url_decode, b64url_encode, split_into_parts};
 
 /// Everything a cold transfer's output is made from, worked out the same way by the online
 /// device that prepares it and the offline device that checks it.
@@ -101,24 +95,8 @@ pub fn derive_cold_payment_output(
     })
 }
 
-/// `memo` as the recipient will read it: trimmed, and cut to [`MAX_STEALTH_MEMO_BYTES`] at a
-/// character boundary, exactly as [`xcr_crypto::seal_stealth_memo`] seals it.
-pub fn cold_memo(memo: &str) -> String {
-    let trimmed = memo.trim();
-    let mut end = trimmed.len().min(MAX_STEALTH_MEMO_BYTES);
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    trimmed[..end].to_owned()
-}
-
 /// A cold transfer with everything the offline device needs to check who it pays
 /// (`xcrunsigned2_<url-safe base64>`).
-///
-/// Body: the 121 bytes of the `xcrunsigned1_` transfer, the 32-byte entropy, a recipient kind
-/// (`1`: a private address), the recipient's 1,248-byte private address, then the note's length
-/// (one byte, at most 64) and its UTF-8 bytes. A request is 1,403 to 1,467 bytes, 1,884 to 1,969
-/// characters: three QR codes ([`Self::to_qr_parts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColdTransferRequest {
     /// The transfer as it is signed: exactly what an `xcrunsigned1_` request carries.
@@ -131,16 +109,35 @@ pub struct ColdTransferRequest {
     pub memo: String,
 }
 
+impl From<wire::ColdTransferRequest> for ColdTransferRequest {
+    fn from(r: wire::ColdTransferRequest) -> Self {
+        Self {
+            transfer: r.transfer.into(),
+            recipient: r.recipient,
+            entropy: r.entropy,
+            memo: r.memo,
+        }
+    }
+}
+
 impl ColdTransferRequest {
-    pub const PREFIX: &'static str = "xcrunsigned2_";
+    pub const PREFIX: &'static str = wire::ColdTransferRequest::PREFIX;
     /// Recipient kind byte for a private (`address/private:`) address, the only kind a
     /// `FastTransfer` pays. Other values are reserved and refused.
-    pub const RECIPIENT_PRIVATE: u8 = 1;
+    pub const RECIPIENT_PRIVATE: u8 = wire::ColdTransferRequest::RECIPIENT_PRIVATE;
     /// Shortest body: no note.
-    pub const MIN_RAW_LEN: usize =
-        UnsignedColdTransfer::RAW_LEN + 32 + 1 + STEALTH_META_ADDRESS_BYTES + 1;
+    pub const MIN_RAW_LEN: usize = wire::ColdTransferRequest::MIN_RAW_LEN;
     /// Longest body: a 64-byte note.
-    pub const MAX_RAW_LEN: usize = Self::MIN_RAW_LEN + MAX_STEALTH_MEMO_BYTES;
+    pub const MAX_RAW_LEN: usize = wire::ColdTransferRequest::MAX_RAW_LEN;
+
+    fn to_wire(&self) -> wire::ColdTransferRequest {
+        wire::ColdTransferRequest {
+            transfer: self.transfer.to_wire(),
+            recipient: self.recipient.clone(),
+            entropy: self.entropy,
+            memo: self.memo.clone(),
+        }
+    }
 
     /// The online device's side: builds the request for a transfer of `amount` (plus `fee`) from
     /// `from` at `nonce` to `recipient`, and the output it pays, which the online device needs
@@ -215,55 +212,18 @@ impl ColdTransferRequest {
 
     /// `xcrunsigned2_<url-safe base64 body>`.
     pub fn to_uri(&self) -> String {
-        let memo = self.memo.as_bytes();
-        let memo_len = memo.len().min(MAX_STEALTH_MEMO_BYTES);
-        let mut raw = Vec::with_capacity(Self::MIN_RAW_LEN + memo_len);
-        raw.extend_from_slice(&self.transfer.to_bytes());
-        raw.extend_from_slice(&self.entropy);
-        raw.push(Self::RECIPIENT_PRIVATE);
-        raw.extend_from_slice(&self.recipient.to_bytes());
-        raw.push(memo_len as u8);
-        raw.extend_from_slice(&memo[..memo_len]);
-        format!("{}{}", Self::PREFIX, b64url_encode(&raw))
+        self.to_wire().to_uri()
     }
 
     /// Reads a whole `xcrunsigned2_` request. Only its form is checked here; what it pays is
     /// checked by [`Self::check`].
     pub fn from_uri(uri: &str) -> Result<Self, ColdSignError> {
-        let body = uri
-            .trim()
-            .strip_prefix(Self::PREFIX)
-            .ok_or(ColdSignError::NotARequest)?;
-        let raw = b64url_decode(body).ok_or(ColdSignError::NotARequest)?;
-        if raw.len() < Self::MIN_RAW_LEN || raw.len() > Self::MAX_RAW_LEN {
-            return Err(ColdSignError::NotARequest);
-        }
-        let (v1, rest) = raw.split_at(UnsignedColdTransfer::RAW_LEN);
-        let transfer = UnsignedColdTransfer::from_bytes(v1).ok_or(ColdSignError::NotARequest)?;
-        let (entropy, rest) = rest.split_at(32);
-        let (kind, rest) = rest.split_at(1);
-        if kind[0] != Self::RECIPIENT_PRIVATE {
-            return Err(ColdSignError::NotARequest);
-        }
-        let (meta, rest) = rest.split_at(STEALTH_META_ADDRESS_BYTES);
-        let recipient = StealthMetaAddress::from_bytes(meta).ok_or(ColdSignError::NotARequest)?;
-        let (memo_len, memo) = rest.split_at(1);
-        if usize::from(memo_len[0]) != memo.len() {
-            return Err(ColdSignError::NotARequest);
-        }
-        let memo = String::from_utf8(memo.to_vec()).map_err(|_| ColdSignError::NotARequest)?;
-        Ok(Self {
-            transfer,
-            recipient,
-            entropy: entropy.try_into().map_err(|_| ColdSignError::NotARequest)?,
-            memo,
-        })
+        wire::ColdTransferRequest::from_uri(uri).map(Self::from)
     }
 
     /// The request as numbered `xcrpart1_` parts to show as QR codes one after another (three).
     /// The offline device reads them in any order with a [`super::ColdRequestCollector`].
     pub fn to_qr_parts(&self) -> Vec<String> {
-        // At most 1,969 ASCII characters: always within the parts one code may have.
-        split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
+        self.to_wire().to_qr_parts()
     }
 }

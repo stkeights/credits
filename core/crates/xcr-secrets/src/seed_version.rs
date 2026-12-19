@@ -34,40 +34,17 @@
 
 //! Telling seeds made by this version of Credits apart from guessable ones made by earlier builds.
 //!
-//! Builds before 2026-11-29 derived wallet seeds, node identities and the release-signing key from
-//! the clock (`docs/QUANTUM_READINESS.md` §3.4). Anyone who can guess roughly when a key was made
-//! can recompute it. Such a seed can't be repaired, only replaced, so the apps have to be able to
-//! recognise one.
+//! Frozen pure seed-version classification and marked-seed candidate search live in
+//! `xcr_crypto::wallet_derivation`; this module re-exports them and supplies the OS CSPRNG wrapper
+//! [`new_master_seed`].
 //!
-//! Every seed made from now on carries a **version mark**: it is drawn from the operating system's
-//! generator until `domain_hash(SEED_MARK_TAG, seed)` begins with [`SEED_MARK`]. The mark is a
-//! property of the 32 seed bytes themselves, so it survives the 24 recovery words, Shamir shares
-//! and every file format. A seed without it was made by an earlier build (or by other software),
-//! and wallets treat it as guessable.
-//!
-//! - **Cost to security:** fixing 16 bits leaves 240 bits of secret, far beyond any search.
-//! - **Cost to speed:** about 65,000 hashes per new seed, a few milliseconds.
-//! - **False reassurance:** an old seed carries the mark by chance once in 65,536 seeds.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: `XCR.SEED.VERSION_MARK.V2` (`SEED_MARK`) detection is baked
+//!   into existing seeds and recovery phrases; changing the tag or mark breaks seed-version classification.
 
-use xcr_crypto::domain_hash;
-
-/// Domain tag of the hash whose first bytes must equal [`SEED_MARK`].
-pub const SEED_MARK_TAG: &str = "XCR.SEED.VERSION_MARK.V2";
-/// The 16-bit version mark every new seed carries.
-pub const SEED_MARK: [u8; 2] = [0x5e, 0xed];
-/// Domain tag used to draw candidate seeds from one OS random value.
-const CANDIDATE_TAG: &str = "XCR.SEED.CANDIDATE.V2";
-
-/// Memo on the private payment that moves a wallet's money to its replacement, so the new wallet
-/// records it as a transfer between your own wallets rather than as income.
-pub const MOVE_TO_NEW_WALLET_MEMO: &str = "Moved to a new wallet";
-
-/// `true` if `seed` carries this version's mark, so it came from the operating system's
-/// generator rather than an earlier build's clock-derived key generation.
-#[must_use]
-pub fn is_current_seed(seed: &[u8; 32]) -> bool {
-    domain_hash(SEED_MARK_TAG, &[seed]).0[..2] == SEED_MARK
-}
+pub use xcr_crypto::wallet_derivation::{
+    MOVE_TO_NEW_WALLET_MEMO, SEED_MARK, SEED_MARK_TAG, is_current_seed,
+};
 
 /// A fresh 32-byte master seed from the operating system's generator, carrying the version mark.
 /// Use this for every wallet, node identity, node wallet and release-signing key.
@@ -78,25 +55,19 @@ pub fn is_current_seed(seed: &[u8; 32]) -> bool {
 #[must_use]
 pub fn new_master_seed() -> [u8; 32] {
     loop {
-        // Candidates are hashes of one secret OS value and a counter, so they're as unpredictable
-        // as the OS value itself. A fresh OS value per round keeps the search short in the
-        // vanishingly rare case that 2^20 candidates all miss.
         let mut base = xcr_crypto::os_random_32();
-        for counter in 0u64..(1 << 20) {
-            let mut candidate = domain_hash(CANDIDATE_TAG, &[&base, &counter.to_le_bytes()]).0;
-            if is_current_seed(&candidate) {
-                crate::wipe_bytes(&mut base);
-                return candidate;
-            }
-            crate::wipe_bytes(&mut candidate);
-        }
+        let found = xcr_crypto::wallet_derivation::derive_marked_seed_from_entropy(&base);
         crate::wipe_bytes(&mut base);
+        if let Some(seed) = found {
+            return *seed.as_bytes();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::domain_hash;
 
     #[test]
     fn new_seeds_carry_the_mark_and_differ() {

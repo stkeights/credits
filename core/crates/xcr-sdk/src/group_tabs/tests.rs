@@ -53,7 +53,7 @@ fn no_terms() -> BundleTerms {
     }
 }
 
-fn bits(n: u64) -> Amount {
+fn bits(n: u128) -> Amount {
     Amount::from_bits(n)
 }
 
@@ -74,7 +74,7 @@ fn group_of(n: u8) -> Group {
 }
 
 /// An entry signed by everyone who has to sign it.
-fn signed(g: &Group, payer: u8, seq: u64, amount: u64, split: Split, n: u8) -> SignedExpense {
+fn signed(g: &Group, payer: u8, seq: u64, amount: u128, split: Split, n: u8) -> SignedExpense {
     let e = Expense::new(
         g.id,
         addr_of(payer),
@@ -117,8 +117,8 @@ fn assert_settles(balances: &[Balance], plan: &SettlementPlan) {
         balances.iter().map(|b| (b.member, b.net_bits)).collect();
     for t in &plan.transfers {
         assert!(!t.amount.is_zero() && t.from != t.to);
-        *net.get_mut(&t.from).unwrap() += i128::from(t.amount.bits());
-        *net.get_mut(&t.to).unwrap() -= i128::from(t.amount.bits());
+        *net.get_mut(&t.from).unwrap() += i128::try_from(t.amount.bits()).unwrap();
+        *net.get_mut(&t.to).unwrap() -= i128::try_from(t.amount.bits()).unwrap();
     }
     assert!(net.values().all(|v| *v == 0), "{net:?}");
 }
@@ -233,12 +233,12 @@ fn members_are_found_by_name_or_address() {
     assert_eq!(g.resolve_member("sam"), Err(TabError::AmbiguousMember));
     assert_eq!(g.resolve_member("nobody"), Err(TabError::UnknownMember));
     let hex = crate::hex::hex_encode(addr_of(3).as_bytes());
-    assert_eq!(g.resolve_member(&hex), Ok(addr_of(3)));
+    assert_eq!(g.resolve_member(&hex), Err(TabError::UnknownMember));
     assert_eq!(
         g.resolve_member(&xcr_crypto::format_payable_address(&addr_of(3))),
         Ok(addr_of(3))
     );
-    let outsider = crate::hex::hex_encode(fake(9).as_bytes());
+    let outsider = xcr_crypto::format_payable_address(&fake(9));
     assert_eq!(
         g.resolve_member(&outsider),
         Err(TabError::NotAMember(fake(9)))
@@ -250,7 +250,7 @@ fn equal_split_shares_sum_exactly_and_the_remainder_rotates() {
     let g = group_of(3);
     let mut order = [addr_of(1), addr_of(2), addr_of(3)];
     order.sort();
-    let shares_at = |seq: u64, amount: u64| -> Vec<u64> {
+    let shares_at = |seq: u64, amount: u128| -> Vec<u128> {
         let e = Expense::new(
             g.id,
             addr_of(1),
@@ -264,7 +264,7 @@ fn equal_split_shares_sum_exactly_and_the_remainder_rotates() {
         let shares = e.shares().unwrap();
         // Always in ascending address order, whatever order the split was given in.
         assert_eq!(shares.iter().map(|(a, _)| *a).collect::<Vec<_>>(), order);
-        assert_eq!(shares.iter().map(|(_, s)| s.bits()).sum::<u64>(), amount);
+        assert_eq!(shares.iter().map(|(_, s)| s.bits()).sum::<u128>(), amount);
         shares.iter().map(|(_, s)| s.bits()).collect()
     };
     // 100 / 3 = 33 remainder 1: the extra bit starts at position seq % 3.
@@ -277,7 +277,7 @@ fn equal_split_shares_sum_exactly_and_the_remainder_rotates() {
     assert_eq!(shares_at(2, 101), [34, 33, 34]);
     // No remainder: nothing to assign.
     assert_eq!(shares_at(1, 99), [33, 33, 33]);
-    assert_eq!(shares_at(u64::MAX, u64::MAX), [u64::MAX / 3; 3]);
+    assert_eq!(shares_at(u64::MAX, u128::MAX), [u128::MAX / 3; 3]);
     // Fewer bits than people can't be shared by everyone.
     assert_eq!(
         Expense::new(g.id, addr_of(1), 0, bits(2), equal(&[1, 2, 3]), "", 0),
@@ -289,13 +289,13 @@ fn equal_split_shares_sum_exactly_and_the_remainder_rotates() {
 fn malformed_expenses_are_refused() {
     let g = group_of(3);
     let (a, b, c) = (addr_of(1), addr_of(2), addr_of(3));
-    let new = |amount: u64, split: Split| Expense::new(g.id, a, 0, bits(amount), split, "", 0);
+    let new = |amount: u128, split: Split| Expense::new(g.id, a, 0, bits(amount), split, "", 0);
     assert_eq!(new(0, equal(&[1, 2])), Err(TabError::ZeroAmount));
     assert_eq!(new(10, Split::Equal(vec![])), Err(TabError::BadSplit));
     assert_eq!(new(10, equal(&[1])), Err(TabError::NoDebtor));
     assert_eq!(new(10, equal(&[2, 2])), Err(TabError::DuplicateParticipant));
     let exact =
-        |list: &[(Address, u64)]| Split::Exact(list.iter().map(|(m, s)| (*m, bits(*s))).collect());
+        |list: &[(Address, u128)]| Split::Exact(list.iter().map(|(m, s)| (*m, bits(*s))).collect());
     assert!(new(10, exact(&[(b, 4), (c, 6)])).is_ok());
     assert_eq!(
         new(10, exact(&[(b, 4), (c, 5)])),
@@ -310,9 +310,9 @@ fn malformed_expenses_are_refused() {
         new(10, exact(&[(b, 5), (b, 5)])),
         Err(TabError::DuplicateParticipant)
     );
-    // Shares whose sum doesn't fit in 64 bits are refused, not wrapped round.
+    // Shares whose sum doesn't fit in 128 bits are refused, not wrapped round.
     assert_eq!(
-        new(10, exact(&[(b, u64::MAX), (c, 11)])),
+        new(10, exact(&[(b, u128::MAX), (c, 11)])),
         Err(TabError::Overflow)
     );
     assert_eq!(
@@ -568,8 +568,8 @@ fn ledger_balances_sum_to_zero_whatever_the_order() {
     let mut expect: BTreeMap<Address, i128> = [a, b, c, d].iter().map(|m| (*m, 0)).collect();
     for e in &entries {
         for (who, share) in e.expense.debtors().unwrap() {
-            *expect.get_mut(&who).unwrap() -= i128::from(share.bits());
-            *expect.get_mut(&e.expense.payer).unwrap() += i128::from(share.bits());
+            *expect.get_mut(&who).unwrap() -= i128::try_from(share.bits()).unwrap();
+            *expect.get_mut(&e.expense.payer).unwrap() += i128::try_from(share.bits()).unwrap();
         }
     }
     let balances = ledger.balances();
@@ -583,8 +583,11 @@ fn ledger_balances_sum_to_zero_whatever_the_order() {
     // third.
     let first = entries[0].expense.debtors().unwrap();
     let third = entries[2].expense.shares().unwrap();
-    let owed: i128 = first.iter().map(|(_, s)| i128::from(s.bits())).sum();
-    let owes = i128::from(third.iter().find(|(m, _)| *m == a).unwrap().1.bits());
+    let owed: i128 = first
+        .iter()
+        .map(|(_, s)| i128::try_from(s.bits()).unwrap())
+        .sum();
+    let owes = i128::try_from(third.iter().find(|(m, _)| *m == a).unwrap().1.bits()).unwrap();
     assert_eq!(ledger.balance_of(&a), owed - owes);
 
     // Any order of the same entries gives the same balances and the same state id.
@@ -662,31 +665,33 @@ fn ledger_refuses_duplicates_reused_numbers_unsigned_and_foreign_entries() {
 fn balances_too_large_to_pay_are_refused_not_wrapped() {
     let g = group_of(2);
     let mut ledger = TabLedger::new(g.clone());
-    let all = Split::Exact(vec![(addr_of(2), bits(u64::MAX))]);
+    let half_max = i128::MAX as u128;
+    let all = Split::Exact(vec![(addr_of(2), bits(half_max))]);
     ledger
-        .apply(&signed(&g, 1, 0, u64::MAX, all.clone(), 2))
+        .apply(&signed(&g, 1, 0, half_max, all.clone(), 2))
         .unwrap();
-    ledger.apply(&signed(&g, 1, 1, u64::MAX, all, 2)).unwrap();
-    // The ledger itself holds the sum without wrapping, and still sums to zero.
-    let owed = 2 * i128::from(u64::MAX);
+    // Adding a second entry of `i128::MAX` overflows the signed ledger balance.
+    assert_eq!(
+        ledger.apply(&signed(&g, 1, 1, half_max, all, 2)),
+        Err(TabError::Overflow)
+    );
+    let owed = i128::MAX;
     assert_eq!(ledger.balance_of(&addr_of(1)), owed);
     assert_eq!(ledger.balance_of(&addr_of(2)), -owed);
-    // But no payment can carry more than 64 bits' worth.
-    assert_eq!(ledger.settlement(), Err(TabError::Overflow));
 
     assert_eq!(
         settle_balances(&bal(&[(1, i128::MAX), (2, i128::MAX)])),
         Err(TabError::Overflow)
     );
-    let edge = i128::from(u64::MAX);
+    let edge = i128::MAX;
     let plan = settle_balances(&bal(&[(1, edge), (2, -edge)])).unwrap();
-    assert_eq!(plan.transfers[0].amount, bits(u64::MAX));
+    assert_eq!(plan.transfers[0].amount, bits(half_max));
     // A Bundle whose payments don't fit in one total is refused.
     let two = [
         SettlementTransfer {
             from: fake(1),
             to: fake(2),
-            amount: bits(u64::MAX),
+            amount: bits(u128::MAX),
         },
         SettlementTransfer {
             from: fake(1),
@@ -734,7 +739,7 @@ fn exact_settlement_beats_greedy_when_balances_pair_up() {
     assert_eq!(plan.method, SettlementMethod::Exact);
     assert_eq!(plan.transfers.len(), 3);
     assert_settles(&balances, &plan);
-    let pay = |from: u8, to: u8, amount: u64| SettlementTransfer {
+    let pay = |from: u8, to: u8, amount: u128| SettlementTransfer {
         from: fake(from),
         to: fake(to),
         amount: bits(amount),
@@ -866,7 +871,7 @@ fn exact_settlement_runs_at_its_bound_and_greedy_takes_over_above_it() {
 #[test]
 fn bundles_are_one_per_payer_and_at_most_sixteen_steps() {
     // Wallets 2 and 3 owe wallet 1; wallet 3 also owes wallet 4.
-    let pay = |from: u8, to: Address, amount: u64| SettlementTransfer {
+    let pay = |from: u8, to: Address, amount: u128| SettlementTransfer {
         from: addr_of(from),
         to,
         amount: bits(amount),
@@ -929,7 +934,7 @@ fn bundles_are_one_per_payer_and_at_most_sixteen_steps() {
     // Twenty recipients: sixteen in the first Bundle and four in the second.
     let many: Vec<SettlementTransfer> = (1..=20u8)
         .rev()
-        .map(|i| pay(2, fake(i), u64::from(i)))
+        .map(|i| pay(2, fake(i), u128::from(i)))
         .collect();
     let split = settlement_bundles(&many).unwrap();
     assert_eq!(split.len(), 2);

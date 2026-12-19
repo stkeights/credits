@@ -140,6 +140,8 @@ pub use settings::*;
 pub use swarm::*;
 
 #[cfg(test)]
+mod audit_hardening_tests;
+#[cfg(test)]
 mod notice_tests;
 #[cfg(test)]
 mod release_authority_attack_tests;

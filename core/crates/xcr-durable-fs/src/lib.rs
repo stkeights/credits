@@ -34,6 +34,10 @@
 
 //! Crash-safe file replacement (`xcr-durable-fs`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local crash-safe file-replacement helper with no wire or on-disk format of
+//!   its own; safe to harden locally while preserving atomic write-`fsync`-rename durability.
+//!
 //! Replacing a file safely takes four steps: write the new contents to a temporary file beside
 //! it, `fsync` that file, rename it over the old one, and `fsync` the folder that holds both.
 //! The rename alone is atomic but not durable: until the folder's own entry reaches the disk, a
@@ -89,8 +93,26 @@ fn random_tmp_suffix() -> String {
     format!("{hi:016x}{lo:016x}")
 }
 
-/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix (`M-3`), avoiding
-/// any TOCTOU window between `symlink_metadata` and `open` without adding external crates.
+/// Returns the Linux/Android `O_NOFOLLOW` open flag for a Rust `target_arch` name (`WAL Audit C-3`).
+///
+/// Verified against Linux kernel `include/uapi/asm-generic/fcntl.h` (`0o400000` = `0x20000`) and
+/// architecture-specific `arch/*/include/uapi/asm/fcntl.h` headers:
+/// - `arm`, `aarch64`, `powerpc`, `powerpc64`, `m68k`: `0o100000` = `0x8000`
+///   (`0x10000` is `O_DIRECT` on ARM/ARM64; `0x100000` is `__O_SYNC` on PowerPC).
+/// - `x86`, `x86_64`, `riscv32`, `riscv64`, `s390x`, `mips`, `mips64`, `sparc`, `sparc64`,
+///   `loongarch64`: `0o400000` = `0x20000`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn linux_o_nofollow_for_arch(arch: &str) -> Option<i32> {
+    match arch {
+        "arm" | "aarch64" | "powerpc" | "powerpc64" | "m68k" => Some(0x8000),
+        "x86" | "x86_64" | "riscv32" | "riscv64" | "s390x" | "mips" | "mips64" | "sparc"
+        | "sparc64" | "loongarch64" => Some(0x20000),
+        _ => None,
+    }
+}
+
+/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix (`M-3`, `WAL Audit C-3`),
+/// avoiding any TOCTOU window between `symlink_metadata` and `open` without adding external crates.
 #[cfg(unix)]
 const fn unix_o_nofollow() -> Option<i32> {
     #[cfg(any(
@@ -106,28 +128,35 @@ const fn unix_o_nofollow() -> Option<i32> {
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
-        any(target_arch = "arm", target_arch = "aarch64")
-    ))]
-    {
-        Some(0x10000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "powerpc", target_arch = "powerpc64")
-    ))]
-    {
-        Some(0x100000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
+        any(
             target_arch = "arm",
             target_arch = "aarch64",
             target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
     ))]
     {
+        // Linux `arch/{arm,arm64,powerpc,m68k}/include/uapi/asm/fcntl.h`: `#define O_NOFOLLOW 0100000` (octal).
+        Some(0x8000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        // Linux `uapi/asm-generic/fcntl.h` & `arch/{mips,sparc}`: `#define O_NOFOLLOW 00400000` (octal).
         Some(0x20000)
     }
     #[cfg(not(any(
@@ -137,8 +166,26 @@ const fn unix_o_nofollow() -> Option<i32> {
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "loongarch64"
+            )
+        )
     )))]
     {
         None
@@ -195,25 +242,25 @@ pub fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
 /// Exclusively creates (`create_new(true)`) a uniquely named sibling temporary file next to
 /// `path`, preserving existing permissions when `path` already exists and defaulting to `0600`
 /// on Unix so newly created files have no default-umask exposure window.
+///
+/// Never opens, truncates, or depends on a predictable `<path>.tmp` filename (`WAL Audit M-4`),
+/// so pre-created symlinks, files, or directories at `<path>.tmp` cannot hijack or DoS atomic
+/// writes.
 pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
-    let legacy_tmp = sibling_tmp_path(path);
-    if let Ok(meta) = fs::symlink_metadata(&legacy_tmp)
-        && (meta.is_dir() || meta.file_type().is_symlink())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "temporary sibling path is blocked by a directory or symlink",
-        ));
-    }
-    if let Ok(dest_meta) = fs::symlink_metadata(path)
-        && dest_meta.is_dir()
+    let dest_meta = fs::symlink_metadata(path).ok();
+    if let Some(ref meta) = dest_meta
+        && meta.is_dir()
     {
         return Err(io::Error::new(
             io::ErrorKind::IsADirectory,
             "cannot replace a directory with a file",
         ));
     }
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    // Preserve permissions only when `path` is already a regular file (never follow symlinks).
+    let existing_perms = dest_meta
+        .as_ref()
+        .filter(|m| m.is_file())
+        .map(fs::Metadata::permissions);
     for _ in 0..16 {
         let tmp = unique_sibling_tmp_path(path);
         let mut opts = OpenOptions::new();
@@ -223,6 +270,9 @@ pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mode = existing_perms.as_ref().map_or(0o600, |p| p.mode() & 0o777);
             opts.mode(mode);
+            if let Some(nofollow) = unix_o_nofollow() {
+                opts.custom_flags(nofollow);
+            }
         }
         match opts.open(&tmp) {
             Ok(f) => {
@@ -368,12 +418,21 @@ mod tests {
     #[test]
     fn a_failed_temporary_write_is_reported_and_the_old_file_kept() {
         let dir = scratch("tmpfail");
-        let path = dir.join("keep.bin");
-        fs::write(&path, b"keep").unwrap();
-        // A folder where the temporary file should go makes the write fail.
-        fs::create_dir(sibling_tmp_path(&path)).unwrap();
-        assert!(replace_file_durably(&path, b"new").is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        // Missing parent directory prevents creating the unique temporary sibling.
+        let missing_parent = dir.join("missing").join("keep.bin");
+        assert_eq!(
+            replace_file_durably(&missing_parent, b"new")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        // Destination being a directory fails without altering existing files inside it.
+        let as_dir = dir.join("dir_dest");
+        fs::create_dir(&as_dir).unwrap();
+        let inner = as_dir.join("keep.bin");
+        fs::write(&inner, b"keep").unwrap();
+        assert!(replace_file_durably(&as_dir, b"new").is_err());
+        assert_eq!(fs::read(&inner).unwrap(), b"keep");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -435,14 +494,64 @@ mod tests {
                 .starts_with("secret.bin.tmp.")
         );
 
-        // Pre-existing regular file at predictable `<path>.tmp` is never truncated or followed;
-        // `replace_file_durably` writes to its own exclusive `create_new` sibling and leaves decoy untouched.
+        // Pre-existing file or directory at predictable `<path>.tmp` is never truncated,
+        // followed, or allowed to DoS atomic replacement (`WAL Audit M-4`).
         let decoy = sibling_tmp_path(&path);
         fs::write(&decoy, b"untouched-decoy").unwrap();
         replace_file_durably(&path, b"fresh-secret").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"fresh-secret");
         assert_eq!(fs::read(&decoy).unwrap(), b"untouched-decoy");
+        fs::remove_file(&decoy).unwrap();
+
+        fs::create_dir(&decoy).unwrap();
+        replace_file_durably(&path, b"after-dir-decoy").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"after-dir-decoy");
+        assert!(decoy.is_dir());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn linux_o_nofollow_constants_match_kernel_uapi_headers_c3() {
+        // ARM / ARM64 / PowerPC / m68k use octal 0100000 = 0x8000 (NOT 0x10000 O_DIRECT or
+        // 0x100000 __O_SYNC).
+        for arch in ["arm", "aarch64", "powerpc", "powerpc64", "m68k"] {
+            assert_eq!(
+                linux_o_nofollow_for_arch(arch),
+                Some(0x8000),
+                "wrong O_NOFOLLOW for {arch}"
+            );
+            assert_eq!(Some(0o100_000), linux_o_nofollow_for_arch(arch));
+        }
+        // asm-generic / x86 / RISC-V / s390x / MIPS / SPARC / LoongArch use octal 0400000 = 0x20000.
+        for arch in [
+            "x86",
+            "x86_64",
+            "riscv32",
+            "riscv64",
+            "s390x",
+            "mips",
+            "mips64",
+            "sparc",
+            "sparc64",
+            "loongarch64",
+        ] {
+            assert_eq!(
+                linux_o_nofollow_for_arch(arch),
+                Some(0x20000),
+                "wrong O_NOFOLLOW for {arch}"
+            );
+            assert_eq!(Some(0o400_000), linux_o_nofollow_for_arch(arch));
+        }
+        assert_eq!(linux_o_nofollow_for_arch("unknown_arch"), None);
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn current_linux_unix_o_nofollow_matches_table() {
+        assert_eq!(
+            unix_o_nofollow(),
+            linux_o_nofollow_for_arch(std::env::consts::ARCH)
+        );
     }
 }
 

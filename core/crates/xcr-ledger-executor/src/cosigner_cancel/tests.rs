@@ -56,12 +56,12 @@ fn rules() -> ProtocolRules {
         .rules_at(EpochId(0))
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(rules().min_base_fee_bits)
+    Amount::from_bits(32 * rules().min_base_fee_bits)
 }
 
 fn addr(seed: &[u8; 32]) -> Address {
@@ -178,7 +178,7 @@ fn sender_cancel_req(send_id: &Hash32) -> NodeRpcRequest {
 
 /// Runs `req` at seal time `now`: `(accepted, message, changed the ledger)`.
 fn run(l: &mut PersistentLedger, req: &NodeRpcRequest, now: u64) -> (bool, String, bool) {
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let (resp, mutated) =
         execute_cancellable_send_rpc(&crate::test_chain(), req, l, &mut fees, &rules(), now)
             .unwrap();
@@ -197,7 +197,7 @@ fn in_force(l: &PersistentLedger, at: u64) -> Option<PublicKey> {
 /// Everything the ledger accounts for: Accounts, locked money and burned fees never change in
 /// sum, whatever a co-pilot does.
 fn accounted(l: &PersistentLedger) -> u128 {
-    l.total_live_accounted_bits() + l.total_burned.bits() as u128
+    l.total_live_accounted_bits() + l.total_burned.bits()
 }
 
 #[test]

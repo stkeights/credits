@@ -756,7 +756,7 @@ fn a_miner_signals_a_build_with_its_node_key() {
     let seed = [0x3Cu8; 32];
     let mut key_file = b"XCRNKEY1".to_vec();
     key_file.extend_from_slice(&seed);
-    fs::write(node_dir.join("node_identity.bin"), &key_file).unwrap();
+    xcr_secrets::write_owner_only_file(&node_dir.join("node_identity.bin"), &key_file).unwrap();
     let author = xcr_crypto::PeerIdentity::from_seed(seed).address();
 
     let (root, toolchain) = ("11".repeat(32), "22".repeat(32));

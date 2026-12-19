@@ -927,3 +927,191 @@ fn unverified_non_loopback_rpc_response_enforces_amplification_cap_h2() {
         "cookie verify must not allocate a P2P peer slot"
     );
 }
+
+#[test]
+fn preauth_cookie_flood_cannot_allocate_in_peers_or_evict_established_sessions_c5() {
+    let mut ep = DatagramEndpoint::bind_loopback(0x8401, Duration::from_millis(30)).unwrap();
+    let now = Instant::now();
+
+    // Establish 8 authenticated peers in `ep.peers`.
+    let established: Vec<SocketAddr> = (0..8u16)
+        .map(|i| SocketAddr::from(([198, 51, 100, 10 + i as u8], 9500 + i)))
+        .collect();
+    for &p in &established {
+        ep.mark_peer_authenticated(p);
+    }
+    assert_eq!(ep.peers.len(), established.len());
+
+    // Flood 3,000 distinct unauthenticated senders echoing valid `XQR1` cookie replies and
+    // cookie-bearing `XQF2` fragments. None may allocate in `ep.peers` or evict established peers,
+    // and the isolated `preauth_cookies` cache must stay bounded at `MAX_PREAUTH_COOKIES`.
+    for i in 0..3_000u32 {
+        let src = SocketAddr::from(([203, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8], 30_000));
+        let our_cookie = ep.cookie_guard.cookie_for_at(src, now);
+        let reply = super::retry_cookie::encode_cookie_reply(our_cookie, [(i & 0xff) as u8; 8]);
+        assert!(ep.on_datagram(src, &reply, now).is_none());
+    }
+
+    assert_eq!(
+        ep.peers.len(),
+        established.len(),
+        "unauthenticated XQR1 flood must never allocate inside self.peers"
+    );
+    for &p in &established {
+        assert!(ep.is_known_peer(&p), "established peer {p} was evicted");
+    }
+    assert!(
+        ep.preauth_cookies.len() <= MAX_PREAUTH_COOKIES,
+        "preauth_cookies exceeded cap: {}",
+        ep.preauth_cookies.len()
+    );
+    assert_eq!(ep.preauth_cookies.len(), MAX_PREAUTH_COOKIES);
+
+    // Most recent unauthenticated sender still has its cookie readable via `peer_cookie`.
+    let last_src = SocketAddr::from((
+        [203, 0, ((2_999 >> 8) & 0xff) as u8, (2_999 & 0xff) as u8],
+        30_000,
+    ));
+    assert_eq!(ep.peer_cookie(&last_src), Some([(2_999 & 0xff) as u8; 8]));
+}
+
+#[test]
+fn wildcard_socket_rejects_spoofed_loopback_admin_and_enforces_1x_rpc_cap_c5() {
+    let ep_lo = DatagramEndpoint::bind_loopback(0x8402, Duration::from_millis(30)).unwrap();
+    let lo_peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+    let wan_peer: SocketAddr = "198.51.100.88:45678".parse().unwrap();
+
+    assert!(ep_lo.is_local_loopback_only());
+    assert!(ep_lo.admin_received_on_loopback(lo_peer));
+    assert!(!ep_lo.admin_received_on_loopback(wan_peer));
+
+    // Wildcard bind (`0.0.0.0:0`): MUST NOT treat spoofed `127.0.0.1` as loopback-trusted!
+    let mut ep_any = DatagramEndpoint::bind(
+        "0.0.0.0:0".parse().unwrap(),
+        0x8403,
+        Duration::from_millis(30),
+    )
+    .unwrap();
+    assert!(!ep_any.is_local_loopback_only());
+    assert!(!ep_any.admin_received_on_loopback(lo_peer));
+    assert!(!ep_any.admin_received_on_loopback(wan_peer));
+
+    // Spoofed 1-byte malformed `ClientRpcRequest` inside `XQ02` is silently dropped at transport!
+    let bad_rpc = Xq02Header {
+        connection_id: 1,
+        packet_number: 1,
+        frame: WireFrame {
+            channel: ChannelTag::ClientRpcRequest,
+            payload: vec![0xff], // invalid RPC tag
+        },
+    }
+    .encode();
+    let now = Instant::now();
+    assert!(
+        ep_any.on_datagram(lo_peer, &bad_rpc, now).is_none(),
+        "malformed unauthenticated ClientRpcRequest must be dropped silently"
+    );
+
+    // Even if a 40-byte `GetStatus` arrives claiming `src = 127.0.0.1` on a wildcard socket,
+    // a 152-byte `Status` reply (3.8x amplification) and a 65-byte `Error` reply are BOTH blocked!
+    let get_status = Xq02Header {
+        connection_id: 2,
+        packet_number: 1,
+        frame: WireFrame {
+            channel: ChannelTag::ClientRpcRequest,
+            payload: crate::NodeRpcRequest::GetStatus.encode(),
+        },
+    }
+    .encode();
+    assert_eq!(get_status.len(), 40);
+    let mut ep_any2 = DatagramEndpoint::bind(
+        "0.0.0.0:0".parse().unwrap(),
+        0x8404,
+        Duration::from_millis(30),
+    )
+    .unwrap();
+    assert!(ep_any2.on_datagram(lo_peer, &get_status, now).is_some());
+    assert!(
+        ep_any2
+            .send_1rtt_raw(lo_peer, ChannelTag::ClientRpcResponse, &[0x55; 113])
+            .is_err(),
+        "3.8x pre-cookie Status reflection must be blocked even for spoofed 127.0.0.1 on 0.0.0.0"
+    );
+    let err_payload = crate::NodeRpcResponse::Error("malformed RPC request".to_owned()).encode();
+    assert!(
+        ep_any2
+            .send_1rtt_raw(lo_peer, ChannelTag::ClientRpcResponse, &err_payload)
+            .is_err(),
+        "65-byte Error reply must be blocked under <= 1x pre-cookie cap"
+    );
+    // A single 48-byte `RetryWithCookie` challenge IS permitted for a valid 40-byte RPC probe,
+    // while a second `RetryWithCookie` without additional inbound bytes is blocked.
+    let retry_cookie = crate::NodeRpcResponse::RetryWithCookie { cookie: [7; 8] }.encode();
+    assert_eq!(retry_cookie.len(), 9);
+    let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    assert!(ep_any2.on_datagram(sink_addr, &get_status, now).is_some());
+    ep_any2
+        .send_1rtt_raw(sink_addr, ChannelTag::ClientRpcResponse, &retry_cookie)
+        .expect("single 48-byte RetryWithCookie allowed for valid 40-byte request");
+    assert!(
+        ep_any2
+            .send_1rtt_raw(sink_addr, ChannelTag::ClientRpcResponse, &retry_cookie)
+            .is_err(),
+        "repeated RetryWithCookie without new inbound bytes must be blocked"
+    );
+}
+
+#[test]
+fn reassembler_supports_2048_active_sessions_fairly_within_32mib_budget_h2() {
+    let mut r = Reassembler::default();
+    let now = Instant::now();
+
+    // 2,048 active established peers each start a multi-fragment packet simultaneously.
+    // Under the legacy 192-entry cap, >90% of peers would have been evicted/thrashed!
+    let payload: Vec<u8> = (0..3_000usize).map(|i| (i % 251) as u8).collect();
+    let frags = fragment_packet(100, FragmentCookies::default(), &payload).unwrap();
+    assert!(frags.len() >= 3);
+
+    for i in 0..2_048u16 {
+        let peer = SocketAddr::from(([10, (i >> 8) as u8, (i & 0xff) as u8, 1], 9500));
+        assert!(r.absorb(peer, true, &frags[0], now).is_none());
+    }
+    assert_eq!(r.known_pending.len(), 2_048);
+    assert!(r.total_known_bytes() <= MAX_KNOWN_REASSEMBLY_BYTES);
+
+    // Every single one of the 2,048 peers completes its packet intact!
+    for i in 0..2_048u16 {
+        let peer = SocketAddr::from(([10, (i >> 8) as u8, (i & 0xff) as u8, 1], 9500));
+        for f in &frags[1..frags.len() - 1] {
+            assert!(r.absorb(peer, true, f, now).is_none());
+        }
+        let completed = r
+            .absorb(peer, true, frags.last().unwrap(), now)
+            .expect("peer assembly must not have been evicted");
+        assert_eq!(completed, payload);
+    }
+    assert_eq!(r.known_pending.len(), 0);
+    assert_eq!(r.total_known_bytes(), 0);
+
+    // Fairness: one noisy peer holding 8 incomplete assemblies is evicted before a quiet 1-assembly
+    // peer when the unknown pool hits its 64-entry cap.
+    let quiet_peer = addr(9001);
+    assert!(r.absorb(quiet_peer, false, &frags[0], now).is_none());
+    let noisy_peer = addr(9002);
+    for id in 0..MAX_PENDING_PER_PEER as u64 {
+        let f = fragment_packet(id + 1, FragmentCookies::default(), &payload).unwrap();
+        assert!(r.absorb(noisy_peer, false, &f[0], now).is_none());
+    }
+    for port in 10_000..(10_000 + MAX_UNKNOWN_PEER_REASSEMBLIES as u16 - 9) {
+        assert!(r.absorb(addr(port), false, &frags[0], now).is_none());
+    }
+    assert_eq!(r.unknown_pending.len(), MAX_UNKNOWN_PEER_REASSEMBLIES);
+    // One more new peer triggers fair eviction of `noisy_peer` (8 assemblies), sparing `quiet_peer`!
+    assert!(r.absorb(addr(19_999), false, &frags[0], now).is_none());
+    assert!(
+        r.unknown_pending.contains_key(&(quiet_peer, 100)),
+        "quiet single-assembly peer must be spared while noisy 8-assembly peer is evicted"
+    );
+    assert!(r.total_unknown_bytes() <= MAX_UNKNOWN_REASSEMBLY_BYTES);
+}

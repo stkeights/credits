@@ -68,14 +68,53 @@ fn receipt_book_round_trips_encrypted() {
         refund_tx: None,
     });
     book.save(&path, &seed).unwrap();
-    let raw = fs::read(&path).unwrap();
+    assert!(
+        xcr_sdk::owner_only::is_owner_only(&path),
+        "receipt book must be written owner-only"
+    );
+    let raw = xcr_sdk::owner_only::read_owner_only_file(&path).unwrap();
     assert!(!raw.windows(5).any(|w| w == b"INV-1"));
-    let back = ReceiptBook::load(&path, &seed);
+    let back = ReceiptBook::load(&path, &seed).unwrap();
     assert_eq!(back.records, book.records);
     let rows = back.rows();
     assert!(rows[0].can_refund);
     assert_eq!(back.find_invoice("INV-1").unwrap().receipt, receipt);
-    assert!(ReceiptBook::load(&path, &[0x99; 32]).records.is_empty());
+
+    // Wrong wallet key MUST return Err(InvalidData), never silently return empty (H12).
+    let wrong_key_err = ReceiptBook::load(&path, &[0x99; 32]).unwrap_err();
+    assert_eq!(wrong_key_err.kind(), io::ErrorKind::InvalidData);
+
+    // Corrupted ciphertext MUST return Err(InvalidData) and refund_receipt MUST refuse
+    // without overwriting the damaged file (H12).
+    let mut corrupted = raw.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xFF;
+    xcr_sdk::owner_only::write_owner_only_file(&path, &corrupted).unwrap();
+    let corrupt_err = ReceiptBook::load(&path, &seed).unwrap_err();
+    assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
+    let refund_err = refund_receipt(
+        &seed,
+        &path,
+        &receipt.id(&crate::cli_chain()),
+        Amount::from_credits(1).unwrap(),
+        10,
+        "127.0.0.1:1".parse().unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        refund_err.contains("Couldn't open the receipt book"),
+        "expected corruption propagation, got: {refund_err}"
+    );
+    assert_eq!(
+        xcr_sdk::owner_only::read_owner_only_file(&path).unwrap(),
+        corrupted,
+        "corrupted receipt book must never be overwritten with empty state"
+    );
+
+    // Verify persistent OS lock acquisition serializes concurrent access:
+    let lock = ReceiptBook::lock_file(&path).unwrap();
+    assert!(ReceiptBook::lock_path(&path).exists());
+    drop(lock);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -94,8 +133,36 @@ fn links_say_where_receipts_go_and_what_they_need() {
     assert_eq!(l.post_to.as_deref(), Some("http://127.0.0.1:1/api/receipt"));
     assert!(!l.public_account && !l.wants_travel_rule);
 
+    // Cleartext non-loopback `receipt=http://...` MUST be refused (H10).
+    let insecure_link = xcr_sdk::payment_receipts::with_receipt(
+        &format!("xcr:{meta}?amount=4&invoice=POS-10"),
+        "http://shop.example/api/receipt",
+        None,
+        false,
+    );
+    let insecure_err = read_receipt_link(&insecure_link).unwrap_err();
+    assert!(
+        insecure_err.contains("https://") || insecure_err.contains("cleartext"),
+        "expected non-loopback cleartext HTTP refusal, got: {insecure_err}"
+    );
+
+    // HTTPS non-loopback `receipt=https://...` is accepted by link parsing.
+    let https_link = xcr_sdk::payment_receipts::with_receipt(
+        &format!("xcr:{meta}?amount=4&invoice=POS-11"),
+        "https://shop.example/api/receipt",
+        None,
+        false,
+    );
+    assert_eq!(
+        read_receipt_link(&https_link).unwrap().post_to.as_deref(),
+        Some("https://shop.example/api/receipt")
+    );
+
     let deposit = xcr_sdk::payment_receipts::with_receipt(
-        &format!("xcr:{}?vasp=Example%20Exchange", "ab".repeat(32)),
+        &format!(
+            "xcr:{}?vasp=Example%20Exchange",
+            xcr_crypto::format_payable_address(&Address::from_bytes([0xab; 32]))
+        ),
         "http://127.0.0.1:1/api/receipt",
         Some("xcrsid1_abc"),
         true,

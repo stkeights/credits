@@ -42,6 +42,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
@@ -50,6 +51,49 @@ use xcr_primitives::Amount;
 
 const HISTORY_MAGIC: [u8; 8] = *b"XCRHIST1";
 const HISTORY_MAGIC_V2: [u8; 8] = *b"XCRHIST2";
+
+/// Maximum UTF-8 byte length of a single string field (`kind`, `reference`, `memo`) in an
+/// [`ActivityEntry`]. Enforced on both write and read so `save` can never emit an entry `load`
+/// rejects.
+pub const MAX_HISTORY_STR_BYTES: usize = 4096;
+
+/// Serializes in-process history read-modify-write mutations before acquiring the OS kernel
+/// exclusive file lock on `<history_path>.lock`.
+static PROCESS_HISTORY_LOCK: Mutex<()> = Mutex::new(());
+
+fn history_lock_path(history_path: &Path) -> PathBuf {
+    let mut name = history_path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+struct HistoryLockGuard {
+    file: fs::File,
+}
+
+impl Drop for HistoryLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        // Persistent lockfile: never unlink on drop so concurrent lockers always share one inode.
+    }
+}
+
+fn acquire_history_lock(history_path: &Path) -> io::Result<HistoryLockGuard> {
+    let file = xcr_secrets::open_or_create_lock_file(&history_lock_path(history_path))?;
+    file.lock()?;
+    Ok(HistoryLockGuard { file })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Most entries kept; the oldest go first. High enough to hold several years of everyday use,
 /// because the log is also the record behind [`tax_csv`].
@@ -74,16 +118,50 @@ pub struct EncryptedActivityLog {
 }
 
 impl EncryptedActivityLog {
-    pub fn load(history_path: &Path, master_seed: &[u8; 32]) -> Self {
-        let Ok(raw) = xcr_secrets::read_owner_only_file(history_path) else {
-            return Self::default();
+    /// Loads and authenticates `<wallet>.history` under `master_seed`.
+    ///
+    /// Returns `Ok(Self::default())` **only** when the history file does not exist yet
+    /// (`io::ErrorKind::NotFound`). Any authentication failure (wrong or duress key), file
+    /// corruption, symlink/permission refusal, or I/O error is returned as `Err`, preventing a
+    /// wrong/duress unlock from silently treating an existing wallet's history as empty and
+    /// overwriting it.
+    pub fn load_checked(history_path: &Path, master_seed: &[u8; 32]) -> io::Result<Self> {
+        let raw = match xcr_secrets::read_owner_only_file(history_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
         };
-        Self::decrypt_bytes(&raw, master_seed).unwrap_or_default()
+        Self::decrypt_bytes(&raw, master_seed).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "activity history failed decryption or integrity check (wrong wallet key or corrupted file)",
+            )
+        })
+    }
+
+    /// Best-effort read-only loader returning an empty log when the file is missing or unreadable
+    /// under `master_seed`. Prefer [`Self::load_checked`] whenever callers must distinguish an
+    /// absent file from a wrong/duress key or corruption.
+    pub fn load(history_path: &Path, master_seed: &[u8; 32]) -> Self {
+        Self::load_checked(history_path, master_seed).unwrap_or_default()
+    }
+
+    fn save_locked(
+        &self,
+        history_path: &Path,
+        master_seed: &[u8; 32],
+        nonce: u64,
+    ) -> io::Result<()> {
+        let sealed = self.encrypt_bytes(master_seed, nonce);
+        xcr_secrets::write_owner_only_file(history_path, &sealed)
     }
 
     pub fn save(&self, history_path: &Path, master_seed: &[u8; 32], nonce: u64) -> io::Result<()> {
-        let sealed = self.encrypt_bytes(master_seed, nonce);
-        xcr_secrets::write_owner_only_file(history_path, &sealed)
+        let _proc = PROCESS_HISTORY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flock = acquire_history_lock(history_path)?;
+        self.save_locked(history_path, master_seed, nonce)
     }
 
     pub fn record_now(
@@ -97,12 +175,15 @@ impl EncryptedActivityLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let kind_s = kind.into();
+        let ref_s = reference.into();
+        let memo_s = memo.into();
         self.entries.push(ActivityEntry {
             timestamp_unix: ts,
-            kind: kind.into(),
+            kind: truncate_utf8(&kind_s, MAX_HISTORY_STR_BYTES).to_owned(),
             amount,
-            reference: reference.into(),
-            memo: memo.into(),
+            reference: truncate_utf8(&ref_s, MAX_HISTORY_STR_BYTES).to_owned(),
+            memo: truncate_utf8(&memo_s, MAX_HISTORY_STR_BYTES).to_owned(),
         });
         if self.entries.len() > MAX_HISTORY_ENTRIES {
             let drain = self.entries.len() - MAX_HISTORY_ENTRIES;
@@ -110,7 +191,40 @@ impl EncryptedActivityLog {
         }
     }
 
+    /// Acquires an exclusive OS file lock on `<history_path>.lock`, loads and verifies the
+    /// existing log via [`Self::load_checked`], appends one entry, and atomically re-encrypts
+    /// `<wallet>.history`.
+    ///
+    /// If `<wallet>.history` already exists and fails AEAD authentication under `master_seed`
+    /// (for instance when unlocked under a duress decoy seed), returns `Err(InvalidData)` and
+    /// **never** overwrites the real wallet's history file.
+    pub fn try_append_and_persist(
+        history_path: &Path,
+        master_seed: &[u8; 32],
+        kind: impl Into<String>,
+        amount: Amount,
+        reference: impl Into<String>,
+        memo: impl Into<String>,
+    ) -> io::Result<()> {
+        let _proc = PROCESS_HISTORY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _flock = acquire_history_lock(history_path)?;
+        let mut log = Self::load_checked(history_path, master_seed)?;
+        let nonce = (log.entries.len() as u64).wrapping_add(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1),
+        );
+        log.record_now(kind, amount, reference, memo);
+        log.save_locked(history_path, master_seed, nonce)
+    }
+
     /// Appends one entry and atomically re-encrypts `<wallet>.history` on disk.
+    ///
+    /// Refuses to overwrite an existing history file that fails authentication under `master_seed`
+    /// (such as a duress unlock); see [`Self::try_append_and_persist`] to handle errors explicitly.
     pub fn append_and_persist(
         history_path: &Path,
         master_seed: &[u8; 32],
@@ -119,15 +233,8 @@ impl EncryptedActivityLog {
         reference: impl Into<String>,
         memo: impl Into<String>,
     ) {
-        let mut log = Self::load(history_path, master_seed);
-        let nonce = (log.entries.len() as u64).wrapping_add(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1),
-        );
-        log.record_now(kind, amount, reference, memo);
-        let _ = log.save(history_path, master_seed, nonce);
+        let _ =
+            Self::try_append_and_persist(history_path, master_seed, kind, amount, reference, memo);
     }
 
     pub fn entries(&self) -> &[ActivityEntry] {
@@ -216,7 +323,7 @@ impl EncryptedActivityLog {
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let timestamp_unix = take_u64(&pt, &mut pos)?;
-                let amount = Amount::from_bits(take_u64(&pt, &mut pos)?);
+                let amount = Amount::from_bits(take_u128(&pt, &mut pos)?);
                 let kind = take_str(&pt, &mut pos)?;
                 let reference = take_str(&pt, &mut pos)?;
                 let memo = take_str(&pt, &mut pos)?;
@@ -295,10 +402,12 @@ pub struct AccountBook {
 impl AccountBook {
     pub fn open(history_path: impl Into<PathBuf>) -> Self {
         let history_path = history_path.into();
-        let last_balance = fs::read_to_string(Self::baseline_path(&history_path))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(Amount::from_bits);
+        let last_balance =
+            xcr_secrets::read_owner_only_file_capped(&Self::baseline_path(&history_path), 128)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| s.trim().parse::<u128>().ok())
+                .map(Amount::from_bits);
         Self {
             history_path,
             last_balance,
@@ -339,7 +448,10 @@ impl AccountBook {
             reference,
             memo,
         );
-        self.expected += i128::from(flow(kind).1) * i128::from(amount.bits());
+        let delta = i128::try_from(amount.bits()).unwrap_or(i128::MAX);
+        self.expected = self
+            .expected
+            .saturating_add(i128::from(flow(kind).1).saturating_mul(delta));
     }
 
     /// A fresh account balance. Writes down any change the recorded entries don't explain, and
@@ -365,8 +477,11 @@ impl AccountBook {
                 return None;
             }
         }
-        let residual = i128::from(balance.bits()) - i128::from(last.bits()) - self.expected;
-        let bits = |r: i128| Amount::from_bits(u64::try_from(r.unsigned_abs()).unwrap_or(u64::MAX));
+        let residual = i128::try_from(balance.bits())
+            .unwrap_or(i128::MAX)
+            .saturating_sub(i128::try_from(last.bits()).unwrap_or(i128::MAX))
+            .saturating_sub(self.expected);
+        let bits = |r: i128| Amount::from_bits(r.unsigned_abs());
         let mut wrote = None;
         if residual > 0 {
             EncryptedActivityLog::append_and_persist(
@@ -501,7 +616,8 @@ fn utc_from_unix(t: u64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
+    let capped = truncate_utf8(s, MAX_HISTORY_STR_BYTES);
+    let b = capped.as_bytes();
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
     out.extend_from_slice(b);
 }
@@ -518,9 +634,15 @@ fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     Some(u64::from_le_bytes(s.try_into().ok()?))
 }
 
+fn take_u128(bytes: &[u8], pos: &mut usize) -> Option<u128> {
+    let s = bytes.get(*pos..*pos + 16)?;
+    *pos += 16;
+    Some(u128::from_le_bytes(s.try_into().ok()?))
+}
+
 fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
     let len = take_u32(bytes, pos)? as usize;
-    if len > 4096 {
+    if len > MAX_HISTORY_STR_BYTES {
         return None;
     }
     let s = bytes.get(*pos..*pos + len)?;
@@ -559,7 +681,7 @@ mod tests {
         assert_eq!(dec.entries(), log.entries());
     }
 
-    fn entry(ts: u64, kind: &str, bits: u64, reference: &str, memo: &str) -> ActivityEntry {
+    fn entry(ts: u64, kind: &str, bits: u128, reference: &str, memo: &str) -> ActivityEntry {
         ActivityEntry {
             timestamp_unix: ts,
             kind: kind.into(),
@@ -584,20 +706,32 @@ mod tests {
             entry(
                 1_798_761_599,
                 "received",
-                25_000_000,
+                25_000_000_000_000,
                 "address:aa",
                 "practice coins",
             ),
-            entry(1_798_761_600, "sent", 1_250_000, "tx_01", "Flat White"),
-            entry(1_798_800_000, "voucher_in", 500_000, "xcr://claim#ab", ""),
+            entry(
+                1_798_761_600,
+                "sent",
+                1_250_000_000_000,
+                "tx_01",
+                "Flat White",
+            ),
+            entry(
+                1_798_800_000,
+                "voucher_in",
+                500_000_000_000,
+                "xcr://claim#ab",
+                "",
+            ),
         ];
         let all = tax_csv(&entries, None);
         assert_eq!(
             all,
             "Date (UTC),Type,Direction,Amount (XCR),Reference,Memo\r\n\
-             2026-12-31 23:59:59,received,in,25.000000,address:aa,practice coins\r\n\
-             2027-01-01 00:00:00,sent,out,-1.250000,tx_01,Flat White\r\n\
-             2027-01-01 10:40:00,voucher_in,in,0.500000,Cash link,\r\n"
+             2026-12-31 23:59:59,received,in,25.000000000000,address:aa,practice coins\r\n\
+             2027-01-01 00:00:00,sent,out,-1.250000000000,tx_01,Flat White\r\n\
+             2027-01-01 10:40:00,voucher_in,in,0.500000000000,Cash link,\r\n"
         );
         let y2027 = tax_csv(&entries, Some(2027));
         assert_eq!(y2027.lines().count(), 3);
@@ -653,7 +787,7 @@ mod tests {
     fn history_keeps_more_than_a_years_payments() {
         let seed = [0x44; 32];
         let mut log = EncryptedActivityLog::default();
-        for i in 0..1_000u64 {
+        for i in 0..1_000u128 {
             log.record_now("sent", Amount::from_bits(i), format!("tx_{i}"), "");
         }
         let dec = EncryptedActivityLog::decrypt_bytes(&log.encrypt_bytes(&seed, 1), &seed).unwrap();
@@ -671,7 +805,7 @@ mod tests {
         assert!(EncryptedActivityLog::decrypt_bytes(&tampered, &seed).is_none());
     }
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
@@ -679,7 +813,7 @@ mod tests {
     fn net(entries: &[ActivityEntry]) -> i128 {
         entries
             .iter()
-            .map(|e| i128::from(flow(&e.kind).1) * i128::from(e.amount.bits()))
+            .map(|e| i128::from(flow(&e.kind).1) * i128::try_from(e.amount.bits()).unwrap())
             .sum()
     }
 
@@ -711,7 +845,7 @@ mod tests {
         assert_eq!(kinds, [KIND_RECEIVED, KIND_SENT, KIND_FEE_OR_OTHER]);
         assert_eq!(e[0].amount, xcr(25));
         assert_eq!(e[2].amount, Amount::from_bits(10_000));
-        assert_eq!(net(&e), i128::from(xcr(20).bits()) - 10_000);
+        assert_eq!(net(&e), i128::try_from(xcr(20).bits()).unwrap() - 10_000);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -744,6 +878,125 @@ mod tests {
         let e = book.entries(&seed);
         assert_eq!(e.len(), 2);
         assert_eq!(net(&e), 0);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn wrong_or_duress_key_never_destroys_real_wallet_history() {
+        let real_seed = [0x61; 32];
+        let duress_seed = [0x62; 32];
+        let path = temp_history("duress-preserve");
+
+        // Missing file loads cleanly as empty.
+        assert!(
+            EncryptedActivityLog::load_checked(&path, &real_seed)
+                .unwrap()
+                .entries()
+                .is_empty()
+        );
+
+        EncryptedActivityLog::try_append_and_persist(
+            &path,
+            &real_seed,
+            KIND_RECEIVED,
+            xcr(42),
+            "tx_real_1",
+            "salary",
+        )
+        .unwrap();
+
+        // Wrong/duress key must fail `load_checked` with InvalidData (NOT empty).
+        let err = EncryptedActivityLog::load_checked(&path, &duress_seed).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Appending under the duress/wrong key must fail and NEVER overwrite the real history!
+        let err = EncryptedActivityLog::try_append_and_persist(
+            &path,
+            &duress_seed,
+            KIND_SENT,
+            xcr(1),
+            "tx_decoy",
+            "decoy coffee",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        EncryptedActivityLog::append_and_persist(
+            &path,
+            &duress_seed,
+            KIND_SENT,
+            xcr(1),
+            "tx_decoy_2",
+            "decoy coffee 2",
+        );
+
+        // Real wallet's history is completely intact!
+        let real_log = EncryptedActivityLog::load_checked(&path, &real_seed).unwrap();
+        assert_eq!(real_log.entries().len(), 1);
+        assert_eq!(real_log.entries()[0].reference, "tx_real_1");
+        assert_eq!(real_log.entries()[0].memo, "salary");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn oversized_utf8_strings_are_capped_in_push_str_and_roundtrip_cleanly() {
+        let seed = [0x63; 32];
+        let path = temp_history("str-cap");
+        // Multi-byte UTF-8 character (`é` = 2 bytes, `😀` = 4 bytes) exceeding 4096 bytes.
+        let huge_memo = "é😀".repeat(1_200); // 7200 bytes
+        assert!(huge_memo.len() > MAX_HISTORY_STR_BYTES);
+
+        // Even if constructed manually bypassing `record_now`, `push_str` must cap at 4096 bytes.
+        let manual = EncryptedActivityLog {
+            entries: vec![ActivityEntry {
+                timestamp_unix: 1_700_000_000,
+                kind: KIND_SENT.to_owned(),
+                amount: xcr(1),
+                reference: "r".repeat(6000),
+                memo: huge_memo,
+            }],
+        };
+        manual.save(&path, &seed, 1).unwrap();
+        let reloaded = EncryptedActivityLog::load_checked(&path, &seed).unwrap();
+        assert_eq!(reloaded.entries().len(), 1);
+        assert!(reloaded.entries()[0].reference.len() <= MAX_HISTORY_STR_BYTES);
+        assert!(reloaded.entries()[0].memo.len() <= MAX_HISTORY_STR_BYTES);
+        assert!(reloaded.entries()[0].memo.starts_with("é😀"));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_history_appends_preserve_all_entries_under_os_lock() {
+        use std::sync::{Arc, Barrier};
+
+        let seed = [0x64; 32];
+        let path = temp_history("concurrent");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for t in 0..8usize {
+            let p = path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..4usize {
+                    EncryptedActivityLog::try_append_and_persist(
+                        &p,
+                        &seed,
+                        KIND_SENT,
+                        Amount::from_bits(1),
+                        format!("t{t}_i{i}"),
+                        "",
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let log = EncryptedActivityLog::load_checked(&path, &seed).unwrap();
+        assert_eq!(log.entries().len(), 32);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

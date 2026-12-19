@@ -63,7 +63,7 @@ fn merchant(tag: &str) -> String {
         .to_uri()
 }
 use xcr_node::run_node_daemon;
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, FeeSplit, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_CHILD_DAEMON_DATADIR";
 
@@ -179,12 +179,20 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
             }
         ));
 
-        // Send `4.950000 XCR` + `0.000500 XCR` micro-fee backed by a 672-byte 64-bit Bulletproof:
+        // Send `4.95 XCR` + `MIN_BASE_FEE_BITS` micro-fee backed by a 672-byte 64-bit Bulletproof:
+        let pay_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let pay_split = FeeSplit::compute(pay_fee);
+        let expected_after_pay = Amount::from_credits(20)
+            .unwrap()
+            .checked_sub(Amount::from_chips(495).unwrap())
+            .unwrap()
+            .checked_sub(pay_fee)
+            .unwrap();
         let pay_resp = cli_send_bulletproof_payment(
             &WalletFile::new(&wallet_file),
             merchant("coffee-merchant-01").as_bytes(),
             Amount::from_chips(495).unwrap(),
-            Amount::from_bits(500),
+            pay_fee,
             node_addr,
         )
         .unwrap();
@@ -200,8 +208,8 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
             panic!("expected FastPayReceipt");
         };
         assert!(accepted);
-        assert_eq!(fee_worker, Amount::from_bits(350));
-        assert_eq!(fee_burned, Amount::from_bits(75)); // 70% worker (350) / 15% endurance (75) / 15% burned (75)
+        assert_eq!(fee_worker, pay_split.worker_reward);
+        assert_eq!(fee_burned, pay_split.burned);
         let _ = new_state_root;
 
         let (queried_addr, bal_resp) =
@@ -211,7 +219,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
             bal_resp,
             NodeRpcResponse::AccountInfo {
                 found: true,
-                balance: Amount::from_bits(15_049_500), // 20.000000 - 4.950000 - 0.000500 XCR
+                balance: expected_after_pay,
                 nonce: 1,
                 daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             }
@@ -251,12 +259,24 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
         else {
             panic!("expected Status response after WAL restart");
         };
+        let pay_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let pay_split = FeeSplit::compute(pay_fee);
+        let expected_after_pay = Amount::from_credits(20)
+            .unwrap()
+            .checked_sub(Amount::from_chips(495).unwrap())
+            .unwrap()
+            .checked_sub(pay_fee)
+            .unwrap();
         assert_eq!(finalized_tx_count, 1);
-        assert_eq!(total_burned, Amount::from_bits(75));
+        assert_eq!(total_burned, pay_split.burned);
         // The account was created by the seal of epoch 1, so at least two epochs have paid
-        // their reward of 100 XCR; the payment burned 75 bits of its fee.
+        // their reward of 100 XCR; the payment burned `pay_split.burned`.
         assert!(epoch.0 >= 2);
-        assert_eq!((circulating_supply.bits() + 75) % 100_000_000, 0);
+        let epoch_reward_bits = Amount::from_credits(100).unwrap().bits();
+        assert_eq!(
+            (circulating_supply.bits() + pay_split.burned.bits()) % epoch_reward_bits,
+            0
+        );
         // The restarted node is where the first one stopped, unless an epoch was sealed in the
         // instant between the first one's last answer and its stopping.
         if epoch == before_restart.0 {
@@ -269,7 +289,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
             bal_resp_2,
             NodeRpcResponse::AccountInfo {
                 found: true,
-                balance: Amount::from_bits(15_049_500),
+                balance: expected_after_pay,
                 nonce: 1,
                 daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             }
@@ -286,8 +306,8 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
         let stealth_pay = cli_send_bulletproof_payment(
             &WalletFile::new(&wallet_file),
             bob_stealth_uri.as_bytes(),
-            Amount::from_chips(300).unwrap(), // 3.000000 XCR
-            Amount::from_bits(500),
+            Amount::from_chips(300).unwrap(), // 3.00 XCR
+            pay_fee,
             node_addr_2,
         )
         .unwrap();
@@ -303,11 +323,15 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
         assert!(carol_matches.is_empty());
 
         // Bob scans & claims via Curve25519 Schnorr spend-key proof into Bob's Account:
+        let expected_bob_claimed = Amount::from_credits(3)
+            .unwrap()
+            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
+            .unwrap();
         let (_, bob_claimed) =
             cli_scan_and_claim_stealth(&WalletFile::new(&bob_wallet), node_addr_2, true).unwrap();
         assert_eq!(bob_claimed.len(), 1);
         assert!(bob_claimed[0].2);
-        assert_eq!(bob_claimed[0].1, Amount::from_bits(2_999_990)); // 3.000000 - MIN_BASE_FEE_BITS (10)
+        assert_eq!(bob_claimed[0].1, expected_bob_claimed);
 
         let (_, bob_bal) = cli_get_balance(&WalletFile::new(&bob_wallet), node_addr_2).unwrap();
         assert!(matches!(
@@ -316,7 +340,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
                 found: true,
                 balance,
                 ..
-            } if balance == Amount::from_bits(2_999_990)
+            } if balance == expected_bob_claimed
         ));
 
         // Short codes: Carol publishes her stealth address; Alice pays the short code, which the
@@ -328,7 +352,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
             &WalletFile::new(&wallet_file),
             carol_code.as_bytes(),
             Amount::from_chips(100).unwrap(),
-            Amount::from_bits(500),
+            pay_fee,
             node_addr_2,
         )
         .unwrap();
@@ -348,7 +372,7 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
                 &WalletFile::new(&wallet_file),
                 unpublished.as_bytes(),
                 Amount::from_chips(100).unwrap(),
-                Amount::from_bits(500),
+                pay_fee,
                 node_addr_2,
             )
             .is_err()

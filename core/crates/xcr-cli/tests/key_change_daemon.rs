@@ -107,7 +107,7 @@ fn spawn_daemon(data_dir: &Path) -> DaemonGuard {
 }
 
 /// `(balance, nonce, key record)`.
-fn account_status(addr: Address, node: SocketAddr) -> (u64, u64, bool) {
+fn account_status(addr: Address, node: SocketAddr) -> (u128, u64, bool) {
     match rpc_call(
         node,
         &NodeRpcRequest::GetAccount { address: addr },

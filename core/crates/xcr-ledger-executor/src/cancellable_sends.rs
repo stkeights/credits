@@ -68,7 +68,7 @@ pub fn execute_cancellable_send_rpc(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
@@ -138,12 +138,12 @@ mod tests {
             .rules_at(EpochId(0))
     }
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
     fn fee() -> Amount {
-        Amount::from_bits(rules().min_base_fee_bits)
+        Amount::from_bits(32 * rules().min_base_fee_bits)
     }
 
     fn addr(seed: &[u8; 32]) -> Address {
@@ -223,7 +223,7 @@ mod tests {
     }
 
     fn run(l: &mut PersistentLedger, req: &NodeRpcRequest, now: u64) -> (bool, String, bool) {
-        let mut fees = 0i64;
+        let mut fees = 0i128;
         let (resp, mutated) =
             execute_cancellable_send_rpc(&crate::test_chain(), req, l, &mut fees, &rules(), now)
                 .unwrap();
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(l.cancellable_sends[&id].status, CANCELLABLE_CANCELLED);
         assert_eq!(
             l.total_live_accounted_bits(),
-            (xcr(600).checked_sub(fee()).unwrap()).bits() as u128
+            (xcr(600).checked_sub(fee()).unwrap()).bits()
         );
     }
 

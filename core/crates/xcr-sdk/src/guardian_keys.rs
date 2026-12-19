@@ -58,39 +58,27 @@
 //!
 //! The network's record keeps the latest key and the one in force before it, which is all a
 //! verifier needs: [`GuardianRecord::key_in_force`].
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure guardian key derivation and `XCR_GUARDIAN_KEY_V1` record
+//!   framing now delegate to `xcr-protocol` (`xcr_crypto::wallet_derivation`), while local
+//!   owner-only file I/O and OS randomness remain here.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use xcr_crypto::wallet_derivation::{
+    GuardianKeyRecord, format_guardian_key_record, fresh_guardian_keypair,
+    parse_guardian_key_record, stateless_guardian_keypair,
+};
 use xcr_crypto::{
-    Keypair, OneTimeLeafStore, OneTimeSignError, PublicKey, Signature, SignatureScheme, domain_hash,
+    Keypair, OneTimeLeafStore, OneTimeSignError, PublicKey, Signature, SignatureScheme,
 };
 use xcr_primitives::{Address, Hash32};
 
-use crate::hex::{hex_decode_array, hex_encode};
-
 pub use xcr_contracts::guardian_keys::*;
-
-/// The secret seed of a fresh guardian key. `device_entropy` is new randomness kept on the
-/// device that registered the key, so the same 24 words restored twice never give the same key.
-pub fn fresh_guardian_seed(
-    master_seed: &[u8; 32],
-    owner: &Address,
-    generation: u32,
-    device_entropy: &[u8; 32],
-) -> [u8; 32] {
-    domain_hash(
-        "XCR.GUARDIAN.FRESH_KEY.V1",
-        &[
-            master_seed,
-            owner.as_bytes(),
-            &generation.to_le_bytes(),
-            device_entropy,
-        ],
-    )
-    .0
-}
+pub use xcr_crypto::wallet_derivation::fresh_guardian_seed;
 
 /// The guardian key this device created, as remembered in [`GUARDIAN_KEY_FILE`]. Holds no
 /// secret: the key itself is rebuilt from the wallet seed and `device_entropy`.
@@ -103,13 +91,12 @@ pub struct DeviceGuardianKey {
 
 /// File in the wallet's folder that remembers the device's guardian key.
 pub const GUARDIAN_KEY_FILE: &str = "guardian-key.txt";
-const GUARDIAN_KEY_MAGIC: &str = "XCR_GUARDIAN_KEY_V1";
 
 impl DeviceGuardianKey {
     /// Makes a fresh key for `generation` from the seed and new OS randomness.
     pub fn create(master_seed: &[u8; 32], owner: &Address, generation: u32) -> Self {
         let device_entropy = xcr_crypto::os_random_32();
-        let kp = Self::keypair_for(master_seed, owner, generation, &device_entropy);
+        let kp = fresh_guardian_keypair(master_seed, owner, generation, &device_entropy);
         Self {
             generation,
             device_entropy,
@@ -117,21 +104,9 @@ impl DeviceGuardianKey {
         }
     }
 
-    fn keypair_for(
-        master_seed: &[u8; 32],
-        owner: &Address,
-        generation: u32,
-        entropy: &[u8; 32],
-    ) -> Keypair {
-        Keypair::from_seed(
-            SignatureScheme::WotsPlusMerkle,
-            fresh_guardian_seed(master_seed, owner, generation, entropy),
-        )
-    }
-
     /// Rebuilds the signing key. `None` if `master_seed` isn't the wallet this key belongs to.
     pub fn keypair(&self, master_seed: &[u8; 32], owner: &Address) -> Option<Keypair> {
-        let kp = Self::keypair_for(master_seed, owner, self.generation, &self.device_entropy);
+        let kp = fresh_guardian_keypair(master_seed, owner, self.generation, &self.device_entropy);
         (kp.public_key().merkle_root == self.root).then_some(kp)
     }
 
@@ -157,28 +132,13 @@ impl DeviceGuardianKey {
             Err(e) => return Err(e),
         };
         xcr_secrets::key_file::GUARDIAN_KEY.refuse_newer(&path, text.as_bytes())?;
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed guardian key file");
-        let mut parts = text.split_whitespace();
-        if parts.next() != Some(GUARDIAN_KEY_MAGIC) {
-            return Err(bad());
-        }
-        let generation = parts.next().and_then(|g| g.parse().ok()).ok_or_else(bad)?;
-        let device_entropy = parts
-            .next()
-            .and_then(hex_decode_array::<32>)
-            .ok_or_else(bad)?;
-        let root = parts
-            .next()
-            .and_then(hex_decode_array::<32>)
-            .map(Hash32::from_bytes)
-            .ok_or_else(bad)?;
-        if parts.next().is_some() {
-            return Err(bad());
-        }
+        let record = parse_guardian_key_record(text.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed guardian key file")
+        })?;
         Ok(Some(Self {
-            generation,
-            device_entropy,
-            root,
+            generation: record.generation,
+            device_entropy: record.device_entropy,
+            root: record.root,
         }))
     }
 
@@ -187,12 +147,11 @@ impl DeviceGuardianKey {
     /// knows is never one this device has forgotten.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let path = Self::path_in(dir);
-        let line = format!(
-            "{GUARDIAN_KEY_MAGIC} {} {} {}\n",
-            self.generation,
-            hex_encode(&self.device_entropy),
-            self.root.to_hex()
-        );
+        let line = format_guardian_key_record(&GuardianKeyRecord {
+            generation: self.generation,
+            device_entropy: self.device_entropy,
+            root: self.root,
+        });
         xcr_secrets::write_owner_only_file(&path, line.as_bytes())
     }
 
@@ -228,20 +187,11 @@ pub struct StatelessGuardianKey {
 
 impl StatelessGuardianKey {
     pub fn derive(guardian_seed: &[u8; 32], owner: &Address, generation: u32) -> Self {
-        let kp = Self::keypair_for(guardian_seed, owner, generation);
+        let kp = stateless_guardian_keypair(guardian_seed, owner, generation);
         Self {
             generation,
             root: kp.public_key().merkle_root,
         }
-    }
-
-    fn keypair_for(guardian_seed: &[u8; 32], owner: &Address, generation: u32) -> Keypair {
-        let derived = domain_hash(
-            "XCR.GUARDIAN.STATELESS_HYBRID.V1",
-            &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
-        )
-        .0;
-        Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, derived)
     }
 
     /// Signs `message` with a self-contained hybrid signature (`Signature::Hybrid` embedding its
@@ -252,7 +202,7 @@ impl StatelessGuardianKey {
         owner: &Address,
         message: &[u8],
     ) -> Option<Signature> {
-        let mut kp = Self::keypair_for(guardian_seed, owner, self.generation);
+        let mut kp = stateless_guardian_keypair(guardian_seed, owner, self.generation);
         if kp.public_key().merkle_root != self.root {
             return None;
         }

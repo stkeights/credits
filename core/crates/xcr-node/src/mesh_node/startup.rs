@@ -103,10 +103,58 @@ pub fn run_mesh_peer_with_reward_pubkey(
     }
 }
 
+/// Enforces network-level consensus parameter pinning (`Boundary Audit P0.1`):
+/// on `Mainnet` and `TestnetBeta` (`!network.allows_operator_consensus_overrides()`), custom
+/// `cfg.rules`, non-canonical `min_quorum_peers`, and non-canonical `epoch_interval` overrides are
+/// rejected fail-closed so no operator flag can fork a public network.
+pub(super) fn validate_network_consensus_config(cfg: &MeshPeerConfig) -> io::Result<RuleSchedule> {
+    if !cfg.network.allows_operator_consensus_overrides() {
+        if cfg.rules.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "custom rule schedules are forbidden on {:?}; consensus rules are pinned",
+                    cfg.network
+                ),
+            ));
+        }
+        let expected_quorum = cfg.network.min_genesis_quorum_peers();
+        if cfg.min_quorum_peers != expected_quorum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "min_quorum_peers={} is forbidden on {:?}; pinned to {}",
+                    cfg.min_quorum_peers, cfg.network, expected_quorum
+                ),
+            ));
+        }
+        let expected_interval = Duration::from_millis(cfg.network.epoch_interval_ms());
+        if cfg.epoch_interval != expected_interval {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "epoch_interval={:?} is forbidden on {:?}; pinned to {:?}",
+                    cfg.epoch_interval, cfg.network, expected_interval
+                ),
+            ));
+        }
+        return Ok(RuleSchedule::for_network(cfg.network));
+    }
+    match cfg.rules.clone() {
+        Some(schedule) if schedule.network() == cfg.network => Ok(schedule),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the rule schedule given is for a different network",
+        )),
+        None => Ok(RuleSchedule::for_network(cfg.network)),
+    }
+}
+
 pub(super) fn build_mesh_node_state(
     cfg: MeshPeerConfig,
     reward_pubkey_override: Option<PublicKey>,
 ) -> io::Result<NodeState> {
+    let mut floor_schedule = validate_network_consensus_config(&cfg)?;
     fs::create_dir_all(&cfg.data_dir)?;
     check_data_folder_network(&cfg.data_dir, cfg.network)?;
     let identity = load_or_create_node_identity(&cfg.data_dir)?;
@@ -118,16 +166,6 @@ pub(super) fn build_mesh_node_state(
     };
 
     let wal_path = cfg.data_dir.join("credit.wal");
-    let mut floor_schedule = match cfg.rules.clone() {
-        Some(schedule) if schedule.network() == cfg.network => schedule,
-        Some(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the rule schedule given is for a different network",
-            ));
-        }
-        None => RuleSchedule::for_network(cfg.network),
-    };
     if cfg.network == NetworkProfile::LocalDevnet
         && std::env::var_os("XCR_DEVNET_EDGE_RELAY").is_some_and(|v| v == "1")
         && !floor_schedule.rules_at(EpochId(0)).edge_relay_rewards
@@ -141,7 +179,10 @@ pub(super) fn build_mesh_node_state(
     // schedule allows is never run on.
     xcr_epoch_kernel::money::check_issued_within_schedule(
         cfg.network,
-        u128::from(ledger.circulating_supply.bits()) + u128::from(ledger.total_burned.bits()),
+        ledger
+            .circulating_supply
+            .bits()
+            .saturating_add(ledger.total_burned.bits()),
         ledger.latest_epoch,
     )
     .map_err(|e| {
@@ -153,9 +194,12 @@ pub(super) fn build_mesh_node_state(
     let (mut stealth_announcements, mut stealth_extra_candidates) =
         load_stealth_announcements_with_extras(&cfg.data_dir);
     let mut stealth_memos = load_stealth_memos(&cfg.data_dir);
+    let mut stealth_v3_meta = load_stealth_v3_meta(&cfg.data_dir);
     prune_spent_stealth_entries(&ledger, &mut stealth_announcements, &mut stealth_memos);
     stealth_extra_candidates
         .retain(|addr, _| ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero()));
+    stealth_v3_meta
+        .retain(|(addr, _), _| ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero()));
     // Content-addressed directory of published stealth addresses (short codes, `xcrsid1_`).
     let stealth_directory = load_stealth_directory(&cfg.data_dir);
     let stealth_dir_order: VecDeque<Hash32> = stealth_directory.keys().copied().collect();
@@ -168,10 +212,10 @@ pub(super) fn build_mesh_node_state(
     let actual_bind = endpoint.local_addr();
     let alt_transports =
         AltTransportManager::load_for_node(&cfg.data_dir, local_address, actual_bind);
-    let _ = fs::write(
-        cfg.data_dir.join(xcr_secrets::BOUND_PORT_FILE),
-        actual_bind.port().to_string(),
-    );
+    xcr_secrets::write_owner_only_file(
+        &cfg.data_dir.join(xcr_secrets::BOUND_PORT_FILE),
+        actual_bind.port().to_string().as_bytes(),
+    )?;
     let raw_admin_token = xcr_secrets::load_or_create_admin_token(&cfg.data_dir)?;
     if let Err(e) = xcr_secrets::register_local_admin_token(actual_bind.port(), raw_admin_token) {
         eprintln!(
@@ -352,7 +396,7 @@ pub(super) fn build_mesh_node_state(
     let payment_guards = payment_guards::PaymentGuards::load(&cfg.data_dir)?;
     let mut committee: Option<QuorumCommittee> = None;
     let mut endurance_pool = SecurityEndurancePool::new();
-    let mut unsettled_fee_bits: i64 = 0;
+    let mut unsettled_fee_bits: i128 = 0;
     let boot_instant = Instant::now();
     let epoch_started_at = boot_instant;
     let mut has_mined_current_epoch = false;
@@ -621,7 +665,10 @@ pub(super) fn build_mesh_node_state(
         committee_history,
         consensus_clock,
         dht,
+        dial_cursor: 0,
         dial_failures: BTreeMap::new(),
+        cookie_requested_at: BTreeMap::new(),
+        discovered_candidates: DiscoveredCandidatePool::default(),
         endpoint,
         endurance_pool,
         epoch_start_tx_count,
@@ -694,6 +741,12 @@ pub(super) fn build_mesh_node_state(
         share_dag,
         share_meta,
         sketch_tracker: xcr_p2p::GossipSketchTracker::for_node(&local_address),
+        sketch_peer_cursor: 0,
+        last_sketch_flush: Instant::now(),
+        sketch_peer_sent: BTreeMap::new(),
+        inbound_sketch_limits: BTreeMap::new(),
+        rpc_rate_limiter: RpcRateLimiter::default(),
+        p2p_request_budget: P2pRequestBudget::default(),
         standby_locked,
         stark_pool: PoolStarkVerifierPool::new(),
         stealth_announcements,
@@ -703,6 +756,7 @@ pub(super) fn build_mesh_node_state(
         stealth_extra_candidates,
         stealth_id_requests,
         stealth_memos,
+        stealth_v3_meta,
         swap_offers,
         contract_ops,
         sealed_stealth: None,
@@ -721,4 +775,81 @@ pub(super) fn build_mesh_node_state(
     };
     node.restore_payment_guards();
     Ok(node)
+}
+
+#[cfg(test)]
+mod consensus_pinning_tests {
+    use super::*;
+
+    fn cfg_for(
+        network: NetworkProfile,
+        min_quorum_peers: usize,
+        epoch_interval: Duration,
+        rules: Option<RuleSchedule>,
+    ) -> MeshPeerConfig {
+        MeshPeerConfig {
+            network,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: PathBuf::from("unused-for-config-validation"),
+            seed_peers: Vec::new(),
+            min_quorum_peers,
+            epoch_interval,
+            rules,
+        }
+    }
+
+    #[test]
+    fn mainnet_and_testnet_beta_reject_operator_consensus_overrides_while_devnet_allows_them() {
+        for network in [NetworkProfile::Mainnet, NetworkProfile::TestnetBeta] {
+            let pinned_quorum = network.min_genesis_quorum_peers();
+            let pinned_interval = Duration::from_millis(network.epoch_interval_ms());
+            assert_eq!(pinned_quorum, 3);
+            assert_eq!(pinned_interval, Duration::from_secs(60));
+
+            // Canonical configuration succeeds.
+            let ok_cfg = cfg_for(network, pinned_quorum, pinned_interval, None);
+            let schedule = validate_network_consensus_config(&ok_cfg)
+                .expect("canonical public network parameters must pass");
+            assert_eq!(schedule.network(), network);
+
+            // Custom rules override is rejected fail-closed.
+            let bad_rules = cfg_for(
+                network,
+                pinned_quorum,
+                pinned_interval,
+                Some(RuleSchedule::for_network(network)),
+            );
+            let err = validate_network_consensus_config(&bad_rules)
+                .expect_err("custom rules must be rejected on public networks");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            // Lowered min_quorum_peers override is rejected fail-closed.
+            for bad_quorum in [1usize, 2, 4] {
+                let bad_q = cfg_for(network, bad_quorum, pinned_interval, None);
+                let err = validate_network_consensus_config(&bad_q)
+                    .expect_err("non-canonical min_quorum_peers must be rejected");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+
+            // Shortened epoch_interval override is rejected fail-closed.
+            let bad_interval = cfg_for(network, pinned_quorum, Duration::from_millis(700), None);
+            let err = validate_network_consensus_config(&bad_interval)
+                .expect_err("non-canonical epoch_interval must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // LocalDevnet permits custom overrides for local development and testing.
+        let dev_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| r.edge_relay_rewards = true)
+            .unwrap();
+        let dev_cfg = cfg_for(
+            NetworkProfile::LocalDevnet,
+            1,
+            Duration::from_millis(700),
+            Some(dev_rules),
+        );
+        let dev_schedule = validate_network_consensus_config(&dev_cfg)
+            .expect("LocalDevnet must allow operator consensus overrides");
+        assert!(dev_schedule.rules_at(EpochId(0)).edge_relay_rewards);
+    }
 }

@@ -193,7 +193,21 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     // 2. Epoch 0 Fair-Launch PoNC + Protocol-Native Share-DAG (3 consumer laptops + 1 ZK server).
     let vm_cfg = PoncVmConfig::devnet_profile();
     let epoch0_seed = domain_hash("XCR.GENESIS.SEED.V1", &[b"Credits-For-All-Block-0"]);
-    let mut dag = EpochShareDag::new(EpochId(0), epoch0_seed, 3, vm_cfg).with_recursive_zk(true);
+    struct SimZkStateVerifier;
+    impl xcr_ponc::ZkStateVerifier for SimZkStateVerifier {
+        fn verify_state_proof(
+            &self,
+            _epoch: EpochId,
+            _state_root: &Hash32,
+            _verified_tx_count: u32,
+            _proof_digest: &Hash32,
+        ) -> bool {
+            true
+        }
+    }
+    let mut dag = EpochShareDag::new(EpochId(0), epoch0_seed, 3, vm_cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(std::sync::Arc::new(SimZkStateVerifier));
 
     let v_laptop_1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x01; 32]);
     let v_laptop_2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x02; 32]);
@@ -280,7 +294,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
 
     // 5. Curve25519 Pedersen Confidential Transfer Proof + AOS Zero-Knowledge Range Proofs!
     let spend_amount = Amount::from_chips(495).expect("4.95 XCR");
-    let fee_amount = Amount::from_bits(500); // 0.000500 XCR
+    let fee_amount = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 50); // 0.000500 XCR
     let change_amount = alice_earned
         .checked_sub(spend_amount)
         .unwrap()
@@ -289,7 +303,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     let input_blind = Scalar::hash_from_parts("XCR.DEMO.IN_BLIND", &[b"epoch0-payout"]);
     let ct_proof = ConfidentialTransferProof::create(
         &[(alice_earned, input_blind)],
-        &[(spend_amount, 32), (change_amount, 32)],
+        &[(spend_amount, 64), (change_amount, 64)],
         fee_amount,
         &[0x77; 32],
     )
@@ -325,10 +339,10 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
 
     // 7. Live Multi-Thread OS UDP Socket 1-RTT Quorum Fanout + State Finality!
     let udp_validators = vec![
-        (v_laptop_1.address(), v_laptop_1.clone()),
-        (v_laptop_2.address(), v_laptop_2.clone()),
-        (v_laptop_3.address(), v_laptop_3.clone()),
-        (v_zk_server.address(), v_zk_server.clone()),
+        (v_laptop_1.address(), v_laptop_1.try_clone().unwrap()),
+        (v_laptop_2.address(), v_laptop_2.try_clone().unwrap()),
+        (v_laptop_3.address(), v_laptop_3.try_clone().unwrap()),
+        (v_zk_server.address(), v_zk_server.try_clone().unwrap()),
     ];
     let (live_udp_votes_collected, udp_weight, live_udp_quorum_rtt_us) =
         run_live_udp_quorum_1rtt(&committee, payment.transaction.id, udp_validators);
@@ -495,7 +509,8 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
                         .find(|(a, _)| *a == m.address)
                         .unwrap()
                         .1
-                        .clone();
+                        .try_clone()
+                        .unwrap();
                     (m.address, kp)
                 })
                 .collect()
@@ -518,25 +533,26 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
             to_stealth: Address::from_bytes([0xd0 + idx; 32]),
             stealth_view_tag: idx,
             amount: Amount::from_credits(2).unwrap(),
-            fee: Amount::from_bits(500),
+            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 50),
             nonce: 0,
             commitment: Hash32::from_bytes([0xee; 32]),
             innocence_nullifier: None,
         };
         let tid = tx_signing_digest(&chain, &kind);
         let sig = w_kp.sign(tid.as_bytes()).to_bytes();
-        wave_txs.push(Transaction {
-            id: tid,
-            kind,
-            signature_bytes: sig,
-        });
+        wave_txs.push(Transaction::new(tid, kind, sig));
         state_leaves.push(StateLeaf {
             address: w_addr,
-            balance: Amount::from_bits(17_999_500),
+            public_key: w_kp.public_key(),
+            balance: Amount::from_credits(18)
+                .unwrap()
+                .checked_sub(Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 50))
+                .unwrap(),
             nonce: 1,
             daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             daily_spent: Amount::ZERO,
             current_day: 0,
+            last_touched_epoch: EpochId(1),
             key_record_commitment: Hash32::ZERO,
         });
     }
@@ -555,7 +571,10 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         prev_state_root: Hash32::ZERO,
         new_state_root: state_tree.root(),
         shard_roots_merkle: wave.global_shard_merkle_root,
-        circulating_supply: Amount::from_bits(99_999_850),
+        circulating_supply: Amount::from_credits(100)
+            .unwrap()
+            .checked_sub(Amount::from_bits(150))
+            .unwrap(),
         total_burned: Amount::from_bits(150),
         verified_tx_count: sharded_parallel_txs_settled + 1,
         next_committee_root: epoch1_committee_root,
@@ -754,11 +773,12 @@ fn pool_payment_proof_of_innocence_verifies() -> bool {
     let (note, enc) =
         create_note(&alice.address(), 50_000, b"payroll", &[0x35; 32]).expect("clean payroll note");
     let mut pool = NoteTree::new();
-    let position = pool.append(enc.cm);
-    let clean = CleanSet::from_notes(&[(enc.cm, position)]);
+    let position = pool.append(enc.cm).expect("append note");
+    let pos_u32 = u32::try_from(position).expect("note position fits u32");
+    let clean = CleanSet::from_notes(&[(enc.cm, pos_u32)]);
     let input = SpendInput {
         note,
-        position,
+        position: pos_u32,
         path: pool.path(position).expect("pool path"),
         ask: alice.ask,
         nk: alice.nk,
@@ -778,7 +798,7 @@ fn pool_payment_proof_of_innocence_verifies() -> bool {
         return false;
     };
     let leaf = clean
-        .leaf(&enc.cm, position)
+        .leaf(&enc.cm, pos_u32)
         .expect("note is in the clean set");
     prove_pool_innocence(&chain, &tx, &[input], &[leaf], clean.root(), [0x38; 32])
         .is_ok_and(|poi| verify_pool_innocence(&chain, &tx, &poi, &[clean.root()]).is_ok())

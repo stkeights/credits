@@ -115,12 +115,12 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(MIN_BASE_FEE_BITS * 12)
 }
 
 struct Wallet {
@@ -345,7 +345,10 @@ fn lanes_on_a_real_daemon() {
     );
     for cancelled in &codes[1..] {
         let why = refused(broadcast(cancelled, node));
-        assert!(why.contains("lane sequence"), "{why}");
+        assert!(
+            why.contains("already settled") || why.contains("lane sequence"),
+            "{why}"
+        );
     }
     assert_eq!(
         balance(&bob, node),

@@ -37,6 +37,10 @@
 //! Network tests (`docs/TESTING.md` §3): a small private network of real node processes on
 //! one machine, driven through the same interfaces a wallet and a peer use.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Local multi-node integration-test harness only; safe to evolve locally
+//!   without affecting Mainnet consensus, wire formats, or stored custody files.
+//!
 //! [`Testnet::start`] builds the `xcr-testnet-node` binary if needed (or uses `XCR_TESTNET_NODE_BIN`,
 //! such as `xcr-console`) and starts 7 nodes (up to 20) on
 //! the loopback address, each with its own data folder and port, on the development network's
@@ -237,6 +241,12 @@ pub fn node_binary() -> &'static Path {
         }
         if let Some(bin) = env::var_os("XCR_TESTNET_NODE_BIN") {
             return PathBuf::from(bin);
+        }
+        if let Some(bin) = env::var_os("CARGO_BIN_EXE_xcr-testnet-node") {
+            let path = PathBuf::from(bin);
+            if path.is_file() {
+                return path;
+            }
         }
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());

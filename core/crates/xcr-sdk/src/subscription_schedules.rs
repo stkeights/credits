@@ -148,7 +148,7 @@ pub fn presign_subscription_schedule(
         .ok_or("amount and fee are out of range")?;
     per_payment
         .bits()
-        .checked_mul(u64::from(terms.count))
+        .checked_mul(u128::from(terms.count))
         .ok_or("the schedule's total is out of range")?;
 
     let mut payments = Vec::with_capacity(terms.count as usize);
@@ -273,7 +273,9 @@ mod tests {
         assert_eq!(s.cancel_seq(), Some(4));
         assert_eq!(
             s.total_with_fees(),
-            Some(Amount::from_bits(4 * (9_000_000 + 500)))
+            Some(Amount::from_bits(
+                4 * (9 * xcr_primitives::BITS_PER_CREDIT + 500)
+            ))
         );
         let codes = s.codes();
         let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
@@ -346,8 +348,8 @@ mod tests {
         assert!(bad(&|t| t.first_lane_seq = MAX_LANE_ADVANCE_SEQ - 1));
         assert!(bad(&|t| t.first_not_before_unix = u64::MAX));
         assert!(bad(&|t| t.interval_secs = u64::MAX));
-        assert!(bad(&|t| t.amount = Amount::from_bits(u64::MAX)));
-        assert!(bad(&|t| t.amount = Amount::from_bits(u64::MAX / 2)));
+        assert!(bad(&|t| t.amount = Amount::from_bits(u128::MAX)));
+        assert!(bad(&|t| t.amount = Amount::from_bits(u128::MAX / 2)));
         assert!(!bad(&|t| t.first_lane_seq = MAX_LANE_ADVANCE_SEQ - 2));
     }
 }

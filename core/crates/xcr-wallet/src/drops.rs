@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{decode_drop_uri, sign_drop_claim, sign_drop_create, sign_drop_reclaim};
 
 use crate::helpers::decode_hex32_cli;
@@ -79,9 +79,9 @@ pub fn cli_drop_create_with_seed(
     crate::recipient_shield::gate(
         seed,
         &crate::recipient_shield::ShieldTo::nobody(),
-        Amount::from_bits(each_amount.bits().saturating_mul(u64::from(max_claims))),
+        Amount::from_bits(each_amount.bits().saturating_mul(u128::from(max_claims))),
     )?;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let (creator, creator_pubkey, drop_id, claim_key_root, uri, signature_bytes) =
         sign_drop_create(
             &crate::cli_chain(),

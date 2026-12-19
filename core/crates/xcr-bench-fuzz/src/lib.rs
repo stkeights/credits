@@ -35,6 +35,10 @@
 //! Stage-3 **Adversarial Decoder Fuzzing**, **Byzantine `< 1/3` Attacker Simulations**,
 //! and **Sharded Throughput Benchmarking** (`xcr-bench-fuzz`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[SAFE-LOCAL]`: Offline fuzzing, Byzantine simulation, and benchmarking harness; never
+//!   deployed on Mainnet and safe to modify locally.
+//!
 //! Guarantees two critical production invariants across the workspace:
 //! 1. **Total Parser & Verifier Panic Freedom:** Feeds thousands of pseudo-random, truncated,
 //!    oversized, and bit-flipped byte payloads into every wire codec (`WireFrame`, `Xq02Header`,
@@ -49,7 +53,7 @@ use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
 use xcr_consensus::{
     BftDagEngine, ConsensusError, DagVertex, FastPathEngine, QuorumCommittee, QuorumMember,
     ShardConfig, ShardedFastPathCluster, WorkPerCreditEma, assign_validators_to_shards,
-    tx_signing_digest,
+    decode_holder_signal_op, tx_signing_digest,
 };
 use xcr_crypto::{
     EdwardsPoint, HandshakeAuth, HandshakeInit, HandshakeResp, Keypair, PeerIdentity, Scalar,
@@ -62,7 +66,7 @@ use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig, WorkProof};
 use xcr_primitives::{
     AccountState, Address, Amount, EpochId, Hash32, Transaction, TransactionKind,
 };
-use xcr_state::{EpochStateHeader, StateInclusionProof};
+use xcr_state::{EpochStateHeader, StateInclusionProof, WalRecord};
 
 /// Deterministic SplitMix64 PRNG for reproducible adversarial fuzzing without external crates.
 #[derive(Clone, Debug)]
@@ -163,6 +167,8 @@ pub fn run_all_decoder_fuzz_campaigns(seed: u64, iterations: usize) -> usize {
         let _ = cipher.open(&payload);
         let _ = EpochStateHeader::from_bytes(&payload);
         let _ = StateInclusionProof::from_bytes(&payload);
+        let _ = decode_holder_signal_op(&payload);
+        let _ = WalRecord::from_tagged_bytes(&payload);
 
         if let Some(bp) = BulletproofRange64::from_bytes(&payload, 64) {
             assert!(!bp.verify(&sample_commit, 64));
@@ -244,23 +250,18 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
         to_stealth: Address::from_bytes([0xa1; 32]),
         stealth_view_tag: 1,
         amount: Amount::from_credits(15).unwrap(),
-        fee: Amount::from_bits(500),
+        fee: engine.fee_controller.base_fee(),
         nonce: 0,
         commitment: Hash32::from_bytes([0x11; 32]),
         innocence_nullifier: None,
     };
     let tx_a_id = tx_signing_digest(&chain, &tx_a_kind);
     let tx_a_sig = mallory.sign(tx_a_id.as_bytes()).to_bytes();
-    let tx_a = Transaction {
-        id: tx_a_id,
-        kind: tx_a_kind,
-        signature_bytes: tx_a_sig,
-    };
+    let tx_a = Transaction::new(tx_a_id, tx_a_kind, tx_a_sig);
 
     let mut only_byzantine: Vec<(Address, Keypair)> = vals[5..7]
         .iter()
-        .cloned()
-        .map(|k| (k.address(), k))
+        .map(|k| (k.address(), k.try_clone().expect("stateless Ed25519 key")))
         .collect();
     let minority_collusion_blocked = matches!(
         engine.execute_1rtt_transfer(&tx_a, &mut only_byzantine, 1),
@@ -271,8 +272,7 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
     //    validators attempt an equivocating double-spend `tx_b` at the same `nonce = 0`:
     let mut honest_signers: Vec<(Address, Keypair)> = vals[0..5]
         .iter()
-        .cloned()
-        .map(|k| (k.address(), k))
+        .map(|k| (k.address(), k.try_clone().expect("stateless Ed25519 key")))
         .collect();
     assert!(
         engine
@@ -285,20 +285,18 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
         to_stealth: Address::from_bytes([0xb2; 32]),
         stealth_view_tag: 2,
         amount: Amount::from_credits(15).unwrap(),
-        fee: Amount::from_bits(500),
+        fee: engine.fee_controller.base_fee(),
         nonce: 0,
         commitment: Hash32::from_bytes([0x22; 32]),
         innocence_nullifier: None,
     };
     let tx_b_id = tx_signing_digest(&chain, &tx_b_kind);
     let tx_b_sig = mallory.sign(tx_b_id.as_bytes()).to_bytes();
-    let tx_b = Transaction {
-        id: tx_b_id,
-        kind: tx_b_kind,
-        signature_bytes: tx_b_sig,
-    };
-    let mut all_signers: Vec<(Address, Keypair)> =
-        vals.iter_mut().map(|k| (k.address(), k.clone())).collect();
+    let tx_b = Transaction::new(tx_b_id, tx_b_kind, tx_b_sig);
+    let mut all_signers: Vec<(Address, Keypair)> = vals
+        .iter()
+        .map(|k| (k.address(), k.try_clone().expect("stateless Ed25519 key")))
+        .collect();
     let double_spend_blocked = matches!(
         engine.execute_1rtt_transfer(&tx_b, &mut all_signers, 1),
         Err(ConsensusError::EquivocationDetected { .. })
@@ -376,6 +374,8 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
             verified_weight: 999_999,
             signal_bits: 0,
             reward: None,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
         };
         if share_dag.submit_share(forged).is_ok() {
             forged_accepted += 1;

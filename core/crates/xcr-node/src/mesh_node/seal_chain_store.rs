@@ -36,6 +36,12 @@
 //! shares, every later seal with its committee's certificate, and each checkpoint seal's
 //! handover from the previous checkpoint (`seal_chain.bin`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `seal_chain.bin` (`XCRSCH01`) record framing and
+//!   `seal_chain_root.bin` codecs delegate to `xcr_state::disk_formats`, while pure link/item
+//!   conversion and `ConsensusClock` reconstruction delegate to `xcr_epoch_kernel`; this module
+//!   retains local file I/O, segmented checkpoint pruning, and store orchestration.
+//!
 //! A restarted node resumes from the last seal recorded here, and a node serving catch-up hands
 //! joiners a chain of seals they check from a point they already trust
 //! (`xcr_epoch_kernel::seal_chain`). A seal is recorded, on disk, before its effects reach the ledger,
@@ -55,13 +61,14 @@ use xcr_consensus::HandoverCertificate;
 use xcr_epoch_kernel::seal_chain::{
     ChainTip, SealLink, SealProof, checkpoint_interval, is_checkpoint,
 };
+pub(super) use xcr_epoch_kernel::snapshot_commitment::{bundle_address, item_link, link_item};
+pub(super) use xcr_state::disk_formats::SEAL_CHAIN_FILE;
+use xcr_state::disk_formats::{
+    SEAL_CHAIN_ENTRY_HANDOVER, SEAL_CHAIN_ENTRY_LINK, SEAL_CHAIN_ENTRY_NONE, SEAL_CHAIN_MAGIC,
+    SEAL_CHAIN_ROOT_FILE, decode_seal_chain_record, decode_seal_chain_root,
+    encode_seal_chain_record, encode_seal_chain_root,
+};
 
-/// The file holding the chain of applied seals.
-pub(super) const SEAL_CHAIN_FILE: &str = "seal_chain.bin";
-const SEAL_CHAIN_MAGIC: [u8; 8] = *b"XCRSCH01";
-/// Longest record accepted: a link with Epoch 0's shares or a full certificate, a root and the
-/// key bundles of a whole committee.
-const MAX_RECORD_BYTES: usize = 512 * 1024;
 /// Seals after the last fully handed-over checkpoint that are always kept whole: the seals the
 /// snapshots a node serves were taken after, and the one after each.
 const RECENT_SEALS_KEPT: u64 = 3;
@@ -83,61 +90,6 @@ pub(super) struct SealChainStore {
     last_commitment: xcr_primitives::StateCommitment,
 }
 
-/// One link as a sync item: the same bytes it travels in.
-pub(super) fn link_item(link: &SealLink) -> SyncItem {
-    match &link.proof {
-        SealProof::Genesis(shares) => SyncItem::GenesisSealLink {
-            header: link.header.clone(),
-            shares: shares.clone(),
-            next_committee: link.next_committee.clone(),
-        },
-        SealProof::Certified(certificate) => SyncItem::SealLink {
-            header: link.header.clone(),
-            certificate: certificate.clone(),
-            next_committee: link.next_committee.clone(),
-        },
-        SealProof::Handover(handover) => SyncItem::HandoverSealLink {
-            header: link.header.clone(),
-            handover: handover.clone(),
-            next_committee: link.next_committee.clone(),
-        },
-    }
-}
-
-/// The link a sync item holds, if it is one.
-pub(super) fn item_link(item: SyncItem) -> Option<SealLink> {
-    match item {
-        SyncItem::GenesisSealLink {
-            header,
-            shares,
-            next_committee,
-        } => Some(SealLink {
-            header,
-            proof: SealProof::Genesis(shares),
-            next_committee,
-        }),
-        SyncItem::SealLink {
-            header,
-            certificate,
-            next_committee,
-        } => Some(SealLink {
-            header,
-            proof: SealProof::Certified(certificate),
-            next_committee,
-        }),
-        SyncItem::HandoverSealLink {
-            header,
-            handover,
-            next_committee,
-        } => Some(SealLink {
-            header,
-            proof: SealProof::Handover(handover),
-            next_committee,
-        }),
-        _ => None,
-    }
-}
-
 /// What a record holds besides key bundles.
 enum Entry {
     None,
@@ -151,43 +103,35 @@ fn encode_record(entry: &Entry, bundles: &[HybridKeyBundle]) -> Vec<u8> {
     let mut body = Vec::new();
     match entry {
         Entry::Link(link) => {
-            body.push(1);
+            body.push(SEAL_CHAIN_ENTRY_LINK);
             link_item(link).encode_into(&mut body);
         }
         Entry::Handover(handover) => {
-            body.push(2);
+            body.push(SEAL_CHAIN_ENTRY_HANDOVER);
             handover.encode_into(&mut body);
         }
-        Entry::None => body.push(0),
+        Entry::None => body.push(SEAL_CHAIN_ENTRY_NONE),
     }
     body.extend_from_slice(&(bundles.len() as u32).to_le_bytes());
     for bundle in bundles {
         SyncItem::ValidatorKeyBundle(bundle.clone()).encode_into(&mut body);
     }
-    let check = domain_hash("XCR.NODE.SEAL_CHAIN.V1", &[&body]);
-    let mut out = Vec::with_capacity(4 + body.len() + 32);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out.extend_from_slice(check.as_bytes());
-    out
+    encode_seal_chain_record(&body).expect("seal chain record fits SEAL_CHAIN_MAX_RECORD_BYTES")
 }
 
 /// Reads one record at `pos`; `None` at the end of the file or at a torn or corrupt record.
 fn decode_record(bytes: &[u8], pos: &mut usize) -> Option<(Entry, Vec<HybridKeyBundle>)> {
-    let len = u32::from_le_bytes(bytes.get(*pos..*pos + 4)?.try_into().ok()?) as usize;
-    if len > MAX_RECORD_BYTES {
-        return None;
-    }
-    let body = bytes.get(*pos + 4..(*pos + 4).checked_add(len)?)?;
-    let check = bytes.get(*pos + 4 + len..*pos + 4 + len + 32)?;
-    if domain_hash("XCR.NODE.SEAL_CHAIN.V1", &[body]).as_bytes() != check {
-        return None;
-    }
+    let mut next_pos = *pos;
+    let body = decode_seal_chain_record(bytes, &mut next_pos)?;
     let mut at = 1;
-    let entry = match body.first()? {
-        1 => Entry::Link(Box::new(item_link(SyncItem::decode_from(body, &mut at)?)?)),
-        2 => Entry::Handover(HandoverCertificate::decode_from(body, &mut at)?),
-        0 => Entry::None,
+    let entry = match *body.first()? {
+        SEAL_CHAIN_ENTRY_LINK => {
+            Entry::Link(Box::new(item_link(SyncItem::decode_from(body, &mut at)?)?))
+        }
+        SEAL_CHAIN_ENTRY_HANDOVER => {
+            Entry::Handover(HandoverCertificate::decode_from(body, &mut at)?)
+        }
+        SEAL_CHAIN_ENTRY_NONE => Entry::None,
         _ => return None,
     };
     let count = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?) as usize;
@@ -205,7 +149,7 @@ fn decode_record(bytes: &[u8], pos: &mut usize) -> Option<(Entry, Vec<HybridKeyB
     if at != body.len() {
         return None;
     }
-    *pos += 4 + len + 32;
+    *pos = next_pos;
     Some((entry, bundles))
 }
 
@@ -393,77 +337,13 @@ impl SealChainStore {
         active_epoch: EpochId,
         epoch_interval: Duration,
     ) -> (xcr_consensus::bft_median_clock::ConsensusClock, Option<u64>) {
-        if self.links.is_empty() {
-            let mut clk =
-                xcr_consensus::bft_median_clock::ConsensusClock::new(fallback_last_seal_time_unix);
-            if active_epoch.0 > 0 {
-                clk.last_epoch = EpochId(active_epoch.0 - 1);
-            }
-            return (clk, None);
-        }
-        let interval_ms = seal_agreement::epoch_interval_ms(epoch_interval);
-        let floor_secs = xcr_epoch_kernel::seal::seal_time_floor_secs(interval_ms);
-        let cap_secs = xcr_epoch_kernel::seal::seal_time_cap_secs(interval_ms);
-        let mut clk = xcr_consensus::bft_median_clock::ConsensusClock::new(0);
-        let mut prev_cert_mtp: Option<u64> = None;
-        let mut prev_link: Option<&SealLink> = None;
-
-        for link in self.links.values() {
-            let mut updated_from_cert = false;
-            if let SealProof::Certified(cert) = &link.proof
-                && let Some(prev) = prev_link
-                && prev.header.epoch.0.checked_add(1) == Some(link.header.epoch.0)
-            {
-                let comm = prev.elected_committee();
-                let samples: Vec<xcr_consensus::bft_median_clock::ValidatorTimeSample> = cert
-                    .precommits
-                    .iter()
-                    .filter_map(|p| {
-                        let reported_unix = p.reported_unix?;
-                        let member = comm.get_member(&p.validator)?;
-                        Some(xcr_consensus::bft_median_clock::ValidatorTimeSample {
-                            validator: p.validator,
-                            weight: member.weight,
-                            reported_unix,
-                        })
-                    })
-                    .collect();
-                if !samples.is_empty() {
-                    if clk.current_mtp_unix == 0 {
-                        if let Some(raw_mtp) = xcr_consensus::bft_median_clock::weighted_median_unix(
-                            &samples,
-                            u128::from(comm.quorum_threshold()),
-                        ) {
-                            clk = xcr_consensus::bft_median_clock::ConsensusClock {
-                                current_mtp_unix: raw_mtp,
-                                last_epoch: link.header.epoch,
-                            };
-                            prev_cert_mtp = Some(raw_mtp);
-                            updated_from_cert = true;
-                        }
-                    } else if let Some(mtp) = clk.advance_from_quorum_bounded(
-                        link.header.epoch,
-                        &samples,
-                        u128::from(comm.quorum_threshold()),
-                        floor_secs,
-                        cap_secs,
-                    ) {
-                        prev_cert_mtp = Some(mtp);
-                        updated_from_cert = true;
-                    }
-                }
-            }
-            if !updated_from_cert {
-                prev_cert_mtp = None;
-                clk.current_mtp_unix = clk.current_mtp_unix.max(link.header.time_unix);
-                clk.last_epoch = link.header.epoch;
-            }
-            prev_link = Some(link);
-        }
-        if prev_cert_mtp.is_none() && fallback_last_seal_time_unix > clk.current_mtp_unix {
-            clk.current_mtp_unix = fallback_last_seal_time_unix;
-        }
-        (clk, prev_cert_mtp)
+        let links: Vec<&SealLink> = self.links.values().collect();
+        xcr_epoch_kernel::seal_apply_plan::reconstruct_consensus_clock(
+            &links,
+            fallback_last_seal_time_unix,
+            active_epoch,
+            seal_agreement::epoch_interval_ms(epoch_interval),
+        )
     }
 
     /// The handover to the checkpoint seal of `epoch`, if this node holds it.
@@ -763,56 +643,17 @@ impl SealChainStore {
     }
 }
 
-const LAST_ROOT_FILE: &str = "seal_chain_root.bin";
-
-/// Persists `commitment` to `seal_chain_root.bin`:
-/// - `V1_256(h)`: legacy 40-byte layout `epoch (8B) || hash32 (32B)`;
-/// - `V2_384`: self-identifying 57-byte layout `epoch (8B) || tag=2 (1B) || digest (48B)`;
-/// - `V3_512`: self-identifying 73-byte layout `epoch (8B) || tag=3 (1B) || digest (64B)`.
+/// Persists `commitment` to `seal_chain_root.bin` (`40B`, `57B`, or `73B`).
 fn save_last_commitment(
     data_dir: &Path,
     epoch: EpochId,
     commitment: xcr_primitives::StateCommitment,
 ) {
-    let out = match commitment {
-        xcr_primitives::StateCommitment::V1_256(root) => {
-            let mut buf = Vec::with_capacity(40);
-            buf.extend_from_slice(&epoch.0.to_le_bytes());
-            buf.extend_from_slice(root.as_bytes());
-            buf
-        }
-        wide => {
-            let sc = wide.to_bytes();
-            let mut buf = Vec::with_capacity(8 + sc.len());
-            buf.extend_from_slice(&epoch.0.to_le_bytes());
-            buf.extend_from_slice(&sc);
-            buf
-        }
-    };
-    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(LAST_ROOT_FILE), &out);
+    let out = encode_seal_chain_root(epoch, commitment);
+    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(SEAL_CHAIN_ROOT_FILE), &out);
 }
 
 fn load_last_commitment(data_dir: &Path) -> Option<(EpochId, xcr_primitives::StateCommitment)> {
-    let bytes = fs::read(data_dir.join(LAST_ROOT_FILE)).ok()?;
-    let epoch = EpochId(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?));
-    match bytes.len() {
-        40 => Some((
-            epoch,
-            xcr_primitives::StateCommitment::v1(Hash32::from_bytes(bytes[8..].try_into().ok()?)),
-        )),
-        57 | 73 => {
-            let sc = xcr_primitives::StateCommitment::from_bytes(&bytes[8..])?;
-            (!matches!(sc, xcr_primitives::StateCommitment::V1_256(_))).then_some((epoch, sc))
-        }
-        _ => None,
-    }
-}
-
-/// The address of the validator whose hybrid key bundle this is.
-pub(super) fn bundle_address(bundle: &HybridKeyBundle) -> Address {
-    PublicKey {
-        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
-        merkle_root: bundle.commitment(),
-    }
-    .to_address()
+    let bytes = fs::read(data_dir.join(SEAL_CHAIN_ROOT_FILE)).ok()?;
+    decode_seal_chain_root(&bytes)
 }

@@ -249,14 +249,17 @@ fn open_account(address: Address, balance: u64, limit: u64) -> WalRecord {
             scheme: SignatureScheme::AccountSchnorr25519,
             merkle_root: Hash32::ZERO,
         },
-        state: AccountState::new(Amount::from_bits(balance), Amount::from_bits(limit)),
+        state: AccountState::new(
+            Amount::from_bits(u128::from(balance)),
+            Amount::from_bits(u128::from(limit)),
+        ),
     }
 }
 
 fn debit(address: Address, check_id: Hash32, new_balance: u64) -> WalRecord {
     WalRecord::SettleCheck {
         check_id,
-        account_updates: vec![(address, Amount::from_bits(new_balance))],
+        account_updates: vec![(address, Amount::from_bits(u128::from(new_balance)))],
         fee_burned: Amount::ZERO,
         auto_onboard_account: None,
     }

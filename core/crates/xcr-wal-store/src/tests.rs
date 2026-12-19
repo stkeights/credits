@@ -294,7 +294,7 @@ fn wal_persists_replays_and_recovers_from_torn_crash_write() {
         let mut ledger = PersistentLedger::open(&wal_path).unwrap();
         ledger
             .append(WalRecord::RecordEpochSettlement {
-                epoch: EpochId(0),
+                epoch: EpochId(1),
                 minted_emission: Amount::from_credits(100).unwrap(),
                 worker_fees: Amount::ZERO,
                 burned_fees: Amount::ZERO,
@@ -358,7 +358,7 @@ fn write_small_wal(wal_path: &Path) -> (u64, Hash32) {
     let mut ledger = PersistentLedger::open(wal_path).unwrap();
     ledger
         .append(WalRecord::RecordEpochSettlement {
-            epoch: EpochId(0),
+            epoch: EpochId(1),
             minted_emission: Amount::from_credits(100).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -416,7 +416,7 @@ fn wal_record_from_newer_version_fails_loudly_and_is_never_truncated() {
     assert!(!is_known_wal_tag(250));
     append_raw(&wal_path, &raw_wal_frame(next_seq, 250, b"from the future"));
     let mut tail = Vec::new();
-    small_settlement(1)
+    small_settlement(2)
         .encode_frame_into(next_seq + 1, &mut tail)
         .unwrap();
     append_raw(&wal_path, &tail);
@@ -518,7 +518,7 @@ fn wal_torn_or_corrupt_tail_is_still_truncated() {
     let good_len = fs::metadata(&wal_path).unwrap().len();
 
     let mut frame = Vec::new();
-    small_settlement(1)
+    small_settlement(2)
         .encode_frame_into(next_seq, &mut frame)
         .unwrap();
     // An unknown tag whose checksum does not verify is corruption, not a newer record.
@@ -564,7 +564,7 @@ fn wal_every_torn_or_flipped_byte_of_the_last_record_drops_only_that_record() {
     let kp2 = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x22; 32]);
     let records = vec![
         WalRecord::RecordEpochSettlement {
-            epoch: EpochId(0),
+            epoch: EpochId(1),
             minted_emission: Amount::from_credits(100).unwrap(),
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -583,7 +583,7 @@ fn wal_every_torn_or_flipped_byte_of_the_last_record_drops_only_that_record() {
                 .map(|i| domain_hash("TEST.TORN.NF", &[&[i]]))
                 .collect(),
         },
-        small_settlement(1),
+        small_settlement(2),
         // The record whose every byte is damaged in turn.
         WalRecord::UpsertAccount {
             address: kp2.address(),
@@ -682,7 +682,7 @@ fn wal_compact_checkpoint_preserves_exact_state_root_and_shrinks_file() {
     for ep in 0..40u64 {
         ledger
             .append_nosync(WalRecord::RecordEpochSettlement {
-                epoch: EpochId(ep),
+                epoch: EpochId(ep + 1),
                 minted_emission: Amount::from_credits(100).unwrap(),
                 worker_fees: Amount::ZERO,
                 burned_fees: Amount::ZERO,
@@ -690,7 +690,7 @@ fn wal_compact_checkpoint_preserves_exact_state_root_and_shrinks_file() {
             })
             .unwrap();
         let mut st = AccountState::new(
-            Amount::from_credits((ep + 1) * 100).unwrap(),
+            Amount::from_credits(u128::from(ep + 1) * 100).unwrap(),
             Amount::from_credits(250).unwrap(),
         );
         st.nonce = ep;
@@ -747,7 +747,7 @@ fn wal_compact_checkpoint_preserves_exact_state_root_and_shrinks_file() {
     assert_eq!(reopened.circulating_supply, before_supply);
     assert_eq!(reopened.total_burned, before_burned);
     assert_eq!(reopened.finalized_txs.len(), before_tx_count);
-    assert_eq!(reopened.latest_epoch, EpochId(39));
+    assert_eq!(reopened.latest_epoch, EpochId(40));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -843,15 +843,42 @@ fn closed_htlcs_book_orders_and_group_pledges_prune_with_identical_state_root() 
         .unwrap();
 
     let root_before = ledger.state_merkle_root();
-    // A closed pledge is kept for a month past its deadline, then goes.
-    assert_eq!(ledger.prune_closed_contracts(5_000, 3_600), 3);
+    // Terminal HTLCs, closed orders, and 0-unit asset balances are pruned immediately on apply by
+    // `xcr_state`; the settled GroupPledge stays for 30 days (`CLOSED_CONTRACT_RETENTION_SECS`).
+    assert!(ledger.htlcs.is_empty());
+    assert_eq!(ledger.book_orders.len(), 1);
+    assert_eq!(ledger.open_order_index.len(), 1);
+    assert!(ledger.asset_balances.is_empty());
+    assert_eq!(ledger.group_pledges.len(), 1);
+    assert_eq!(ledger.prune_closed_contracts(5_000, 3_600), 0);
     assert_eq!(ledger.group_pledges.len(), 1);
     assert_eq!(ledger.prune_closed_contracts(1_000 + 31 * 86_400, 3_600), 1);
-    let evicted = 4;
-    assert_eq!(evicted, 4); // settled HTLC + closed order + 0-unit token + settled group pledge
     assert!(ledger.htlcs.is_empty());
     assert!(ledger.group_pledges.is_empty());
     assert_eq!(ledger.book_orders.len(), 1);
+    assert_eq!(ledger.open_order_index.len(), 1);
+    assert_eq!(ledger.state_merkle_root(), root_before);
+
+    // WAL Audit M-5: if a closed order is present in `book_orders` + `open_order_index`,
+    // `prune_closed_contracts` evicts it from BOTH maps so `open_order_index` never retains stale keys.
+    let stale_ord = StoredOrder {
+        order_id: Hash32::from_bytes([0x67; 32]),
+        seq_priority: 3,
+        maker: addr,
+        asset_id: Hash32::from_bytes([0x55; 32]),
+        is_sell_asset: false,
+        remaining_units: 0,
+        price_bits_per_unit: 9_000,
+        escrowed_xcr: Amount::ZERO,
+        closed: true,
+    };
+    ledger
+        .open_order_index
+        .insert(LedgerState::order_index_key(&stale_ord), ());
+    ledger.book_orders.insert(stale_ord.order_id, stale_ord);
+    assert_eq!(ledger.prune_closed_contracts(1_000 + 31 * 86_400, 3_600), 1);
+    assert_eq!(ledger.book_orders.len(), 1);
+    assert_eq!(ledger.open_order_index.len(), 1);
     assert_eq!(ledger.state_merkle_root(), root_before);
 
     ledger.compact_checkpoint().unwrap();
@@ -869,78 +896,74 @@ fn full_scan_audit(ledger: &PersistentLedger) -> (u128, SupplyCheckReport, u32, 
     let accounts_u128: u128 = ledger
         .accounts
         .values()
-        .map(|p| p.state.balance.bits() as u128)
+        .map(|p| p.state.balance.bits())
         .sum();
-    let stealth_u128: u128 = ledger
-        .stealth_utxos
-        .values()
-        .map(|a| a.bits() as u128)
-        .sum();
+    let stealth_u128: u128 = ledger.stealth_utxos.values().map(|a| a.bits()).sum();
     let htlc_u128: u128 = ledger
         .htlcs
         .values()
         .filter(|h| h.status == 0)
-        .map(|h| h.amount.bits() as u128)
+        .map(|h| h.amount.bits())
         .sum();
     let chan_u128: u128 = ledger
         .pay_channels
         .values()
         .filter(|c| !c.closed)
-        .map(|c| c.deposit.bits() as u128)
+        .map(|c| c.deposit.bits())
         .sum();
     let sv_u128: u128 = ledger
         .script_vaults
         .values()
         .filter(|v| !v.spent)
-        .map(|v| v.amount.bits() as u128)
+        .map(|v| v.amount.bits())
         .sum();
     let camp_u128: u128 = ledger
         .group_pledges
         .values()
         .filter(|c| c.status == 0)
-        .flat_map(|c| c.pledges.iter().map(|(_, a)| a.bits() as u128))
+        .flat_map(|c| c.pledges.iter().map(|(_, a)| a.bits()))
         .sum();
     let dex_u128: u128 = ledger
         .book_orders
         .values()
         .filter(|o| !o.closed)
-        .map(|o| o.escrowed_xcr.bits() as u128)
+        .map(|o| o.escrowed_xcr.bits())
         .sum();
     let amm_u128: u128 = ledger
         .liquidity_pools
         .values()
-        .map(|p| p.reserve_xcr.bits() as u128)
+        .map(|p| p.reserve_xcr.bits())
         .sum();
     let held_payment_u128: u128 = ledger
         .held_payments
         .values()
         .filter(|c| !c.closed)
-        .map(|c| c.amount.bits() as u128)
+        .map(|c| c.amount.bits())
         .sum();
     let drop_u128: u128 = ledger
         .drops
         .values()
         .filter(|rp| rp.remaining_claims > 0)
-        .map(|rp| (rp.each_amount.bits() as u128) * (rp.remaining_claims as u128))
+        .map(|rp| rp.each_amount.bits() * (rp.remaining_claims as u128))
         .sum();
 
     let vault_u128: u128 = ledger.vaults.values().map(vault_locked_bits).sum();
-    let pq_u128: u128 = ledger.pq_pool_balance.bits() as u128;
+    let pq_u128: u128 = ledger.pq_pool_balance.bits();
     let allow_u128: u128 = ledger
         .offline_allowances
         .values()
-        .map(|a| a.locked().bits() as u128)
+        .map(|a| a.locked().bits())
         .sum();
     let cs_u128: u128 = ledger
         .cancellable_sends
         .values()
         .filter(|s| s.is_pending())
-        .map(|s| s.amount.bits() as u128)
+        .map(|s| s.amount.bits())
         .sum();
     let mandate_u128: u128 = ledger
         .recurring_mandates
         .values()
-        .map(|m| m.locked().bits() as u128)
+        .map(|m| m.locked().bits())
         .sum();
 
     let locked_u128 = vault_u128
@@ -959,23 +982,17 @@ fn full_scan_audit(ledger: &PersistentLedger) -> (u128, SupplyCheckReport, u32, 
     let archived_u128: u128 = ledger
         .archived_stubs
         .values()
-        .map(|s| s.archived_bits as u128)
+        .map(|s| s.archived_bits)
         .sum();
-    let total = accounts_u128 + stealth_u128 + locked_u128 + archived_u128;
-    let max_u64 = u128::from(u64::MAX);
-    let fits_u64 = accounts_u128 <= max_u64
-        && stealth_u128 <= max_u64
-        && locked_u128 <= max_u64
-        && archived_u128 <= max_u64;
+    let total = accounts_u128 + stealth_u128 + locked_u128 + archived_u128 + ledger.dust_swept_bits;
     let report = SupplyCheckReport {
-        accounts_total: Amount::from_bits(accounts_u128.min(max_u64) as u64),
-        stealth_utxos_total: Amount::from_bits(stealth_u128.min(max_u64) as u64),
-        locked_contracts_total: Amount::from_bits(locked_u128.min(max_u64) as u64),
-        archived_accounts_total: Amount::from_bits(archived_u128.min(max_u64) as u64),
+        accounts_total: Amount::from_bits(accounts_u128),
+        stealth_utxos_total: Amount::from_bits(stealth_u128),
+        locked_contracts_total: Amount::from_bits(locked_u128),
+        archived_accounts_total: Amount::from_bits(archived_u128),
         circulating_supply: ledger.circulating_supply,
         total_burned: ledger.total_burned,
-        delta_conservation_verified: fits_u64
-            && total <= u128::from(ledger.circulating_supply.bits()),
+        delta_conservation_verified: total <= ledger.circulating_supply.bits(),
     };
     let open_sv = ledger.script_vaults.values().filter(|v| !v.spent).count() as u32;
     let max_seq = ledger
@@ -1054,8 +1071,8 @@ fn incremental_o1_totals_and_cached_root_match_full_scans_across_mutations() {
                 tx_id: Hash32::from_bytes([i as u8; 32]),
                 sender: addr_a,
                 new_nonce: i,
-                new_balance: Amount::from_credits(150 - i * 5).unwrap(),
-                new_daily_spent: Amount::from_credits(i * 5).unwrap(),
+                new_balance: Amount::from_credits(u128::from(150 - i * 5)).unwrap(),
+                new_daily_spent: Amount::from_credits(u128::from(i * 5)).unwrap(),
                 day_index: 1,
                 recipient_stealth: stealth_addr,
                 stealth_amount: Amount::from_bits(4_999_500),
@@ -1371,8 +1388,8 @@ fn compact_checkpoint_preserves_exact_finalized_txs_with_3000_extra_nullifiers()
                 tx_id,
                 sender: addr,
                 new_nonce: i + 1,
-                new_balance: Amount::from_credits(500 - (i + 1) * 2).unwrap(),
-                new_daily_spent: Amount::from_credits((i + 1) * 2).unwrap(),
+                new_balance: Amount::from_credits(u128::from(500 - (i + 1) * 2)).unwrap(),
+                new_daily_spent: Amount::from_credits(u128::from((i + 1) * 2)).unwrap(),
                 day_index: 1,
                 recipient_stealth: Address::from_bytes([(i as u8) + 1; 32]),
                 stealth_amount: Amount::from_credits(2).unwrap(),
@@ -1451,7 +1468,7 @@ fn account_record(seed: u8, credits: u64) -> (Address, WalRecord) {
         WalRecord::UpsertAccount {
             address: kp.address(),
             public_key: kp.public_key(),
-            state: AccountState::new(Amount::from_credits(credits).unwrap(), NO_LIMIT),
+            state: AccountState::new(Amount::from_credits(u128::from(credits)).unwrap(), NO_LIMIT),
         },
     )
 }
@@ -1654,7 +1671,7 @@ fn checking_an_operation_changes_nothing_and_stops_it_at_its_first_write() {
 }
 
 /// A daily limit no test here reaches: these tests are not about limits.
-const NO_LIMIT: Amount = Amount::from_bits(u64::MAX);
+const NO_LIMIT: Amount = Amount::from_bits(u128::MAX);
 
 fn set_balances(n: u8, updates: &[(Address, u64)]) -> WalRecord {
     WalRecord::UpsertPriceOrFreeTransfer {
@@ -1663,7 +1680,12 @@ fn set_balances(n: u8, updates: &[(Address, u64)]) -> WalRecord {
         free_slot: None,
         account_updates: updates
             .iter()
-            .map(|(address, credits)| (*address, Amount::from_credits(*credits).unwrap()))
+            .map(|(address, credits)| {
+                (
+                    *address,
+                    Amount::from_credits(u128::from(*credits)).unwrap(),
+                )
+            })
             .collect(),
         fee_burned: Amount::ZERO,
     }
@@ -1927,11 +1949,11 @@ fn wal_large_orders_and_account_updates_replay_and_preserve_state_root() {
             asset_id,
             is_sell_asset: i % 2 == 0,
             remaining_units: 50 + i,
-            price_bits_per_unit: 1_000 + i * 10,
+            price_bits_per_unit: 1_000 + u128::from(i) * 10,
             escrowed_xcr: if i % 2 == 0 {
                 Amount::ZERO
             } else {
-                Amount::from_bits(50_000 + i * 100)
+                Amount::from_bits(50_000 + u128::from(i) * 100)
             },
             closed: false,
         })
@@ -1945,7 +1967,7 @@ fn wal_large_orders_and_account_updates_replay_and_preserve_state_root() {
         .map(|i| {
             (
                 accounts[i].0,
-                Amount::from_bits(900_000_000 + (i as u64) * 1_000),
+                Amount::from_bits(900 * xcr_primitives::BITS_PER_CREDIT + (i as u128) * 1_000),
             )
         })
         .collect();
@@ -1985,7 +2007,7 @@ fn wal_large_orders_and_account_updates_replay_and_preserve_state_root() {
             asset_id,
             is_sell_asset: true,
             remaining_units: 10 + i,
-            price_bits_per_unit: 2_000 + i,
+            price_bits_per_unit: 2_000 + u128::from(i),
             escrowed_xcr: Amount::ZERO,
             closed: false,
         })
@@ -2017,7 +2039,7 @@ fn wal_large_orders_and_account_updates_replay_and_preserve_state_root() {
         .map(|i| {
             (
                 accounts[i].0,
-                Amount::from_bits(950_000_000 + (i as u64) * 500),
+                Amount::from_bits(950 * xcr_primitives::BITS_PER_CREDIT + (i as u128) * 500),
             )
         })
         .collect();
@@ -2411,7 +2433,7 @@ fn state_merkle_root_commits_to_tokens_orders_htlcs_allowances_and_never_stales(
 
     ledger
         .append(WalRecord::UpsertPqPool {
-            tx_id: anchor_tx,
+            tx_id: domain_hash("XCR.TEST.STR02.PQ1", &[b"1"]),
             nullifiers: Vec::new(),
             notes: Vec::new(),
             roots: vec![domain_hash("XCR.TEST.STR02.PQROOT", &[b"r1"])],
@@ -2426,7 +2448,7 @@ fn state_merkle_root_commits_to_tokens_orders_htlcs_allowances_and_never_stales(
 
     ledger
         .append(WalRecord::UpsertPqPool {
-            tx_id: anchor_tx,
+            tx_id: domain_hash("XCR.TEST.STR02.PQ2", &[b"2"]),
             nullifiers: Vec::new(),
             notes: Vec::new(),
             roots: Vec::new(),
@@ -2440,7 +2462,11 @@ fn state_merkle_root_commits_to_tokens_orders_htlcs_allowances_and_never_stales(
     assert_ne!(root_pq_2, root_pq_1);
 
     // Account Merkle inclusion proof inside `state_tree` stays 100% valid alongside contract leaves:
-    let alice_leaf = account_leaf_hash(&alice, &ledger.accounts[&alice].state);
+    let alice_leaf = account_leaf_hash(
+        &alice,
+        &ledger.accounts[&alice].public_key,
+        &ledger.accounts[&alice].state,
+    );
     let proof = ledger.state_tree.prove(&alice_leaf).unwrap();
     assert!(proof.verify(&alice_leaf, &ledger.state_tree.root()));
 
@@ -2482,11 +2508,15 @@ fn state_merkle_root_commits_to_tokens_orders_htlcs_allowances_and_never_stales(
 fn the_account_leaf_changes_when_the_limit_or_the_days_spending_changes() {
     use crate::state_leaves::account_leaf_hash;
     let addr = Address::from_bytes([0x5A; 32]);
+    let pk = PublicKey {
+        scheme: SignatureScheme::AccountSchnorr25519,
+        merkle_root: Hash32::ZERO,
+    };
     let base = AccountState::new(
         Amount::from_credits(10).unwrap(),
         Amount::from_credits(25).unwrap(),
     );
-    let leaf = account_leaf_hash(&addr, &base);
+    let leaf = account_leaf_hash(&addr, &pk, &base);
     let changes: [fn(&mut AccountState); 6] = [
         |s| s.balance = Amount::from_credits(11).unwrap(),
         |s| s.nonce += 1,
@@ -2498,7 +2528,7 @@ fn the_account_leaf_changes_when_the_limit_or_the_days_spending_changes() {
     for change in changes {
         let mut other = base.clone();
         change(&mut other);
-        assert_ne!(account_leaf_hash(&addr, &other), leaf);
+        assert_ne!(account_leaf_hash(&addr, &pk, &other), leaf);
     }
 
     // In the ledger: the same Account with another limit gives another root, and a contract
@@ -2538,7 +2568,7 @@ fn shielded_pool_records_that_create_money_are_refused_on_append_and_replay() {
     let _ = fs::remove_dir_all(&dir);
     let wal_path = dir.join("credit.wal");
     let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x72; 32]);
-    let xcr = |n: u64| Amount::from_credits(n).unwrap();
+    let xcr = |n: u64| Amount::from_credits(u128::from(n)).unwrap();
     let pool_rec = |id: u8, pool: Amount, accounts: Vec<(Address, Amount)>, burned: Amount| {
         WalRecord::UpsertPqPool {
             tx_id: Hash32::from_bytes([id; 32]),
@@ -2587,10 +2617,13 @@ fn shielded_pool_records_that_create_money_are_refused_on_append_and_replay() {
             assert!(ledger.append_nosync(bad).is_err());
             assert_eq!((ledger.pq_pool_balance, ledger.record_count()), before);
         }
-        // A restatement anchored to a spent id may set the pool, but not move an Account.
-        ledger
-            .append(pool_rec(1, xcr(29), Vec::new(), Amount::ZERO))
-            .unwrap();
+        // Replaying a spent `tx_id` via `UpsertPqPool` is refused (no E18 bypass), and
+        // `SnapshotPqPool` is refused on normal append (only accepted during snapshot replay).
+        assert!(
+            ledger
+                .append(pool_rec(1, xcr(29), Vec::new(), Amount::ZERO))
+                .is_err()
+        );
         assert!(
             ledger
                 .append(pool_rec(
@@ -2599,6 +2632,17 @@ fn shielded_pool_records_that_create_money_are_refused_on_append_and_replay() {
                     vec![(kp.address(), xcr(45))],
                     Amount::ZERO
                 ))
+                .is_err()
+        );
+        assert!(
+            ledger
+                .append(WalRecord::SnapshotPqPool {
+                    nullifiers: Vec::new(),
+                    notes: Vec::new(),
+                    roots: Vec::new(),
+                    frontier: Vec::new(),
+                    pool_balance: xcr(29),
+                })
                 .is_err()
         );
         ledger.flush_wal().unwrap();
@@ -2761,7 +2805,7 @@ fn snapshot_roundtrip_preserves_root_across_closed_orders_key_records_miners_and
     let mut synced = PersistentLedger::open(&wal_b).unwrap();
     synced
         .import_synced_state(
-            ledger.latest_epoch,
+            EpochId(ledger.latest_epoch.0 - 1),
             ledger.circulating_supply,
             ledger.total_burned,
             ledger.accounts.clone(),
@@ -3234,7 +3278,7 @@ fn work_rate_and_forwarding_phi_survive_compaction_reopen_and_snapshot_import() 
     let mut ledger = PersistentLedger::open(&wal).unwrap();
     let root_empty = ledger.state_merkle_root();
 
-    let mut phi_bytes = [0u8; 36];
+    let mut phi_bytes = [0u8; 44];
     for (i, b) in phi_bytes.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(17).wrapping_add(3);
     }
@@ -3294,5 +3338,390 @@ fn work_rate_and_forwarding_phi_survive_compaction_reopen_and_snapshot_import() 
     assert_eq!(imported.forwarding_phi_bytes, Some(phi_bytes));
     assert_eq!(imported.state_merkle_root(), root_after);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression lock for `WAL Audit C-4`: `compact_checkpoint()` and `import_synced_state_ordered()`
+/// preserve `AccountIndexRegistry` ID order, real `finalized_tx_order` epochs, `swap_offers`,
+/// `extensions`, `extension_locked`, `archived_batch_roots`, root-only waterlines, `dust_swept_bits`,
+/// `retired_era_archives`, `pq_pool_frozen_era_roots`, multi-chunk `pq_pool` (with frontier on chunk 0
+/// only), and work cleanly even when `spent_nullifiers` is empty and on Windows file replacement.
+#[test]
+fn compact_checkpoint_preserves_index_epochs_extensions_swaps_archives_and_empty_nullifiers_c4() {
+    use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+    use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
+    use xcr_state::archival::{ArchivedBatchRoot, RetiredEraRecord};
+
+    let dir = env::temp_dir().join(format!("xcr_wal_c4_full_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: EpochId(12),
+            minted_emission: Amount::from_credits(1_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+
+    // Register three accounts in deliberately non-sorted Address order to verify `AccountIndexRegistry`
+    // IDs (0, 1, 2) are never scrambled into BTreeMap Address order after compaction + reopen.
+    let mut kps = [
+        Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x11; 32]),
+        Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x22; 32]),
+        Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x33; 32]),
+    ];
+    kps.sort_by_key(|k| k.address());
+    let [kp0, kp1, kp2] = kps;
+    let ordered_kps = [kp2, kp0, kp1];
+    for kp in &ordered_kps {
+        ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(Amount::from_credits(100).unwrap(), NO_LIMIT),
+            })
+            .unwrap();
+    }
+    let expected_index = ledger.account_index.clone();
+    assert_eq!(expected_index.get_index(&ordered_kps[0].address()), Some(0));
+    assert_eq!(expected_index.get_index(&ordered_kps[1].address()), Some(1));
+    assert_eq!(expected_index.get_index(&ordered_kps[2].address()), Some(2));
+
+    // Finalize fast transactions across distinct epochs (3, 7, 12) so `finalized_tx_order` has
+    // non-zero real epochs.
+    let tx_ep3 = Hash32::from_bytes([0xA3; 32]);
+    let tx_ep7 = Hash32::from_bytes([0xA7; 32]);
+    let tx_ep12 = Hash32::from_bytes([0xAC; 32]);
+    for (idx, (tx_id, ep)) in [(tx_ep3, 3u64), (tx_ep7, 7), (tx_ep12, 12)]
+        .into_iter()
+        .enumerate()
+    {
+        let sender = ordered_kps[idx].address();
+        ledger
+            .append(WalRecord::RecordFastFinality {
+                tx_id,
+                sender,
+                new_nonce: 1,
+                new_balance: Amount::from_credits(99).unwrap(),
+                new_daily_spent: Amount::from_credits(1).unwrap(),
+                day_index: 1,
+                recipient_stealth: Address::from_bytes([(0xD0 + idx) as u8; 32]),
+                stealth_amount: Amount::from_credits(1).unwrap(),
+                fee_worker: Amount::ZERO,
+                fee_burned: Amount::ZERO,
+                nullifier: Some(Hash32::from_bytes([(0xB0 + idx) as u8; 32])),
+                epoch: EpochId(ep),
+            })
+            .unwrap();
+    }
+    let expected_tx_order = ledger.finalized_tx_order.clone();
+    assert!(expected_tx_order.contains(&(EpochId(3), tx_ep3)));
+    assert!(expected_tx_order.contains(&(EpochId(7), tx_ep7)));
+    assert!(expected_tx_order.contains(&(EpochId(12), tx_ep12)));
+
+    // Populate extensions, extension_locked, swap_offers, archived_batch_roots, waterlines,
+    // dust_swept_bits, retired_era_archives, pq_pool_frozen_era_roots, and multi-chunk pq_pool.
+    let ext_id = Hash32::from_bytes([0xE1; 32]);
+    let ext_entry = ExtensionRegistryEntry::new(
+        ext_id,
+        0x03,
+        Hash32::from_bytes([0xE2; 32]),
+        ordered_kps[0].address(),
+        Amount::from_bits(5_000),
+    );
+    let swap_offer = AtomicSwapOffer {
+        offer_id: Hash32::from_bytes([0xF1; 32]),
+        maker_address: ordered_kps[1].address(),
+        maker_pubkey: ordered_kps[1].public_key(),
+        xcr_amount: Amount::from_bits(2_500),
+        counter_asset: "BTC".to_owned(),
+        counter_amount: "0.02".to_owned(),
+        hashlock: Hash32::from_bytes([0xF2; 32]),
+        timelock_secs: 7_200,
+        expiry_unix: 2_500_000_000,
+        signature_bytes: vec![0x42; 64],
+    };
+    let batch_root = ArchivedBatchRoot {
+        epoch: EpochId(10),
+        root: Hash32::from_bytes([0xC1; 32]),
+        leaf_count: 5,
+        total_archived_bits: 12_345,
+    };
+    let retired_era = RetiredEraRecord {
+        era: 0,
+        frozen_note_root: Hash32::from_bytes([0xC2; 32]),
+        retired_at_epoch: 4,
+        unspent_archive_root: Hash32::from_bytes([0xC3; 32]),
+        evicted_nullifier_count: 42,
+    };
+    let frozen_root = Hash32::from_bytes([0xC4; 32]);
+
+    ledger
+        .append_batch(vec![
+            WalRecord::RecordExtensionEntry { entry: ext_entry },
+            WalRecord::SetExtensionLocked {
+                extension_id: ext_id,
+                asset_id: Hash32::ZERO,
+                amount: Amount::from_bits(9_000),
+            },
+            WalRecord::UpsertSwapOffer {
+                offer: swap_offer.clone(),
+            },
+            WalRecord::RecordArchivedBatchRoot { batch: batch_root },
+            WalRecord::Archive(ArchiveRecord::StateSnapshot {
+                root_only_min_post_archive_nonce: 99,
+                root_only_archive_epoch_waterline: EpochId(10),
+                dust_swept_bits: 7_777,
+                next_archive_seq: 17,
+                retired_era_archives: vec![retired_era],
+                pq_pool_frozen_era_roots: vec![frozen_root],
+                pq_pool_era_retired_at: vec![(1, 11)],
+            }),
+        ])
+        .unwrap();
+
+    // Multi-chunk shielded pool (> 16 notes so `SnapshotPqPool` streams across 2+ chunks with
+    // `pq_pool_frontier` only attached to chunk 0).
+    let pq_notes: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 64]).collect();
+    let pq_frontier = vec![0x9Au8; 256];
+    ledger
+        .append_snapshot_nosync(WalRecord::SnapshotPqPool {
+            nullifiers: Vec::new(),
+            notes: pq_notes.clone(),
+            roots: vec![Hash32::from_bytes([0xC5; 32])],
+            frontier: pq_frontier.clone(),
+            pool_balance: Amount::from_bits(4_200),
+        })
+        .unwrap();
+    ledger.flush_wal().unwrap();
+
+    let expected_root = ledger.state_merkle_root();
+
+    // Compact checkpoint twice in a row (exercises Windows handle close/reopen too).
+    ledger.compact_checkpoint().unwrap();
+    ledger.compact_checkpoint().unwrap();
+    assert_eq!(ledger.state_merkle_root(), expected_root);
+    drop(ledger);
+
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), expected_root);
+    assert_eq!(reopened.account_index, expected_index);
+    assert_eq!(reopened.finalized_tx_order, expected_tx_order);
+    assert_eq!(reopened.extensions.get(&ext_id), Some(&ext_entry));
+    assert_eq!(
+        reopened.extension_locked.get(&(ext_id, Hash32::ZERO)),
+        Some(&Amount::from_bits(9_000))
+    );
+    assert_eq!(
+        reopened.swap_offers.get(&swap_offer.offer_id),
+        Some(&swap_offer)
+    );
+    assert_eq!(
+        reopened.archived_batch_roots.get(&batch_root.root),
+        Some(&batch_root)
+    );
+    assert_eq!(reopened.root_only_min_post_archive_nonce, 99);
+    assert_eq!(reopened.root_only_archive_epoch_waterline, EpochId(10));
+    assert_eq!(reopened.dust_swept_bits, 7_777);
+    assert_eq!(reopened.next_archive_seq, 17);
+    assert_eq!(reopened.retired_era_archives.get(&0), Some(&retired_era));
+    assert!(reopened.pq_pool_frozen_era_roots.contains(&frozen_root));
+    assert_eq!(reopened.pq_pool_era_retired_at.get(&1), Some(&11));
+    assert_eq!(reopened.pq_pool_notes, pq_notes);
+    assert_eq!(reopened.pq_pool_frontier, pq_frontier);
+    assert_eq!(reopened.pq_pool_balance, Amount::from_bits(4_200));
+
+    // Verify `import_synced_state_ordered` preserves exact AccountIndexRegistry & finalized_tx_order.
+    let imported_wal = dir.join("imported.wal");
+    let mut synced = PersistentLedger::open(&imported_wal).unwrap();
+    let addr_order: Vec<Address> = ordered_kps.iter().map(Keypair::address).collect();
+    synced
+        .import_synced_state_ordered(
+            reopened.latest_epoch,
+            reopened.circulating_supply,
+            reopened.total_burned,
+            reopened.accounts.clone(),
+            &addr_order,
+            reopened.stealth_utxos.clone(),
+            reopened
+                .spent_nullifiers
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            reopened
+                .finalized_txs
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            Some(&reopened.finalized_tx_order.iter().copied().collect()),
+        )
+        .unwrap();
+    assert_eq!(synced.account_index, expected_index);
+    assert_eq!(synced.finalized_tx_order, expected_tx_order);
+    drop(synced);
+    drop(reopened);
+
+    // Empty `spent_nullifiers` ledger with `pq_pool`, `extensions`, `swap_offers`, `retired_era_archives`:
+    // `compact_checkpoint` MUST NOT skip any of them when `spent_nullifiers` is empty!
+    let empty_nf_wal = dir.join("empty_nf.wal");
+    let mut empty_nf = PersistentLedger::open(&empty_nf_wal).unwrap();
+    empty_nf
+        .append_batch(vec![
+            WalRecord::RecordExtensionEntry { entry: ext_entry },
+            WalRecord::SetExtensionLocked {
+                extension_id: ext_id,
+                asset_id: Hash32::ZERO,
+                amount: Amount::from_bits(1_111),
+            },
+            WalRecord::UpsertSwapOffer {
+                offer: swap_offer.clone(),
+            },
+            WalRecord::Archive(ArchiveRecord::StateSnapshot {
+                root_only_min_post_archive_nonce: 5,
+                root_only_archive_epoch_waterline: EpochId(2),
+                dust_swept_bits: 333,
+                next_archive_seq: 4,
+                retired_era_archives: vec![retired_era],
+                pq_pool_frozen_era_roots: vec![frozen_root],
+                pq_pool_era_retired_at: Vec::new(),
+            }),
+        ])
+        .unwrap();
+    empty_nf
+        .append_snapshot_nosync(WalRecord::SnapshotPqPool {
+            nullifiers: Vec::new(),
+            notes: vec![vec![0x55; 32]],
+            roots: vec![Hash32::from_bytes([0xC6; 32])],
+            frontier: pq_frontier.clone(),
+            pool_balance: Amount::from_bits(800),
+        })
+        .unwrap();
+    empty_nf.flush_wal().unwrap();
+    assert!(empty_nf.spent_nullifiers.is_empty());
+    let empty_nf_root = empty_nf.state_merkle_root();
+    empty_nf.compact_checkpoint().unwrap();
+    drop(empty_nf);
+
+    let empty_nf_reopened = PersistentLedger::open(&empty_nf_wal).unwrap();
+    assert_eq!(empty_nf_reopened.state_merkle_root(), empty_nf_root);
+    assert_eq!(empty_nf_reopened.pq_pool_frontier, pq_frontier);
+    assert_eq!(empty_nf_reopened.pq_pool_balance, Amount::from_bits(800));
+    assert_eq!(empty_nf_reopened.extensions.get(&ext_id), Some(&ext_entry));
+    assert_eq!(
+        empty_nf_reopened.swap_offers.get(&swap_offer.offer_id),
+        Some(&swap_offer)
+    );
+    assert_eq!(
+        empty_nf_reopened.retired_era_archives.get(&0),
+        Some(&retired_era)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression lock for `WAL Audit C-7`: when `walk_wal` verifies the WAL cleanly, a corrupt or
+/// stale `.parity` sidecar must NOT hard-fail startup; `PersistentLedger::open` recovers cleanly
+/// and rebuilds a fresh valid `.parity` sidecar.
+#[test]
+fn open_rebuilds_stale_or_corrupt_parity_sidecar_when_wal_is_intact_c7() {
+    let dir = env::temp_dir().join(format!("xcr_wal_c7_stale_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    for i in 1..=200u64 {
+        let (_, rec) = account_record((i % 250 + 1) as u8, i);
+        ledger.append_nosync(rec).unwrap();
+    }
+    ledger.flush_wal().unwrap();
+    let expected_root = ledger.state_merkle_root();
+    let wal_len = fs::metadata(&wal).unwrap().len();
+    assert!(wal_len > 3 * SCRUB_SECTOR_BYTES as u64);
+    drop(ledger);
+
+    // Case 1: corrupt `.parity` header/garbage -> open succeeds and rebuilds valid parity.
+    let sidecar = parity_sidecar_path(&wal);
+    fs::write(&sidecar, b"GARBAGE_PARITY_DATA").unwrap();
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), expected_root);
+    drop(reopened);
+    assert_eq!(verify_and_heal_wal_file(&wal).unwrap(), 0);
+
+    // Case 2: valid `.parity` belonging to a DIFFERENT file of the exact same byte length
+    // (differing in > 2 sectors!) -> open STILL succeeds and rebuilds valid parity for `wal`.
+    let other = dir.join("other.wal");
+    fs::write(&other, vec![0xCCu8; wal_len as usize]).unwrap();
+    write_wal_parity_sidecar(&other).unwrap();
+    fs::copy(parity_sidecar_path(&other), &sidecar).unwrap();
+
+    let reopened2 = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened2.state_merkle_root(), expected_root);
+    drop(reopened2);
+    assert_eq!(verify_and_heal_wal_file(&wal).unwrap(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression lock for `WAL Audit C-1` & `H-5`: `commit_group` rolls back in-memory state and
+/// `next_seq` bit-for-bit via `LedgerUndoLog` when disk commit fails, and `rollback_group` cleanly
+/// reverts an uncommitted group.
+#[test]
+fn commit_group_failure_and_rollback_restore_exact_state_via_undo_log_c1_h5() {
+    let dir = env::temp_dir().join(format!("xcr_wal_h5_group_rb_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+
+    let (a, rec_a) = account_record(0x31, 100);
+    let (b, rec_b) = account_record(0x32, 200);
+    let (c, rec_c) = account_record(0x33, 300);
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    ledger.append(rec_a).unwrap();
+    let root_before = ledger.state_merkle_root();
+    let seq_before = ledger.record_count();
+
+    // 1. Explicit `rollback_group` restores state bit-for-bit.
+    ledger.begin_group();
+    ledger.append(rec_b.clone()).unwrap();
+    ledger.append(rec_c.clone()).unwrap();
+    assert!(ledger.accounts.contains_key(&b) && ledger.accounts.contains_key(&c));
+    assert_ne!(ledger.state_merkle_root(), root_before);
+    ledger.rollback_group();
+    assert!(!ledger.accounts.contains_key(&b) && !ledger.accounts.contains_key(&c));
+    assert_eq!(ledger.state_merkle_root(), root_before);
+    assert_eq!(ledger.record_count(), seq_before);
+
+    // 2. Disk failure during multi-frame `commit_group` (directory blocking `.pending` path)
+    // rolls back in-memory state and `next_seq` bit-for-bit!
+    let pending = crate::ledger::group_pending_path(&wal);
+    fs::create_dir(&pending).unwrap();
+    ledger.begin_group();
+    ledger.append(rec_b.clone()).unwrap();
+    ledger.append(rec_c.clone()).unwrap();
+    assert!(ledger.commit_group().is_err());
+    assert!(!ledger.accounts.contains_key(&b) && !ledger.accounts.contains_key(&c));
+    assert_eq!(ledger.state_merkle_root(), root_before);
+    assert_eq!(ledger.record_count(), seq_before);
+    fs::remove_dir(&pending).unwrap();
+
+    // 3. Single-frame group commits cleanly in one `sync_data()` without creating `.pending`, and
+    // a subsequent reopen matches exact state.
+    ledger.begin_group();
+    ledger.append(rec_b).unwrap();
+    ledger.commit_group().unwrap();
+    assert!(!pending.exists());
+    assert!(ledger.accounts.contains_key(&a) && ledger.accounts.contains_key(&b));
+    let root_after = ledger.state_merkle_root();
+    drop(ledger);
+
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), root_after);
+    assert!(reopened.accounts.contains_key(&a) && reopened.accounts.contains_key(&b));
+    assert!(!reopened.accounts.contains_key(&c));
     let _ = fs::remove_dir_all(&dir);
 }

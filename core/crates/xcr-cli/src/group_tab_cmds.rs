@@ -49,7 +49,7 @@ use xcr_cli::load_wallet_seed;
 use xcr_primitives::Amount;
 use xcr_sdk::group_tabs::{Group, Recorded, SettlementMethod, SignedExpense};
 
-use super::{CliOpts, fail};
+use super::{CliOpts, clean_term, fail};
 
 fn open(opts: &CliOpts) -> ([u8; 32], std::path::PathBuf) {
     let seed = load_wallet_seed(&opts.wallet_path)
@@ -94,19 +94,19 @@ fn signed_amount(net_bits: i128) -> String {
         n if n > 0 => "+",
         _ => "-",
     };
-    match u64::try_from(net_bits.unsigned_abs()) {
-        Ok(bits) => format!("{sign}{}", Amount::from_bits(bits).format_display()),
-        Err(_) => format!("{sign}{} bits", net_bits.unsigned_abs()),
-    }
+    format!(
+        "{sign}{}",
+        Amount::from_bits(net_bits.unsigned_abs()).format_display()
+    )
 }
 
 fn print_group(group: &Group) {
-    println!("Group          : {}", group.name);
+    println!("Group          : {}", clean_term(&group.name));
     println!("Group ID       : {}", group.id);
     for m in group.members() {
         println!(
             "Member         : {} ({})",
-            m.name,
+            clean_term(&m.name),
             xcr_sdk::hex_encode(m.address.as_bytes())
         );
     }
@@ -167,7 +167,7 @@ pub(crate) fn cmd_group_tab_list(opts: &CliOpts) {
         println!(
             "{}  {} ({} members): {}",
             &group.id.to_hex()[..12],
-            group.name,
+            clean_term(&group.name),
             group.members().len(),
             signed_amount(net)
         );
@@ -212,7 +212,10 @@ fn print_waiting(opts: &CliOpts, seed: &[u8; 32], entry: &SignedExpense) {
     };
     let missing = entry.missing_signers().unwrap_or_default();
     if !missing.is_empty() {
-        let names: Vec<String> = missing.iter().map(|a| view.group.label(a)).collect();
+        let names: Vec<String> = missing
+            .iter()
+            .map(|a| clean_term(&view.group.label(a)))
+            .collect();
         println!("Waiting for    : {}", names.join(", "));
     }
 }
@@ -229,7 +232,10 @@ fn print_imported(
         match result {
             Ok(Imported::Roster {
                 name, new_members, ..
-            }) => println!("Roster         : {name}, {new_members} new member(s)"),
+            }) => println!(
+                "Roster         : {}, {new_members} new member(s)",
+                clean_term(name)
+            ),
             Ok(Imported::Entry {
                 group,
                 entry,
@@ -244,7 +250,10 @@ fn print_imported(
                     (Recorded::Unchanged, false) => "already here, still waiting for signatures",
                     (_, false) => "waiting for signatures",
                 };
-                println!("Entry          : {entry} ({state}) {summary}");
+                println!(
+                    "Entry          : {entry} ({state}) {}",
+                    clean_term(&summary)
+                );
                 if let Some(c) = countersignature {
                     println!("Signed         : {entry}");
                     to_send.push(c.to_code());
@@ -267,7 +276,7 @@ fn print_imported(
             }
             Err(e) => {
                 refused += 1;
-                println!("Refused        : {e}");
+                println!("Refused        : {}", clean_term(&e.to_string()));
             }
         }
     }
@@ -319,14 +328,14 @@ pub(crate) fn cmd_group_tab_export(opts: &CliOpts) {
 }
 
 fn print_view(view: &TabView) {
-    println!("Group          : {}", view.group.name);
+    println!("Group          : {}", clean_term(&view.group.name));
     println!("Group ID       : {}", view.group.id);
     println!("Entries        : {}", view.entries);
     for b in &view.balances {
         let you = if b.member == view.me { " (you)" } else { "" };
         println!(
             "Balance        : {}{you} {}",
-            view.group.label(&b.member),
+            clean_term(&view.group.label(&b.member)),
             signed_amount(b.net_bits)
         );
     }
@@ -336,8 +345,8 @@ fn print_view(view: &TabView) {
     for t in &view.plan.transfers {
         println!(
             "To settle      : {} pays {} {}",
-            view.group.label(&t.from),
-            view.group.label(&t.to),
+            clean_term(&view.group.label(&t.from)),
+            clean_term(&view.group.label(&t.to)),
             t.amount.format_display()
         );
     }
@@ -347,11 +356,15 @@ fn print_view(view: &TabView) {
         );
     }
     for p in &view.pending {
-        let names: Vec<String> = p.missing.iter().map(|a| view.group.label(a)).collect();
+        let names: Vec<String> = p
+            .missing
+            .iter()
+            .map(|a| clean_term(&view.group.label(a)))
+            .collect();
         println!(
             "Not counted yet: {} {} (waiting for {})",
             &p.entry.id().to_hex()[..12],
-            p.summary,
+            clean_term(&p.summary),
             names.join(", ")
         );
     }
@@ -379,7 +392,10 @@ pub(crate) fn cmd_group_tab_settle(opts: &CliOpts) {
             println!("Already paid   : waiting for the recipient to confirm; nothing was sent");
             let codes: Vec<String> = records.iter().map(SignedExpense::to_code).collect();
             for r in &records {
-                println!("Payment        : {}", describe_entry(&view.group, r));
+                println!(
+                    "Payment        : {}",
+                    clean_term(&describe_entry(&view.group, r))
+                );
             }
             emit(opts, "Entry", &codes);
         }
@@ -391,7 +407,7 @@ pub(crate) fn cmd_group_tab_settle(opts: &CliOpts) {
                     println!(
                         "Paid           : {} to {}",
                         t.amount.format_display(),
-                        view.group.label(&t.to)
+                        clean_term(&view.group.label(&t.to))
                     );
                 }
                 println!(

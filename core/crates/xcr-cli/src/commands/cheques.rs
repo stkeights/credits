@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli check-issue`.
 pub(crate) fn cmd_check_issue(opts: &CliOpts) {
@@ -104,12 +104,12 @@ pub(crate) fn cmd_check_cash(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Check Cashed   : {accepted} ({message})");
+                println!("Check Cashed   : {accepted} ({})", clean_term(&message));
                 println!("Check ID       : {contract_id}");
                 println!("Cashed Amount  : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("check-cash failed: {e}")),
         }
     }
@@ -151,11 +151,11 @@ pub(crate) fn cmd_check_cancel(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Check Revoked  : {accepted} ({message})");
+            println!("Check Revoked  : {accepted} ({})", clean_term(&message));
             println!("Check ID       : {contract_id}");
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("check-cancel failed: {e}")),
     };
 }

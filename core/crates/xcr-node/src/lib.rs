@@ -132,6 +132,13 @@ pub fn build_light_account_proof(ledger: &PersistentLedger, address: &Address) -
     light_account_proof_reply(authenticated_root, proof)
 }
 
+fn empty_public_key() -> xcr_crypto::PublicKey {
+    xcr_crypto::PublicKey {
+        scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+        merkle_root: Hash32::ZERO,
+    }
+}
+
 fn light_account_proof_reply(
     authenticated_root: Hash32,
     proof: Option<(StateLeaf, xcr_state::RadixAccountProof)>,
@@ -149,6 +156,8 @@ fn light_account_proof_reply(
         daily_spent: leaf.map_or(Amount::ZERO, |l| l.daily_spent),
         current_day: leaf.map_or(0, |l| l.current_day),
         key_record_commitment: leaf.map_or(Hash32::ZERO, |l| l.key_record_commitment),
+        public_key: leaf.map_or_else(empty_public_key, |l| l.public_key),
+        last_touched_epoch: leaf.map_or(EpochId(0), |l| l.last_touched_epoch),
         inclusion_proof_bytes: branch,
     }
 }
@@ -169,6 +178,8 @@ fn account_inspect_result(
         daily_spent,
         current_day,
         key_record_commitment,
+        public_key,
+        last_touched_epoch,
         inclusion_proof_bytes,
     } = build_light_account_proof(ledger, &address)
     else {
@@ -184,6 +195,8 @@ fn account_inspect_result(
         daily_spent,
         current_day,
         key_record_commitment,
+        public_key,
+        last_touched_epoch,
         epoch,
         authenticated_root,
         inclusion_proof_bytes,
@@ -208,6 +221,8 @@ fn bare_inspect_result(
         daily_spent: Amount::ZERO,
         current_day: 0,
         key_record_commitment: Hash32::ZERO,
+        public_key: empty_public_key(),
+        last_touched_epoch: EpochId(0),
         epoch,
         authenticated_root: ledger.state_merkle_root(),
         inclusion_proof_bytes: Vec::new(),
@@ -365,7 +380,7 @@ mod tests {
 
     #[test]
     fn starting_grant_is_capped_and_zero_on_mainnet() {
-        let huge = Amount::from_bits(u64::MAX / 2);
+        let huge = Amount::from_bits(u128::MAX / 2);
         let cap = Amount::from_credits(MAX_TESTNET_STARTING_GRANT_XCR).unwrap();
         let small = Amount::from_credits(5).unwrap();
         assert_eq!(

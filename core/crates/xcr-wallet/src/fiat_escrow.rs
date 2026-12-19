@@ -57,7 +57,7 @@ use crate::cli_post_swap_offer_with_seed;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, domain_hash};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     AtomicSwapOffer, CredScript, CredWitnessItem, compute_claim_commitment, decode_hex_32,
     encode_witness_stack, hex_decode_array, hex_encode, random_salt16, script_vault_spend_digest,
@@ -89,7 +89,7 @@ fn now_secs() -> u64 {
 }
 
 fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 /// The default dispute mediator's key. Each trade records the mediator it was made with.
@@ -202,7 +202,7 @@ pub fn trade_limit_xcr(completed_trades: u32) -> u64 {
 /// The seller's bond for a trade, with `pct` clamped to [`BOND_PCT_RANGE`].
 pub fn seller_bond(trade: Amount, pct: u64) -> Amount {
     let pct = pct.clamp(BOND_PCT_RANGE.0, BOND_PCT_RANGE.1);
-    Amount::from_bits(((u128::from(trade.bits()) * u128::from(pct)) / 100) as u64)
+    Amount::from_bits(trade.bits().saturating_mul(u128::from(pct)) / 100)
 }
 
 /// What locking a trade takes from the seller's balance: trade, bond and fee.
@@ -264,8 +264,8 @@ pub fn decode_fiat_escrow_ticket(ticket: &str) -> Option<LocalFiatEscrow> {
     let buyer_pubkey = decode_pubkey_hex66(parts[2])?;
     let seller_pubkey = decode_pubkey_hex66(parts[3])?;
     let mediator_pubkey = decode_pubkey_hex66(parts[4])?;
-    let trade_bits = parts[5].parse::<u64>().ok()?;
-    let bond_bits = parts[6].parse::<u64>().ok()?;
+    let trade_bits = parts[5].parse::<u128>().ok()?;
+    let bond_bits = parts[6].parse::<u128>().ok()?;
     let expected = CredScript::two_of_three_escrow(buyer_pubkey, seller_pubkey, mediator_pubkey);
     if script.script_hash() != expected.script_hash() {
         return None;

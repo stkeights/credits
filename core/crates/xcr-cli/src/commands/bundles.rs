@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli bundle`.
 pub(crate) fn cmd_bundle(opts: &CliOpts) {
@@ -74,12 +74,12 @@ pub(crate) fn cmd_bundle(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("Atomic Batch   : {accepted} ({message})");
+                println!("Atomic Batch   : {accepted} ({})", clean_term(&message));
                 println!("Batch ID       : {contract_id}");
                 println!("Net XCR Debit  : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("bundle failed: {e}")),
         }
     }

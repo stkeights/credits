@@ -37,13 +37,15 @@
 //! ([`super::cli_cold_sign_offline_with_seed`] reads claim requests too), and the online device
 //! sends the signed claims.
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::{fs, io};
 
 use crate::node_rpc::rpc_call;
-use xcr_crypto::{PublicKey, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo};
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2};
+use xcr_crypto::{
+    PublicKey, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo, zeroize_bytes,
+};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3};
 use xcr_primitives::{Address, Amount};
 use xcr_sdk::{
     ColdClaim, ColdClaimReplyCollector, ColdClaimReplyProgress, ColdClaimRequest, MAX_COLD_CLAIMS,
@@ -53,7 +55,7 @@ use xcr_sdk::{
 use super::{account_key_hex, parse_watch_pubkey_hex};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::stealth::fetch_stealth_outputs;
-use crate::wallet_file::load_wallet_seed;
+use crate::wallet_file::load_wallet_seed_zeroizing;
 
 fn corrupt(what: &str) -> io::Error {
     io::Error::new(
@@ -71,9 +73,8 @@ pub fn cli_export_view_key_with_seed(seed: &[u8; 32]) -> String {
 
 /// [`cli_export_view_key_with_seed`] for the wallet at `wallet_path`.
 pub fn cli_export_view_key(wallet_path: &Path) -> io::Result<String> {
-    Ok(cli_export_view_key_with_seed(&load_wallet_seed(
-        wallet_path,
-    )?))
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    Ok(cli_export_view_key_with_seed(seed.as_bytes()))
 }
 
 /// The online device's half of a prepared claim: the request the offline device signs, the
@@ -137,11 +138,13 @@ impl ColdClaimBundle {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        fs::write(path, self.to_text())
+        xcr_sdk::owner_only::write_owner_only_file(path, self.to_text().as_bytes())
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
-        Self::from_text(&fs::read_to_string(path)?)
+        let raw = xcr_sdk::owner_only::read_owner_only_file(path)?;
+        let text = String::from_utf8(raw).map_err(|_| corrupt("non-UTF-8 claim bundle file"))?;
+        Self::from_text(&text)
     }
 }
 
@@ -169,32 +172,38 @@ pub struct ColdClaimPrepared {
 /// Scans `outputs` with the view key, in parallel for a large batch.
 fn scan_with_view_key(
     view: &xcr_crypto::StealthViewKey,
-    outputs: &[StealthOutputRecordV2],
+    outputs: &[StealthOutputRecordV3],
 ) -> Vec<(FoundColdPayment, [u8; 32])> {
-    let scan = |slice: &[StealthOutputRecordV2]| -> Vec<(FoundColdPayment, [u8; 32])> {
+    let scan = |slice: &[StealthOutputRecordV3]| -> Vec<(FoundColdPayment, [u8; 32])> {
         slice
             .iter()
-            .filter_map(|(one_time_address, amount, eph, view_tag, memo, kem_ct)| {
-                let candidate = StealthOutput {
-                    ephemeral_pub: *eph,
-                    kem_ciphertext: kem_ct.clone(),
-                    view_tag: *view_tag,
-                    one_time_address: *one_time_address,
-                };
-                let (stealth_tweak, memo_key) = view.scan_and_open_with_memo_key(&candidate)?;
-                // Older outputs used the retired cipher: read-only legacy fallback.
-                let memo = open_stealth_memo(&memo_key, memo)
-                    .or_else(|| open_legacy_stealth_memo_v1(&memo_key, memo))
-                    .or_else(|| open_legacy_stealth_memo_v1(&stealth_tweak, memo));
-                Some((
-                    FoundColdPayment {
+            .filter_map(
+                |(one_time_address, amount, eph, view_tag, memo, kem_ct, janus_tag, out_ct)| {
+                    let candidate = StealthOutput {
+                        ephemeral_pub: *eph,
+                        kem_ciphertext: kem_ct.clone(),
+                        view_tag: *view_tag,
+                        janus_tag: *janus_tag,
+                        out_ciphertext: out_ct.clone(),
                         one_time_address: *one_time_address,
-                        amount: *amount,
-                        memo,
-                    },
-                    stealth_tweak,
-                ))
-            })
+                    };
+                    let (stealth_tweak, mut memo_key) =
+                        view.scan_and_open_with_memo_key(&candidate)?;
+                    // Older outputs used the retired cipher: read-only legacy fallback.
+                    let memo = open_stealth_memo(&memo_key, memo)
+                        .or_else(|| open_legacy_stealth_memo_v1(&memo_key, memo))
+                        .or_else(|| open_legacy_stealth_memo_v1(&stealth_tweak, memo));
+                    zeroize_bytes(&mut memo_key);
+                    Some((
+                        FoundColdPayment {
+                            one_time_address: *one_time_address,
+                            amount: *amount,
+                            memo,
+                        },
+                        stealth_tweak,
+                    ))
+                },
+            )
             .collect()
     };
     if outputs.len() < 128 {
@@ -239,7 +248,7 @@ pub fn cold_claim_prepare(
         )
     })?;
     let outputs = fetch_stealth_outputs(node_addr)?;
-    let hits = scan_with_view_key(&view, &outputs);
+    let mut hits = scan_with_view_key(&view, &outputs);
     let claims: Vec<ColdClaim> = hits
         .iter()
         .take(MAX_COLD_CLAIMS)
@@ -249,6 +258,9 @@ pub fn cold_claim_prepare(
             amount: p.amount,
         })
         .collect();
+    for (_, tweak) in &mut hits {
+        zeroize_bytes(tweak);
+    }
     let bundle = if claims.is_empty() {
         None
     } else {
@@ -256,7 +268,7 @@ pub fn cold_claim_prepare(
             request: ColdClaimRequest::new(account_key.to_address(), claims)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
             account_key,
-            spend_pub: view.spend_pub(),
+            spend_pub: view.meta_address().spend_schnorr_pk,
         })
     };
     Ok(ColdClaimPrepared {

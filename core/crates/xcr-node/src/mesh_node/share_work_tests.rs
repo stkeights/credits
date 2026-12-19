@@ -55,6 +55,8 @@ fn earn_only_share(seed: &Hash32, author: Address) -> ComputeShare {
         verified_weight: xcr_ponc::canonical_cpu_share_weight(&digest, 3),
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0; 32],
+        shard_id: 0,
     }
 }
 
@@ -143,6 +145,8 @@ fn stateless_q8_difficulty_scaling() {
         verified_weight: 100,
         signal_bits: 0,
         reward: None,
+        vrf_anchor: [0; 32],
+        shard_id: 0,
     };
     let crowded: Vec<(ComputeShare, PublicKey, PublicKey)> = (0..220)
         .map(|_| {

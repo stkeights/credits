@@ -69,7 +69,8 @@ use xcr_cli::community::{
 };
 use xcr_cli::{WalletFile, cli_sidecar_path, load_wallet_seed};
 
-use crate::passphrase_input::PassphraseInput;
+use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
+use crate::{clean_term, clean_term_multiline};
 use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     CASH_LINK_DEFAULT_EXPIRY_SECS, CASH_LINK_DEFAULT_HOST, CASH_LINK_DEFAULT_KDF_ROUNDS,
@@ -93,7 +94,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
     let opts = match Opts::parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             eprintln!("Commands: {}", COMMANDS.join(", "));
             return Some(2);
         }
@@ -109,7 +110,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
     Some(match res {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean_term_multiline(&e));
             1
         }
     })
@@ -123,11 +124,11 @@ struct Opts {
     wallet_file: Option<WalletFile>,
     password_stdin: bool,
     amount: Option<Amount>,
-    pin: Option<String>,
+    pin: Option<ZeroizingString>,
     expires_in: u64,
     host: String,
     rounds: u8,
-    link: String,
+    link: ZeroizingString,
     claim_id: String,
 }
 
@@ -143,7 +144,7 @@ impl Opts {
             expires_in: CASH_LINK_DEFAULT_EXPIRY_SECS,
             host: CASH_LINK_DEFAULT_HOST.to_owned(),
             rounds: CASH_LINK_DEFAULT_KDF_ROUNDS,
-            link: String::new(),
+            link: ZeroizingString::default(),
             claim_id: String::new(),
         };
         let mut i = 0;
@@ -180,7 +181,7 @@ impl Opts {
                 "--amount" => {
                     o.amount = Some(parse_decimal_xcr(&v).ok_or("--amount takes XCR, e.g. 4.95")?)
                 }
-                "--pin" => o.pin = Some(v),
+                "--pin" => o.pin = Some(ZeroizingString::new(v)),
                 "--pin-file" => pin_file = Some(v),
                 "--expires-in" => {
                     o.expires_in = parse_duration(&v)
@@ -188,7 +189,7 @@ impl Opts {
                 }
                 "--host" => o.host = v,
                 "--rounds" => o.rounds = v.parse().map_err(|_| "--rounds takes a number")?,
-                "--link" => o.link = v,
+                "--link" => o.link = ZeroizingString::new(v),
                 "--claim-id" => o.claim_id = v,
                 other => return Err(format!("unknown option {other}")),
             }
@@ -208,19 +209,28 @@ impl Opts {
                         .map_err(|e| e.to_string())?,
                 );
             } else {
-                let text = fs::read_to_string(&pf).map_err(|e| format!("{pf}: {e}"))?;
-                o.pin = Some(text.trim().to_owned());
+                let raw = xcr_secrets::read_owner_only_file(Path::new(&pf))
+                    .map_err(|e| format!("{pf}: {e}"))?;
+                let secret = ZeroizingBytes::from_vec(raw)
+                    .into_zeroizing_string()
+                    .map_err(|e| format!("{pf}: {e}"))?;
+                o.pin = Some(secret.trimmed_owned());
             }
-        } else if o.pin.as_deref() == Some("-") {
-            o.pin = Some(
-                input
-                    .resolve_secret_arg("--pin", "-")
-                    .map_err(|e| e.to_string())?,
-            );
+        } else if let Some(ref raw_pin) = o.pin {
+            if raw_pin.as_str() == "-" || raw_pin.as_str().starts_with('@') {
+                let resolved = input
+                    .resolve_secret_arg("--pin", raw_pin.as_str())
+                    .map_err(|e| e.to_string())?;
+                o.pin = Some(resolved);
+            } else if !raw_pin.is_empty() {
+                eprintln!(
+                    "warning: passing --pin directly on the command line exposes secrets in process listings; prefer `--pin -` (stdin), `--pin @<owner-only-file>`, or `--pin-file <owner-only-file>`."
+                );
+            }
         }
-        if o.link == "-" {
+        if o.link.as_str() == "-" || o.link.as_str().starts_with('@') {
             o.link = input
-                .resolve_secret_arg("--link", "-")
+                .resolve_secret_arg("--link", o.link.as_str())
                 .map_err(|e| e.to_string())?;
         }
         Ok(o)
@@ -460,7 +470,7 @@ fn take_back(o: &Opts) -> Result<(), String> {
             ),
             Err(why) => {
                 failed += 1;
-                eprintln!("{}: {why}", v.record.claim_id);
+                eprintln!("{}: {}", v.record.claim_id, clean_term(&why));
             }
         }
     }

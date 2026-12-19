@@ -142,7 +142,7 @@ fn account(addr: Address, node: SocketAddr) -> Option<Amount> {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -165,7 +165,7 @@ fn cash_links_on_a_real_daemon() {
     fs::create_dir_all(&dir).unwrap();
     let daemon = spawn_daemon(&dir);
     let node = daemon.addr;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
     let two_fees = fee.checked_add(fee).unwrap();
 
     let (alice, _) =

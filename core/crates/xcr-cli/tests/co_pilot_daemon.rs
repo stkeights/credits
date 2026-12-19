@@ -151,7 +151,7 @@ fn balance(addr: Address, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -369,7 +369,7 @@ fn the_same_through_the_xcr_cli_binary(dir: &Path, node: SocketAddr, carol_w: &P
     assert_eq!(balance(erin, node), before.checked_add(xcr(6)).unwrap());
     // Erin is out 1 XCR to Frank, fees and note carriers, and nothing else.
     assert_eq!(balance(frank, node), f0.checked_add(xcr(1)).unwrap());
-    assert!(e0.bits() - balance(erin, node).bits() < xcr(1).bits() + 200);
+    assert!(e0.bits() - balance(erin, node).bits() < xcr(1).bits() + 40 * MIN_BASE_FEE_BITS);
 }
 
 #[test]
@@ -605,9 +605,10 @@ fn the_shield_and_the_co_pilot_on_a_real_daemon() {
     // The money left Alice, but it is not Mallory's.
     assert_eq!(balance(mallory, node), m2);
     let note_cost = 2 * (NOTE_CARRIER_BITS + MIN_BASE_FEE_BITS);
+    let contract_fee_bits = MIN_BASE_FEE_BITS * 12;
     assert_eq!(
         balance(alice, node).bits(),
-        a2.bits() - xcr(6).bits() - fee().bits() - note_cost
+        a2.bits() - xcr(6).bits() - contract_fee_bits - note_cost
     );
     let pending = list_pending(&mallory, node).unwrap();
     assert_eq!(pending.len(), 1);
@@ -770,7 +771,7 @@ fn the_shield_and_the_co_pilot_on_a_real_daemon() {
     assert!(balance(alice, node) < a5);
     assert_eq!(
         a5.bits() - balance(alice, node).bits(),
-        fee().bits() + 2 * (NOTE_CARRIER_BITS + MIN_BASE_FEE_BITS)
+        contract_fee_bits + 2 * (NOTE_CARRIER_BITS + MIN_BASE_FEE_BITS)
     );
 
     the_same_through_the_xcr_cli_binary(&dir, node, &carol_w);

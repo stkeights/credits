@@ -35,9 +35,9 @@
 //! Quantum-safe shielded pool commands.
 
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli pool-keys`.
 pub(crate) fn cmd_pool_keys(opts: &CliOpts) {
@@ -77,11 +77,14 @@ pub(crate) fn cmd_pool_balance(opts: &CliOpts) {
                     };
                     println!(
                         "  note #{pos}: {} ({state}){}",
-                        Amount::from_bits(note.value).format_symbolic(),
+                        Amount::from_bits(u128::from(note.value)).format_symbolic(),
                         if note.memo.is_empty() {
                             String::new()
                         } else {
-                            format!(" memo: {}", String::from_utf8_lossy(&note.memo))
+                            format!(
+                                " memo: {}",
+                                clean_term(&String::from_utf8_lossy(&note.memo))
+                            )
                         }
                     );
                 }
@@ -131,7 +134,7 @@ pub(crate) fn cmd_pool_shield(opts: &CliOpts) {
         let Some(amount) = amount_override else {
             fail("pass --amount <XCR>");
         };
-        let fee = Amount::from_bits(500);
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let result = match cmd {
             "pool-shield" => {
                 if let Some(closed) = shield_refusal(xcr_cli::cli_network()) {
@@ -158,7 +161,7 @@ pub(crate) fn cmd_pool_shield(opts: &CliOpts) {
                 message,
                 ..
             }) => {
-                println!("{message}");
+                println!("{}", clean_term(&message));
                 if cmd != "pool-shield" {
                     println!("Tx ID: {contract_id}");
                     println!(
@@ -169,9 +172,12 @@ pub(crate) fn cmd_pool_shield(opts: &CliOpts) {
             // The node's own reason, as it gave it (for a deposit before the pool opens on this
             // network: `SHIELDED_DEPOSITS_CLOSED`).
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
-                fail(&format!("{cmd} refused: {message}"))
+                fail(&format!("{cmd} refused: {}", clean_term(&message)))
             }
-            Ok(other) => fail(&format!("{cmd} refused: {other:?}")),
+            Ok(other) => fail(&format!(
+                "{cmd} refused: {}",
+                clean_term(&format!("{other:?}"))
+            )),
             Err(e) => fail(&format!("{cmd} failed: {e}")),
         }
     }

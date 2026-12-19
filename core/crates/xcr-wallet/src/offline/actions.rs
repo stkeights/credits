@@ -73,7 +73,7 @@ impl Session<'_> {
 
     pub(super) fn accept_limit(&self) -> Amount {
         self.book.limit.unwrap_or_else(|| {
-            Amount::from_credits(DEFAULT_ACCEPT_LIMIT_CREDITS).unwrap_or(Amount::ZERO)
+            Amount::from_credits(u128::from(DEFAULT_ACCEPT_LIMIT_CREDITS)).unwrap_or(Amount::ZERO)
         })
     }
 }

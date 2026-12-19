@@ -101,6 +101,7 @@ $CoreEntries = @(
     'xcr-durable-fs = { path = "../xcr-core/crates/xcr-durable-fs" }',
     'xcr-sdk = { path = "../xcr-core/crates/xcr-sdk" }',
     'xcr-gpu-sys = { path = "../xcr-core/crates/xcr-gpu-sys" }',
+    'xcr-crypto-simd = { path = "../xcr-core/crates/xcr-crypto-simd" }',
     'xcr-node = { path = "../xcr-core/crates/xcr-node" }',
     'xcr-ledger-executor = { path = "../xcr-core/crates/xcr-ledger-executor" }',
     'xcr-self-update = { path = "../xcr-core/crates/xcr-self-update" }',

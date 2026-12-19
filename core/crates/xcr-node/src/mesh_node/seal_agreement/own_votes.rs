@@ -34,6 +34,10 @@
 
 //! This node's own part in the vote: proposing a seal, binding its ledger to one, voting, and
 //! acting on the decision.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Seal proposal construction, reserve binding, and vote-signing
+//!   transitions enforce validator safety; unilateral changes risk invalid proposals or consensus splits.
 
 use super::*;
 
@@ -86,7 +90,7 @@ impl NodeState {
                 if verified.voting_author_count() == 0 {
                     return Vec::new();
                 }
-                let settled_fees = Amount::from_bits(self.unsettled_fee_bits.max(0) as u64);
+                let settled_fees = Amount::from_bits(self.unsettled_fee_bits.max(0) as u128);
                 self.bft_dag.begin_seal(epoch);
                 let (ops, mut reserves) = self.choose_seal_ops_at(time_unix);
                 reserves.relay = relay_ref;
@@ -98,28 +102,21 @@ impl NodeState {
                     if self.pool_book.begin_seal(epoch).is_err() {
                         return Vec::new();
                     }
-                    let min_pool_fee = if self.rules.rules_at(epoch).elastic_fee_rooms {
-                        1
-                    } else {
-                        self.rules.rules_at(epoch).min_base_fee_bits
-                    };
+                    let min_pool_fee = self.rules.rules_at(epoch).effective_sealed_min_fee_bits();
                     let list =
                         self.pool_book
                             .build_list(&self.chain, epoch, &self.ledger, min_pool_fee);
                     reserves.pool = list.reference();
                     if !list.is_empty() {
-                        broadcast_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            None,
-                            &P2pMessage::SealPoolSpends {
-                                spends: list.spends.clone(),
-                                releases: list.releases.clone(),
-                            },
-                        );
+                        let pool_msg = P2pMessage::SealPoolSpends {
+                            spends: list.spends.clone(),
+                            releases: list.releases.clone(),
+                        };
+                        self.broadcast_to_committee(None, &pool_msg);
                         self.pool_book.keep_list(list);
                     }
                 }
+                let relay_ctx = self.build_relay_seal_context(epoch, &verified, &reserves);
                 let (header, next_committee) = header_of(
                     &self.seal_place(),
                     time_unix,
@@ -128,6 +125,7 @@ impl NodeState {
                     settled_fees,
                     &shares,
                     &verified,
+                    relay_ctx.as_ref(),
                 );
                 Some((
                     time_unix,
@@ -213,7 +211,7 @@ impl NodeState {
         }
         state.relayed.insert((round, id));
         let actions = state.engine.on_proposal(proposal, true);
-        broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &message);
+        self.broadcast_to_committee(None, &message);
         actions
     }
 
@@ -347,12 +345,7 @@ impl NodeState {
             reported_unix,
             wide_state_commitment,
         };
-        broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
-            None,
-            &P2pMessage::seal_vote(vote.clone()),
-        );
+        self.broadcast_to_committee(None, &P2pMessage::seal_vote(vote.clone()));
         self.seal
             .round
             .as_mut()

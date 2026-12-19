@@ -69,6 +69,14 @@ const ROSTER_W2: u64 = 40;
 const ROSTER_W5: u64 = 6;
 const ROSTER_TOTAL_W: u64 = ROSTER_W0 + ROSTER_W1 + ROSTER_W2 + ROSTER_W5;
 const ROSTER_HALF_TOTAL: u64 = ROSTER_TOTAL_W / 2;
+const ROSTER_W0_HALF_U128: u128 = (ROSTER_W0 / 2) as u128;
+const ROSTER_W1_HALF_U128: u128 = (ROSTER_W1 / 2) as u128;
+const ROSTER_W2_HALF_U128: u128 = (ROSTER_W2 / 2) as u128;
+const ROSTER_W5_HALF_U128: u128 = (ROSTER_W5 / 2) as u128;
+const ROSTER_HALF_TOTAL_U128: u128 = ROSTER_HALF_TOTAL as u128;
+const ENDURANCE_DECAY_U128: u128 = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS as u128;
+const FEE_WORKER_BPS_U128: u128 = FEE_WORKER_SHARE_BPS as u128;
+const FEE_ENDURANCE_BPS_U128: u128 = FEE_ENDURANCE_SHARE_BPS as u128;
 
 /// Economic and adversarial regimes exercised across the 1,000-year forwarding simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +116,7 @@ impl ForwardingRegime {
     }
 
     #[inline]
-    fn demand_bits(self, year: u64) -> u64 {
+    fn demand_bits(self, year: u64) -> u128 {
         match self {
             Self::SteadyHealthy => BITS_PER_CREDIT,
             Self::SuddenCollapse => {
@@ -211,8 +219,8 @@ pub struct ForwardingYearRow {
     pub total_burned_bits: u128,
     pub work_paid_bits: u128,
     pub forwarding_paid_bits: u128,
-    pub sep_balance_bits: u64,
-    pub circulating_bits: u64,
+    pub sep_balance_bits: u128,
+    pub circulating_bits: u128,
     pub trailing_fee_ems_bits: u128,
     pub year_work_paid_bits: u128,
     pub year_forwarding_paid_bits: u128,
@@ -248,8 +256,8 @@ pub struct ForwardingSimSummary {
     pub total_burned_bits: u128,
     pub work_paid_bits: u128,
     pub forwarding_paid_bits: u128,
-    pub sep_balance_bits: u64,
-    pub circulating_bits: u64,
+    pub sep_balance_bits: u128,
+    pub circulating_bits: u128,
     pub min_phi_bps: u16,
     pub max_phi_bps: u16,
     pub max_daily_phi_delta_bps: u16,
@@ -282,7 +290,7 @@ fn default_sybil_roster_credits() -> [u128; ROSTER_LEN] {
 }
 
 /// Runs `regime` for `years` Mainnet years (`years * 365` days = `years * 525,600` epochs),
-/// checking bit-exact monetary conservation, `u64` non-overflow, and thermostat bounds on every
+/// checking bit-exact monetary conservation, `u128` non-overflow, and thermostat bounds on every
 /// single epoch and day.
 pub fn run_forwarding_sim(
     regime: ForwardingRegime,
@@ -295,16 +303,48 @@ pub fn run_forwarding_sim(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn mul_div_floor_wide(a: u128, b: u128, c: u128) -> u128 {
+    let mask = 0xffff_ffff_ffff_ffffu128;
+    let (a_lo, a_hi) = (a & mask, a >> 64);
+    let (b_lo, b_hi) = (b & mask, b >> 64);
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+    let (mid, carry1) = lh.overflowing_add(hl);
+    let (lo, carry2) = ll.overflowing_add(mid << 64);
+    let hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
+    if hi >= c {
+        return u128::MAX;
+    }
+    let mut rem = hi;
+    let mut q = 0u128;
+    for i in (0..128u32).rev() {
+        let bit = (lo >> i) & 1;
+        let overflow = rem >> 127;
+        let next_rem = (rem << 1) | bit;
+        if overflow != 0 || next_rem >= c {
+            rem = next_rem.wrapping_sub(c);
+            q |= 1u128 << i;
+        } else {
+            rem = next_rem;
+        }
+    }
+    q
+}
+
 /// Bit-exact inlined mirror of `FeeSplit::compute_with_supply_line(..., unreplenished_archived = 0)`
 /// compiled at `opt-level = 3` inside `xcr-sim` (cross-checked bit-for-bit against the real
 /// `FeeSplit::compute_with_supply_line` on epoch 0 of every single day = 365,000 times/regime).
 #[inline(always)]
-fn supply_line_burn_u64(
-    nominal_burn: u64,
-    offset: u64,
-    live_supply_bits: u64,
-    trailing_fee_ems_bits: u64,
-) -> u64 {
+fn supply_line_burn_u128(
+    nominal_burn: u128,
+    offset: u128,
+    live_supply_bits: u128,
+    trailing_fee_ems_bits: u128,
+) -> u128 {
     if nominal_burn == offset || live_supply_bits == 0 || live_supply_bits <= trailing_fee_ems_bits
     {
         return offset;
@@ -318,26 +358,30 @@ fn supply_line_burn_u64(
             prod / live_supply_bits
         }
     } else {
-        (u128::from(excess) * u128::from(diff) / u128::from(live_supply_bits)) as u64
+        mul_div_floor_wide(excess, diff, live_supply_bits)
     };
     offset + extra
 }
 
 #[inline(always)]
-fn fee_split_supply_line_u64(
-    fee_bits: u64,
-    emission_bits: u64,
-    live_supply_bits: u64,
-    trailing_fee_ems_bits: u64,
-) -> (u64, u64, u64, u64) {
+fn fee_split_supply_line_u128(
+    fee_bits: u128,
+    emission_bits: u128,
+    live_supply_bits: u128,
+    trailing_fee_ems_bits: u128,
+) -> (u128, u128, u128, u128) {
     if fee_bits == 0 {
         return (0, 0, 0, 0);
     }
-    let worker_bits = (fee_bits * FEE_WORKER_SHARE_BPS) / 10_000;
-    let endurance_bits = (fee_bits * FEE_ENDURANCE_SHARE_BPS) / 10_000;
+    let mut worker_bits = (fee_bits * FEE_WORKER_BPS_U128) / 10_000;
+    let mut endurance_bits = (fee_bits * FEE_ENDURANCE_BPS_U128) / 10_000;
+    if worker_bits == 0 {
+        worker_bits = 1;
+        endurance_bits = 0;
+    }
     let nominal_burn = fee_bits - worker_bits - endurance_bits;
     let offset = nominal_burn.min(emission_bits);
-    let burned_bits = supply_line_burn_u64(
+    let burned_bits = supply_line_burn_u128(
         nominal_burn,
         offset,
         live_supply_bits,
@@ -348,18 +392,18 @@ fn fee_split_supply_line_u64(
 }
 
 #[inline(always)]
-fn split_pools_u64(distributable_bits: u64, phi_bps: u16) -> (u64, u64) {
-    let phi = u64::from(phi_bps.min(PHI_HARD_CAP_BPS));
+fn split_pools_u128(distributable_bits: u128, phi_bps: u16) -> (u128, u128) {
+    let phi = u128::from(phi_bps.min(PHI_HARD_CAP_BPS));
     let fwd = (distributable_bits * phi) / 10_000;
     (fwd, distributable_bits - fwd)
 }
 
 #[inline(always)]
-fn split_roster_u64(fwd_bits: u64) -> ([u64; ROSTER_LEN], u64) {
-    let p0 = (fwd_bits * (ROSTER_W0 / 2)) / ROSTER_HALF_TOTAL;
-    let p1 = (fwd_bits * (ROSTER_W1 / 2)) / ROSTER_HALF_TOTAL;
-    let p2 = (fwd_bits * (ROSTER_W2 / 2)) / ROSTER_HALF_TOTAL;
-    let p5 = (fwd_bits * (ROSTER_W5 / 2)) / ROSTER_HALF_TOTAL;
+fn split_roster_u128(fwd_bits: u128) -> ([u128; ROSTER_LEN], u128) {
+    let p0 = (fwd_bits * ROSTER_W0_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+    let p1 = (fwd_bits * ROSTER_W1_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+    let p2 = (fwd_bits * ROSTER_W2_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+    let p5 = (fwd_bits * ROSTER_W5_HALF_U128) / ROSTER_HALF_TOTAL_U128;
     let rem = fwd_bits - (p0 + p1 + p2 + p5);
     ([p0, p1, p2, 0, 0, p5], rem)
 }
@@ -370,13 +414,13 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
 ) -> Result<ForwardingSimSummary, Violation> {
     let mut phi = ForwardingPhi::genesis();
     let mut sep = SecurityEndurancePool::new();
-    let mut circulating: u64 = 0;
+    let mut circulating: u128 = 0;
     let mut total_minted: u128 = 0;
     let mut total_fees: u128 = 0;
     let mut total_burned: u128 = 0;
     let mut work_paid: u128 = 0;
     let mut forwarding_paid: u128 = 0;
-    let mut trailing_fee_ems: u64 = 0;
+    let mut trailing_fee_ems: u128 = 0;
     let mut supply_line_diverted_epochs: u64 = 0;
     let mut total_burn_diverted_to_sep: u128 = 0;
     let mut daily_protocol_cross_checks: u64 = 0;
@@ -413,10 +457,10 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
         // Safe threshold guaranteeing `circulating >= demand_x1000` for all 1,439 remaining epochs
         // of the day (since circulating can drop by at most `demand` per epoch).
         let day_uncapped_threshold =
-            demand_x1000.saturating_add(demand.saturating_mul(EPOCHS_PER_DAY));
+            demand_x1000.saturating_add(demand.saturating_mul(u128::from(EPOCHS_PER_DAY)));
         // Precompute year-invariant base fee split when `circulating >= 1,000 * demand`:
-        let demand_worker_fee = (demand * FEE_WORKER_SHARE_BPS) / 10_000;
-        let demand_endurance_base = (demand * FEE_ENDURANCE_SHARE_BPS) / 10_000;
+        let demand_worker_fee = (demand * FEE_WORKER_BPS_U128) / 10_000;
+        let demand_endurance_base = (demand * FEE_ENDURANCE_BPS_U128) / 10_000;
         let demand_nominal_burn = demand - demand_worker_fee - demand_endurance_base;
         let demand_offset = demand_nominal_burn.min(emission);
         let base_distributable = emission + demand_worker_fee;
@@ -426,19 +470,15 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
 
         for day_of_year in 0..DAYS_PER_YEAR {
             let active_phi_bps = phi.phi_bps;
-            let active_phi_u64 = u64::from(active_phi_bps.min(PHI_HARD_CAP_BPS));
+            let active_phi_u128 = u128::from(active_phi_bps.min(PHI_HARD_CAP_BPS));
 
             // ----------------------------------------------------------------------------------
             // Epoch 0 of each day (365,000 times per 1,000-year regime):
             // Invoke the canonical protocol functions directly AND verify bit-for-bit equality
             // against the fast register-only helper used for epochs 1..1,440 of the day.
             // ----------------------------------------------------------------------------------
-            let mut live_supply: u64 =
-                u64::try_from(total_minted - total_burned).map_err(|_| Violation {
-                    epoch,
-                    what: "live supply overflowed u64".to_owned(),
-                })?;
-            let mut sep_bal: u64;
+            let mut live_supply: u128 = total_minted - total_burned;
+            let mut sep_bal: u128;
             {
                 let fee_bits = if circulating >= demand_x1000 {
                     demand
@@ -448,12 +488,12 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                 let (proto_split, relief_used) = FeeSplit::compute_with_supply_line(
                     Amount::from_bits(fee_bits),
                     Amount::from_bits(emission),
-                    u128::from(live_supply),
-                    u128::from(trailing_fee_ems),
+                    live_supply,
+                    trailing_fee_ems,
                     0,
                 );
                 let (fast_w, fast_e, fast_b, nominal_burn) =
-                    fee_split_supply_line_u64(fee_bits, emission, live_supply, trailing_fee_ems);
+                    fee_split_supply_line_u128(fee_bits, emission, live_supply, trailing_fee_ems);
                 if relief_used != 0
                     || proto_split.worker_reward.bits() != fast_w
                     || proto_split.endurance_deposit.bits() != fast_e
@@ -474,21 +514,18 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                 }
                 if fast_b < nominal_burn {
                     supply_line_diverted_epochs += 1;
-                    total_burn_diverted_to_sep += u128::from(nominal_burn - fast_b);
+                    total_burn_diverted_to_sep += nominal_burn - fast_b;
                 }
 
-                let proto_ems = next_trailing_fee_ems_bits(
-                    u128::from(trailing_fee_ems),
-                    Amount::from_bits(fee_bits),
-                );
-                let fast_ems = (trailing_fee_ems
-                    - (trailing_fee_ems / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS))
+                let proto_ems =
+                    next_trailing_fee_ems_bits(trailing_fee_ems, Amount::from_bits(fee_bits));
+                let fast_ems = (trailing_fee_ems - (trailing_fee_ems / ENDURANCE_DECAY_U128))
                     .checked_add(fee_bits)
                     .ok_or_else(|| Violation {
                         epoch,
-                        what: "trailing_fee_ems overflowed u64".to_owned(),
+                        what: "trailing_fee_ems overflowed u128".to_owned(),
                     })?;
-                if u128::from(fast_ems) != proto_ems {
+                if fast_ems != proto_ems {
                     return Err(Violation {
                         epoch,
                         what: format!("trailing fee EMS mismatch: {fast_ems} != {proto_ems}"),
@@ -496,13 +533,11 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                 }
                 trailing_fee_ems = fast_ems;
 
-                if sep.balance.bits().checked_add(fast_e).is_none() {
-                    return Err(Violation {
+                sep.deposit(proto_split.endurance_deposit)
+                    .map_err(|_| Violation {
                         epoch,
-                        what: "SecurityEndurancePool balance overflowed u64".to_owned(),
-                    });
-                }
-                sep.deposit(proto_split.endurance_deposit);
+                        what: "SecurityEndurancePool balance overflowed u128".to_owned(),
+                    })?;
                 let drip_bits = sep.release_for_epoch().bits();
                 sep_bal = sep.balance.bits();
 
@@ -511,10 +546,10 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                     .and_then(|v| v.checked_add(drip_bits))
                     .ok_or_else(|| Violation {
                         epoch,
-                        what: "distributable epoch reward overflowed u64".to_owned(),
+                        what: "distributable epoch reward overflowed u128".to_owned(),
                     })?;
                 let proto_pools = split_reward_pools(distributable_bits, active_phi_bps);
-                let fast_pools = split_pools_u64(distributable_bits, active_phi_bps);
+                let fast_pools = split_pools_u128(distributable_bits, active_phi_bps);
                 if fast_pools != proto_pools {
                     return Err(Violation {
                         epoch,
@@ -536,7 +571,7 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
 
                 if TRACK_ROSTER {
                     let proto_roster = split_forwarding_pool(fwd_bits, &roster_credits);
-                    let (fast_roster, rem) = split_roster_u64(fwd_bits);
+                    let (fast_roster, rem) = split_roster_u128(fwd_bits);
                     if proto_roster.as_slice() != fast_roster {
                         return Err(Violation {
                             epoch,
@@ -545,10 +580,10 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                             ),
                         });
                     }
-                    roster_payouts[0] += u128::from(fast_roster[0]);
-                    roster_payouts[1] += u128::from(fast_roster[1]);
-                    roster_payouts[2] += u128::from(fast_roster[2] + rem);
-                    roster_payouts[5] += u128::from(fast_roster[5]);
+                    roster_payouts[0] += fast_roster[0];
+                    roster_payouts[1] += fast_roster[1];
+                    roster_payouts[2] += fast_roster[2] + rem;
+                    roster_payouts[5] += fast_roster[5];
                     daily_split_cross_checks += 1;
                 }
 
@@ -557,26 +592,20 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                     .and_then(|c| c.checked_add(distributable_bits))
                     .ok_or_else(|| Violation {
                         epoch,
-                        what: "circulating supply left u64 range".to_owned(),
+                        what: "circulating supply left u128 range".to_owned(),
                     })?;
 
-                total_minted += u128::from(emission);
-                total_fees += u128::from(fee_bits);
-                total_burned += u128::from(fast_b);
-                work_paid += u128::from(work_bits);
-                forwarding_paid += u128::from(fwd_bits);
-                year_work_paid += u128::from(work_bits);
-                year_forwarding_paid += u128::from(fwd_bits);
-                live_supply =
-                    u64::try_from(total_minted - total_burned).map_err(|_| Violation {
-                        epoch,
-                        what: "live supply overflowed u64".to_owned(),
-                    })?;
+                total_minted += emission;
+                total_fees += fee_bits;
+                total_burned += fast_b;
+                work_paid += work_bits;
+                forwarding_paid += fwd_bits;
+                year_work_paid += work_bits;
+                year_forwarding_paid += fwd_bits;
+                live_supply = total_minted - total_burned;
 
-                let sep_u128 = u128::from(sep_bal);
-                if total_minted + total_fees - total_burned
-                    != work_paid + forwarding_paid + sep_u128
-                    || total_minted != total_burned + sep_u128 + u128::from(circulating)
+                if total_minted + total_fees - total_burned != work_paid + forwarding_paid + sep_bal
+                    || total_minted != total_burned + sep_bal + circulating
                 {
                     return Err(Violation {
                         epoch,
@@ -588,50 +617,50 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
 
             // ----------------------------------------------------------------------------------
             // Epochs 1..EPOCHS_PER_DAY (1,439 epochs):
-            // Pure register-resident `u64` inner loop with zero cross-crate calls, checking
+            // Pure register-resident `u128` inner loop with zero cross-crate calls, checking
             // exact stock conservation (`circulating + sep_bal == live_supply`) and the 50% hard
             // cap (`fwd_bits <= work_bits`) on EVERY single epoch, plus exact cumulative flow
             // conservation across all 1,439 epochs at day close.
             // ----------------------------------------------------------------------------------
             let day_start_epoch = epoch;
             let remaining = EPOCHS_PER_DAY - 1;
-            let day_minted: u64 = emission * remaining;
-            let mut day_fees: u64 = 0;
-            let mut day_burned: u64 = 0;
-            let mut day_work: u64 = 0;
-            let mut day_fwd: u64 = 0;
+            let remaining_u128 = u128::from(remaining);
+            let day_minted: u128 = emission * remaining_u128;
+            let mut day_fees: u128 = 0;
+            let mut day_burned: u128 = 0;
+            let mut day_work: u128 = 0;
+            let mut day_fwd: u128 = 0;
             let mut day_diverted_epochs: u64 = 0;
-            let mut day_diverted_bits: u64 = 0;
-            let mut day_r0: u64 = 0;
-            let mut day_r1: u64 = 0;
-            let mut day_r5: u64 = 0;
+            let mut day_diverted_bits: u128 = 0;
+            let mut day_r0: u128 = 0;
+            let mut day_r1: u128 = 0;
+            let mut day_r5: u128 = 0;
 
             if circulating >= day_uncapped_threshold && demand_nominal_burn == demand_offset {
                 // Fast invariant path (~80% of total simulated epochs): full fee demand clears
                 // every epoch and nominal burn never exceeds epoch emission, so fee split is
                 // loop-invariant across all 1,439 epochs of the day.
-                day_fees = demand * remaining;
-                day_burned = demand_offset * remaining;
+                day_fees = demand * remaining_u128;
+                day_burned = demand_offset * remaining_u128;
                 let supply_delta = emission - demand_offset;
                 for i in 1..EPOCHS_PER_DAY {
-                    trailing_fee_ems = trailing_fee_ems
-                        - (trailing_fee_ems / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS)
-                        + demand;
+                    trailing_fee_ems =
+                        trailing_fee_ems - (trailing_fee_ems / ENDURANCE_DECAY_U128) + demand;
                     let new_bal = sep_bal + demand_endurance_base;
                     let drip = if new_bal == 0 {
                         0
                     } else {
-                        (new_bal / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS).max(1)
+                        (new_bal / ENDURANCE_DECAY_U128).max(1)
                     };
                     sep_bal = new_bal - drip;
                     let distributable = base_distributable + drip;
-                    let fwd_bits = (distributable * active_phi_u64) / 10_000;
+                    let fwd_bits = (distributable * active_phi_u128) / 10_000;
                     let work_bits = distributable - fwd_bits;
 
                     if TRACK_ROSTER {
-                        day_r0 += (fwd_bits * (ROSTER_W0 / 2)) / ROSTER_HALF_TOTAL;
-                        day_r1 += (fwd_bits * (ROSTER_W1 / 2)) / ROSTER_HALF_TOTAL;
-                        day_r5 += (fwd_bits * (ROSTER_W5 / 2)) / ROSTER_HALF_TOTAL;
+                        day_r0 += (fwd_bits * ROSTER_W0_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+                        day_r1 += (fwd_bits * ROSTER_W1_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+                        day_r5 += (fwd_bits * ROSTER_W5_HALF_U128) / ROSTER_HALF_TOTAL_U128;
                     }
 
                     circulating = circulating - demand + distributable;
@@ -650,9 +679,9 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                 // Supply-line active path (`nominal_burn > emission`, e.g. 100 XCR/epoch demand):
                 // fee demand clears every epoch; supply line dynamically tapers burn and routes
                 // diverted burn into `SecurityEndurancePool`.
-                day_fees = demand * remaining;
+                day_fees = demand * remaining_u128;
                 for i in 1..EPOCHS_PER_DAY {
-                    let burned_bits = supply_line_burn_u64(
+                    let burned_bits = supply_line_burn_u128(
                         demand_nominal_burn,
                         demand_offset,
                         live_supply,
@@ -665,24 +694,23 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                     }
                     let endurance_dep = demand_endurance_base + diverted;
 
-                    trailing_fee_ems = trailing_fee_ems
-                        - (trailing_fee_ems / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS)
-                        + demand;
+                    trailing_fee_ems =
+                        trailing_fee_ems - (trailing_fee_ems / ENDURANCE_DECAY_U128) + demand;
                     let new_bal = sep_bal + endurance_dep;
                     let drip = if new_bal == 0 {
                         0
                     } else {
-                        (new_bal / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS).max(1)
+                        (new_bal / ENDURANCE_DECAY_U128).max(1)
                     };
                     sep_bal = new_bal - drip;
                     let distributable = base_distributable + drip;
-                    let fwd_bits = (distributable * active_phi_u64) / 10_000;
+                    let fwd_bits = (distributable * active_phi_u128) / 10_000;
                     let work_bits = distributable - fwd_bits;
 
                     if TRACK_ROSTER {
-                        day_r0 += (fwd_bits * (ROSTER_W0 / 2)) / ROSTER_HALF_TOTAL;
-                        day_r1 += (fwd_bits * (ROSTER_W1 / 2)) / ROSTER_HALF_TOTAL;
-                        day_r5 += (fwd_bits * (ROSTER_W5 / 2)) / ROSTER_HALF_TOTAL;
+                        day_r0 += (fwd_bits * ROSTER_W0_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+                        day_r1 += (fwd_bits * ROSTER_W1_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+                        day_r5 += (fwd_bits * ROSTER_W5_HALF_U128) / ROSTER_HALF_TOTAL_U128;
                     }
 
                     circulating = circulating - demand + distributable;
@@ -707,7 +735,7 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                         circulating / 1_000
                     };
                     let (worker_fee, endurance_dep, burned_bits, nominal_burn) =
-                        fee_split_supply_line_u64(
+                        fee_split_supply_line_u128(
                             fee_bits,
                             emission,
                             live_supply,
@@ -718,24 +746,23 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
                         day_diverted_bits += nominal_burn - burned_bits;
                     }
 
-                    trailing_fee_ems = trailing_fee_ems
-                        - (trailing_fee_ems / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS)
-                        + fee_bits;
+                    trailing_fee_ems =
+                        trailing_fee_ems - (trailing_fee_ems / ENDURANCE_DECAY_U128) + fee_bits;
                     let new_bal = sep_bal + endurance_dep;
                     let drip = if new_bal == 0 {
                         0
                     } else {
-                        (new_bal / ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS).max(1)
+                        (new_bal / ENDURANCE_DECAY_U128).max(1)
                     };
                     sep_bal = new_bal - drip;
                     let distributable = emission + worker_fee + drip;
-                    let fwd_bits = (distributable * active_phi_u64) / 10_000;
+                    let fwd_bits = (distributable * active_phi_u128) / 10_000;
                     let work_bits = distributable - fwd_bits;
 
                     if TRACK_ROSTER {
-                        day_r0 += (fwd_bits * (ROSTER_W0 / 2)) / ROSTER_HALF_TOTAL;
-                        day_r1 += (fwd_bits * (ROSTER_W1 / 2)) / ROSTER_HALF_TOTAL;
-                        day_r5 += (fwd_bits * (ROSTER_W5 / 2)) / ROSTER_HALF_TOTAL;
+                        day_r0 += (fwd_bits * ROSTER_W0_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+                        day_r1 += (fwd_bits * ROSTER_W1_HALF_U128) / ROSTER_HALF_TOTAL_U128;
+                        day_r5 += (fwd_bits * ROSTER_W5_HALF_U128) / ROSTER_HALF_TOTAL_U128;
                     }
 
                     circulating = circulating - fee_bits + distributable;
@@ -757,28 +784,27 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
 
             // Flush day accumulators into global 128-bit ledgers and sync `SecurityEndurancePool`.
             sep.balance = Amount::from_bits(sep_bal);
-            total_minted += u128::from(day_minted);
-            total_fees += u128::from(day_fees);
-            total_burned += u128::from(day_burned);
-            work_paid += u128::from(day_work);
-            forwarding_paid += u128::from(day_fwd);
-            year_work_paid += u128::from(day_work);
-            year_forwarding_paid += u128::from(day_fwd);
+            total_minted += day_minted;
+            total_fees += day_fees;
+            total_burned += day_burned;
+            work_paid += day_work;
+            forwarding_paid += day_fwd;
+            year_work_paid += day_work;
+            year_forwarding_paid += day_fwd;
             supply_line_diverted_epochs += day_diverted_epochs;
-            total_burn_diverted_to_sep += u128::from(day_diverted_bits);
+            total_burn_diverted_to_sep += day_diverted_bits;
             if TRACK_ROSTER {
                 // Relay 2 (top weight = 40) receives its base share plus all floor-division dust,
                 // so `day_r2_with_rem = day_fwd - (day_r0 + day_r1 + day_r5)` conserves bits.
                 let day_r2_with_rem = day_fwd - (day_r0 + day_r1 + day_r5);
-                roster_payouts[0] += u128::from(day_r0);
-                roster_payouts[1] += u128::from(day_r1);
-                roster_payouts[2] += u128::from(day_r2_with_rem);
-                roster_payouts[5] += u128::from(day_r5);
+                roster_payouts[0] += day_r0;
+                roster_payouts[1] += day_r1;
+                roster_payouts[2] += day_r2_with_rem;
+                roster_payouts[5] += day_r5;
             }
 
-            let sep_u128 = u128::from(sep_bal);
-            if total_minted + total_fees - total_burned != work_paid + forwarding_paid + sep_u128
-                || total_minted != total_burned + sep_u128 + u128::from(circulating)
+            if total_minted + total_fees - total_burned != work_paid + forwarding_paid + sep_bal
+                || total_minted != total_burned + sep_bal + circulating
             {
                 return Err(Violation {
                     epoch,
@@ -832,7 +858,7 @@ fn run_regime_impl<const TRACK_ROSTER: bool>(
             forwarding_paid_bits: forwarding_paid,
             sep_balance_bits: sep.balance.bits(),
             circulating_bits: circulating,
-            trailing_fee_ems_bits: u128::from(trailing_fee_ems),
+            trailing_fee_ems_bits: trailing_fee_ems,
             year_work_paid_bits: year_work_paid,
             year_forwarding_paid_bits: year_forwarding_paid,
             phi_bps: phi.phi_bps,

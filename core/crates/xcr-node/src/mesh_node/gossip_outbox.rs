@@ -42,6 +42,12 @@ pub(super) const GOSSIP_RETRY: Duration = Duration::from_millis(400);
 pub(super) const GOSSIP_ATTEMPTS: u8 = 6;
 /// Unacknowledged gossip kept at once, across peers; the oldest is dropped beyond this.
 pub(super) const MAX_PENDING_GOSSIP: usize = 4_096;
+/// Maximum unacknowledged reliable-gossip entries kept per single peer (`C-2`), preventing
+/// slow or stalled peers from saturating the global outbox.
+pub(super) const MAX_PENDING_GOSSIP_PER_PEER: usize = 32;
+/// Bounded eager epidemic gossip fanout (`C-2`): meshes with more sessions than this forward to
+/// a rotating subset of `EPIDEMIC_GOSSIP_FANOUT` peers instead of flooding all `2,048` sessions.
+pub(super) const EPIDEMIC_GOSSIP_FANOUT: usize = 12;
 /// Gossip ids remembered per node to drop duplicates (retransmits whose ack was lost).
 pub(super) const SEEN_GOSSIP: usize = 8_192;
 
@@ -59,6 +65,7 @@ pub(super) struct GossipOutbox {
     pub(super) pending: BTreeMap<(SocketAddr, u64), PendingGossip>,
     pub(super) seen: BTreeSet<(SocketAddr, u64)>,
     pub(super) seen_order: VecDeque<(SocketAddr, u64)>,
+    pub(super) broadcast_cursor: usize,
 }
 
 pub(super) struct PendingGossip {
@@ -74,13 +81,26 @@ impl GossipOutbox {
             pending: BTreeMap::new(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),
+            broadcast_cursor: 0,
         }
     }
 
-    /// Records a message sent to `peer` and returns its id.
+    /// Records a message sent to `peer` and returns its id, enforcing both the per-peer cap
+    /// ([`MAX_PENDING_GOSSIP_PER_PEER`]) and global cap ([`MAX_PENDING_GOSSIP`]).
     pub(super) fn track(&mut self, peer: SocketAddr, payload: Arc<Vec<u8>>, now: Instant) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+        let peer_range = (peer, 0)..=(peer, u64::MAX);
+        let peer_count = self.pending.range(peer_range.clone()).count();
+        if peer_count >= MAX_PENDING_GOSSIP_PER_PEER
+            && let Some(oldest_for_peer) = self
+                .pending
+                .range(peer_range)
+                .min_by_key(|(_, p)| p.sent_at)
+                .map(|(k, _)| *k)
+        {
+            self.pending.remove(&oldest_for_peer);
+        }
         if self.pending.len() >= MAX_PENDING_GOSSIP
             && let Some(oldest) = self
                 .pending
@@ -142,6 +162,35 @@ impl GossipOutbox {
     }
 }
 
+/// Selects at most `fanout` peer sockets from `sessions` (excluding `exclude`), rotating by
+/// `cursor` when `sessions` exceeds `fanout` (`C-2` bounded epidemic gossip).
+pub(super) fn select_epidemic_targets(
+    sessions: &BTreeMap<SocketAddr, EstablishedPeer>,
+    exclude: Option<SocketAddr>,
+    fanout: usize,
+    cursor: &mut usize,
+) -> Vec<SocketAddr> {
+    let mut ready: Vec<SocketAddr> = sessions
+        .iter()
+        .filter(|&(&addr, peer)| Some(addr) != exclude && peer.hello.is_some())
+        .map(|(&addr, _)| addr)
+        .collect();
+    if ready.is_empty() {
+        ready = sessions
+            .keys()
+            .copied()
+            .filter(|&addr| Some(addr) != exclude)
+            .collect();
+    }
+    if ready.len() <= fanout {
+        return ready;
+    }
+    let n = ready.len();
+    let start = *cursor % n;
+    *cursor = start.wrapping_add(fanout);
+    (0..fanout).map(|i| ready[(start + i) % n]).collect()
+}
+
 /// Sends state gossip to `targets`, each copy tracked until acknowledged.
 pub(super) fn send_reliable_to_peers(
     endpoint: &mut DatagramEndpoint,
@@ -165,7 +214,8 @@ pub(super) fn send_reliable_to_peers(
     }
 }
 
-/// Sends state gossip to every session except `exclude`, each copy tracked until acknowledged.
+/// Sends state gossip to up to [`EPIDEMIC_GOSSIP_FANOUT`] peers (excluding `exclude`), each copy
+/// tracked until acknowledged (`C-2`).
 pub(super) fn broadcast_reliable(
     endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
@@ -173,30 +223,68 @@ pub(super) fn broadcast_reliable(
     exclude: Option<SocketAddr>,
     msg: &P2pMessage,
 ) {
-    let targets: Vec<SocketAddr> = sessions
-        .keys()
-        .copied()
-        .filter(|&a| Some(a) != exclude)
-        .collect();
+    let targets = select_epidemic_targets(
+        sessions,
+        exclude,
+        EPIDEMIC_GOSSIP_FANOUT,
+        &mut outbox.broadcast_cursor,
+    );
     send_reliable_to_peers(endpoint, sessions, outbox, &targets, msg);
 }
 
+/// Sends an encrypted P2P message strictly to `targets` (e.g., active committee members).
+pub(super) fn broadcast_encrypted_to_targets(
+    endpoint: &mut DatagramEndpoint,
+    sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
+    targets: &[SocketAddr],
+    msg: &P2pMessage,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let encoded = msg.encode();
+    for &addr in targets {
+        if let Some(peer) = sessions.get_mut(&addr) {
+            let sealed = peer.cipher.seal(&encoded);
+            let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+        }
+    }
+}
+
+/// Sends an encrypted P2P message to up to [`EPIDEMIC_GOSSIP_FANOUT`] peers (excluding `exclude`),
+/// rotating deterministically from the encoded message hash so wide meshes never trigger an
+/// `O(N × S)` broadcast storm (`C-2`).
 pub(super) fn broadcast_encrypted(
     endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     exclude: Option<SocketAddr>,
     msg: &P2pMessage,
 ) {
-    let has_target = sessions.keys().any(|&addr| Some(addr) != exclude);
-    if !has_target {
+    let eligible_count = sessions
+        .keys()
+        .filter(|&&addr| Some(addr) != exclude)
+        .count();
+    if eligible_count == 0 {
         return;
     }
     let encoded = msg.encode();
-    for (&addr, peer) in sessions.iter_mut() {
-        if Some(addr) == exclude {
-            continue;
+    if eligible_count <= EPIDEMIC_GOSSIP_FANOUT {
+        for (&addr, peer) in sessions.iter_mut() {
+            if Some(addr) == exclude {
+                continue;
+            }
+            let sealed = peer.cipher.seal(&encoded);
+            let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
         }
-        let sealed = peer.cipher.seal(&encoded);
-        let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+        return;
+    }
+    let hash = domain_hash("XCR.GOSSIP.EPIDEMIC_SEED.V1", &[&encoded]);
+    let mut cursor = u64::from_le_bytes(hash.0[..8].try_into().unwrap()) as usize;
+    let targets = select_epidemic_targets(sessions, exclude, EPIDEMIC_GOSSIP_FANOUT, &mut cursor);
+    for addr in targets {
+        if let Some(peer) = sessions.get_mut(&addr) {
+            let sealed = peer.cipher.seal(&encoded);
+            let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+        }
     }
 }

@@ -63,6 +63,14 @@ const FRAME_CHECKSUM_BYTES: usize = 16;
 const MIN_FRAME_BYTES: u64 = (FRAME_HEADER_BYTES + FRAME_CHECKSUM_BYTES) as u64;
 /// How much of the log the search for an intact frame reads at a time.
 const SCAN_WINDOW_BYTES: usize = 1 << 20;
+/// Maximum corrupted region scanned forward looking for an intact WAL frame (`WAL Audit H-6`).
+/// Four times [`MAX_WAL_PAYLOAD_LEN`]: if more unverified bytes remain past this bound without
+/// locating an intact frame, recovery fails closed instead of stalling startup or truncating data.
+pub const MAX_DAMAGE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total payload bytes hashed across candidate frame probes during one damage scan.
+const MAX_DAMAGE_HASH_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum candidate frame MAC verifications attempted during one damage scan.
+const MAX_CANDIDATE_PROBES: usize = 65_536;
 
 /// One verified frame, handed to the caller of [`walk_wal`] in log order.
 pub(crate) struct ReplayFrame<'a> {
@@ -140,6 +148,15 @@ pub struct WalDamageCut {
 pub(crate) fn walk_wal(
     file: &File,
     file_len: u64,
+    on_frame: impl FnMut(ReplayFrame<'_>) -> io::Result<()>,
+) -> io::Result<WalWalk> {
+    walk_wal_with_scan_cap(file, file_len, MAX_DAMAGE_SCAN_BYTES, on_frame)
+}
+
+pub(crate) fn walk_wal_with_scan_cap(
+    file: &File,
+    file_len: u64,
+    max_scan_bytes: u64,
     mut on_frame: impl FnMut(ReplayFrame<'_>) -> io::Result<()>,
 ) -> io::Result<WalWalk> {
     let mut handle = file.try_clone()?;
@@ -149,7 +166,7 @@ pub(crate) fn walk_wal(
     if !read_exact_or_torn(&mut reader, &mut magic)? || magic != WAL_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid XCRWAL01 header magic",
+            "invalid XCRWAL02 header magic",
         ));
     }
 
@@ -167,8 +184,9 @@ pub(crate) fn walk_wal(
             break;
         }
         let (seq, payload_len, tag) = parse_header(&hdr);
-        let fits = payload_len <= MAX_WAL_PAYLOAD_LEN
-            && offset.saturating_add(MIN_FRAME_BYTES + payload_len as u64) <= file_len;
+        let frame_bytes = MIN_FRAME_BYTES.saturating_add(payload_len as u64);
+        let fits =
+            payload_len <= MAX_WAL_PAYLOAD_LEN && offset.saturating_add(frame_bytes) <= file_len;
         // A frame whose sequence is not the next one is not this log's next record, even
         // when its check value matches: a copy of an earlier frame, or a frame moved
         // here, would otherwise be applied again.
@@ -188,18 +206,22 @@ pub(crate) fn walk_wal(
             let torn_eof_header = seq == next_seq
                 && is_known_wal_tag(tag)
                 && payload_len <= MAX_WAL_PAYLOAD_LEN
-                && offset.saturating_add(MIN_FRAME_BYTES + payload_len as u64) > file_len;
+                && offset.saturating_add(frame_bytes) > file_len;
             let min_intact_seq = if torn_eof_header {
                 next_seq.saturating_add(1)
             } else {
                 next_seq
             };
-            let damage = find_intact_frame(
+            let damage = find_intact_frame_bounded(
                 file,
-                offset + 1,
+                offset,
+                offset.saturating_add(1),
                 file_len,
                 min_intact_seq,
                 torn_eof_header.then_some((offset, next_seq, tag)),
+                max_scan_bytes,
+                MAX_DAMAGE_HASH_BYTES,
+                MAX_CANDIDATE_PROBES,
             )?
             .map(|(intact_offset, intact_seq)| WalDamage {
                 offset,
@@ -220,7 +242,7 @@ pub(crate) fn walk_wal(
             payload: &payload,
         })?;
         next_seq = seq.saturating_add(1);
-        offset += MIN_FRAME_BYTES + payload_len as u64;
+        offset = offset.saturating_add(frame_bytes);
     }
     Ok(WalWalk {
         valid_end: offset,
@@ -257,6 +279,12 @@ fn candidate_chains_to_eof(
     let mut payload = Vec::new();
     let mut chained_after = 0usize;
     while off < file_len {
+        // Once consecutive MAC-verified sequential frames extend strictly past the largest
+        // possible single torn WAL frame (`MAX_WAL_PAYLOAD_LEN`), this chain cannot be a smuggled
+        // payload inside a torn record; return early so multi-GB logs don't stall startup (`H-6`).
+        if chained_after >= 1 && off.saturating_sub(first_end) > MAX_WAL_PAYLOAD_LEN as u64 {
+            return Ok(true);
+        }
         if off.saturating_add(MIN_FRAME_BYTES) > file_len {
             // Trailing torn stub `< 29` bytes at EOF is allowed once we reached the tail.
             return Ok(true);
@@ -269,7 +297,8 @@ fn candidate_chains_to_eof(
             // record already chained cleanly (e.g. middle damage + torn tail at EOF).
             return Ok(chained_after >= 1 && off.saturating_add(4096) >= file_len);
         }
-        if off.saturating_add(MIN_FRAME_BYTES + payload_len as u64) > file_len {
+        let frame_bytes = MIN_FRAME_BYTES.saturating_add(payload_len as u64);
+        if off.saturating_add(frame_bytes) > file_len {
             // Torn final record with matching `expected_seq` at EOF.
             return Ok(true);
         }
@@ -277,78 +306,112 @@ fn candidate_chains_to_eof(
         frames.read_exact(&mut payload)?;
         frames.read_exact(&mut checksum)?;
         if checksum != record_checksum_16(seq, tag, &payload) {
-            return Ok(chained_after >= 1
-                && off.saturating_add(MIN_FRAME_BYTES + payload_len as u64) == file_len);
+            return Ok(chained_after >= 1 && off.saturating_add(frame_bytes) == file_len);
         }
-        chained_after += 1;
+        chained_after = chained_after.saturating_add(1);
         expected_seq = expected_seq.saturating_add(1);
-        off += MIN_FRAME_BYTES + payload_len as u64;
+        off = off.saturating_add(frame_bytes);
     }
     Ok(true)
 }
 
-fn find_intact_frame(
+#[allow(clippy::too_many_arguments)]
+fn find_intact_frame_bounded(
     file: &File,
+    damage_offset: u64,
     from: u64,
     file_len: u64,
     min_seq: u64,
     torn_outer_hdr: Option<(u64, u64, u8)>,
+    max_scan_bytes: u64,
+    max_hash_bytes: u64,
+    max_probes: usize,
 ) -> io::Result<Option<(u64, u64)>> {
     if from >= file_len {
         return Ok(None);
     }
     // Every frame takes at least MIN_FRAME_BYTES, so no later frame can number past this.
     let max_seq = min_seq.saturating_add((file_len - from) / MIN_FRAME_BYTES);
-    let mut window = file.try_clone()?;
-    window.seek(SeekFrom::Start(from))?;
-    let mut frames = file.try_clone()?;
+    // `file.try_clone()` shares the kernel seek offset across duplicated handles (`WAL Audit C-2`).
+    // Use one cloned handle and explicitly track & restore `window_pos` before every window read
+    // so candidate verification seeks can never corrupt window alignment, skip bytes, or loop.
+    let mut reader = file.try_clone()?;
+    let scan_end = from.saturating_add(max_scan_bytes).min(file_len);
+    let mut window_pos = from;
 
     let mut buf: Vec<u8> = Vec::with_capacity(SCAN_WINDOW_BYTES + FRAME_HEADER_BYTES);
     let mut base = from; // file offset of buf[0]
     let mut chunk = vec![0u8; SCAN_WINDOW_BYTES];
     let mut payload: Vec<u8> = Vec::new();
     let mut checksum = [0u8; FRAME_CHECKSUM_BYTES];
+    let mut hashed_bytes = 0u64;
+    let mut probe_count = 0usize;
     loop {
-        let n = loop {
-            match window.read(&mut chunk) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+        let remaining_to_scan = scan_end.saturating_sub(window_pos);
+        let n = if remaining_to_scan == 0 {
+            0
+        } else {
+            let want = (remaining_to_scan as usize).min(chunk.len());
+            reader.seek(SeekFrom::Start(window_pos))?;
+            loop {
+                match reader.read(&mut chunk[..want]) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
         };
+        window_pos = window_pos.saturating_add(n as u64);
         buf.extend_from_slice(&chunk[..n]);
         let at_end = n == 0;
         let mut i = 0usize;
         while i + FRAME_HEADER_BYTES <= buf.len() {
-            let offset = base + i as u64;
+            let offset = base.saturating_add(i as u64);
             if offset.saturating_add(MIN_FRAME_BYTES) > file_len {
                 return Ok(None);
             }
             let (seq, payload_len, tag) = parse_header(&buf[i..i + FRAME_HEADER_BYTES]);
+            let frame_bytes = MIN_FRAME_BYTES.saturating_add(payload_len as u64);
             if (min_seq..=max_seq).contains(&seq)
                 && payload_len <= MAX_WAL_PAYLOAD_LEN
-                && offset.saturating_add(MIN_FRAME_BYTES + payload_len as u64) <= file_len
+                && offset.saturating_add(frame_bytes) <= file_len
             {
-                frames.seek(SeekFrom::Start(offset + FRAME_HEADER_BYTES as u64))?;
+                probe_count = probe_count.saturating_add(1);
+                hashed_bytes = hashed_bytes.saturating_add(payload_len as u64);
+                if probe_count > max_probes || hashed_bytes > max_hash_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "WAL damage scan at byte offset {damage_offset} exceeded probe budget \
+                             ({probe_count} probes, {hashed_bytes} hashed bytes) with {} unverified \
+                             bytes remaining; refusing to truncate automatically — file left untouched",
+                            file_len.saturating_sub(damage_offset),
+                        ),
+                    ));
+                }
+                reader.seek(SeekFrom::Start(
+                    offset.saturating_add(FRAME_HEADER_BYTES as u64),
+                ))?;
                 payload.resize(payload_len, 0);
-                frames.read_exact(&mut payload)?;
-                frames.read_exact(&mut checksum)?;
+                reader.read_exact(&mut payload)?;
+                reader.read_exact(&mut checksum)?;
                 if checksum == record_checksum_16(seq, tag, &payload) {
-                    let cand_end = offset + MIN_FRAME_BYTES + payload_len as u64;
+                    let cand_end = offset.saturating_add(frame_bytes);
                     let outer_ok = if let Some((outer_off, outer_seq, outer_tag)) = torn_outer_hdr {
                         // Outer frame had valid `seq == next_seq` and known tag, with `payload_len`
                         // extending past EOF. Accept `offset` only if the bytes `[outer_off+13..offset]`
                         // carry `outer_seq`'s genuine checksum (meaning `outer.payload_len` suffered a bit-flip
                         // on an already-synced middle record rather than a smuggled payload inside a torn EOF write).
-                        if offset >= outer_off + MIN_FRAME_BYTES {
+                        if offset >= outer_off.saturating_add(MIN_FRAME_BYTES) {
                             let prev_payload_len = (offset - outer_off - MIN_FRAME_BYTES) as usize;
                             if prev_payload_len <= MAX_WAL_PAYLOAD_LEN {
                                 let mut prev_payload = vec![0u8; prev_payload_len];
                                 let mut prev_mac = [0u8; FRAME_CHECKSUM_BYTES];
-                                frames
-                                    .seek(SeekFrom::Start(outer_off + FRAME_HEADER_BYTES as u64))?;
-                                frames.read_exact(&mut prev_payload)?;
-                                frames.read_exact(&mut prev_mac)?;
+                                reader.seek(SeekFrom::Start(
+                                    outer_off.saturating_add(FRAME_HEADER_BYTES as u64),
+                                ))?;
+                                reader.read_exact(&mut prev_payload)?;
+                                reader.read_exact(&mut prev_mac)?;
                                 prev_mac == record_checksum_16(outer_seq, outer_tag, &prev_payload)
                             } else {
                                 false
@@ -359,7 +422,7 @@ fn find_intact_frame(
                     } else {
                         true
                     };
-                    if outer_ok && candidate_chains_to_eof(&mut frames, cand_end, seq, file_len)? {
+                    if outer_ok && candidate_chains_to_eof(&mut reader, cand_end, seq, file_len)? {
                         return Ok(Some((offset, seq)));
                     }
                 }
@@ -367,11 +430,24 @@ fn find_intact_frame(
             i += 1;
         }
         if at_end {
+            if scan_end < file_len {
+                // Unverified trailing region exceeds `max_scan_bytes`: fail closed instead of
+                // silently truncating bytes past the scan horizon (`WAL Audit H-6`).
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WAL damage scan at byte offset {damage_offset} exceeded maximum scan \
+                         bound ({max_scan_bytes} bytes) with {} unverified bytes remaining; \
+                         refusing to truncate automatically — file left untouched",
+                        file_len.saturating_sub(damage_offset),
+                    ),
+                ));
+            }
             return Ok(None);
         }
         // Keep the bytes that could still start a header once the next window is read.
         buf.drain(..i);
-        base += i as u64;
+        base = base.saturating_add(i as u64);
     }
 }
 

@@ -95,6 +95,7 @@ pub(super) fn open_pay_button(source: &str) -> Result<OpenedPayButton, String> {
             .ok_or_else(not_one);
     }
     if s.starts_with("http://") || s.starts_with("https://") {
+        xcr_sdk::http_client::require_https_for_non_loopback(s).map_err(|e| e.to_string())?;
         let host = s
             .split_once("://")
             .map_or(s, |(_, r)| r)

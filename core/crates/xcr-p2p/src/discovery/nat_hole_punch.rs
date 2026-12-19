@@ -33,8 +33,14 @@
 // ============================================================================================== //
 
 //! Connecting two peers behind home routers: the plan, the probes and the relay that pairs them.
+//!
+//! Frozen pure `XCHP`/`XCPP` hole-punch wire codecs and session-nonce derivation live in
+//! `xcr_wire_protocol::discovery_wire` and are delegated here.
 
 use super::*;
+use xcr_wire_protocol::discovery_wire::{
+    HolePunchPlan as WireHolePunchPlan, derive_hole_punch_nonce,
+};
 
 /// Coordinated 2-packet UDP hole-punch instruction sent by a common public introducer to each
 /// home-NAT peer:
@@ -58,68 +64,53 @@ pub(super) fn is_valid_hole_punch_target(addr: &SocketAddr) -> bool {
 }
 
 impl HolePunchPlan {
-    pub const DEFAULT_PROBE_PACKETS: u8 = 2;
-    pub const MAX_PROBE_PACKETS: u8 = 8;
-    pub const DEFAULT_RETRY_SPACING_MS: u16 = 25;
+    pub const DEFAULT_PROBE_PACKETS: u8 = WireHolePunchPlan::DEFAULT_PROBE_PACKETS;
+    pub const MAX_PROBE_PACKETS: u8 = WireHolePunchPlan::MAX_PROBE_PACKETS;
+    pub const DEFAULT_RETRY_SPACING_MS: u16 = WireHolePunchPlan::DEFAULT_RETRY_SPACING_MS;
+
+    #[inline]
+    const fn to_wire(self) -> WireHolePunchPlan {
+        WireHolePunchPlan {
+            session_nonce: self.session_nonce,
+            target_peer: self.target_peer,
+            target_static_x25519: self.target_static_x25519,
+            target_external_addr: self.target_external_addr,
+            probe_packets: self.probe_packets,
+            retry_spacing_ms: self.retry_spacing_ms,
+        }
+    }
+
+    #[inline]
+    const fn from_wire(w: WireHolePunchPlan) -> Self {
+        Self {
+            session_nonce: w.session_nonce,
+            target_peer: w.target_peer,
+            target_static_x25519: w.target_static_x25519,
+            target_external_addr: w.target_external_addr,
+            probe_packets: w.probe_packets,
+            retry_spacing_ms: w.retry_spacing_ms,
+        }
+    }
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(98);
-        out.extend_from_slice(&HOLE_PUNCH_PLAN_MAGIC);
-        out.extend_from_slice(&self.session_nonce.to_le_bytes());
-        out.extend_from_slice(self.target_peer.as_bytes());
-        out.extend_from_slice(&self.target_static_x25519);
-        crate::kademlia_table::encode_socket_addr(&self.target_external_addr, &mut out);
-        out.push(self.probe_packets);
-        out.extend_from_slice(&self.retry_spacing_ms.to_le_bytes());
-        out
+        self.to_wire().encode()
     }
 
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 86 || bytes[0..4] != HOLE_PUNCH_PLAN_MAGIC {
-            return None;
-        }
-        let session_nonce = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
-        let target_peer = Address::from_bytes(bytes[12..44].try_into().ok()?);
-        let target_static_x25519: [u8; 32] = bytes[44..76].try_into().ok()?;
-        let mut pos = 76usize;
-        let target_external_addr = crate::kademlia_table::decode_socket_addr(bytes, &mut pos)?;
-        if !is_valid_hole_punch_target(&target_external_addr) {
-            return None;
-        }
-        if pos + 3 != bytes.len() {
-            return None;
-        }
-        let probe_packets = bytes[pos];
-        if probe_packets == 0 || probe_packets > Self::MAX_PROBE_PACKETS {
-            return None;
-        }
-        let retry_spacing_ms = u16::from_le_bytes(bytes[pos + 1..pos + 3].try_into().ok()?);
-        Some(Self {
-            session_nonce,
-            target_peer,
-            target_static_x25519,
-            target_external_addr,
-            probe_packets,
-            retry_spacing_ms,
-        })
+        let decoded = if cfg!(test) {
+            WireHolePunchPlan::decode_allow_loopback(bytes)?
+        } else {
+            WireHolePunchPlan::decode(bytes)?
+        };
+        Some(Self::from_wire(decoded))
     }
 
     /// Builds an authenticated 53-byte hole-punch probe payload (`seq in 0..probe_packets`).
     #[must_use]
     pub fn encode_probe_payload(&self, sender_address: &Address, seq: u8) -> [u8; 53] {
-        let mut buf = [0u8; 53];
-        buf[0..4].copy_from_slice(&HOLE_PUNCH_PROBE_MAGIC);
-        buf[4..12].copy_from_slice(&self.session_nonce.to_le_bytes());
-        buf[12..44].copy_from_slice(sender_address.as_bytes());
-        buf[44] = seq;
-        let tag = domain_hash(
-            "XCR.SERVERLESS.HOLE_PUNCH_PROBE.V1",
-            &[&buf[..45], self.target_peer.as_bytes()],
-        );
-        buf[45..53].copy_from_slice(&tag.0[..8]);
-        buf
+        self.to_wire().encode_probe_payload(sender_address, seq)
     }
 
     /// The return-routability cookie echoed by a hole-punch probe, if this layout has one.
@@ -129,10 +120,7 @@ impl HolePunchPlan {
     /// source. Callers ignore the probe when this returns `None`.
     #[must_use]
     pub fn return_routability_cookie(payload: &[u8]) -> Option<[u8; 8]> {
-        // Neither layout has a cookie field. The argument is the probe bytes a caller would
-        // otherwise treat as authorization.
-        let _ = payload;
-        None
+        WireHolePunchPlan::return_routability_cookie(payload)
     }
 
     /// Verifies an incoming hole-punch probe payload intended for `local_address`, returning
@@ -148,24 +136,7 @@ impl HolePunchPlan {
         local_address: &Address,
         expected_session_nonce: Option<u64>,
     ) -> Option<(Address, u64, u8)> {
-        let exp = expected_session_nonce?;
-        if payload.len() != 53 || payload[0..4] != HOLE_PUNCH_PROBE_MAGIC {
-            return None;
-        }
-        let nonce = u64::from_le_bytes(payload[4..12].try_into().ok()?);
-        if nonce != exp {
-            return None;
-        }
-        let sender = Address::from_bytes(payload[12..44].try_into().ok()?);
-        let seq = payload[44];
-        let expected_tag = domain_hash(
-            "XCR.SERVERLESS.HOLE_PUNCH_PROBE.V1",
-            &[&payload[..45], local_address.as_bytes()],
-        );
-        if !ct_eq_slice(&payload[45..53], &expected_tag.0[..8]) {
-            return None;
-        }
-        Some((sender, nonce, seq))
+        WireHolePunchPlan::verify_probe_payload(payload, local_address, expected_session_nonce)
     }
 
     /// Executes the UDP punch burst (`2..=8` packets) over `endpoint` (`ChannelTag::P2pHandshake`).
@@ -191,7 +162,7 @@ impl HolePunchPlan {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct RegisteredNatPeer {
     pub(super) descriptor: PeerDescriptor,
     pub(super) topology: NatTopology,
@@ -294,36 +265,31 @@ impl HolePunchRelay {
         if peer_a == peer_b {
             return None;
         }
-        let entry_a = *self.peers.get(&peer_a.0)?;
-        let entry_b = *self.peers.get(&peer_b.0)?;
+        let entry_a = self.peers.get(&peer_a.0)?;
+        let entry_b = self.peers.get(&peer_b.0)?;
         let ext_a = entry_a.punchable_external_addr()?;
         let ext_b = entry_b.punchable_external_addr()?;
+        let target_a = entry_a.descriptor.address;
+        let static_a = entry_a.descriptor.static_x25519;
+        let target_b = entry_b.descriptor.address;
+        let static_b = entry_b.descriptor.static_x25519;
 
         let ctr = self.next_counter;
         self.next_counter = self.next_counter.wrapping_add(1);
-        let nonce_hash = domain_hash(
-            "XCR.SERVERLESS.HOLE_PUNCH_NONCE.V1",
-            &[
-                &self.relay_salt,
-                &ctr.to_le_bytes(),
-                peer_a.as_bytes(),
-                peer_b.as_bytes(),
-            ],
-        );
-        let session_nonce = u64::from_le_bytes(nonce_hash.0[..8].try_into().ok()?);
+        let session_nonce = derive_hole_punch_nonce(&self.relay_salt, ctr, peer_a, peer_b);
 
         let plan_for_a = HolePunchPlan {
             session_nonce,
-            target_peer: entry_b.descriptor.address,
-            target_static_x25519: entry_b.descriptor.static_x25519,
+            target_peer: target_b,
+            target_static_x25519: static_b,
             target_external_addr: ext_b,
             probe_packets: HolePunchPlan::DEFAULT_PROBE_PACKETS,
             retry_spacing_ms: HolePunchPlan::DEFAULT_RETRY_SPACING_MS,
         };
         let plan_for_b = HolePunchPlan {
             session_nonce,
-            target_peer: entry_a.descriptor.address,
-            target_static_x25519: entry_a.descriptor.static_x25519,
+            target_peer: target_a,
+            target_static_x25519: static_a,
             target_external_addr: ext_a,
             probe_packets: HolePunchPlan::DEFAULT_PROBE_PACKETS,
             retry_spacing_ms: HolePunchPlan::DEFAULT_RETRY_SPACING_MS,

@@ -25,7 +25,12 @@ fn set_balances(n: u8, updates: &[(Address, u64)]) -> WalRecord {
         free_slot: None,
         account_updates: updates
             .iter()
-            .map(|(address, credits)| (*address, Amount::from_credits(*credits).unwrap()))
+            .map(|(address, credits)| {
+                (
+                    *address,
+                    Amount::from_credits(u128::from(*credits)).unwrap(),
+                )
+            })
             .collect(),
         fee_burned: Amount::ZERO,
     }
@@ -36,8 +41,8 @@ fn upsert(addr: Address, pk: xcr_crypto::PublicKey, credits: u64) -> WalRecord {
         address: addr,
         public_key: pk,
         state: AccountState::new(
-            Amount::from_credits(credits).unwrap(),
-            Amount::from_bits(u64::MAX),
+            Amount::from_credits(u128::from(credits)).unwrap(),
+            Amount::from_bits(u128::MAX),
         ),
     }
 }

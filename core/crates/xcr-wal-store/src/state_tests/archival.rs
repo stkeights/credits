@@ -45,7 +45,7 @@ use std::path::PathBuf;
 use xcr_crypto::Keypair;
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -404,15 +404,17 @@ fn an_account_keeps_its_spare_commitment_everywhere_it_goes() {
 #[test]
 fn the_spare_commitment_is_in_the_account_leaf() {
     use crate::state_leaves::account_leaf_hash;
-    let addr = keypair(0x82).address();
+    let kp = keypair(0x82);
+    let addr = kp.address();
+    let pk = kp.public_key();
     let mut state = AccountState::new(xcr(3), xcr(25));
     state.nonce = 7;
-    let unset = account_leaf_hash(&addr, &state);
+    let unset = account_leaf_hash(&addr, &pk, &state);
     state.aux_commitment = Hash32::from_bytes([1; 32]);
-    let set = account_leaf_hash(&addr, &state);
+    let set = account_leaf_hash(&addr, &pk, &state);
     assert_ne!(set, unset);
     state.aux_commitment = Hash32::from_bytes([2; 32]);
-    assert_ne!(set, account_leaf_hash(&addr, &state));
+    assert_ne!(set, account_leaf_hash(&addr, &pk, &state));
 }
 
 /// Catch-up sync carries contract records of at most 96 KiB
@@ -430,7 +432,7 @@ fn a_large_archive_is_snapshotted_in_records_that_fit_a_sync_item() {
             .append_nosync(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
-                state: AccountState::new(Amount::from_bits(u64::from(i) + 1), xcr(1)),
+                state: AccountState::new(Amount::from_bits(u128::from(i) + 1), xcr(1)),
             })
             .unwrap();
         addrs.push(kp.address());
@@ -468,6 +470,7 @@ fn archive_records_round_trip_and_refuse_damage() {
         nonce: 3,
         daily_limit: xcr(25),
         archived_at_epoch: EpochId(77),
+        archive_seq: 0,
         aux_commitment: Hash32::ZERO,
     };
     let records = [

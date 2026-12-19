@@ -150,7 +150,7 @@ impl SosKit {
         if r.u8()? != KIT_VERSION {
             return None;
         }
-        let min_transfer = Amount::from_bits(r.u64()?);
+        let min_transfer = Amount::from_bits(r.u128()?);
         let n = usize::from(r.u8()?);
         if n > MAX_SOS_GUARDIANS {
             return None;

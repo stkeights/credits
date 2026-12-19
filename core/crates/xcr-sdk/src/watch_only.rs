@@ -34,59 +34,24 @@
 
 //! Watch-only & treasury audit descriptors (`xcrwatch1:...` URI and `XCRWCH01` file format).
 //!
-//! Pairs an `Account` address and 33-byte public key with the 128-byte [`StealthViewKey`]
-//! (`X25519` + `ML-KEM-768` scanning keys + 32-byte hybrid spend-key commitment). Contains
-//! **zero** spending secret material: an auditor, accounting server, or online treasury dashboard
-//! holding a [`WatchOnlyDescriptor`] can verify `Account` balances, scan incoming private stealth
-//! outputs, and decrypt end-to-end encrypted payment memos, while remaining mathematically unable
-//! to sign `Account` transfers or claim stealth outputs.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `xcrwatch1:` URI encoding/decoding, `XCRWCH01` byte framing,
+//!   and stealth-output scanning now delegate to `xcr-protocol` (`xcr_contracts::watch_uri`),
+//!   while local owner-only file persistence (`save_watch_file` / `load_watch_file`) remains here.
 
 use core::fmt;
-use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::{
-    PublicKey, STEALTH_VIEW_KEY_BYTES, SignatureScheme, StealthMetaAddress, StealthOutput,
-    StealthViewKey, ct_eq_slice, domain_hash, open_legacy_stealth_memo_v1, open_stealth_memo,
+use xcr_contracts::watch_uri as proto;
+use xcr_crypto::{PublicKey, StealthMetaAddress, StealthViewKey};
+use xcr_primitives::Address;
+
+pub use xcr_contracts::watch_uri::{
+    AnnouncedStealthRecord, MAX_WATCH_FILE_BYTES, MAX_WATCH_HANDLE_BYTES, WATCH_ONLY_CHECKSUM_TAG,
+    WATCH_ONLY_FILE_MAGIC, WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchUriError,
+    WatchedStealthReceipt,
 };
-use xcr_primitives::{Address, Amount, Hash32};
-
-use crate::hex::{hex_decode, hex_encode};
-
-/// Canonical URI prefix for Credits watch-only & treasury audit descriptors.
-pub const WATCH_ONLY_URI_PREFIX: &str = "xcrwatch1:";
-
-/// File magic header for persisted watch-only descriptor files (`8` bytes).
-pub const WATCH_ONLY_FILE_MAGIC: [u8; 8] = *b"XCRWCH01";
-
-/// Wire version of the canonical `xcrwatch1:` payload.
-pub const WATCH_ONLY_URI_VERSION: u8 = 1;
-
-/// Domain tag used to compute the 4-byte `xcrwatch1:` URI integrity checksum.
-pub const WATCH_ONLY_CHECKSUM_TAG: &str = "XCR.WATCH_ONLY.URI.V1";
-
-/// Maximum UTF-8 byte length of an optional handle hint carried in a [`WatchOnlyDescriptor`].
-pub const MAX_WATCH_HANDLE_BYTES: usize = 40;
-
-const FIXED_HEADER_LEN: usize = 1 + 32 + 33 + STEALTH_VIEW_KEY_BYTES + 1; // 195 bytes
-const CHECKSUM_LEN: usize = 4;
-const MIN_PAYLOAD_LEN: usize = FIXED_HEADER_LEN + CHECKSUM_LEN; // 199 bytes
-const MAX_PAYLOAD_LEN: usize = MIN_PAYLOAD_LEN + MAX_WATCH_HANDLE_BYTES; // 239 bytes
-const MAX_WATCH_FILE_BYTES: u64 = 16 * 1024;
-
-/// Announced V2 stealth output tuple `(one_time_address, amount, ephemeral_pub, view_tag, encrypted_memo, kem_ciphertext)`.
-pub type AnnouncedStealthRecord = (Address, Amount, [u8; 32], u8, Vec<u8>, Vec<u8>);
-
-/// Incoming private payment discovered and decrypted by a [`WatchOnlyDescriptor`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WatchedStealthReceipt {
-    pub one_time_address: Address,
-    pub amount: Amount,
-    pub view_tag: u8,
-    pub stealth_tweak: [u8; 32],
-    pub memo: Option<String>,
-}
 
 /// Non-spending watch-only & treasury audit descriptor for a Credits `Account` and its private
 /// stealth receiving address.
@@ -114,94 +79,67 @@ impl fmt::Debug for WatchOnlyDescriptor {
 
 impl PartialEq for WatchOnlyDescriptor {
     fn eq(&self, other: &Self) -> bool {
-        let mut lhs_vk = self.stealth_view_key.to_bytes();
-        let mut rhs_vk = other.stealth_view_key.to_bytes();
-        let vk_eq = ct_eq_slice(&lhs_vk, &rhs_vk);
-        xcr_secrets::wipe_bytes(&mut lhs_vk);
-        xcr_secrets::wipe_bytes(&mut rhs_vk);
-        self.account_address == other.account_address
-            && self.account_pubkey == other.account_pubkey
-            && self.handle_hint == other.handle_hint
-            && vk_eq
+        self.to_proto() == other.to_proto()
     }
 }
 
 impl Eq for WatchOnlyDescriptor {}
 
-fn encode_public_key_33(pubkey: &PublicKey) -> [u8; 33] {
-    let mut out = [0u8; 33];
-    out[0] = pubkey.scheme as u8;
-    out[1..33].copy_from_slice(pubkey.merkle_root.as_bytes());
-    out
+impl From<proto::WatchOnlyDescriptor> for WatchOnlyDescriptor {
+    fn from(d: proto::WatchOnlyDescriptor) -> Self {
+        Self {
+            account_address: d.account_address,
+            account_pubkey: d.account_pubkey,
+            stealth_view_key: d.stealth_view_key,
+            handle_hint: d.handle_hint,
+        }
+    }
 }
 
-fn decode_public_key_33(bytes: &[u8]) -> Option<PublicKey> {
-    if bytes.len() != 33 {
-        return None;
+fn watch_uri_err_str(err: WatchUriError) -> &'static str {
+    match err {
+        WatchUriError::MissingUriPrefix => "missing xcrwatch1: descriptor URI prefix",
+        WatchUriError::InvalidPayloadLength => "invalid xcrwatch1: descriptor byte length",
+        WatchUriError::InvalidHex => "invalid hexadecimal in xcrwatch1: URI",
+        WatchUriError::ChecksumMismatch => "xcrwatch1: descriptor checksum mismatch",
+        WatchUriError::UnsupportedVersion(_) => "unsupported xcrwatch1: descriptor version",
+        WatchUriError::HandleTooLong => "xcrwatch1: handle_len exceeds 40-byte maximum",
+        WatchUriError::InvalidHandleFraming => {
+            "xcrwatch1: payload length does not match handle_len"
+        }
+        WatchUriError::InvalidPublicKey => "invalid 33-byte account PublicKey in xcrwatch1: URI",
+        WatchUriError::AccountPubkeyMismatch => {
+            "xcrwatch1: account_pubkey does not match account_address"
+        }
+        WatchUriError::InvalidStealthViewKey => "invalid StealthViewKey in xcrwatch1: URI",
+        WatchUriError::InvalidHandleUtf8 => "invalid UTF-8 handle hint in xcrwatch1: URI",
+        WatchUriError::NonCanonicalHandle => {
+            "xcrwatch1: handle hint must be trimmed lowercase UTF-8"
+        }
+        WatchUriError::FileTooLarge => "watch-only descriptor file exceeds 16 KiB size bound",
+        WatchUriError::InvalidFileMagic => "invalid watch-only file header (expected XCRWCH01)",
+        WatchUriError::InvalidFileUtf8 => "watch-only file body is not valid UTF-8",
+        WatchUriError::InvalidFileStructure => {
+            "watch-only file must contain exactly one xcrwatch1: descriptor line"
+        }
     }
-    let scheme = SignatureScheme::from_u8(bytes[0])?;
-    let mut root = [0u8; 32];
-    root.copy_from_slice(&bytes[1..33]);
-    Some(PublicKey {
-        scheme,
-        merkle_root: Hash32::from_bytes(root),
-    })
-}
-
-fn normalize_handle_hint(hint: Option<&str>) -> Result<Option<String>, &'static str> {
-    let Some(raw) = hint else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err("watch-only handle hint must not contain control characters");
-    }
-    let lowered = trimmed.to_lowercase();
-    if lowered.len() > MAX_WATCH_HANDLE_BYTES {
-        return Err("watch-only handle hint exceeds 40 UTF-8 bytes");
-    }
-    Ok(Some(lowered))
-}
-
-fn sanitize_handle_hint_lossy(hint: Option<&str>) -> Option<String> {
-    let trimmed = hint?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .to_lowercase();
-    let trimmed_clean = cleaned.trim();
-    if trimmed_clean.is_empty() {
-        return None;
-    }
-    let mut end = trimmed_clean.len().min(MAX_WATCH_HANDLE_BYTES);
-    while end > 0 && !trimmed_clean.is_char_boundary(end) {
-        end -= 1;
-    }
-    (end > 0).then(|| trimmed_clean[..end].to_owned())
 }
 
 impl WatchOnlyDescriptor {
+    fn to_proto(&self) -> proto::WatchOnlyDescriptor {
+        proto::WatchOnlyDescriptor {
+            account_address: self.account_address,
+            account_pubkey: self.account_pubkey,
+            stealth_view_key: self.stealth_view_key.clone(),
+            handle_hint: self.handle_hint.clone(),
+        }
+    }
+
     /// Derives a watch-only descriptor from a 32-byte wallet seed (or network-scoped keys seed),
     /// matching [`crate::wallet_keys::account_keypair`] and [`crate::wallet_keys::stealth_keypair`]
     /// (`STEALTH_KEY_TAG = "XCR.WALLET.STEALTH_KEY.V1"`) 100% while retaining zero spending keys.
     pub fn from_master_seed(master_seed: &[u8; 32], handle_hint: Option<&str>) -> Self {
-        let account_kp = crate::wallet_keys::account_keypair(master_seed);
-        let account_address = account_kp.address();
-        let account_pubkey = account_kp.public_key();
-        let stealth_view_key = crate::wallet_keys::stealth_view_key(master_seed);
-        Self {
-            account_address,
-            account_pubkey,
-            stealth_view_key,
-            handle_hint: sanitize_handle_hint_lossy(handle_hint),
-        }
+        proto::WatchOnlyDescriptor::from_master_seed(master_seed, handle_hint).into()
     }
 
     /// Returns the public [`StealthMetaAddress`] scanned by this descriptor.
@@ -219,203 +157,64 @@ impl WatchOnlyDescriptor {
     /// Returns the canonical 33-byte `[scheme || merkle_root]` encoding of `account_pubkey`.
     #[inline]
     pub fn account_pubkey_bytes(&self) -> [u8; 33] {
-        encode_public_key_33(&self.account_pubkey)
+        self.to_proto().account_pubkey_bytes()
     }
 
-    /// Encodes this descriptor into the canonical `xcrwatch1:<hex>` URI wire format:
-    /// `version(1) || account_address(32) || account_pubkey(33) || stealth_view_key(128) || handle_len(1) || handle_utf8(0..=40) || checksum(4)`.
+    /// Encodes this descriptor into the canonical `xcrwatch1:<hex>` URI wire format.
     pub fn encode_uri(&self) -> String {
-        let handle_norm = sanitize_handle_hint_lossy(self.handle_hint.as_deref());
-        let handle_bytes = handle_norm.as_deref().map_or(&[][..], str::as_bytes);
-        debug_assert!(handle_bytes.len() <= MAX_WATCH_HANDLE_BYTES);
-
-        let mut payload = Vec::with_capacity(MIN_PAYLOAD_LEN + handle_bytes.len());
-        payload.push(WATCH_ONLY_URI_VERSION);
-        payload.extend_from_slice(self.account_address.as_bytes());
-        payload.extend_from_slice(&encode_public_key_33(&self.account_pubkey));
-
-        let mut vk_bytes = self.stealth_view_key.to_bytes();
-        payload.extend_from_slice(&vk_bytes);
-        xcr_secrets::wipe_bytes(&mut vk_bytes);
-
-        payload.push(handle_bytes.len() as u8);
-        payload.extend_from_slice(handle_bytes);
-
-        let checksum = domain_hash(WATCH_ONLY_CHECKSUM_TAG, &[&payload]).0;
-        payload.extend_from_slice(&checksum[..CHECKSUM_LEN]);
-
-        let uri = format!("{WATCH_ONLY_URI_PREFIX}{}", hex_encode(&payload));
-        xcr_secrets::wipe_vec(&mut payload);
-        uri
+        self.to_proto().encode_uri()
     }
 
     /// Decodes and validates a canonical `xcrwatch1:<hex>` URI, verifying prefix, hex, version,
     /// `account_pubkey.to_address() == account_address`, `StealthViewKey`, UTF-8 handle bounds,
     /// and constant-time 4-byte domain checksum.
     pub fn decode_uri(uri: &str) -> Result<Self, &'static str> {
-        let trimmed = uri.trim();
-        let hex_part = trimmed
-            .strip_prefix(WATCH_ONLY_URI_PREFIX)
-            .ok_or("missing xcrwatch1: descriptor URI prefix")?;
-        if hex_part.len() < MIN_PAYLOAD_LEN * 2 || hex_part.len() > MAX_PAYLOAD_LEN * 2 {
-            return Err("invalid xcrwatch1: descriptor payload length");
-        }
-        let mut raw = hex_decode(hex_part).ok_or("invalid hexadecimal in xcrwatch1: URI")?;
-        let res = (|| -> Result<Self, &'static str> {
-            if raw.len() < MIN_PAYLOAD_LEN || raw.len() > MAX_PAYLOAD_LEN {
-                return Err("invalid xcrwatch1: descriptor byte length");
-            }
-            let split_at = raw.len() - CHECKSUM_LEN;
-            let expected_chk = domain_hash(WATCH_ONLY_CHECKSUM_TAG, &[&raw[..split_at]]).0;
-            if !ct_eq_slice(&raw[split_at..], &expected_chk[..CHECKSUM_LEN]) {
-                return Err("xcrwatch1: descriptor checksum mismatch");
-            }
-            if raw[0] != WATCH_ONLY_URI_VERSION {
-                return Err("unsupported xcrwatch1: descriptor version");
-            }
-
-            let handle_len = raw[194] as usize;
-            if handle_len > MAX_WATCH_HANDLE_BYTES {
-                return Err("xcrwatch1: handle_len exceeds 40-byte maximum");
-            }
-            if FIXED_HEADER_LEN + handle_len != split_at {
-                return Err("xcrwatch1: payload length does not match handle_len");
-            }
-
-            let mut addr_bytes = [0u8; 32];
-            addr_bytes.copy_from_slice(&raw[1..33]);
-            let account_address = Address::from_bytes(addr_bytes);
-
-            let account_pubkey = decode_public_key_33(&raw[33..66])
-                .ok_or("invalid 33-byte account PublicKey in xcrwatch1: URI")?;
-            if account_pubkey.to_address() != account_address {
-                return Err("xcrwatch1: account_pubkey does not match account_address");
-            }
-
-            let stealth_view_key = StealthViewKey::from_bytes(&raw[66..194])
-                .ok_or("invalid 128-byte StealthViewKey in xcrwatch1: URI")?;
-
-            let handle_hint = if handle_len == 0 {
-                None
-            } else {
-                let handle_str = std::str::from_utf8(&raw[195..195 + handle_len])
-                    .map_err(|_| "invalid UTF-8 handle hint in xcrwatch1: URI")?;
-                if handle_str != handle_str.trim()
-                    || handle_str.chars().any(char::is_control)
-                    || handle_str != handle_str.to_lowercase()
-                {
-                    return Err("xcrwatch1: handle hint must be trimmed lowercase UTF-8");
-                }
-                normalize_handle_hint(Some(handle_str))?
-            };
-
-            Ok(Self {
-                account_address,
-                account_pubkey,
-                stealth_view_key,
-                handle_hint,
-            })
-        })();
-        xcr_secrets::wipe_vec(&mut raw);
-        res
+        proto::WatchOnlyDescriptor::decode_uri(uri)
+            .map(Self::from)
+            .map_err(watch_uri_err_str)
     }
 
     /// Persists this descriptor to `path` with owner-only OS permissions (`0600` on Unix,
     /// protected owner ACL on Windows) using the `XCRWCH01` magic header and checksummed URI line.
     pub fn save_watch_file(&self, path: &Path) -> io::Result<()> {
-        let uri = self.encode_uri();
-        let mut bytes = Vec::with_capacity(WATCH_ONLY_FILE_MAGIC.len() + 2 + uri.len());
-        bytes.extend_from_slice(&WATCH_ONLY_FILE_MAGIC);
-        bytes.push(b'\n');
-        bytes.extend_from_slice(uri.as_bytes());
-        bytes.push(b'\n');
+        let mut bytes = self.to_proto().encode_watch_file_bytes();
         let res = crate::owner_only::write_owner_only_file(path, &bytes);
         xcr_secrets::wipe_vec(&mut bytes);
         res
     }
 
-    /// Loads and verifies a persisted `XCRWCH01` watch-only descriptor file, refusing any file
-    /// with a wrong magic header, malformed payload, or invalid checksum.
+    /// Loads and verifies a persisted `XCRWCH01` watch-only descriptor file via owner-only
+    /// bounded I/O (`xcr_secrets::read_owner_only_file_capped`), refusing symlinks, world-readable
+    /// files, oversized files (> 16 KiB), wrong magic headers, malformed payloads, or invalid
+    /// checksums.
     pub fn load_watch_file(path: &Path) -> io::Result<Self> {
-        let meta = fs::metadata(path)?;
-        if meta.len() > MAX_WATCH_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "watch-only descriptor file exceeds 16 KiB size bound",
-            ));
-        }
-        let mut raw = fs::read(path)?;
-        let res = (|| -> io::Result<Self> {
-            if raw.len() < WATCH_ONLY_FILE_MAGIC.len()
-                || raw[..WATCH_ONLY_FILE_MAGIC.len()] != WATCH_ONLY_FILE_MAGIC
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid watch-only file header (expected XCRWCH01)",
-                ));
-            }
-            let text = std::str::from_utf8(&raw[WATCH_ONLY_FILE_MAGIC.len()..]).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "watch-only file body is not valid UTF-8",
-                )
-            })?;
-            let uri_line = text.trim();
-            if uri_line.is_empty() || uri_line.lines().count() != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "watch-only file must contain exactly one xcrwatch1: descriptor line",
-                ));
-            }
-            Self::decode_uri(uri_line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-        })();
+        let mut raw = xcr_secrets::read_owner_only_file_capped(path, MAX_WATCH_FILE_BYTES)?;
+        let res = proto::WatchOnlyDescriptor::decode_watch_file_bytes(&raw)
+            .map(Self::from)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, watch_uri_err_str(e)));
         xcr_secrets::wipe_vec(&mut raw);
         res
     }
 
-    /// Scans announced V2 stealth outputs `(one_time_address, amount, ephemeral_pub, view_tag,
-    /// encrypted_memo, kem_ciphertext)` using only [`StealthViewKey::scan_and_open_with_memo_key`]
+    /// Scans announced V3 stealth outputs using only [`StealthViewKey::scan_and_open_with_memo_key`]
     /// and decrypts any attached payment memo via [`xcr_crypto::open_stealth_memo`].
     pub fn scan_watched_outputs(
         &self,
         announced: &[AnnouncedStealthRecord],
     ) -> Vec<WatchedStealthReceipt> {
-        let mut hits = Vec::new();
-        for (one_time_address, amount, ephemeral_pub, view_tag, encrypted_memo, kem_ciphertext) in
-            announced
-        {
-            let candidate = StealthOutput {
-                ephemeral_pub: *ephemeral_pub,
-                kem_ciphertext: kem_ciphertext.clone(),
-                view_tag: *view_tag,
-                one_time_address: *one_time_address,
-            };
-            if let Some((stealth_tweak, mut memo_key)) = self
-                .stealth_view_key
-                .scan_and_open_with_memo_key(&candidate)
-            {
-                let memo = open_stealth_memo(&memo_key, encrypted_memo)
-                    .or_else(|| open_legacy_stealth_memo_v1(&memo_key, encrypted_memo));
-                xcr_secrets::wipe_bytes(&mut memo_key);
-                hits.push(WatchedStealthReceipt {
-                    one_time_address: *one_time_address,
-                    amount: *amount,
-                    view_tag: *view_tag,
-                    stealth_tweak,
-                    memo,
-                });
-            }
-        }
-        hits
+        self.to_proto().scan_watched_outputs(announced)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex::{hex_decode, hex_encode};
+    use std::fs;
     use xcr_crypto::{
-        derive_stealth_output_with_memo_key, seal_stealth_memo, verify_stealth_claim,
+        derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo, verify_stealth_claim,
     };
+    use xcr_primitives::Amount;
 
     #[test]
     fn uri_roundtrip_with_and_without_handle_matches_exact_wire_layout() {
@@ -436,17 +235,17 @@ mod tests {
 
         let hex_body = uri.strip_prefix(WATCH_ONLY_URI_PREFIX).unwrap();
         let raw = hex_decode(hex_body).unwrap();
-        // 1 (ver) + 32 (addr) + 33 (pubkey) + 128 (view_key) + 1 (hlen) + 13 ("@treasury.xcr") + 4 (chk) = 212 bytes
-        assert_eq!(raw.len(), 212);
+        // 1 (ver) + 32 (addr) + 33 (pubkey) + 160 (view_key) + 1 (hlen) + 13 ("@treasury.xcr") + 4 (chk) = 244 bytes
+        assert_eq!(raw.len(), 244);
         assert_eq!(raw[0], 1);
         assert_eq!(&raw[1..33], desc.account_address.as_bytes());
         assert_eq!(raw[33], desc.account_pubkey.scheme as u8);
         assert_eq!(&raw[34..66], desc.account_pubkey.merkle_root.as_bytes());
-        assert_eq!(&raw[66..194], &desc.stealth_view_key.to_bytes());
-        assert_eq!(raw[194], 13);
-        assert_eq!(&raw[195..208], b"@treasury.xcr");
-        let expected_chk = domain_hash("XCR.WATCH_ONLY.URI.V1", &[&raw[..208]]).0;
-        assert_eq!(&raw[208..212], &expected_chk[..4]);
+        assert_eq!(&raw[66..226], &desc.stealth_view_key.to_bytes());
+        assert_eq!(raw[226], 13);
+        assert_eq!(&raw[227..240], b"@treasury.xcr");
+        let expected_chk = domain_hash("XCR.WATCH_ONLY.URI.V1", &[&raw[..240]]).0;
+        assert_eq!(&raw[240..244], &expected_chk[..4]);
 
         let decoded = WatchOnlyDescriptor::decode_uri(&uri).expect("valid URI decodes");
         assert_eq!(decoded, desc);
@@ -516,7 +315,6 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
         let watch_path = dir.join("treasury.watch");
 
         let desc = WatchOnlyDescriptor::from_master_seed(&[0x99u8; 32], Some("@dao.xcr"));
@@ -526,7 +324,7 @@ mod tests {
         let loaded = WatchOnlyDescriptor::load_watch_file(&watch_path).unwrap();
         assert_eq!(loaded, desc);
 
-        // Corrupt the checksum at the end of the file and ensure load_watch_file refuses it:
+        // Corrupt the checksum at the end of the owner-only file and ensure load_watch_file refuses it:
         let mut text = fs::read_to_string(&watch_path).unwrap();
         let replace_char = if text.trim_end().ends_with('a') {
             'b'
@@ -535,12 +333,51 @@ mod tests {
         };
         let trimmed_len = text.trim_end().len();
         text.replace_range(trimmed_len - 1..trimmed_len, &replace_char.to_string());
-        fs::write(&watch_path, text.as_bytes()).unwrap();
-        assert!(WatchOnlyDescriptor::load_watch_file(&watch_path).is_err());
+        crate::owner_only::write_owner_only_file(&watch_path, text.as_bytes()).unwrap();
+        assert_eq!(
+            WatchOnlyDescriptor::load_watch_file(&watch_path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // Wrong magic header is refused:
-        fs::write(&watch_path, format!("BADMAGIC\n{}\n", desc.encode_uri())).unwrap();
-        assert!(WatchOnlyDescriptor::load_watch_file(&watch_path).is_err());
+        let bad_magic = format!("BADMAGIC\n{}\n", desc.encode_uri());
+        crate::owner_only::write_owner_only_file(&watch_path, bad_magic.as_bytes()).unwrap();
+        assert_eq!(
+            WatchOnlyDescriptor::load_watch_file(&watch_path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Oversized (> 16 KiB) file is refused by the bounded owner-only reader:
+        crate::owner_only::write_owner_only_file(
+            &watch_path,
+            &vec![b'a'; MAX_WATCH_FILE_BYTES + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            WatchOnlyDescriptor::load_watch_file(&watch_path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Plain non-owner-only file (e.g. world-readable) is refused with PermissionDenied:
+        let _ = fs::remove_file(&watch_path);
+        fs::write(&watch_path, format!("XCRWCH01\n{}\n", desc.encode_uri())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&watch_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(
+            WatchOnlyDescriptor::load_watch_file(&watch_path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -595,6 +432,8 @@ mod tests {
                 out1.view_tag,
                 enc_memo1,
                 out1.kem_ciphertext.clone(),
+                out1.janus_tag,
+                out1.out_ciphertext.clone(),
             ),
             (
                 out_other.one_time_address,
@@ -603,6 +442,8 @@ mod tests {
                 out_other.view_tag,
                 enc_memo_other,
                 out_other.kem_ciphertext.clone(),
+                out_other.janus_tag,
+                out_other.out_ciphertext.clone(),
             ),
             (
                 out2.one_time_address,
@@ -611,6 +452,8 @@ mod tests {
                 out2.view_tag,
                 Vec::new(),
                 out2.kem_ciphertext.clone(),
+                out2.janus_tag,
+                out2.out_ciphertext.clone(),
             ),
         ];
 
@@ -629,27 +472,19 @@ mod tests {
         // Even knowing `stealth_tweak` and `spend_pub`, a watch-only holder cannot forge a valid
         // hybrid Schnorr + ML-DSA-65 `verify_stealth_claim` signature without `StealthKeypair`:
         let fake_sig = vec![0u8; 65];
-        assert!(!verify_stealth_claim(
-            &crate::TEST_CHAIN,
-            &out1.one_time_address,
-            &desc.account_address,
-            &desc.stealth_view_key.spend_pub(),
-            &watched[0].stealth_tweak,
-            &fake_sig,
-        ));
+        assert!(xcr_crypto::StealthClaim::from_bytes(&fake_sig).is_none());
         // Only the full `StealthKeypair` can produce a valid claim signature:
-        let real_sig = full_stealth_kp.sign_claim(
+        let real_claim = full_stealth_kp.sign_claim(
             &crate::TEST_CHAIN,
             &out1.one_time_address,
             &desc.account_address,
+            &watched[0].stealth_tweak,
         );
         assert!(verify_stealth_claim(
             &crate::TEST_CHAIN,
             &out1.one_time_address,
             &desc.account_address,
-            &desc.stealth_view_key.spend_pub(),
-            &watched[0].stealth_tweak,
-            &real_sig,
+            &real_claim,
         ));
     }
 }

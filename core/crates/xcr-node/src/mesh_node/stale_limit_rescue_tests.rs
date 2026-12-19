@@ -50,7 +50,7 @@ const DAY: u64 = 20_600;
 const SEAL_TIME: u64 = DAY * 86_400 + 600;
 const SEAL_EPOCH: EpochId = EpochId(9);
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -158,8 +158,7 @@ fn a_stale_daily_limit_sweeps_to_the_owners_own_vault_and_nowhere_else() {
         amount: xcr(1),
         signature_bytes,
     };
-    let refused = run_op(&mut ledger, &to_bob).unwrap_err();
-    assert_eq!(xcr_wal_store::over_daily_limit(&refused), Some(alice));
+    assert!(!run_op(&mut ledger, &to_bob).unwrap());
     assert_eq!(ledger.accounts[&alice].state.balance, xcr(100));
 
     // Refused: Alice cannot put her money in Bob's vault.

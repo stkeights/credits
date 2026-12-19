@@ -33,6 +33,7 @@
 // ============================================================================================== //
 
 use super::*;
+use std::fs;
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr_payments_{tag}_{}", std::process::id()));
@@ -56,18 +57,53 @@ fn issued_key_list_keeps_labels_and_never_the_secret() {
     .unwrap();
     let path = issued_keys_path(&dir, &grant.owner, "practice");
     append_issued_key(&path, "Game: Tab\tand more", &grant).unwrap();
-    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        xcr_sdk::owner_only::is_owner_only(&path),
+        "limited-keys sidecar must be written owner-only"
+    );
+    let text =
+        String::from_utf8(xcr_sdk::owner_only::read_owner_only_file(&path).unwrap()).unwrap();
     let secret_hex = hex_encode(&grant.session_secret.unwrap());
     assert!(
         !text.contains(&secret_hex),
         "the key's secret reached the disk"
     );
     // A broken line doesn't hide the good one.
-    fs::write(&path, format!("junk\tzz\n{text}")).unwrap();
+    xcr_sdk::owner_only::write_owner_only_file(&path, format!("junk\tzz\n{text}").as_bytes())
+        .unwrap();
     let keys = read_issued_keys(&path);
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].0, "Game: Tab\tand more");
     assert_eq!(keys[0].1, grant.public_grant());
+}
+
+#[test]
+fn covered_fee_and_pay_button_reject_cleartext_non_loopback_http() {
+    let addr = xcr_crypto::format_payable_address(&Address([0x44; 32]));
+    let bad_cover = format!("xcr:{addr}?amount=1&cover=http%3A%2F%2Fshop.example%2Fcover");
+    let err = read_covered_link(&bad_cover).unwrap_err();
+    assert!(
+        err.contains("https://") || err.contains("cleartext"),
+        "expected cleartext HTTP rejection, got: {err}"
+    );
+
+    let https_cover = format!("xcr:{addr}?amount=1&cover=https%3A%2F%2Fshop.example%2Fcover");
+    assert_eq!(
+        read_covered_link(&https_cover).unwrap().cover_host,
+        "shop.example"
+    );
+
+    let loopback_cover = format!("xcr:{addr}?amount=1&cover=http%3A%2F%2F127.0.0.1%3A8080%2Fcover");
+    assert_eq!(
+        read_covered_link(&loopback_cover).unwrap().cover_host,
+        "127.0.0.1:8080"
+    );
+
+    let btn_err = open_pay_button("http://shop.example/pay-button.json").unwrap_err();
+    assert!(
+        btn_err.contains("https://") || btn_err.contains("cleartext"),
+        "expected cleartext pay button rejection, got: {btn_err}"
+    );
 }
 
 #[test]

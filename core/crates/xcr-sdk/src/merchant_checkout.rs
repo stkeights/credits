@@ -49,10 +49,10 @@
 //! wallet posts the request: `xcr:<shop address>?amount=4.95&memo=Coffee&cover=http://shop/api/cover-fee`.
 
 use xcr_crypto::{Signature, domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::hex::{hex_decode, hex_encode};
-use crate::http_client::{json_escape, json_string_field, json_string_pairs};
+use crate::http_client::{json_escape, parse_json};
 use crate::payment_uri::{url_decode, url_encode};
 use crate::session_keys::{LimitedKeyGrant, limited_key_spend_digest};
 
@@ -60,6 +60,9 @@ use crate::session_keys::{LimitedKeyGrant, limited_key_spend_digest};
 pub const FEE_COVER_WINDOW_SECS: u64 = 3_600;
 /// Longest invoice reference a covered-fee request carries.
 pub const MAX_FEE_COVER_INVOICE_BYTES: usize = 64;
+/// Default weight-scaled fee cap bound by [`FeeCoverRequest::build`], covering an
+/// `ExecuteLimitedKey` request with three hybrid signatures (grant, session spend, and sponsor).
+pub const DEFAULT_FEE_COVER_CAP_BITS: u128 = MIN_BASE_FEE_BITS * 34;
 
 /// A customer's payment, signed with a one-off limited key, waiting for someone to cover its fee.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +71,7 @@ pub struct FeeCoverRequest {
     pub grant: LimitedKeyGrant,
     pub recipient: Address,
     pub amount: Amount,
+    pub fee_cap: Amount,
     pub spend_salt: [u8; 16],
     /// The one-off key's signature over the spend.
     pub spend_sig: Vec<u8>,
@@ -78,12 +82,37 @@ pub struct FeeCoverRequest {
 impl FeeCoverRequest {
     pub const PREFIX: &'static str = "xcrfeecover1_";
 
-    /// Signs a payment of `amount` to `recipient` that only settles if someone covers its fee.
+    /// Signs a payment of `amount` to `recipient` that only settles if someone covers its fee
+    /// (binding [`DEFAULT_FEE_COVER_CAP_BITS`] as `fee_cap`).
     pub fn build(
         chain: &ChainDomain,
         owner_seed: &[u8; 32],
         recipient: Address,
         amount: Amount,
+        invoice: &str,
+        now_unix: u64,
+        entropy: [u8; 32],
+    ) -> Result<Self, &'static str> {
+        Self::build_with_fee_cap(
+            chain,
+            owner_seed,
+            recipient,
+            amount,
+            Amount::from_bits(DEFAULT_FEE_COVER_CAP_BITS),
+            invoice,
+            now_unix,
+            entropy,
+        )
+    }
+
+    /// Like [`Self::build`], binding an explicit `fee_cap` into `limited_key_spend_digest`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_fee_cap(
+        chain: &ChainDomain,
+        owner_seed: &[u8; 32],
+        recipient: Address,
+        amount: Amount,
+        fee_cap: Amount,
         invoice: &str,
         now_unix: u64,
         entropy: [u8; 32],
@@ -106,11 +135,13 @@ impl FeeCoverRequest {
         let mut spend_salt = [0u8; 16];
         spend_salt
             .copy_from_slice(&domain_hash("XCR.COVERED_FEE.SPEND_SALT.V1", &[&entropy]).0[..16]);
-        let (_, spend_sig) = grant.sign_session_spend(chain, recipient, amount, spend_salt)?;
+        let (_, spend_sig) =
+            grant.sign_session_spend(chain, recipient, amount, fee_cap, spend_salt)?;
         Ok(Self {
             grant: grant.public_grant(),
             recipient,
             amount,
+            fee_cap,
             spend_salt,
             spend_sig,
             invoice: invoice.to_owned(),
@@ -128,6 +159,7 @@ impl FeeCoverRequest {
             &self.grant.session_id,
             &self.recipient,
             self.amount,
+            self.fee_cap,
             &self.spend_salt,
         )
     }
@@ -169,6 +201,7 @@ impl FeeCoverRequest {
         out.extend_from_slice(&g);
         out.extend_from_slice(self.recipient.as_bytes());
         out.extend_from_slice(&self.amount.bits().to_le_bytes());
+        out.extend_from_slice(&self.fee_cap.bits().to_le_bytes());
         out.extend_from_slice(&self.spend_salt);
         out.extend_from_slice(&(self.spend_sig.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.spend_sig);
@@ -185,7 +218,7 @@ impl FeeCoverRequest {
             Some(s)
         };
         let glen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-        if glen > 230 + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if glen > LimitedKeyGrant::MAX_RAW_LEN {
             return None;
         }
         let grant = LimitedKeyGrant::from_bytes(chain, take(&mut pos, glen)?)?;
@@ -193,7 +226,8 @@ impl FeeCoverRequest {
             return None;
         }
         let recipient = Address::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
-        let amount = Amount::from_bits(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
+        let amount = Amount::from_bits(u128::from_le_bytes(take(&mut pos, 16)?.try_into().ok()?));
+        let fee_cap = Amount::from_bits(u128::from_le_bytes(take(&mut pos, 16)?.try_into().ok()?));
         let spend_salt: [u8; 16] = take(&mut pos, 16)?.try_into().ok()?;
         let slen = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?) as usize;
         if slen > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
@@ -209,6 +243,7 @@ impl FeeCoverRequest {
             grant,
             recipient,
             amount,
+            fee_cap,
             spend_salt,
             spend_sig,
             invoice,
@@ -320,30 +355,40 @@ impl PayButton {
     /// Reads a pay button's JSON. Also accepts the `xcr-pay_button-v1` name earlier gateways
     /// served. `None` if it isn't a pay button or has no `xcr:` action to pay.
     pub fn parse_json(json: &str) -> Option<Self> {
-        let schema = json_string_field(json, "schema")?;
+        let root = parse_json(json)?;
+        let schema = root.object_field("schema")?.as_str()?;
         if schema != PAY_BUTTON_SCHEMA && schema != "xcr-pay_button-v1" {
             return None;
         }
-        let head = json.find("\"actions\"").map_or(json, |i| &json[..i]);
-        let tail = json.find("\"actions\"").map_or("", |i| &json[i..]);
+        let actions_arr = root
+            .object_field("links")?
+            .object_field("actions")?
+            .as_array()?;
         let mut actions = Vec::new();
-        let mut label: Option<String> = None;
-        for (k, v) in json_string_pairs(tail) {
-            match k.as_str() {
-                "label" => label = Some(v),
-                "href" if v.starts_with("xcr:") => {
-                    actions.push(PayButtonAction {
-                        label: label.take().unwrap_or_else(|| String::from("Pay")),
-                        href: v,
-                    });
-                }
-                _ => {}
+        for item in actions_arr {
+            if let Some(href) = item.object_field("href").and_then(|v| v.as_str())
+                && href.starts_with("xcr:")
+            {
+                let label = item
+                    .object_field("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Pay")
+                    .to_owned();
+                actions.push(PayButtonAction {
+                    label,
+                    href: href.to_owned(),
+                });
             }
         }
         if actions.is_empty() {
             return None;
         }
-        let field = |k: &str| json_string_field(head, k).unwrap_or_default();
+        let field = |k: &str| {
+            root.object_field(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
         Some(Self {
             title: field("title"),
             description: field("description"),

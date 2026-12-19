@@ -46,24 +46,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
-use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 #[cfg(test)]
 use xcr_contracts::cheques::DigitalCheque;
 #[cfg(test)]
 use xcr_contracts::paychan::{PayChanVoucher, SubBitPayChanVoucher};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::Hash32;
 #[cfg(test)]
-use xcr_primitives::{AccountState, MIN_BASE_FEE_BITS};
-use xcr_primitives::{Amount, Hash32};
+use xcr_primitives::{AccountState, Amount, MIN_BASE_FEE_BITS};
 use xcr_wal_store::PersistentLedger;
 #[cfg(test)]
 use xcr_wal_store::WalRecord;
-
-/// Values each request handler may need, computed once per request.
-#[derive(Clone, Copy)]
-struct HandlerCtx {
-    now_unix: u64,
-}
 
 /// [`execute_contract_rpc_with_rules`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
@@ -71,7 +64,7 @@ pub fn execute_contract_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     execute_contract_rpc_with_rules(
         &crate::test_chain(),
@@ -90,7 +83,7 @@ pub fn execute_contract_rpc_with_rules(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     let now_unix = SystemTime::now()
@@ -115,33 +108,35 @@ pub fn execute_contract_rpc_at(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-        execute_contract_rpc_unchecked(
-            chain,
-            req,
-            ledger,
-            swap_offers,
-            unsettled_fee_bits,
-            rules,
-            now_unix,
-        )
-    })
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            execute_contract_rpc_unchecked(
+                chain,
+                req,
+                ledger,
+                swap_offers,
+                unsettled_fee_bits,
+                rules,
+                now_unix,
+            )
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
 }
 
 fn execute_contract_rpc_unchecked(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
-    unsettled_fee_bits: &mut i64,
+    _swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    let ctx = HandlerCtx { now_unix };
     if let Some(outcome) = xcr_state_transition::execute(
         chain,
         req,
@@ -150,42 +145,19 @@ fn execute_contract_rpc_unchecked(
     ) {
         return write_outcome(ledger, unsettled_fee_bits, outcome);
     }
-    match req {
-        req @ NodeRpcRequest::PostSwapOffer { .. } => handle_post_swap_offer(
-            chain,
-            req,
-            ledger,
-            swap_offers,
-            unsettled_fee_bits,
-            rules,
-            &ctx,
-        ),
-
-        NodeRpcRequest::GetSwapOffers => {
-            let offers: Vec<Vec<u8>> = swap_offers
-                .values()
-                .filter(|(expiry_unix, _)| *expiry_unix > now_unix)
-                .take(20)
-                .map(|(_, raw)| raw.clone())
-                .collect();
-            Ok((NodeRpcResponse::SwapOfferList { offers }, false))
-        }
-
-        _ => crate::exchange::execute_exchange_rpc_at(
-            chain,
-            req,
-            ledger,
-            unsettled_fee_bits,
-            rules,
-            now_unix,
-        ),
-    }
+    crate::exchange::execute_exchange_rpc_at(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
 }
 
 mod cheques;
-mod swaps;
+pub mod swaps;
 
-use swaps::*;
 pub use xcr_state_transition::session_keys::limited_key_states;
 
 /// Pays out of every milestone pledge what has fallen due by `time_unix`, a seal's time, after
@@ -206,36 +178,67 @@ pub fn settle_milestone_pledges(
     Ok(changed)
 }
 
+/// Truncates `s` at a UTF-8 char boundary so its encoded byte length fits within `max_bytes`.
+fn clamp_utf8_bytes(mut s: String, max_bytes: usize) -> String {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+/// Ensures wire-bounded string fields in `resp` fit within the RPC wire codec's `Str(256)` cap.
+fn clamp_wire_response(resp: NodeRpcResponse) -> NodeRpcResponse {
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted,
+            contract_id,
+            amount,
+            new_state_root,
+            message,
+        } => NodeRpcResponse::ContractReceipt {
+            accepted,
+            contract_id,
+            amount,
+            new_state_root,
+            message: clamp_utf8_bytes(message, 256),
+        },
+        NodeRpcResponse::Error(msg) => NodeRpcResponse::Error(clamp_utf8_bytes(msg, 256)),
+        other => other,
+    }
+}
+
 /// Carries out what a sealed operation decided: writes its records to the log (which applies
 /// them), holds its unburned fees until the seal, and replies with the state root after the
 /// write. Returns `(response, newly_mutated)`.
 pub(crate) fn write_outcome(
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     outcome: xcr_state_transition::Outcome,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     match outcome {
-        xcr_state_transition::Outcome::Answer(response) => Ok((response, false)),
+        xcr_state_transition::Outcome::Answer(response) => {
+            Ok((clamp_wire_response(response), false))
+        }
         xcr_state_transition::Outcome::Write(change) => {
+            let records_before = ledger.record_count();
             for split in &change.fees {
-                crate::add_unsettled_fee(unsettled_fee_bits, split);
+                crate::try_add_unsettled_fee(unsettled_fee_bits, split)?;
             }
             for record in change.records {
                 ledger.append_nosync(record)?;
             }
-            ledger.flush_wal()?;
-            Ok((change.reply.into_response(ledger.state_merkle_root()), true))
+            if ledger.record_count() > records_before {
+                ledger.flush_wal()?;
+            }
+            Ok((
+                clamp_wire_response(change.reply.into_response(ledger.state_merkle_root())),
+                true,
+            ))
         }
-    }
-}
-
-fn reject(ledger: &PersistentLedger, id: Hash32, msg: &str) -> NodeRpcResponse {
-    NodeRpcResponse::ContractReceipt {
-        accepted: false,
-        contract_id: id,
-        amount: Amount::ZERO,
-        new_state_root: ledger.state_merkle_root(),
-        message: format!("rejected: {msg}"),
     }
 }
 

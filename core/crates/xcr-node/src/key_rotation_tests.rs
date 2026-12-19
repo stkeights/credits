@@ -57,14 +57,14 @@ const NEW: [u8; 32] = [0x22; 32];
 const NEWER: [u8; 32] = [0x33; 32];
 const EPOCH: EpochId = EpochId(5);
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
 struct Node {
     dir: std::path::PathBuf,
     ledger: PersistentLedger,
-    fees: i64,
+    fees: i128,
 }
 
 impl Node {
@@ -75,7 +75,7 @@ impl Node {
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
         ledger
             .append(WalRecord::RecordEpochSettlement {
-                epoch: EpochId(0),
+                epoch: EpochId(1),
                 minted_emission: xcr(100),
                 worker_fees: Amount::ZERO,
                 burned_fees: Amount::ZERO,
@@ -341,7 +341,7 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
     assert_eq!(
         stored_account.state.balance,
         xcr(9)
-            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
+            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS * 2))
             .unwrap()
     );
     assert_eq!(node.ledger.handles["alice"].owner_pubkey, new);
@@ -380,7 +380,7 @@ fn escape_signed_only_accounts_take_key_changes_from_the_escape_key_alone() {
     let chain = crate::test_chain();
     let old = account_keypair(&OLD).public_key();
     let account = old.to_address();
-    let escape = escape_keypair(&OLD);
+    let mut escape = escape_keypair(&OLD);
 
     // Per account.
     let rules = active_rules();
@@ -393,7 +393,7 @@ fn escape_signed_only_accounts_take_key_changes_from_the_escape_key_alone() {
         node.seal(&chain, &rotation(&chain, &account, 1, &OLD, &NEW), &rules);
     assert!(!accepted, "{message}");
     let cert =
-        sign_key_rotation_with_escape(&chain, &account, 1, &old, &escape, &NEW, EPOCH).unwrap();
+        sign_key_rotation_with_escape(&chain, &account, 1, &old, &mut escape, &NEW, EPOCH).unwrap();
     let req = NodeRpcRequest::RotateAccountKey(KeyRotationWire::from_cert(&cert));
     let (accepted, _, message) = node.seal(&chain, &req, &rules);
     assert!(accepted, "{message}");

@@ -118,10 +118,7 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!(
-        "xcr_family_guardian_daemon_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = env::temp_dir().join(format!("xcr_gd_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

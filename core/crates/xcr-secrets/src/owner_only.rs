@@ -63,6 +63,9 @@ use std::path::Path;
 #[allow(unsafe_code)]
 mod windows_acl;
 
+/// Default maximum size (16 MiB) read by [`read_owner_only_file`].
+pub const DEFAULT_MAX_OWNER_ONLY_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 fn refuse(path: &Path, why: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -78,34 +81,253 @@ fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Creates `dir` and any missing parents. Every folder this creates is private to this user
-/// from the moment it exists; folders that already exist are left as they are.
-pub fn create_owner_only_dir(dir: &Path) -> io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
-        return Ok(());
+/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix.
+#[cfg(unix)]
+const fn unix_o_nofollow() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
     }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0x8000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        None
+    }
+}
+
+/// Platform `O_NONBLOCK` flag for `OpenOptionsExt::custom_flags` on Unix so opening a path that
+/// was raced with a FIFO never hangs.
+#[cfg(unix)]
+const fn unix_o_nonblock() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0004)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        Some(0x0080)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        Some(0x4000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        Some(0x0800)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+const fn unix_private_open_flags() -> Option<i32> {
+    match (unix_o_nofollow(), unix_o_nonblock()) {
+        (Some(nf), Some(nb)) => Some(nf | nb),
+        (Some(nf), None) => Some(nf),
+        (None, Some(nb)) => Some(nb),
+        (None, None) => None,
+    }
+}
+
+fn is_shared_or_root_dir(dir: &Path) -> bool {
+    if dir == Path::new(".") || dir == Path::new("..") || dir.parent().is_none() {
+        return true;
+    }
+    if dir == std::env::temp_dir() {
+        return true;
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var)
+            && Path::new(&val) == dir
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Creates a single missing directory with owner-only permissions.
+fn create_single_owner_only_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        fs::DirBuilder::new().mode(0o700).create(dir)
     }
     #[cfg(windows)]
     {
-        if let Some(parent) = dir.parent() {
-            create_owner_only_dir(parent)?;
-        }
-        match windows_acl::create_dir(dir) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
-            done => done,
-        }
+        windows_acl::create_dir(dir)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        fs::create_dir_all(dir)
+        fs::create_dir(dir)
     }
+}
+
+/// Creates only missing ancestor directories with owner-only permissions, stopping as soon as an
+/// already-existing directory is reached (never mutating shared system ancestors).
+fn create_missing_owner_only_ancestors(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() || (meta.file_type().is_symlink() && dir.is_dir()) {
+                return Ok(());
+            }
+            return Err(refuse(dir, "is not a directory"));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_missing_owner_only_ancestors(parent)?;
+    }
+    match create_single_owner_only_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies an already-existing target directory is a real directory (never a symlink), owned by
+/// this user, and restricted to owner-only permissions (`0700` on Unix, protected ACL on Windows),
+/// hardening it if this user owns it with looser permissions.
+fn verify_or_harden_existing_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(refuse(dir, "is a symbolic link"));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(refuse(dir, "is not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != current_uid()? {
+            return Err(refuse(dir, "belongs to another user"));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            restrict_own_dir(dir)?;
+        }
+        if !is_owner_only(dir) {
+            return Err(refuse(dir, "is open to other users"));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        if !is_owner_only(dir) {
+            restrict_own_dir(dir)?;
+            if !is_owner_only(dir) {
+                return Err(refuse(dir, "is open to other users"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(())
+    }
+}
+
+/// Creates `dir` and any missing parents. Every missing folder this creates is private to this
+/// user from the moment it exists; if `dir` already exists, it must be a real directory (not a
+/// symbolic link) owned by this user, and loose permissions are restricted to owner-only (`0700`
+/// on Unix, protected owner-only ACL on Windows).
+pub fn create_owner_only_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                create_missing_owner_only_ancestors(parent)?;
+            }
+            match create_single_owner_only_dir(dir) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    verify_or_harden_existing_dir(dir)
 }
 
 /// Makes sure `dir` is a folder only this user can use, creating it if need be: a real folder
@@ -116,7 +338,11 @@ pub fn create_owner_only_dir(dir: &Path) -> io::Result<()> {
 /// waited for a secret to be written into it.
 pub fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
     create_owner_only_dir(dir)?;
-    if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(refuse(dir, "is a symbolic link"));
+    }
+    if !meta.file_type().is_dir() {
         return Err(refuse(dir, "is not a directory"));
     }
     if is_owner_only(dir) {
@@ -133,11 +359,43 @@ pub fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
 /// change who may use a folder, so this fails for a folder someone else made open to us.
 #[cfg(unix)]
 fn restrict_own_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if fs::symlink_metadata(dir)?.uid() != current_uid()? {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let before = fs::symlink_metadata(dir)?;
+    if before.file_type().is_symlink() {
+        return Err(refuse(dir, "is a symbolic link"));
+    }
+    if !before.file_type().is_dir() {
+        return Err(refuse(dir, "is not a directory"));
+    }
+    let uid = current_uid()?;
+    if before.uid() != uid {
         return Err(refuse(dir, "belongs to another user"));
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if let Some(flags) = unix_private_open_flags() {
+        opts.custom_flags(flags);
+    }
+    let handle = opts.open(dir)?;
+    let opened = handle.metadata()?;
+    if !opened.file_type().is_dir() {
+        return Err(refuse(dir, "is not a directory"));
+    }
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return Err(refuse(dir, "changed while it was being opened"));
+    }
+    if opened.uid() != uid {
+        return Err(refuse(dir, "belongs to another user"));
+    }
+    handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    let after = fs::symlink_metadata(dir)?;
+    if after.file_type().is_symlink()
+        || !after.file_type().is_dir()
+        || (after.dev(), after.ino()) != (opened.dev(), opened.ino())
+    {
+        return Err(refuse(dir, "changed while restricting permissions"));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -180,19 +438,49 @@ fn restrict_own_dir(dir: &Path) -> io::Result<()> {
 /// `path` (a link included) instead of writing through it. A reader sees the old file or the
 /// complete new one, never a part.
 pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let dir = parent_of(path);
-    create_owner_only_dir(dir)?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let mut nonce = [0u8; 8];
-    xcr_crypto::os_random_fill(&mut nonce);
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{:016x}.tmp", u64::from_le_bytes(nonce)));
-    let tmp = dir.join(tmp_name);
+    let dir = parent_of(path);
+    if let Some(explicit_parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !is_shared_or_root_dir(explicit_parent) {
+            create_owner_only_dir(explicit_parent)?;
+        } else if !explicit_parent.is_dir() {
+            return Err(refuse(explicit_parent, "is not a directory"));
+        }
+    }
 
-    let mut f = create_new_owner_only_file(&tmp)?;
+    let mut last_err = None;
+    let mut created = None;
+    for _ in 0..8 {
+        let mut nonce = [0u8; 16];
+        xcr_crypto::os_random_fill(&mut nonce);
+        let hi = u64::from_le_bytes(nonce[..8].try_into().expect("8 bytes"));
+        let lo = u64::from_le_bytes(nonce[8..].try_into().expect("8 bytes"));
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{hi:016x}{lo:016x}.tmp"));
+        let tmp = dir.join(tmp_name);
+        match create_new_owner_only_file(&tmp) {
+            Ok(f) => {
+                created = Some((f, tmp));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let (mut f, tmp) = created.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary file",
+            )
+        })
+    })?;
+
     let written = (|| {
         f.write_all(contents)?;
         f.sync_all()?;
@@ -203,6 +491,102 @@ pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+/// Opens (or creates owner-only if missing) a persistent regular lock file for kernel OS locking
+/// (`File::lock`), refusing symbolic links and non-regular files.
+///
+/// The returned handle uses standard shared open mode so concurrent threads/processes can open
+/// the same persistent lock inode and serialize via OS kernel file locks (`File::lock`).
+pub fn open_or_create_lock_file(path: &Path) -> io::Result<File> {
+    let _name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    if let Some(explicit_parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !is_shared_or_root_dir(explicit_parent) {
+            create_owner_only_dir(explicit_parent)?;
+        } else if !explicit_parent.is_dir() {
+            return Err(refuse(explicit_parent, "is not a directory"));
+        }
+    }
+
+    if let Err(e) = fs::symlink_metadata(path) {
+        if e.kind() == io::ErrorKind::NotFound {
+            match create_new_owner_only_file(path) {
+                Ok(created) => drop(created),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        } else {
+            return Err(e);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let seen = fs::symlink_metadata(path)?;
+        if seen.file_type().is_symlink() || !seen.file_type().is_file() {
+            return Err(refuse(path, "is not a regular file"));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        if let Some(flags) = unix_private_open_flags() {
+            opts.custom_flags(flags);
+        }
+        let f = opts.open(path)?;
+        let opened = f.metadata()?;
+        if !opened.file_type().is_file() {
+            return Err(refuse(path, "is not a regular file"));
+        }
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(refuse(path, "changed while it was being opened"));
+        }
+        if opened.uid() != current_uid()? {
+            return Err(refuse(path, "belongs to another user"));
+        }
+        Ok(f)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Brief retry in case another process is closing its exclusive `create_new` handle.
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        for attempt in 0..50 {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(windows_acl::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            {
+                Ok(f) => {
+                    if !f.metadata()?.file_type().is_file() {
+                        return Err(refuse(path, "is not a regular file"));
+                    }
+                    return Ok(f);
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < 49 => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let seen = fs::symlink_metadata(path)?;
+        if seen.file_type().is_symlink() || !seen.file_type().is_file() {
+            return Err(refuse(path, "is not a regular file"));
+        }
+        let f = OpenOptions::new().read(true).write(true).open(path)?;
+        if !f.metadata()?.file_type().is_file() {
+            return Err(refuse(path, "is not a regular file"));
+        }
+        Ok(f)
+    }
 }
 
 /// Creates the new file `path`, failing if anything is already there, private from the start.
@@ -235,28 +619,55 @@ pub fn create_new_owner_only_file(path: &Path) -> io::Result<File> {
 }
 
 /// Reads the file at `path` only if it is private: a regular file reached without following a
-/// link, owned by this user and open to no one else (see the module documentation). Anything
-/// else is refused with [`io::ErrorKind::PermissionDenied`]: a secret others could read may
-/// already be known to them, and one in a file someone else controls may be theirs.
+/// link, owned by this user and open to no one else (see the module documentation), capped at
+/// [`DEFAULT_MAX_OWNER_ONLY_FILE_BYTES`] (16 MiB). Anything else is refused with
+/// [`io::ErrorKind::PermissionDenied`] (or [`io::ErrorKind::InvalidData`] if oversized): a secret
+/// others could read may already be known to them, and one in a file someone else controls may be
+/// theirs.
 ///
 /// The checks are made on the file actually opened, not on the path before opening it, so the
 /// file cannot be swapped between the check and the read.
 pub fn read_owner_only_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut f = open_private_file(path)?;
+    read_owner_only_file_capped(path, DEFAULT_MAX_OWNER_ONLY_FILE_BYTES)
+}
+
+/// Like [`read_owner_only_file`], enforcing an explicit maximum byte cap (`max_bytes`) via a
+/// bounded stream read so an unexpectedly huge file cannot exhaust memory.
+pub fn read_owner_only_file_capped(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let f = open_private_file(path)?;
+    let limit = (max_bytes as u64).saturating_add(1);
     let mut out = Vec::new();
-    f.read_to_end(&mut out)?;
+    f.take(limit).read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        crate::wipe_vec(&mut out);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
     Ok(out)
 }
 
 #[cfg(unix)]
 fn open_private_file(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let seen = fs::symlink_metadata(path)?;
-    if !seen.file_type().is_file() {
+    if seen.file_type().is_symlink() || !seen.file_type().is_file() {
         return Err(refuse(path, "is not a regular file"));
     }
-    let f = File::open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if let Some(flags) = unix_private_open_flags() {
+        opts.custom_flags(flags);
+    }
+    let f = opts.open(path)?;
     let opened = f.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(refuse(path, "is not a regular file"));
+    }
     // The path named a regular file a moment ago; this is that same file, not a link or another
     // file put in its place since.
     if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
@@ -460,6 +871,67 @@ mod tests {
         let path = dir.join("mine");
         fs::write(&path, b"x").unwrap();
         assert_eq!(fs::metadata(&path).unwrap().uid(), current_uid().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_owner_only_dir_hardens_loose_dir_and_rejects_file_or_link() {
+        let dir = scratch("create_harden");
+        let loose = dir.join("loose");
+        fs::create_dir(&loose).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        assert!(!is_owner_only(&loose));
+        create_owner_only_dir(&loose).unwrap();
+        assert!(is_owner_only(&loose));
+
+        // Regular file at directory path must be refused.
+        let file = dir.join("not_a_dir");
+        fs::write(&file, b"hi").unwrap();
+        let err = create_owner_only_dir(&file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        #[cfg(unix)]
+        {
+            let real = dir.join("real");
+            create_owner_only_dir(&real).unwrap();
+            let link = dir.join("link_dir");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = create_owner_only_dir(&link).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_owner_only_file_capped_enforces_exact_byte_limit() {
+        let dir = scratch("capped");
+        let path = dir.join("payload.bin");
+        write_owner_only_file(&path, &[0x42; 64]).unwrap();
+        assert_eq!(read_owner_only_file_capped(&path, 64).unwrap().len(), 64);
+        let err = read_owner_only_file_capped(&path, 63).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_or_create_lock_file_supports_os_exclusive_lock_and_refuses_dir() {
+        let dir = scratch("lockfile");
+        let lock = dir.join("test.lock");
+        let f1 = open_or_create_lock_file(&lock).unwrap();
+        assert!(is_owner_only(&lock));
+        f1.lock().unwrap();
+        let f2 = open_or_create_lock_file(&lock).unwrap();
+        assert!(f2.try_lock().is_err());
+        f1.unlock().unwrap();
+        f2.try_lock().unwrap();
+        f2.unlock().unwrap();
+
+        let err = open_or_create_lock_file(&dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let _ = fs::remove_dir_all(&dir);
     }
 

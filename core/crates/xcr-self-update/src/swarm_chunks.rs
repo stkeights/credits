@@ -33,9 +33,52 @@
 // ============================================================================================== //
 
 //! Release chunks: taking them from the operator and from peers, checking each against the
-//! manifest, serving them on, and asking peers for the ones still missing.
+//! manifest, serving them on under per-peer and global rate limits, rotating away from stalled or
+//! malicious peers, and offloading `--self-check` + `--constitution-report` verification onto a
+//! background worker thread so the node's consensus event loop is never blocked (`WAL Audit C-10`).
+
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
 
 use super::*;
+
+/// Maximum stalled/bad chunk peer penalty entries tracked per active download.
+const MAX_PENALIZED_CHUNK_PEERS: usize = 512;
+/// Base backoff duration when a peer times out on a chunk request (doubles per strike up to 60s).
+const TIMEOUT_BACKOFF_BASE_SECS: u64 = 2;
+/// Maximum backoff duration for a stalled or corrupt chunk peer (60s).
+const MAX_PEER_BACKOFF_SECS: u64 = 60;
+/// Strikes added immediately when a peer delivers a chunk failing Merkle verification.
+const CORRUPT_CHUNK_STRIKES: u32 = 3;
+/// Stall window before triggering the HTTPS fallback even after partial swarm progress.
+const SWARM_STALL_HTTPS_FALLBACK: Duration = Duration::from_secs(10);
+
+fn penalize_chunk_peer(
+    penalties: &mut BTreeMap<SocketAddr, (u32, Instant)>,
+    peer: SocketAddr,
+    added_strikes: u32,
+    now: Instant,
+) {
+    if !penalties.contains_key(&peer) && penalties.len() >= MAX_PENALIZED_CHUNK_PEERS {
+        penalties.retain(|_, (_, until)| *until > now);
+        if penalties.len() >= MAX_PENALIZED_CHUNK_PEERS
+            && let Some(oldest) = penalties.keys().next().copied()
+        {
+            penalties.remove(&oldest);
+        }
+    }
+    let entry = penalties.entry(peer).or_insert((0, now));
+    entry.0 = entry.0.saturating_add(added_strikes);
+    let backoff_secs = if added_strikes >= CORRUPT_CHUNK_STRIKES {
+        MAX_PEER_BACKOFF_SECS
+    } else {
+        let shift = entry.0.saturating_sub(1).min(5);
+        TIMEOUT_BACKOFF_BASE_SECS
+            .saturating_mul(1u64 << shift)
+            .min(MAX_PEER_BACKOFF_SECS)
+    };
+    entry.1 = now + Duration::from_secs(backoff_secs);
+}
 
 impl NodeSwarmUpdater {
     /// Handles an operator/CI `SeedNodeReleaseChunk` RPC, verifying the Merkle proof on every
@@ -86,11 +129,9 @@ impl NodeSwarmUpdater {
             .build_dir(build)
             .join(format!("{}.parts", target.as_str()));
         fs::create_dir_all(&part_dir).map_err(|e| e.to_string())?;
-        fs::write(
-            part_dir.join(format!("{:06}.chunk", wire.chunk_index)),
-            &wire.chunk_bytes,
-        )
-        .map_err(|e| e.to_string())?;
+        let chunk_path = part_dir.join(format!("{:06}.chunk", wire.chunk_index));
+        crate::binary_swap::ensure_not_symlink(&chunk_path).map_err(|e| e.to_string())?;
+        fs::write(&chunk_path, &wire.chunk_bytes).map_err(|e| e.to_string())?;
 
         // Check if all chunks are now on disk in `part_dir`:
         let mut all_present = true;
@@ -124,10 +165,13 @@ impl NodeSwarmUpdater {
         Ok((newly_announced, true, msg))
     }
 
-    /// Processes an incoming `P2pMessage::ReleaseChunkData` from a peer, verifying its Merkle path
-    /// against the signed manifest root in microseconds before storing or re-seeding it.
-    pub fn ingest_p2p_chunk(
+    /// Processes an incoming `P2pMessage::ReleaseChunkData` from `from_peer`, verifying its Merkle
+    /// path against the signed manifest root and penalizing bad chunk peers so future requests
+    /// rotate away from them (`WAL Audit C-10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_p2p_chunk_from(
         &mut self,
+        from_peer: Option<SocketAddr>,
         build_number: u64,
         target_str: &str,
         chunk_index: u32,
@@ -149,6 +193,8 @@ impl NodeSwarmUpdater {
             dl.in_flight.remove(&chunk_index);
             return Ok(false);
         }
+        let now = Instant::now();
+        let tracked_peer = dl.in_flight.remove(&chunk_index).map(|(p, _)| p);
         if !verify_binary_chunk(
             chunk_index,
             total_chunks,
@@ -156,12 +202,14 @@ impl NodeSwarmUpdater {
             &merkle_proof,
             &dl.artifact.chunk_merkle_root,
         ) {
-            dl.in_flight.remove(&chunk_index);
+            if let Some(bad_peer) = from_peer.or(tracked_peer) {
+                penalize_chunk_peer(&mut dl.peer_penalties, bad_peer, CORRUPT_CHUNK_STRIKES, now);
+            }
             return Err(format!(
                 "rejected corrupted P2P chunk {chunk_index}/{total_chunks} for build {build_number}"
             ));
         }
-        dl.in_flight.remove(&chunk_index);
+        dl.last_progress_at = now;
         dl.verified_chunks
             .insert(chunk_index, (chunk_bytes, merkle_proof));
 
@@ -184,6 +232,140 @@ impl NodeSwarmUpdater {
         Ok(false)
     }
 
+    /// Processes an incoming `P2pMessage::ReleaseChunkData`, penalizing the in-flight peer if the
+    /// Merkle proof fails. Prefer [`Self::ingest_p2p_chunk_from`] when the sender socket address
+    /// is available.
+    pub fn ingest_p2p_chunk(
+        &mut self,
+        build_number: u64,
+        target_str: &str,
+        chunk_index: u32,
+        total_chunks: u32,
+        chunk_bytes: Vec<u8>,
+        merkle_proof: Vec<Hash32>,
+    ) -> Result<bool, String> {
+        self.ingest_p2p_chunk_from(
+            None,
+            build_number,
+            target_str,
+            chunk_index,
+            total_chunks,
+            chunk_bytes,
+            merkle_proof,
+        )
+    }
+
+    /// `true` while a background `--self-check` / `--constitution-report` verification job is in
+    /// progress off the main consensus loop.
+    pub fn has_pending_preflight(&self) -> bool {
+        self.pending_preflight.is_some()
+    }
+
+    /// Non-blocking poll for completion of a background pre-flight verification job started by
+    /// [`Self::finalize_assembled_binary`]. Also invoked automatically by
+    /// [`Self::poll_swarm_requests`] and [`Self::drive_safeguards`].
+    ///
+    /// Re-verifies the staged temp file's SHA-256 right before moving it to `final_path`
+    /// (eliminating the up-to-65s TOCTOU window) and enforces [`MAX_CACHED_BUILDS`] (2-build cap).
+    pub fn poll_pending_preflight(&mut self) -> Option<Result<String, String>> {
+        let pending = self.pending_preflight.as_ref()?;
+        let job = match pending.receiver.try_recv() {
+            Ok(job) => {
+                self.pending_preflight = None;
+                job
+            }
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                let b = pending.build_number;
+                self.pending_preflight = None;
+                let why = "pre-flight verification worker thread stopped unexpectedly".to_owned();
+                self.refuse_build(b, &why);
+                return Some(Err(format!(
+                    "build {b} rejected by pre-flight --self-check: {why}"
+                )));
+            }
+        };
+        Some(self.finish_preflight_job(job))
+    }
+
+    /// Blocks until the active background pre-flight worker finishes (tests only).
+    #[cfg(test)]
+    pub(crate) fn wait_pending_preflight(&mut self) -> Option<Result<String, String>> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.pending_preflight.is_some() {
+            if let Some(res) = self.poll_pending_preflight() {
+                return Some(res);
+            }
+            if Instant::now() >= deadline {
+                return Some(Err("timed out waiting for background preflight".to_owned()));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    fn finish_preflight_job(&mut self, job: PreflightJobResult) -> Result<String, String> {
+        let PreflightJobResult {
+            build_number,
+            target,
+            final_path,
+            tmp_path,
+            expected_sha256,
+            assembled,
+            tree,
+            outcome,
+        } = job;
+        match outcome {
+            Ok(first_new_rule) => {
+                // Re-verify `tmp_path` SHA-256 immediately before placing it at `final_path`
+                // so a local attacker cannot tamper with it during the pre-flight window.
+                if let Err(e) =
+                    crate::binary_swap::verify_regular_file_sha256(&tmp_path, &expected_sha256)
+                {
+                    let _ = fs::remove_file(&tmp_path);
+                    let why = format!("staged binary changed during pre-flight: {e}");
+                    self.refuse_build(build_number, &why);
+                    return Err(format!(
+                        "build {build_number} rejected by pre-flight --self-check: {why}"
+                    ));
+                }
+                if let Err(e) = crate::binary_swap::place_temp_over_dest(&final_path, &tmp_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e.to_string());
+                }
+                self.record_first_new_rule_epoch(build_number, first_new_rule);
+                self.staged_verified_exes.insert(build_number, final_path);
+                self.seeded_binaries.insert(
+                    (build_number, target),
+                    SeededArtifact {
+                        bytes: assembled,
+                        tree,
+                    },
+                );
+                self.enforce_cached_build_cap();
+                Ok(format!(
+                    "verified & staged xcr-console build {build_number} ({}) for P2P swarm seeding",
+                    target.as_str()
+                ))
+            }
+            Err(why) => {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&final_path);
+                self.refuse_build(build_number, &why);
+                Err(format!(
+                    "build {build_number} rejected by pre-flight --self-check: {why}"
+                ))
+            }
+        }
+    }
+
+    /// Verifies an assembled release binary's SHA-256 + chunk Merkle tree, writes an exclusive
+    /// random staging file, and — when local pre-flight `--self-check` + `--constitution-report`
+    /// is required — offloads the subprocess verification onto a background worker thread so the
+    /// node's consensus event loop is never blocked for up to 65 seconds (`WAL Audit C-10`).
+    ///
+    /// Poll completion via [`Self::poll_pending_preflight`] (also driven automatically by
+    /// [`Self::poll_swarm_requests`] and [`Self::drive_safeguards`]).
     pub(super) fn finalize_assembled_binary(
         &mut self,
         build_number: u64,
@@ -205,67 +387,98 @@ impl NodeSwarmUpdater {
         let final_path = dir.join(&binary_name);
         crate::binary_swap::ensure_not_symlink(&final_path).map_err(|e| e.to_string())?;
 
-        // Write into a unique staging file keeping the original filename suffix (including `.exe`
-        // on Windows) so pre-flight checks run BEFORE `final_path` exists on disk. A crash during
-        // the up-to-65s pre-flight window can therefore never leave an unchecked `final_path` that
-        // `reload_persisted_releases` would mistake for a verified staged release.
         let tmp_path =
             crate::binary_swap::create_unique_staging_exe(&dir, &binary_name, &assembled)
                 .map_err(|e| e.to_string())?;
 
-        // Run pre-flight `--self-check` and money-rule verification on `tmp_path` BEFORE renaming
-        // to `final_path` when auto-update staging is enabled (`mode != Off`), this binary matches
-        // our own OS + CPU architecture, and is newer than our running build.
-        let mut preflight_verified = false;
-        if self.mode != AutoUpdateMode::Off
+        let needs_preflight = self.mode != AutoUpdateMode::Off
             && Some(target) == PlatformTarget::current()
-            && build_number > self.current_build
-        {
-            // The binary must also say it is the build the manifest names. The build number
-            // decides whether a release is newer than the running node, so a binary that
-            // reports another one would, once installed, see its own release as newer still
-            // and install it again without end, or run as an older build than was signed.
-            let checked = run_preflight_self_check(&tmp_path).and_then(|reported| {
-                if reported == build_number {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "the binary reports build {reported}, its manifest says {build_number}"
-                    ))
-                }
-            });
-            // Then the money rules (`docs/UPGRADES.md` §12 item 1): a release that changes
-            // them is refused, whoever signed it and however compute signalled.
-            let checked = checked.and_then(|()| {
-                self.check_money_rules(build_number, &tmp_path)
-                    .map_err(|why| format!("money-rule check: {why}"))
-            });
-            match checked {
-                Ok(()) => {
-                    preflight_verified = true;
-                }
-                Err(why) => {
-                    self.rejected_builds.insert(build_number);
-                    let _ = fs::remove_file(&tmp_path);
-                    let _ = fs::remove_file(&final_path);
-                    let _ = crate::binary_swap::write_regular_file_atomically(
-                        &dir.join("rejected.txt"),
-                        format!("{why}\n").as_bytes(),
-                    );
-                    return Err(format!(
-                        "build {build_number} rejected by pre-flight --self-check: {why}"
-                    ));
-                }
+            && build_number > self.current_build;
+
+        if needs_preflight {
+            if self
+                .pending_preflight
+                .as_ref()
+                .is_some_and(|p| p.build_number >= build_number)
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(format!(
+                    "pre-flight verification already running for build {}",
+                    self.pending_preflight
+                        .as_ref()
+                        .map_or(build_number, |p| p.build_number)
+                ));
             }
+            let network = self.safeguards.network;
+            let first_seen = self
+                .first_seen_epoch
+                .get(&build_number)
+                .copied()
+                .unwrap_or(0);
+            let challenge = super::constitution::fresh_challenge();
+            let expected_sha256 = art.sha256;
+            let (tx, receiver) = mpsc::sync_channel(1);
+            let worker_tmp_path = tmp_path.clone();
+            thread::Builder::new()
+                .name("xcr-update-preflight".to_owned())
+                .spawn(move || {
+                    let outcome = run_preflight_self_check(&worker_tmp_path)
+                        .and_then(|reported| {
+                            if reported == build_number {
+                                Ok(())
+                            } else {
+                                Err(format!(
+                                    "the binary reports build {reported}, its manifest says {build_number}"
+                                ))
+                            }
+                        })
+                        .and_then(|()| {
+                            super::constitution::run_constitution_check_with_challenge(
+                                &worker_tmp_path, network, first_seen, challenge,
+                            )
+                            .map_err(|why| format!("money-rule check: {why}"))
+                        });
+                    let _ = tx.send(PreflightJobResult {
+                        build_number,
+                        target,
+                        final_path,
+                        tmp_path: worker_tmp_path,
+                        expected_sha256,
+                        assembled,
+                        tree,
+                        outcome,
+                    });
+                })
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("failed spawning pre-flight verification thread: {e}")
+                })?;
+
+            self.pending_preflight = Some(PendingPreflight {
+                build_number,
+                receiver,
+            });
+            if self
+                .active_download
+                .as_ref()
+                .is_some_and(|d| d.build_number == build_number && d.target == target)
+            {
+                self.active_download = None;
+            }
+            return Ok(format!(
+                "verified binary for build {build_number} ({}); pre-flight verification running in background",
+                target.as_str()
+            ));
         }
 
-        if let Err(e) = crate::binary_swap::place_temp_over_dest(&final_path, &tmp_path) {
+        // Non-local target or `AutoUpdateMode::Off`: verify hash immediately before atomic place.
+        if let Err(e) = crate::binary_swap::verify_regular_file_sha256(&tmp_path, &art.sha256) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.to_string());
         }
-        if preflight_verified {
-            self.staged_verified_exes
-                .insert(build_number, final_path.clone());
+        if let Err(e) = crate::binary_swap::place_temp_over_dest(&final_path, &tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
         }
 
         self.seeded_binaries.insert(
@@ -275,15 +488,7 @@ impl NodeSwarmUpdater {
                 tree,
             },
         );
-        // Cap in-memory seeded binaries to the 2 highest build numbers so long-lived seeders
-        // never accumulate unbounded release artifacts in RAM.
-        let distinct_builds: BTreeSet<u64> = self.seeded_binaries.keys().map(|(b, _)| *b).collect();
-        if distinct_builds.len() > 2
-            && let Some(&min_keep_build) = distinct_builds.iter().rev().nth(1)
-        {
-            self.seeded_binaries
-                .retain(|(b, _), _| *b >= min_keep_build);
-        }
+        self.enforce_cached_build_cap();
         if self
             .active_download
             .as_ref()
@@ -297,15 +502,29 @@ impl NodeSwarmUpdater {
         ))
     }
 
-    /// Serves a `32 KiB` chunk + Merkle proof to a peer, either from a completed binary in
-    /// `seeded_binaries` OR immediately from an in-progress `active_download` (pipelined swarm!).
+    /// Serves a `32 KiB` chunk + Merkle proof to `peer`, subject to both per-peer
+    /// ([`MAX_CHUNKS_SERVED_PER_PEER_PER_SEC`]) and global ([`MAX_CHUNKS_SERVED_GLOBAL_PER_SEC`])
+    /// rate limits so chunk serving cannot be abused for 800x amplification (`WAL Audit C-10`).
     pub fn serve_chunk(
         &self,
+        peer: SocketAddr,
         build_number: u64,
         target_str: &str,
         chunk_index: u32,
     ) -> Option<P2pMessage> {
+        if self.refuses_releases {
+            return None;
+        }
         let target = PlatformTarget::parse(target_str)?;
+        // Check rate limits BEFORE computing Merkle proofs or copying 32 KiB buffers.
+        let allowed = self
+            .chunk_serve_limiter
+            .lock()
+            .map(|mut lim| lim.allow(peer, Instant::now()))
+            .unwrap_or(false);
+        if !allowed {
+            return None;
+        }
         if let Some(seeded) = self.seeded_binaries.get(&(build_number, target)) {
             let total_chunks = seeded.tree.total_chunks();
             if chunk_index >= total_chunks {
@@ -342,29 +561,39 @@ impl NodeSwarmUpdater {
     }
 
     /// Generates up to `MAX_IN_FLIGHT_SWARM_CHUNKS` parallel chunk requests striped across
-    /// connected peers (preferring peers reporting `peer_build >= target_build`, then falling back
-    /// to any peer since seeders on an older running build may also hold the release!).
+    /// healthy connected peers, rotating away from timed-out/corrupt peers and keeping the HTTPS
+    /// fallback armed whenever the swarm stalls for [`SWARM_STALL_HTTPS_FALLBACK`] (even after
+    /// partial progress, `WAL Audit C-10`). Also harvests any finished background pre-flight job.
     pub fn poll_swarm_requests(
         &mut self,
         connected_peers: &[(SocketAddr, u64)],
     ) -> Vec<(SocketAddr, P2pMessage)> {
+        let _ = self.poll_pending_preflight();
+
         let Some(dl) = self.active_download.as_mut() else {
             return Vec::new();
         };
         let now = Instant::now();
-        dl.in_flight
-            .retain(|_, (_, sent_at)| now.duration_since(*sent_at) < CHUNK_REQUEST_TIMEOUT);
 
-        // The HTTPS fallback, if no peer has served a chunk after 10 seconds and the manifest
-        // names a URL. It runs on a worker thread; this only looks whether it has finished.
+        // Penalize peers whose chunk requests timed out so we rotate away from stalled peers.
+        let mut timed_out_chunks = Vec::new();
+        for (&idx, &(peer, sent_at)) in &dl.in_flight {
+            if now.duration_since(sent_at) >= CHUNK_REQUEST_TIMEOUT {
+                timed_out_chunks.push((idx, peer));
+            }
+        }
+        for (idx, peer) in timed_out_chunks {
+            dl.in_flight.remove(&idx);
+            penalize_chunk_peer(&mut dl.peer_penalties, peer, 1, now);
+        }
+
+        // Poll the worker-thread HTTPS fallback if running.
         if let Some(fetch) = &dl.https_fetch
             && let Some(result) = fetch.poll()
         {
             dl.https_fetch = None;
             if let Ok(bytes) = result {
                 let (build, target, art) = (dl.build_number, dl.target, dl.artifact.clone());
-                // A download that doesn't match the signed binary is refused there, and the
-                // swarm carries on.
                 if self
                     .finalize_assembled_binary(build, target, &art, bytes)
                     .is_ok()
@@ -373,34 +602,26 @@ impl NodeSwarmUpdater {
                 }
             }
         }
+
         let Some(dl) = self.active_download.as_mut() else {
             return Vec::new();
         };
-        if dl.verified_chunks.is_empty()
-            && !dl.https_attempted
-            && now.duration_since(dl.started_at) >= Duration::from_secs(10)
+        // Trigger HTTPS fallback whenever no new verified chunk has arrived for 10s (even if some
+        // earlier chunks succeeded, defeating 1-chunk trickle swarm eclipse attacks!).
+        if !dl.https_attempted
+            && dl.https_fetch.is_none()
+            && now.duration_since(dl.last_progress_at) >= SWARM_STALL_HTTPS_FALLBACK
             && let Some(url) = dl.artifact.https_url.clone()
         {
             dl.https_attempted = true;
             if https_fallback::https_url_is_acceptable(&url) {
-                let releases = self.data_dir.join("releases");
-                let _ = fs::create_dir_all(&releases);
-                let rand_hex = xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex();
-                let tmp = releases.join(format!(
-                    ".https-{}-{}-{}.tmp",
-                    dl.build_number,
-                    std::process::id(),
-                    &rand_hex[..16]
-                ));
-                if crate::binary_swap::ensure_not_symlink(&tmp).is_ok() {
-                    dl.https_fetch = https_fallback::HttpsFetch::start(
-                        self.curl_program.clone(),
-                        url,
-                        tmp,
-                        dl.artifact.byte_len,
-                    )
-                    .ok();
-                }
+                dl.https_fetch = https_fallback::HttpsFetch::start(
+                    self.curl_program.clone(),
+                    url,
+                    dl.artifact.byte_len,
+                    self.https_pinned_ip_override,
+                )
+                .ok();
             }
         }
 
@@ -411,16 +632,39 @@ impl NodeSwarmUpdater {
             return Vec::new();
         }
 
-        // Prefer peers already running `>= build_number`, else query all connected peers.
-        let preferred: Vec<SocketAddr> = connected_peers
+        let is_healthy = |addr: &SocketAddr| {
+            dl.peer_penalties
+                .get(addr)
+                .is_none_or(|(_, until)| now >= *until)
+        };
+        // Prefer healthy peers already running `>= build_number`, then any healthy peer, and only
+        // fall back to least-penalized peers if every connected peer is currently in backoff.
+        let healthy_preferred: Vec<SocketAddr> = connected_peers
             .iter()
-            .filter(|(_, b)| *b >= dl.build_number)
+            .filter(|(a, b)| *b >= dl.build_number && is_healthy(a))
             .map(|(a, _)| *a)
             .collect();
-        let pool: Vec<SocketAddr> = if preferred.is_empty() {
-            connected_peers.iter().map(|(a, _)| *a).collect()
+        let pool: Vec<SocketAddr> = if !healthy_preferred.is_empty() {
+            healthy_preferred
         } else {
-            preferred
+            let healthy_any: Vec<SocketAddr> = connected_peers
+                .iter()
+                .filter(|(a, _)| is_healthy(a))
+                .map(|(a, _)| *a)
+                .collect();
+            if !healthy_any.is_empty() {
+                healthy_any
+            } else {
+                let mut fallback: Vec<(u32, SocketAddr)> = connected_peers
+                    .iter()
+                    .map(|(a, _)| {
+                        let strikes = dl.peer_penalties.get(a).map_or(0, |(s, _)| *s);
+                        (strikes, *a)
+                    })
+                    .collect();
+                fallback.sort_by_key(|(s, _)| *s);
+                fallback.into_iter().map(|(_, a)| a).collect()
+            }
         };
 
         let mut out = Vec::new();

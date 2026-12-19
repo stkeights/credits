@@ -34,7 +34,10 @@
 
 //! `legacy_splits` through the ledger store.
 
-use xcr_primitives::{Address, Hash32, LEGACY_KEM_CT_BYTES, LegacyAllocation, LegacySplitPolicy};
+use xcr_primitives::{
+    Address, Hash32, KEM_ALG_ML_KEM_768, LEGACY_KEM_CT_BYTES, LEGACY_POLICY_VERSION_V1,
+    LegacyAllocation, LegacySplitPolicy,
+};
 use xcr_state::WalRecord;
 
 use crate::*;
@@ -57,11 +60,13 @@ fn sample_policy(owner: Address) -> LegacySplitPolicy {
     note_b[0] = 0xBB;
 
     LegacySplitPolicy {
+        version: LEGACY_POLICY_VERSION_V1,
         owner,
         allocations: vec![
             LegacyAllocation {
                 destination: Address::from_bytes([0x11; 32]),
                 share_bps: 6_500,
+                kem_alg: KEM_ALG_ML_KEM_768,
                 ephemeral_pub: [0x22; 32],
                 view_tag: 0x7f,
                 kem_ciphertext: vec![0x33; LEGACY_KEM_CT_BYTES],
@@ -70,6 +75,7 @@ fn sample_policy(owner: Address) -> LegacySplitPolicy {
             LegacyAllocation {
                 destination: Address::from_bytes([0x44; 32]),
                 share_bps: 3_500,
+                kem_alg: KEM_ALG_ML_KEM_768,
                 ephemeral_pub: [0u8; 32],
                 view_tag: 0,
                 kem_ciphertext: Vec::new(),
@@ -330,7 +336,7 @@ fn cascading_estate_escrow_redistributes_predeceased_heir_shares_with_exact_cons
         )
         .unwrap();
     assert_eq!(payouts.len(), 2);
-    let cascaded_sum: u64 = payouts.iter().map(|(_, a)| a.bits()).sum();
+    let cascaded_sum: u128 = payouts.iter().map(|(_, a)| a.bits()).sum();
     assert_eq!(
         cascaded_sum,
         xcr_primitives::Amount::from_credits(30).unwrap().bits()

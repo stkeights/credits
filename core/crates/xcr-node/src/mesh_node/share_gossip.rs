@@ -87,16 +87,23 @@ impl NodeState {
                 }
                 self.relay_book
                     .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
-                // Top-K (`MAX_EPOCH_SEAL_SHARES = 512`) gossip admission floor: once the epoch
-                // DAG holds 512+ active miners, only relay shares whose author weight makes the
-                // top-512 cutoff so sub-cutoff work stops at hop 1 (`O(log N)` gossip at scale).
-                if is_relay
-                    || author_passes_top_k_gossip_floor(
+                // Top-K (`MAX_EPOCH_SEAL_SHARES = 512`) gossip admission floor (`H-5`): once the
+                // epoch DAG exceeds its quota, drop sub-cutoff compute AND `EdgeRelay` shares at
+                // hop 1 (`O(log N)` gossip at scale).
+                let passes_floor = if is_relay {
+                    edge_relay_passes_top_k_gossip_floor(
                         &self.share_dag,
                         &share.author,
                         xcr_p2p::MAX_EPOCH_SEAL_SHARES,
                     )
-                {
+                } else {
+                    author_passes_top_k_gossip_floor(
+                        &self.share_dag,
+                        &share.author,
+                        xcr_p2p::MAX_EPOCH_SEAL_SHARES,
+                    )
+                };
+                if passes_floor {
                     self.broadcast_share_gossip(
                         Some(src),
                         &P2pMessage::GossipShare {
@@ -133,21 +140,33 @@ impl NodeState {
     }
 
     /// Flushes due salted `64-bit` short-ID sketches (`GossipSketch`) for active-epoch PoNC shares
-    /// and eligible held contract operations to lazy peers on the `250 ms` cadence (`IFR-20`).
+    /// and eligible held contract operations to at most `MAX_SKETCH_PEERS_PER_TICK` (`4`) lazy
+    /// peers on the `250 ms` cadence (`IFR-20`, `C-2`), bounding per-tick sketch work to `O(1)`
+    /// even with `2,048` established sessions.
     pub(super) fn flush_gossip_sketches(&mut self, now: Instant) {
+        const MAX_SKETCH_PEERS_PER_TICK: usize = 4;
         if self.standby_locked
             || self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1
-            || !self.sketch_tracker.is_due(now)
+            || now.saturating_duration_since(self.last_sketch_flush)
+                < xcr_p2p::GOSSIP_SKETCH_INTERVAL
         {
             return;
         }
-        let ready_peers: Vec<(SocketAddr, Address)> = self
+        self.last_sketch_flush = now;
+        let ready_peers: BTreeMap<SocketAddr, Address> = self
             .sessions
             .iter()
             .filter(|(_, p)| p.hello.is_some())
             .map(|(&sock, p)| (sock, p.address))
             .collect();
+        self.sketch_peer_sent
+            .retain(|sock, _| ready_peers.contains_key(sock));
         if ready_peers.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT {
+            return;
+        }
+        let sorted_socks: Vec<SocketAddr> = ready_peers.keys().copied().collect();
+        let (_eager, lazy_socks) = self.sketch_tracker.partition_peers(&sorted_socks, None);
+        if lazy_socks.is_empty() {
             return;
         }
         let share_ids: Vec<Hash32> = self
@@ -156,24 +175,97 @@ impl NodeState {
             .iter()
             .filter(|sh| self.share_meta.contains_key(&sh.author))
             .map(|sh| sh.id)
+            .take(xcr_p2p::MAX_GOSSIP_SKETCH_IDS)
             .collect();
-        let op_ids = self.contract_ops.eligible_ids();
-        let due = self.sketch_tracker.collect_due_sketches(
-            now,
-            &self.local_address,
-            self.active_epoch,
-            &ready_peers,
-            &share_ids,
-            &op_ids,
-        );
-        for (peer_sock, sketch_msg) in due {
-            let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+        let op_ids: Vec<Hash32> = self
+            .contract_ops
+            .eligible_ids()
+            .into_iter()
+            .take(xcr_p2p::MAX_GOSSIP_SKETCH_IDS)
+            .collect();
+        if share_ids.is_empty() && op_ids.is_empty() {
+            return;
+        }
+        let shares_fp = sketch_ids_fingerprint(self.active_epoch, &share_ids);
+        let ops_fp = sketch_ids_fingerprint(self.active_epoch, &op_ids);
+
+        let n_lazy = lazy_socks.len();
+        let sample_count = n_lazy.min(MAX_SKETCH_PEERS_PER_TICK);
+        let start = self.sketch_peer_cursor % n_lazy;
+        self.sketch_peer_cursor = start.wrapping_add(sample_count);
+
+        for offset in 0..sample_count {
+            let peer_sock = lazy_socks[(start + offset) % n_lazy];
+            let Some(&remote_peer) = ready_peers.get(&peer_sock) else {
+                continue;
+            };
+            let prev = self.sketch_peer_sent.get(&peer_sock).copied();
+            let shares_changed = !share_ids.is_empty()
+                && prev.is_none_or(|(ep, sc, _, sfp, _)| {
+                    ep != self.active_epoch || sc != share_ids.len() || sfp != shares_fp
+                });
+            let ops_changed = !op_ids.is_empty()
+                && prev.is_none_or(|(ep, _, oc, _, ofp)| {
+                    ep != self.active_epoch || oc != op_ids.len() || ofp != ops_fp
+                });
+            if shares_changed {
+                let salt_nonce = self.sketch_tracker.alloc_salt_nonce();
+                let sketch = xcr_p2p::build_sketch(
+                    &self.local_address,
+                    &remote_peer,
+                    xcr_p2p::GOSSIP_SKETCH_KIND_SHARES,
+                    self.active_epoch,
+                    salt_nonce,
+                    &share_ids,
+                );
+                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_sock, &sketch);
+            }
+            if ops_changed {
+                let salt_nonce = self.sketch_tracker.alloc_salt_nonce();
+                let sketch = xcr_p2p::build_sketch(
+                    &self.local_address,
+                    &remote_peer,
+                    xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS,
+                    self.active_epoch,
+                    salt_nonce,
+                    &op_ids,
+                );
+                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_sock, &sketch);
+            }
+            self.sketch_peer_sent.insert(
                 peer_sock,
-                &sketch_msg,
+                (
+                    self.active_epoch,
+                    share_ids.len(),
+                    op_ids.len(),
+                    shares_fp,
+                    ops_fp,
+                ),
             );
         }
+    }
+
+    fn allow_inbound_sketch(&mut self, src: SocketAddr, now: Instant) -> bool {
+        const MAX_INBOUND_SKETCHES_PER_SEC: u32 = 8;
+        let canon = xcr_p2p::canonical_peer_addr(src);
+        self.inbound_sketch_limits
+            .retain(|_, (since, _)| now.saturating_duration_since(*since) < Duration::from_secs(1));
+        if !self.inbound_sketch_limits.contains_key(&canon)
+            && self.inbound_sketch_limits.len() >= MAX_ESTABLISHED_SESSIONS
+            && let Some(oldest) = self
+                .inbound_sketch_limits
+                .iter()
+                .min_by_key(|(_, (since, _))| *since)
+                .map(|(&k, _)| k)
+        {
+            self.inbound_sketch_limits.remove(&oldest);
+        }
+        let entry = self.inbound_sketch_limits.entry(canon).or_insert((now, 0));
+        if entry.1 >= MAX_INBOUND_SKETCHES_PER_SEC {
+            return false;
+        }
+        entry.1 += 1;
+        true
     }
 
     /// Handles an incoming `GossipSketch` (`IFR-20`), requesting any missing `64-bit` short IDs
@@ -195,6 +287,7 @@ impl NodeState {
         if self.standby_locked
             || short_ids.is_empty()
             || short_ids.len() > xcr_p2p::MAX_GOSSIP_SKETCH_IDS
+            || !self.allow_inbound_sketch(src, Instant::now())
         {
             return Ok(Flow::Continue);
         }
@@ -257,9 +350,11 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.standby_locked
             || missing_short_ids.is_empty()
             || missing_short_ids.len() > xcr_p2p::MAX_GOSSIP_SKETCH_IDS
+            || !self.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -307,6 +402,14 @@ impl NodeState {
                     })
                     .collect();
                 for reply in replies {
+                    if !self.p2p_request_budget.allow_response_bytes(
+                        src,
+                        reply.encoded_size_hint(),
+                        false,
+                        now,
+                    ) {
+                        break;
+                    }
                     let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
                 }
             }
@@ -322,6 +425,15 @@ impl NodeState {
                 );
                 for id in matched {
                     if let Some(encoded) = self.contract_ops.body(&id) {
+                        if !self.p2p_request_budget.allow_response_bytes(
+                            src,
+                            encoded.len(),
+                            false,
+                            now,
+                        ) {
+                            break;
+                        }
+                        #[allow(deprecated)]
                         let reply = P2pMessage::ContractOp {
                             encoded_rpc: encoded.to_vec(),
                         };
@@ -432,6 +544,46 @@ pub(super) fn author_passes_top_k_gossip_floor(
     author_weight >= weights[cap - 1]
 }
 
+/// Top-K gossip admission floor for `WorkProof::EdgeRelay` shares (`H-5`), respecting the
+/// `~15%` dedicated `EdgeRelay` slot quota inside the top-`cap` (`MAX_EPOCH_SEAL_SHARES = 512`)
+/// epoch seal budget so low-packet-count relay shares stop at hop 1 at scale.
+pub(super) fn edge_relay_passes_top_k_gossip_floor(
+    share_dag: &EpochShareDag,
+    author: &Address,
+    cap: usize,
+) -> bool {
+    if cap == 0 {
+        return false;
+    }
+    let commitments = share_dag.edge_relay_commitments();
+    let Some(author_packets) = commitments
+        .iter()
+        .filter(|(a, _, _)| a == author)
+        .map(|(_, pkts, _)| *pkts)
+        .max()
+        .filter(|&p| p > 0)
+    else {
+        return false;
+    };
+    let relay_cap = (cap.saturating_mul(15) / 100).max(1);
+    if commitments.len() <= relay_cap {
+        return true;
+    }
+    let mut counts: Vec<u32> = commitments.iter().map(|(_, pkts, _)| *pkts).collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    author_packets >= counts[relay_cap - 1]
+}
+
+fn sketch_ids_fingerprint(epoch: EpochId, ids: &[Hash32]) -> u64 {
+    let mut bytes = Vec::with_capacity(8 + ids.len() * 32);
+    bytes.extend_from_slice(&epoch.0.to_le_bytes());
+    for id in ids {
+        bytes.extend_from_slice(id.as_bytes());
+    }
+    let h = domain_hash("XCR.GOSSIP.SKETCH_FP.V1", &[&bytes]);
+    u64::from_le_bytes(h.0[..8].try_into().unwrap())
+}
+
 #[cfg(test)]
 mod top_k_gossip_tests {
     use super::*;
@@ -511,5 +663,39 @@ mod top_k_gossip_tests {
             sorted.iter().any(|&(w, _)| w < cutoff),
             "at least one low-work author should sit strictly below the top-3 cutoff"
         );
+    }
+
+    #[test]
+    fn edge_relay_gossip_floor_enforces_reserved_quota_inside_top_k_cap() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.edge_relay_rewards = true;
+                r.dynamic_ponc_difficulty = false;
+                r.min_cpu_zero_bits = 1;
+            })
+            .unwrap();
+        let seed = Hash32::from_bytes([0x43; 32]);
+        let mut dag = new_share_dag(&rules, EpochId(0), seed);
+        // With cap = 20, reserved EdgeRelay slots = (20 * 15) / 100 = 3.
+        let mut relays = Vec::new();
+        for i in 1u8..=5 {
+            let addr = Address::from_bytes([0x80 + i; 32]);
+            let sh = ComputeShare::new_edge_relay_share(
+                EpochId(0),
+                addr,
+                Vec::new(),
+                u32::from(i) * 10,
+                Hash32([i; 32]),
+            )
+            .expect("valid edge relay share");
+            dag.upsert_best_edge_relay_share(sh).unwrap();
+            relays.push(addr);
+        }
+        // Top 3 relays (50, 40, 30 packets) pass; lower 2 relays (20, 10 packets) are dropped!
+        assert!(edge_relay_passes_top_k_gossip_floor(&dag, &relays[4], 20));
+        assert!(edge_relay_passes_top_k_gossip_floor(&dag, &relays[3], 20));
+        assert!(edge_relay_passes_top_k_gossip_floor(&dag, &relays[2], 20));
+        assert!(!edge_relay_passes_top_k_gossip_floor(&dag, &relays[1], 20));
+        assert!(!edge_relay_passes_top_k_gossip_floor(&dag, &relays[0], 20));
     }
 }

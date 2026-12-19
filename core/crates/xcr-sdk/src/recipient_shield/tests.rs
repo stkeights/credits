@@ -38,11 +38,11 @@ use xcr_primitives::Address;
 const HOUR: u64 = 3_600;
 const NOW: u64 = 1_800_000_000;
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
-fn on(threshold: u64, window_secs: u64) -> ShieldPolicy {
+fn on(threshold: u128, window_secs: u64) -> ShieldPolicy {
     ShieldPolicy {
         enabled: true,
         threshold: xcr(threshold),
@@ -433,7 +433,7 @@ fn notes_fit_an_encrypted_memo_and_round_trip() {
     let note = ShieldedSendNote {
         send_id: Hash32::from_bytes([0xAB; 32]),
         recipient: Address::from_bytes([0xCD; 32]),
-        amount: Amount::from_bits(u64::MAX),
+        amount: Amount::from_bits(u128::from(u64::MAX)),
         cancel_until_unix: NOW + 4 * HOUR,
         undo_token: [9; UNDO_TOKEN_BYTES],
     };

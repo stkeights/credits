@@ -98,7 +98,7 @@ pub const DEFAULT_SHIELD_WINDOW_SECS: u64 = 4 * 3_600;
 
 /// The amount at or above which a payment to a new recipient is shielded unless the owner
 /// chooses another: 100 XCR.
-pub const DEFAULT_SHIELD_THRESHOLD_BITS: u64 = DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS;
+pub const DEFAULT_SHIELD_THRESHOLD_BITS: u128 = DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS;
 
 /// Most recipients the book remembers paying; the oldest go first.
 pub const MAX_BOOK_PAID: usize = 2_000;

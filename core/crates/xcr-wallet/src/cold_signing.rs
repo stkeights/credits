@@ -42,14 +42,14 @@
 //! [`ColdClaimBundle`], [`cold_claim_broadcast`]).
 
 use crate::wallet_file::WalletFile;
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
-use std::{fs, io};
 
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
-use xcr_crypto::{PublicKey, SignatureScheme, seal_stealth_memo};
+use xcr_crypto::{PublicKey, SignatureScheme, seal_stealth_memo, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, Transaction};
 use xcr_sdk::{
@@ -61,7 +61,9 @@ use xcr_sdk::{
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::resolve_recipient_destination;
-use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{
+    cli_sidecar_path, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
+};
 
 mod claims;
 
@@ -79,9 +81,8 @@ pub fn cli_export_watch_pubkey_hex_with_seed(seed: &[u8; 32]) -> (Address, Strin
 /// Exports the watch-only 33-byte `PublicKey` (`66` hex chars) of `wallet_path` so an online
 /// watch-only device can prepare cold transfers without holding the private seed.
 pub fn cli_export_watch_pubkey_hex(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
-    Ok(cli_export_watch_pubkey_hex_with_seed(&load_wallet_seed(
-        wallet_path,
-    )?))
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    Ok(cli_export_watch_pubkey_hex_with_seed(seed.as_bytes()))
 }
 
 /// `scheme ‖ key commitment` as 66 hex characters: the form `export-pubkey` prints.
@@ -145,6 +146,10 @@ pub struct ColdTransferBundle {
     /// The note to the recipient, sealed (empty for none).
     pub encrypted_memo: Vec<u8>,
     pub kem_ciphertext: Vec<u8>,
+    /// PQ Carrot Janus authentication tag binding the one-time key to the KEM ciphertext.
+    pub janus_tag: [u8; 16],
+    /// Optional sender-recoverable OVK ciphertext.
+    pub out_ciphertext: Vec<u8>,
 }
 
 impl ColdTransferBundle {
@@ -199,6 +204,10 @@ impl ColdTransferBundle {
         out.push('\n');
         hex_encode_into(&mut out, &self.kem_ciphertext);
         out.push('\n');
+        hex_encode_into(&mut out, &self.janus_tag);
+        out.push('\n');
+        hex_encode_into(&mut out, &self.out_ciphertext);
+        out.push('\n');
         out
     }
 
@@ -224,6 +233,18 @@ impl ColdTransferBundle {
             )
         })?)
         .ok_or_else(|| corrupt("invalid kem ciphertext"))?;
+        let janus_tag = match lines.next() {
+            Some(line) if !line.trim().is_empty() => {
+                hex_decode_array::<16>(line).ok_or_else(|| corrupt("invalid janus tag"))?
+            }
+            _ => [0u8; 16],
+        };
+        let out_ciphertext = match lines.next() {
+            Some(line) if !line.trim().is_empty() => {
+                hex_decode(line).ok_or_else(|| corrupt("invalid out ciphertext"))?
+            }
+            _ => Vec::new(),
+        };
         Ok(Self {
             request,
             account_key,
@@ -231,17 +252,21 @@ impl ColdTransferBundle {
             bulletproof,
             encrypted_memo,
             kem_ciphertext,
+            janus_tag,
+            out_ciphertext,
         })
     }
 
-    /// Saves [`Self::to_text`] to `path`.
+    /// Saves [`Self::to_text`] to `path` with owner-only permissions.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        fs::write(path, self.to_text())
+        xcr_sdk::owner_only::write_owner_only_file(path, self.to_text().as_bytes())
     }
 
-    /// Reads a bundle file.
+    /// Reads an owner-only bundle file.
     pub fn load(path: &Path) -> io::Result<Self> {
-        Self::from_text(&fs::read_to_string(path)?)
+        let raw = xcr_sdk::owner_only::read_owner_only_file(path)?;
+        let text = String::from_utf8(raw).map_err(|_| corrupt("non-UTF-8 bundle file"))?;
+        Self::from_text(&text)
     }
 }
 
@@ -256,26 +281,39 @@ pub fn cold_prepare(
     amount: Amount,
     fee: Amount,
     memo: &str,
-    entropy: [u8; 32],
+    mut entropy: [u8; 32],
     node_addr: SocketAddr,
 ) -> io::Result<ColdTransferBundle> {
-    let account_key = parse_watch_pubkey_hex(account_key_hex66).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid 66-hex watch-only pubkey (run `xcr-cli export-pubkey` on cold wallet)",
-        )
-    })?;
-    require_quantum_safe_account(&account_key)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let account_key = match parse_watch_pubkey_hex(account_key_hex66) {
+        Some(k) => k,
+        None => {
+            zeroize_bytes(&mut entropy);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid 66-hex watch-only pubkey (run `xcr-cli export-pubkey` on cold wallet)",
+            ));
+        }
+    };
+    if let Err(e) = require_quantum_safe_account(&account_key) {
+        zeroize_bytes(&mut entropy);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string()));
+    }
     let from = account_key.to_address();
     let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
-    } = rpc_call(
+    } = (match rpc_call(
         node_addr,
         &NodeRpcRequest::GetAccount { address: from },
         DEFAULT_RPC_TIMEOUT,
-    )?
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            zeroize_bytes(&mut entropy);
+            return Err(e);
+        }
+    })
     else {
+        zeroize_bytes(&mut entropy);
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "sender Pocket not registered on node",
@@ -283,15 +321,27 @@ pub fn cold_prepare(
     };
 
     let (target_meta, uri_amt, uri_memo) =
-        resolve_recipient_destination(None, recipient_str, node_addr)?;
-    let final_amount = crate::transfers::reconcile_uri_amount(uri_amt, amount)?;
+        match resolve_recipient_destination(None, recipient_str, node_addr) {
+            Ok(v) => v,
+            Err(e) => {
+                zeroize_bytes(&mut entropy);
+                return Err(e);
+            }
+        };
+    let final_amount = match crate::transfers::reconcile_uri_amount(uri_amt, amount) {
+        Ok(v) => v,
+        Err(e) => {
+            zeroize_bytes(&mut entropy);
+            return Err(e);
+        }
+    };
     let final_memo = if !memo.trim().is_empty() {
         memo.trim().to_owned()
     } else {
         uri_memo.unwrap_or_default()
     };
 
-    let (request, output) = ColdTransferRequest::prepare(
+    let prep_res = ColdTransferRequest::prepare(
         from,
         nonce,
         target_meta,
@@ -299,15 +349,26 @@ pub fn cold_prepare(
         fee,
         &final_memo,
         entropy,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let (v_commit, bp_proof) =
-        BulletproofRange64::prove(final_amount, output.gamma, 64, &output.bulletproof_seed)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Bulletproof prove failed")
-            })?;
+    );
+    zeroize_bytes(&mut entropy);
+    let (request, mut output) =
+        prep_res.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let bp_res =
+        BulletproofRange64::prove(final_amount, output.gamma, 64, &output.bulletproof_seed);
+    zeroize_bytes(&mut output.bulletproof_seed);
+    let (v_commit, bp_proof) = match bp_res {
+        Some(pair) => pair,
+        None => {
+            zeroize_bytes(&mut output.memo_key);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Bulletproof prove failed",
+            ));
+        }
+    };
     debug_assert_eq!(v_commit.to_bytes(), request.transfer.value_commitment);
     let encrypted_memo = seal_stealth_memo(&output.memo_key, &request.memo);
+    zeroize_bytes(&mut output.memo_key);
     Ok(ColdTransferBundle {
         request: ColdSignRequest::Transfer(Box::new(request)),
         account_key,
@@ -315,6 +376,8 @@ pub fn cold_prepare(
         bulletproof: bp_proof.to_bytes(),
         encrypted_memo,
         kem_ciphertext: output.stealth_output.kem_ciphertext,
+        janus_tag: output.stealth_output.janus_tag,
+        out_ciphertext: output.stealth_output.out_ciphertext,
     })
 }
 
@@ -414,8 +477,9 @@ pub fn cli_cold_review_with_seed(
 
 /// [`cli_cold_review_with_seed`] for the wallet at `wallet_path`, with its saved contacts.
 pub fn cli_cold_review(wallet_path: &WalletFile, request_text: &str) -> io::Result<ColdReview> {
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_cold_review_with_seed(&seed, request_text, Some(&wallet_contacts(wallet_path)))
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
+    cli_cold_review_with_seed(seed.as_bytes(), request_text, contacts.as_ref())
 }
 
 /// Air-gapped step 2 with an unlocked seed (zero network sockets): checks and signs a request.
@@ -473,8 +537,9 @@ pub fn cli_cold_sign_offline(
     wallet_path: &WalletFile,
     request_text: &str,
 ) -> io::Result<ColdSignOutput> {
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_cold_sign_offline_with_seed(&seed, request_text, Some(&wallet_contacts(wallet_path)))
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
+    cli_cold_sign_offline_with_seed(seed.as_bytes(), request_text, contacts.as_ref())
 }
 
 /// Online watch-only step 3, in memory: checks the air-gapped device's reply against `bundle`
@@ -532,14 +597,19 @@ pub fn cold_submit(
         DEFAULT_RPC_TIMEOUT,
     )?;
     if matches!(resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }) {
+        let out = xcr_crypto::StealthOutput {
+            one_time_address: unsigned.to_stealth,
+            ephemeral_pub: bundle.ephemeral_pub,
+            view_tag: unsigned.stealth_view_tag,
+            kem_ciphertext: bundle.kem_ciphertext.clone(),
+            janus_tag: bundle.janus_tag,
+            out_ciphertext: bundle.out_ciphertext.clone(),
+        };
         let _ = rpc_call(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV2 {
-                one_time_address: unsigned.to_stealth,
-                ephemeral_pub: bundle.ephemeral_pub,
-                view_tag: unsigned.stealth_view_tag,
+            &NodeRpcRequest::AnnounceStealthOutputV3 {
+                output_bytes: out.to_bytes(),
                 encrypted_memo: bundle.encrypted_memo.clone(),
-                kem_ciphertext: bundle.kem_ciphertext.clone(),
             },
             Duration::from_millis(2_500),
         );

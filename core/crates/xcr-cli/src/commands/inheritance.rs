@@ -37,7 +37,7 @@
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
     let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
@@ -73,14 +73,17 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Heartbeat Legacy Split Saved : {accepted} ({message})");
+            println!(
+                "Heartbeat Legacy Split Saved : {accepted} ({})",
+                clean_term(&message)
+            );
             println!(
                 "Privacy Guarantee            : Beneficiaries cannot see or detect this plan while you are alive."
             );
             println!("Tx ID                        : {contract_id}");
             println!("State Root                   : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-set failed: {e}")),
     }
 }
@@ -96,10 +99,13 @@ pub(crate) fn cmd_legacy_clear(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Heartbeat Legacy Split Cleared : {accepted} ({message})");
+            println!(
+                "Heartbeat Legacy Split Cleared : {accepted} ({})",
+                clean_term(&message)
+            );
             println!("Tx ID                          : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-clear failed: {e}")),
     }
 }
@@ -114,10 +120,10 @@ pub(crate) fn cmd_legacy_ping(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Heartbeat Check-In : {accepted} ({message})");
+            println!("Heartbeat Check-In : {accepted} ({})", clean_term(&message));
             println!("Tx ID              : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-ping failed: {e}")),
     }
 }
@@ -154,10 +160,13 @@ pub(crate) fn cmd_legacy_cancel_claim(opts: &CliOpts) {
             message,
             ..
         }) => {
-            println!("Legacy Claim Vetoed : {accepted} ({message})");
+            println!(
+                "Legacy Claim Vetoed : {accepted} ({})",
+                clean_term(&message)
+            );
             println!("Tx ID               : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-cancel-claim failed: {e}")),
     }
 }
@@ -219,23 +228,24 @@ pub(crate) fn cmd_legacy_sweep_pool(opts: &CliOpts) {
     let target = xcr_cli::cli_resolve_account_address(&opts.owner_arg, opts.node_addr)
         .unwrap_or_else(|e| fail(&format!("pass `--owner <address>`: {e}")));
     let key_uri = if !opts.executor_key_uri.trim().is_empty() {
-        opts.executor_key_uri.trim().to_owned()
+        opts.executor_key_uri.trimmed_owned()
     } else {
-        opts.viewing_key.trim().to_owned()
+        opts.viewing_key.trimmed_owned()
     };
     if key_uri.is_empty() {
         fail("pass `--executor-key xcrlegacy1_...`");
     }
-    match xcr_cli::inheritance::sweep_legacy_pool(&key_uri, target, opts.node_addr) {
+    match xcr_cli::inheritance::sweep_legacy_pool(key_uri.as_str(), target, opts.node_addr) {
         Ok(batches) if batches.is_empty() => {
             println!("No unspent shielded notes remaining for {target}.");
         }
         Ok(batches) => {
             for (idx, (amt, resp)) in batches.iter().enumerate() {
                 println!(
-                    "Sweep Batch #{}: {} -> {resp:?}",
+                    "Sweep Batch #{}: {} -> {}",
                     idx + 1,
-                    amt.format_symbolic()
+                    amt.format_symbolic(),
+                    clean_term(&format!("{resp:?}"))
                 );
             }
         }
@@ -271,7 +281,10 @@ pub(crate) fn cmd_legacy_scan(opts: &CliOpts) {
                     item.claimed_amount.format_symbolic()
                 );
                 if !item.personal_note.is_empty() {
-                    println!("  Personal Message    : \"{}\"", item.personal_note);
+                    println!(
+                        "  Personal Message    : \"{}\"",
+                        clean_term(&item.personal_note)
+                    );
                 }
             }
         }
@@ -407,7 +420,7 @@ pub(crate) fn cmd_estate_seal_combine(opts: &CliOpts) {
     println!("Estate ID         : {}", opened.estate_id);
     println!("Owner Account     : {}", opened.owner);
     if !opened.letter.is_empty() {
-        println!("Letter            : \"{}\"", opened.letter);
+        println!("Letter            : \"{}\"", clean_term(&opened.letter));
     }
     println!("Legacy Sweep Key  : {}", opened.legacy_key_uri);
     println!(
@@ -431,7 +444,7 @@ pub(crate) fn cmd_estate_seal_claim(opts: &CliOpts) {
     println!("Estate ID       : {}", report.estate_id);
     println!("Owner Account   : {}", report.owner);
     if !report.letter.is_empty() {
-        println!("Letter          : \"{}\"", report.letter);
+        println!("Letter          : \"{}\"", clean_term(&report.letter));
     }
     println!(
         "Plan Was        : {}",
@@ -444,10 +457,14 @@ pub(crate) fn cmd_estate_seal_claim(opts: &CliOpts) {
             message,
             ..
         } => println!(
-            "{what}: {accepted} ({message}; {})",
+            "{what}: {accepted} ({}; {})",
+            clean_term(message),
             amount.format_symbolic()
         ),
-        other => println!("{what}: unexpected reply {other:?}"),
+        other => println!(
+            "{what}: unexpected reply {}",
+            clean_term(&format!("{other:?}"))
+        ),
     };
     for (idx, (amt, resp)) in report.sweeps.iter().enumerate() {
         show(&format!("Pool Sweep #{:<4}", idx + 1), resp);

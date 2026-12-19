@@ -101,7 +101,7 @@ pub(super) fn prepare_presigned(
         lane_id,
         lane_seq,
         amount,
-        fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+        fee: Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
     })
 }
 
@@ -115,7 +115,7 @@ pub(super) fn cancel_presigned(ctx: &PaymentsCtx<'_>, code: &str) -> Result<Stri
     let t = read_presigned_any(code)?;
     let (me, pk, tx_id, signature_bytes) = xcr_sdk::sign_parallel_lane_pay(
         &crate::cli_chain(),
-        &seed,
+        seed.as_bytes(),
         &t.sender,
         t.lane_id,
         t.lane_seq,

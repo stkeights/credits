@@ -38,11 +38,11 @@
 use xcr_primitives::BITS_PER_CREDIT;
 use xcr_sim::{EPOCHS_PER_YEAR, Scenario, run, run_with_supply_floor};
 
-const XCR: u128 = BITS_PER_CREDIT as u128;
+const XCR: u128 = BITS_PER_CREDIT;
 
 /// Proves CLAIM-INV-01: over 1,000 years, issuance stays about 2.73 billion XCR, a tiny fraction
-/// of the `u64` range of `Amount`, money is conserved to the bit in every epoch under every fee
-/// scenario, and the supply never leaves the `u64` range even when burning outruns issuance.
+/// of the `u128` range of `Amount`, money is conserved to the bit in every epoch under every fee
+/// scenario, and the supply never leaves the `u128` range even when burning outruns issuance.
 #[test]
 fn a_thousand_years_of_money_is_conserved_and_never_overflows() {
     // One thread per scenario: each steps 525.6 million epochs.
@@ -63,8 +63,8 @@ fn a_thousand_years_of_money_is_conserved_and_never_overflows() {
         assert!(last.minted_bits <= tail + bonus, "{}", scenario.name());
         assert!(last.minted_bits >= tail, "{}", scenario.name());
         assert!(last.minted_bits / XCR > 2_700_000_000 && last.minted_bits / XCR < 2_730_000_000);
-        // 0.015% of the u64 range, as LONG_TERM_SUSTAINABILITY.md §1 says.
-        assert!(last.minted_bits * 10_000 / u64::MAX as u128 <= 2);
+        // ~2.73e21 bits out of u128::MAX (~3.40e38): < 10^-15 of the Amount(u128) range.
+        assert!(last.minted_bits <= u128::MAX / 1_000_000_000_000_000);
     }
 }
 
@@ -114,7 +114,7 @@ fn with_the_supply_floor_a_burn_that_outruns_issuance_cannot_shrink_supply_below
     let first_guarded = rows.iter().find(|r| r.guarded_epochs > 0).unwrap().year;
     assert_eq!(first_guarded, 8);
     let year_30 = &rows[29];
-    assert!(year_30.circulating_bits / XCR as u64 > 70_000_000);
+    assert!(year_30.circulating_bits / XCR > 70_000_000);
     // The floor changes nothing under ordinary demand.
     assert_eq!(
         run_with_supply_floor(Scenario::Steady, 60, floor_bps as u16).unwrap(),

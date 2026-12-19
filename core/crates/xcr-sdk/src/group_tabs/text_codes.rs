@@ -102,6 +102,10 @@ impl<'a> Reader<'a> {
         Some(u64::from_le_bytes(self.arr()?))
     }
 
+    pub(super) fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_le_bytes(self.arr()?))
+    }
+
     pub(super) fn address(&mut self) -> Option<Address> {
         Some(Address::from_bytes(self.arr()?))
     }

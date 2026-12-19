@@ -49,7 +49,7 @@ use xcr_state::{StoredOnchainHandle, WalRecord};
 use crate::*;
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn temp_dir(tag: &str) -> PathBuf {

@@ -391,7 +391,7 @@ fn duress() -> Result<String, String> {
         return fail("duress", "refuse_short_pin");
     }
     if !matches!(
-        crate::set_decoy(b"not-a-wallet", "passphrase", &OTHER, "2580"),
+        crate::set_decoy(b"not-a-wallet", "passphrase", &OTHER, "25802580"),
         Err(crate::DuressError::WrongPassword)
     ) {
         return fail("duress", "accept_pin_length");
@@ -470,7 +470,7 @@ fn group_pledges() -> Result<String, String> {
         (b, Amount::from_bits(2)),
     ]);
     let overflow = crate::group_pledges::group_pledge_total(&[
-        (a, Amount::from_bits(u64::MAX)),
+        (a, Amount::from_bits(u128::MAX)),
         (b, Amount::from_bits(1)),
     ]);
     if ok != Some(Amount::from_bits(3)) {
@@ -660,7 +660,13 @@ fn legacy() -> Result<String, String> {
 }
 
 fn light_client() -> Result<String, String> {
-    let client = crate::MobileLightClient::from_genesis();
+    if !matches!(
+        crate::MobileLightClient::for_network(xcr_consensus::NetworkProfile::Mainnet, None),
+        Err(crate::LightClientError::UnpinnedGenesisDisallowed(_))
+    ) {
+        return fail("light_client", "refuse_unpinned_mainnet");
+    }
+    let client = crate::MobileLightClient::new_unpinned_for_devnet();
     if client.latest_epoch != EpochId(0) || !client.circulating_supply.is_zero() {
         return fail("light_client", "accept_genesis");
     }
@@ -676,9 +682,11 @@ fn light_client() -> Result<String, String> {
         next_committee_root: Hash32::ZERO,
     };
     let proof = SuccinctEpochProof {
+        suite_id: 0x01,
         inductive_chain_seal: Hash32::ZERO,
         minted_delta: Amount::ZERO,
         burned_delta: Amount::ZERO,
+        supply_commitment_hash: Hash32::ZERO,
         prev_supply_commit: [0; 32],
         new_supply_commit: [0; 32],
         schnorr_nonce_pt: [0; 32],
@@ -924,7 +932,7 @@ fn payment_plans() -> Result<String, String> {
     let level = crate::BookLevel {
         price_bits_per_unit: 10,
         remaining_units: 5,
-        escrowed_xcr_bits: u64::MAX,
+        escrowed_xcr_bits: u128::from(u64::MAX),
     };
     if crate::ask_cost(&[level], 1).is_none() {
         return fail("payment_plans", "accept_ask");

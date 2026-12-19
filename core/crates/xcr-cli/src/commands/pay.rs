@@ -42,9 +42,9 @@ use xcr_cli::{
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::Amount;
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli balance`.
 pub(crate) fn cmd_balance(opts: &CliOpts) {
@@ -55,13 +55,17 @@ pub(crate) fn cmd_balance(opts: &CliOpts) {
     } = opts.clone();
     // Each balance check tops the private balance up to its target while the pool takes
     // deposits (`docs/ZK_COMPLIANCE.md` §2).
-    match cli_auto_shield(&wallet_path, Amount::from_bits(500), node_addr) {
+    match cli_auto_shield(
+        &wallet_path,
+        Amount::from_bits(MIN_BASE_FEE_BITS),
+        node_addr,
+    ) {
         Ok(done) => {
             if let Some(line) = done.line() {
-                println!("{line}");
+                println!("{}", clean_term(&line));
             }
         }
-        Err(e) => println!("Auto-shield skipped: {e}"),
+        Err(e) => println!("Auto-shield skipped: {}", clean_term(&e.to_string())),
     }
     match cli_get_balance(&wallet_path, node_addr) {
         Ok((
@@ -78,7 +82,7 @@ pub(crate) fn cmd_balance(opts: &CliOpts) {
             println!("Daily Tap Cap  : {}", daily_limit.format_symbolic());
             println!("Current Nonce  : {nonce}");
         }
-        Ok((_, other)) => println!("Unexpected reply: {other:?}"),
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("balance query failed: {e}")),
     };
 }
@@ -114,7 +118,7 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
         if crate::copilot_cmds::rerouted_by_shield(opts, &recipient, amount) {
             return;
         }
-        let fee = Amount::from_bits(500);
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         // Private by default where the pool takes deposits; public only by `--public`, or, with
         // a line saying why, while it does not (`docs/ZK_COMPLIANCE.md` §2).
         let choice = if opts.public_payment {
@@ -147,15 +151,16 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
                 message,
                 ..
             } => {
-                println!("Accepted : true ({message})");
+                println!("Accepted : true ({})", clean_term(&message));
                 println!("Tx ID    : {contract_id}");
                 println!("Final in : {} ms", sent.confirmed_in.as_millis());
                 println!("Private  : sender, recipient and amount are hidden");
                 println!("The recipient checks it with `xcr-cli pool-status --to {contract_id}`.");
             }
-            NodeRpcResponse::ContractReceipt { message, .. } => {
-                fail(&format!("private payment refused: {message}"))
-            }
+            NodeRpcResponse::ContractReceipt { message, .. } => fail(&format!(
+                "private payment refused: {}",
+                clean_term(&message)
+            )),
             NodeRpcResponse::FastPayReceipt {
                 accepted,
                 tx_id,
@@ -165,7 +170,7 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
                 new_state_root,
                 message,
             } => {
-                println!("Accepted          : {accepted} ({message})");
+                println!("Accepted          : {accepted} ({})", clean_term(&message));
                 println!("Tx ID             : {tx_id}");
                 println!("1-RTT WAN Latency : {finality_latency_ms} ms (672B Bulletproof)");
                 println!("Fee Split         : worker={fee_worker} | burned={fee_burned}");
@@ -175,7 +180,7 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
                     process::exit(1);
                 }
             }
-            other => println!("Unexpected reply: {other:?}"),
+            other => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         }
     }
 }
@@ -202,10 +207,10 @@ pub(crate) fn cmd_invoice(opts: &CliOpts) {
                 println!("Payment Request URI: {uri}");
                 println!("Amount             : {}", amount.format_symbolic());
                 if !invoice_id.is_empty() {
-                    println!("Invoice ID         : {invoice_id}");
+                    println!("Invoice ID         : {}", clean_term(&invoice_id));
                 }
                 if !memo.is_empty() {
-                    println!("Memo               : {memo}");
+                    println!("Memo               : {}", clean_term(&memo));
                 }
                 println!("\n{qr}");
             }
@@ -230,7 +235,7 @@ pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
     };
     {
         let amount = resolved_amount();
-        let fee = Amount::from_bits(500);
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.CLI.VOUCHER_ENT.V1", &[&os_ent]).0;
         match cli_create_bearer_voucher(&wallet_path, ent, amount, fee, &memo, node_addr) {
@@ -291,7 +296,7 @@ pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
                     new_account_balance.format_symbolic()
                 );
                 if let Some(m) = v_memo {
-                    println!("Voucher Note    : {m}");
+                    println!("Voucher Note    : {}", clean_term(&m));
                 }
             }
             Ok((_, _, NodeRpcResponse::StealthClaimReceipt { message, .. })) => {

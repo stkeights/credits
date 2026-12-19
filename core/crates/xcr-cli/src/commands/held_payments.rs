@@ -39,7 +39,7 @@ use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli held-payment-create`.
 pub(crate) fn cmd_held_payment_create(opts: &CliOpts) {
@@ -78,12 +78,12 @@ pub(crate) fn cmd_held_payment_create(opts: &CliOpts) {
                 new_state_root,
                 message,
             }) => {
-                println!("HeldPayment Open : {accepted} ({message})");
+                println!("HeldPayment Open : {accepted} ({})", clean_term(&message));
                 println!("Claim ID       : {contract_id}");
                 println!("Locked Amount  : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");
             }
-            Ok(other) => println!("Unexpected reply: {other:?}"),
+            Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
             Err(e) => fail(&format!("held-payment-create failed: {e}")),
         }
     }
@@ -105,12 +105,12 @@ pub(crate) fn cmd_held_payment_claim(opts: &CliOpts) {
             new_state_root,
             message,
         }) => {
-            println!("HeldPayment Swept: {accepted} ({message})");
+            println!("HeldPayment Swept: {accepted} ({})", clean_term(&message));
             println!("Claim ID       : {contract_id}");
             println!("Credited Amount: {}", amount.format_symbolic());
             println!("WAL State Root : {new_state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {other:?}"),
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("held-payment-claim failed: {e}")),
     };
 }

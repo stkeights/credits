@@ -34,160 +34,22 @@
 
 //! **Air-gapped cold signing** (`xcrunsigned2_` request, `xcrsigned2_` reply).
 //!
-//! Turns any offline phone, Raspberry Pi, or spare laptop (with Wi-Fi/Bluetooth permanently off)
-//! into a cold wallet:
-//! 1. **Online watch-only device:** prepares a [`ColdTransferRequest`] (`xcrunsigned2_`, three
-//!    QR codes) alongside the public Bulletproof bundle. It holds no private key.
-//! 2. **Air-gapped device:** scans the request ([`ColdRequestCollector`]), works out from the
-//!    recipient's private address where the payment really goes and refuses it if that isn't the
-//!    transfer it would sign, shows the owner who it pays, the amount, fee and total
-//!    ([`ColdSignRequest::review`], [`ColdReview`]), and signs the transaction id with its hybrid
-//!    Schnorr + ML-DSA-65 key ([`ColdSignRequest::sign_offline`]). The reply
-//!    ([`SignedColdTransfer`]) carries the whole signature and its key bundle, 5,391 bytes, so it
-//!    is shown as [`SignedColdTransfer::SINGLE_KEY_QR_PARTS`] QR codes one after another
-//!    ([`SignedColdTransfer::to_qr_parts`], [`crate::multipart_qr`]).
-//! 3. **Online watch-only device:** scans the codes in any order with a [`ColdReplyCollector`],
-//!    which joins them, checks that the reply answers this exact transfer and that both halves
-//!    of the signature verify, and hands back the transaction to broadcast.
-//!
-//! The older request, an [`UnsignedColdTransfer`] (`xcrunsigned1_`, 121 bytes, one QR code),
-//! names only the one-time address the payment goes to. It is still read and signed, for
-//! watch-only wallets that haven't been updated, but the review says
-//! [`RECIPIENT_NOT_CHECKED`]. Both requests sign the same transfer with the same digest.
-//!
-//! Private payments sent to a cold wallet are claimed the same way: see
-//! [`ColdClaimRequest`] (`xcrclaimreq1_`, `xcrclaimsig1_`).
-//!
-//! **Only quantum-safe signatures cross the air gap.** A reply holds a hybrid signature with its
-//! key bundle, or a multisig of such signatures ([`crate::multisig`]), and nothing else: a
-//! Schnorr-only signature can't be put in a reply, read from one, or attached to a transfer, on
-//! any network. The earlier `xcrsigned1_` reply could hold a signature of any scheme, so it is
-//! retired and refused by name ([`ColdSignError::RetiredReplyFormat`]).
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: Pure `xcrunsigned1_`/`xcrunsigned2_`/`xcrsigned2_`/`xcrclaimreq1_`/
+//!   `xcrclaimsig1_`/`xcrview1_` wire framing, codecs, and reply verification now delegate to
+//!   `xcr-protocol` (`xcr_wire_protocol::cold_sign_wire`), while local offline wallet signing,
+//!   Pedersen/Bulletproof derivation, review formatting, and QR rendering remain here.
 
-use core::fmt;
+use xcr_crypto::{PublicKey, Signature};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
+use xcr_wire_protocol::cold_sign_wire as wire;
 
-use xcr_consensus::tx_signing_digest;
-use xcr_crypto::{
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, MAX_MULTISIG_SIGNATURE_BYTES, PublicKey, Signature,
-    domain_hash, verify_account_spend,
+pub use xcr_state_transition::fast_pay::fast_transfer_commit_tag;
+pub use xcr_wire_protocol::cold_sign_wire::{
+    ColdReplyProgress, ColdSignError, require_quantum_safe_account,
 };
-use xcr_primitives::ChainDomain;
-use xcr_primitives::{Address, Amount, Hash32, Transaction, TransactionKind};
 
-use crate::hex::{hex_decode, hex_encode};
-use crate::multipart_qr::{
-    MAX_PARTS, PartCollector, PartProgress, QR_PART_CHARS, b64url_decode, b64url_encode,
-    parse_part, split_into_parts,
-};
 use crate::qr::{QrCode, QrError};
-
-/// Why a cold-signing step was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColdSignError {
-    /// An `xcrsigned1_` reply. That format could carry a Schnorr-only signature, so it is no
-    /// longer read at all.
-    RetiredReplyFormat,
-    /// Not an `xcrsigned2_` reply, or one that is cut short or damaged.
-    NotAReply,
-    /// The signature is not a hybrid signature with its key bundle, nor a multisig of them.
-    SignatureNotHybrid,
-    /// The account key is not a hybrid key or a multisig of hybrid keys.
-    AccountNotQuantumSafe,
-    /// The signing wallet does not own the transfer's `from` Account.
-    WrongWallet,
-    /// The account key does not hash to the transfer's `from` Account.
-    WrongAccountKey,
-    /// The reply answers a different transfer.
-    DifferentTransfer,
-    /// The signature does not verify for this account and transfer.
-    InvalidSignature,
-    /// Not a cold-signing request this device reads, or one that is cut short or damaged.
-    NotARequest,
-    /// The one-time address or view tag is not the one the named recipient's private address
-    /// makes: the transfer would pay someone else.
-    RecipientMismatch,
-    /// The value commitment is not the one the amount makes.
-    AmountMismatch,
-    /// The amount and fee, or the claimed amounts, add up to more than an amount can hold.
-    AmountOverflow,
-    /// A claim request names a payment this wallet's stealth keys did not receive.
-    NotYourPayment,
-    /// A claim request would sweep payments into an Account that isn't this wallet's own.
-    ClaimToAnotherAccount,
-    /// A claim request or reply with no payment, or more than [`MAX_COLD_CLAIMS`].
-    TooManyClaims,
-    /// The claim reply answers a different claim request.
-    DifferentClaimRequest,
-}
-
-impl ColdSignError {
-    /// What went wrong, in words for the owner.
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::RetiredReplyFormat => {
-                "`xcrsigned1_` replies are no longer accepted: sign the transfer again with a current wallet to get an `xcrsigned2_` reply"
-            }
-            Self::NotAReply => "not a complete `xcrsigned2_` cold-signing reply",
-            Self::SignatureNotHybrid => {
-                "the reply must carry a hybrid (Schnorr + ML-DSA-65) signature with its key bundle, or a multisig of them"
-            }
-            Self::AccountNotQuantumSafe => {
-                "cold signing needs a hybrid (Schnorr + ML-DSA-65) or hybrid multisig account key"
-            }
-            Self::WrongWallet => "this wallet does not own the transfer's `from` Pocket",
-            Self::WrongAccountKey => "the account key does not match the transfer's `from` Pocket",
-            Self::DifferentTransfer => "the reply answers a different transfer",
-            Self::InvalidSignature => "the reply's signature does not verify for this account",
-            Self::NotARequest => {
-                "not a complete cold-signing request (`xcrunsigned2_`, `xcrunsigned1_` or `xcrclaimreq1_`)"
-            }
-            Self::RecipientMismatch => {
-                "the request does not pay the recipient it names: its one-time address isn't the one their private address makes, so it was changed and is refused"
-            }
-            Self::AmountMismatch => {
-                "the request's value commitment doesn't match its amount, so it was changed and is refused"
-            }
-            Self::AmountOverflow => "the amounts add up to more than an amount can hold",
-            Self::NotYourPayment => {
-                "the claim request names a payment that wasn't sent to this wallet"
-            }
-            Self::ClaimToAnotherAccount => {
-                "the claim request would move the payments into a Pocket that isn't this wallet's own, so it is refused"
-            }
-            Self::TooManyClaims => "a claim request holds between 1 and 8 payments",
-            Self::DifferentClaimRequest => "the reply answers a different claim request",
-        }
-    }
-}
-
-impl fmt::Display for ColdSignError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-impl std::error::Error for ColdSignError {}
-
-/// The one rule for which accounts may be cold-signed for: a hybrid key or a multisig of hybrid
-/// keys, on every network.
-pub fn require_quantum_safe_account(account_key: &PublicKey) -> Result<(), ColdSignError> {
-    if account_key.scheme.is_quantum_safe_account() {
-        Ok(())
-    } else {
-        Err(ColdSignError::AccountNotQuantumSafe)
-    }
-}
-
-/// `true` for a hybrid signature that carries its key bundle.
-fn is_self_contained_hybrid(signature: &Signature) -> bool {
-    matches!(
-        signature,
-        Signature::Hybrid {
-            key_bundle: Some(_),
-            ..
-        }
-    )
-}
 
 mod checked;
 mod claims;
@@ -201,7 +63,7 @@ pub use signer::*;
 
 pub use claims::*;
 
-/// Compact `121-byte` unsigned FastTransfer request (`255` ASCII chars as `xcrunsigned1_<242-hex>`).
+/// Compact `137-byte` unsigned FastTransfer request (`287` ASCII chars as `xcrunsigned1_<274-hex>`).
 ///
 /// It names only the one-time address it pays, so an offline device can't check the recipient:
 /// prefer a [`ColdTransferRequest`] (`xcrunsigned2_`), which signs the same transfer.
@@ -216,24 +78,42 @@ pub struct UnsignedColdTransfer {
     pub value_commitment: [u8; 32],
 }
 
-/// The air-gapped device's reply: the id of the transfer it signed and the account's signature
-/// over it (`xcrsigned2_<url-safe base64: tx_id (32) ‖ signature>`).
-///
-/// The signature is always a hybrid signature with its key bundle (5,359 bytes), or a multisig
-/// of them; [`Self::new`] and [`Self::from_uri`] refuse anything else, so no other kind can
-/// reach a watch-only wallet through a reply.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedColdTransfer {
-    tx_id: Hash32,
-    signature: Signature,
+impl From<wire::UnsignedColdTransfer> for UnsignedColdTransfer {
+    fn from(u: wire::UnsignedColdTransfer) -> Self {
+        Self {
+            from: u.from,
+            to_stealth: u.to_stealth,
+            stealth_view_tag: u.stealth_view_tag,
+            amount: u.amount,
+            fee: u.fee,
+            nonce: u.nonce,
+            value_commitment: u.value_commitment,
+        }
+    }
 }
 
+/// The air-gapped device's reply: the id of the transfer it signed and the account's signature
+/// over it (`xcrsigned2_<url-safe base64: tx_id (32) ‖ signature>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedColdTransfer(wire::SignedColdTransfer);
+
 impl UnsignedColdTransfer {
-    pub const PREFIX: &'static str = "xcrunsigned1_";
-    pub const RAW_LEN: usize = 121;
+    pub const PREFIX: &'static str = wire::UnsignedColdTransfer::PREFIX;
+    pub const RAW_LEN: usize = wire::UnsignedColdTransfer::RAW_LEN;
+
+    pub(crate) fn to_wire(&self) -> wire::UnsignedColdTransfer {
+        wire::UnsignedColdTransfer {
+            from: self.from,
+            to_stealth: self.to_stealth,
+            stealth_view_tag: self.stealth_view_tag,
+            amount: self.amount,
+            fee: self.fee,
+            nonce: self.nonce,
+            value_commitment: self.value_commitment,
+        }
+    }
 
     pub fn to_transaction_kind(&self) -> TransactionKind {
-        let commitment = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&self.value_commitment]);
         TransactionKind::FastTransfer {
             from: self.from,
             to_stealth: self.to_stealth,
@@ -241,62 +121,32 @@ impl UnsignedColdTransfer {
             amount: self.amount,
             fee: self.fee,
             nonce: self.nonce,
-            commitment,
+            commitment: fast_transfer_commit_tag(&self.value_commitment),
             innocence_nullifier: None,
         }
     }
 
     /// The digest the cold device signs: this transfer on the network `chain`.
     pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
-        tx_signing_digest(chain, &self.to_transaction_kind())
+        self.to_wire().signing_digest(chain)
     }
 
-    /// The 121-byte body of an `xcrunsigned1_` request.
+    /// The 137-byte body of an `xcrunsigned1_` request.
     pub fn to_bytes(&self) -> [u8; Self::RAW_LEN] {
-        let mut raw = [0u8; Self::RAW_LEN];
-        raw[0..32].copy_from_slice(self.from.as_bytes());
-        raw[32..64].copy_from_slice(self.to_stealth.as_bytes());
-        raw[64] = self.stealth_view_tag;
-        raw[65..73].copy_from_slice(&self.amount.bits().to_le_bytes());
-        raw[73..81].copy_from_slice(&self.fee.bits().to_le_bytes());
-        raw[81..89].copy_from_slice(&self.nonce.to_le_bytes());
-        raw[89..121].copy_from_slice(&self.value_commitment);
-        raw
+        self.to_wire().to_bytes()
     }
 
     /// Reads [`Self::to_bytes`].
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
-        if raw.len() != Self::RAW_LEN {
-            return None;
-        }
-        let mut from = [0u8; 32];
-        from.copy_from_slice(&raw[0..32]);
-        let mut to_stealth = [0u8; 32];
-        to_stealth.copy_from_slice(&raw[32..64]);
-        let stealth_view_tag = raw[64];
-        let amount = Amount::from_bits(u64::from_le_bytes(raw[65..73].try_into().ok()?));
-        let fee = Amount::from_bits(u64::from_le_bytes(raw[73..81].try_into().ok()?));
-        let nonce = u64::from_le_bytes(raw[81..89].try_into().ok()?);
-        let mut value_commitment = [0u8; 32];
-        value_commitment.copy_from_slice(&raw[89..121]);
-        Some(Self {
-            from: Address::from_bytes(from),
-            to_stealth: Address::from_bytes(to_stealth),
-            stealth_view_tag,
-            amount,
-            fee,
-            nonce,
-            value_commitment,
-        })
+        wire::UnsignedColdTransfer::from_bytes(raw).map(Self::from)
     }
 
     pub fn to_uri(&self) -> String {
-        format!("{}{}", Self::PREFIX, hex_encode(&self.to_bytes()))
+        self.to_wire().to_uri()
     }
 
     pub fn from_uri(uri: &str) -> Option<Self> {
-        let hex_part = uri.trim().strip_prefix(Self::PREFIX)?;
-        Self::from_bytes(&hex_decode(hex_part)?)
+        wire::UnsignedColdTransfer::from_uri(uri).map(Self::from)
     }
 
     pub fn to_qr_code(&self) -> Result<QrCode, QrError> {
@@ -304,9 +154,7 @@ impl UnsignedColdTransfer {
     }
 
     /// Signs this transfer on the air-gapped device with the wallet's hybrid account key (zero
-    /// network I/O). The signature carries the key bundle, so the watch-only device checks both
-    /// halves with no chain state and a node accepts it whether or not this is the account's
-    /// first spend. There is no fallback to any other kind of signature.
+    /// network I/O).
     pub fn sign_offline(
         &self,
         chain: &ChainDomain,
@@ -324,119 +172,62 @@ impl UnsignedColdTransfer {
     }
 
     /// Turns this transfer and the air-gapped device's reply into the transaction to broadcast.
-    ///
-    /// `account_key` must be a hybrid or hybrid multisig key that hashes to `from`, the reply
-    /// must name this exact transfer, and its signature must pass
-    /// [`xcr_crypto::verify_account_spend`], the rule every node applies, as for an account
-    /// whose key bundle isn't on chain yet (the strictest case: both halves are checked against
-    /// the bundle the signature carries).
     pub fn attach_verified_signature(
         &self,
         chain: &ChainDomain,
         signed: &SignedColdTransfer,
         account_key: &PublicKey,
     ) -> Result<Transaction, ColdSignError> {
-        require_quantum_safe_account(account_key)?;
-        if account_key.to_address() != self.from {
-            return Err(ColdSignError::WrongAccountKey);
-        }
-        let expected_id = self.signing_digest(chain);
-        if signed.tx_id != expected_id {
-            return Err(ColdSignError::DifferentTransfer);
-        }
-        verify_account_spend(account_key, expected_id.as_bytes(), &signed.signature, None)
-            .map_err(|_| ColdSignError::InvalidSignature)?;
-        Ok(Transaction {
-            id: expected_id,
-            kind: self.to_transaction_kind(),
-            signature_bytes: signed.signature.to_bytes(),
-        })
+        self.to_wire()
+            .attach_verified_signature(chain, &signed.0, account_key)
     }
 }
 
-/// Characters of an `xcrsigned2_` reply whose decoded body is `raw_len` bytes.
-const fn reply_chars(raw_len: usize) -> usize {
-    SignedColdTransfer::PREFIX.len() + (raw_len * 4).div_ceil(3)
-}
-
 impl SignedColdTransfer {
-    pub const PREFIX: &'static str = "xcrsigned2_";
+    pub const PREFIX: &'static str = wire::SignedColdTransfer::PREFIX;
     /// Prefix of the retired reply format, which is refused wherever a reply is read.
-    pub const RETIRED_PREFIX: &'static str = "xcrsigned1_";
+    pub const RETIRED_PREFIX: &'static str = wire::SignedColdTransfer::RETIRED_PREFIX;
     /// Decoded length of a single-key reply: `tx_id` (32) and a hybrid signature with its key
-    /// bundle (5,359). Every single-key reply is exactly this long, first spend or not.
-    pub const SINGLE_KEY_RAW_LEN: usize = 32 + HYBRID_SIGNATURE_WITH_KEY_BYTES;
+    /// bundle (5,359).
+    pub const SINGLE_KEY_RAW_LEN: usize = wire::SignedColdTransfer::SINGLE_KEY_RAW_LEN;
     /// Longest decoded reply: `tx_id` and the largest multisig signature (eight members).
-    pub const MAX_RAW_LEN: usize = 32 + MAX_MULTISIG_SIGNATURE_BYTES;
+    pub const MAX_RAW_LEN: usize = wire::SignedColdTransfer::MAX_RAW_LEN;
     /// QR codes a single-key reply is shown as (`9`).
-    pub const SINGLE_KEY_QR_PARTS: usize =
-        reply_chars(Self::SINGLE_KEY_RAW_LEN).div_ceil(QR_PART_CHARS);
+    pub const SINGLE_KEY_QR_PARTS: usize = wire::SignedColdTransfer::SINGLE_KEY_QR_PARTS;
     /// QR codes the longest reply is shown as (`73`, an 8-of-8 multisig).
-    pub const MAX_QR_PARTS: usize = reply_chars(Self::MAX_RAW_LEN).div_ceil(QR_PART_CHARS);
+    pub const MAX_QR_PARTS: usize = wire::SignedColdTransfer::MAX_QR_PARTS;
 
-    /// Pairs a transfer id with the account's signature over it. Refuses any signature that is
-    /// not a hybrid signature with its key bundle or a multisig of such signatures.
+    /// Pairs a transfer id with the account's signature over it.
     pub fn new(tx_id: Hash32, signature: Signature) -> Result<Self, ColdSignError> {
-        let quantum_safe = match &signature {
-            Signature::Hybrid { .. } => is_self_contained_hybrid(&signature),
-            Signature::Multisig { shares, .. } => {
-                !shares.is_empty() && shares.iter().all(|(_, s)| is_self_contained_hybrid(s))
-            }
-            Signature::FastSchnorr { .. } | Signature::PqWots { .. } => false,
-        };
-        if quantum_safe {
-            Ok(Self { tx_id, signature })
-        } else {
-            Err(ColdSignError::SignatureNotHybrid)
-        }
+        wire::SignedColdTransfer::new(tx_id, signature).map(Self)
     }
 
     /// Id (signing digest) of the transfer this reply signs.
     pub const fn tx_id(&self) -> Hash32 {
-        self.tx_id
+        self.0.tx_id()
     }
 
     /// The account's signature over [`Self::tx_id`].
     pub const fn signature(&self) -> &Signature {
-        &self.signature
+        self.0.signature()
     }
 
     /// `xcrsigned2_<url-safe base64: tx_id (32) ‖ signature>`: 7,199 characters for a
     /// single-key reply.
     pub fn to_uri(&self) -> String {
-        let sig = self.signature.to_bytes();
-        let mut raw = Vec::with_capacity(32 + sig.len());
-        raw.extend_from_slice(self.tx_id.as_bytes());
-        raw.extend_from_slice(&sig);
-        format!("{}{}", Self::PREFIX, b64url_encode(&raw))
+        self.0.to_uri()
     }
 
     /// Reads a whole `xcrsigned2_` reply. An `xcrsigned1_` reply is refused by name, whatever it
     /// holds.
     pub fn from_uri(uri: &str) -> Result<Self, ColdSignError> {
-        let uri = uri.trim();
-        if uri.starts_with(Self::RETIRED_PREFIX) {
-            return Err(ColdSignError::RetiredReplyFormat);
-        }
-        let body = uri
-            .strip_prefix(Self::PREFIX)
-            .ok_or(ColdSignError::NotAReply)?;
-        let raw = b64url_decode(body).ok_or(ColdSignError::NotAReply)?;
-        if raw.len() <= 32 || raw.len() > Self::MAX_RAW_LEN {
-            return Err(ColdSignError::NotAReply);
-        }
-        let mut tx_id = [0u8; 32];
-        tx_id.copy_from_slice(&raw[..32]);
-        let signature = Signature::from_bytes(&raw[32..]).ok_or(ColdSignError::NotAReply)?;
-        Self::new(Hash32::from_bytes(tx_id), signature)
+        wire::SignedColdTransfer::from_uri(uri).map(Self)
     }
 
-    /// The reply as numbered `xcrpart1_` parts of at most [`QR_PART_CHARS`] characters of code
-    /// each, to show as QR codes one after another ([`crate::multipart_qr`]). The watch-only
-    /// device reads them in any order with a [`ColdReplyCollector`].
+    /// The reply as numbered `xcrpart1_` parts of at most [`crate::multipart_qr::QR_PART_CHARS`]
+    /// characters of code each.
     pub fn to_qr_parts(&self) -> Vec<String> {
-        // `MAX_QR_PARTS <= MAX_PARTS` is checked at compile time below, and the reply is ASCII.
-        split_into_parts(&self.to_uri(), QR_PART_CHARS).unwrap_or_default()
+        self.0.to_qr_parts()
     }
 
     /// [`Self::to_qr_parts`] as QR codes (each about Version 20).
@@ -448,131 +239,35 @@ impl SignedColdTransfer {
     }
 }
 
-// Even the longest reply splits into fewer parts than one code may have.
-const _: () = assert!(SignedColdTransfer::MAX_QR_PARTS <= MAX_PARTS);
-
-/// Where collecting a reply stands after one more scan.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ColdReplyProgress {
-    /// Still collecting: `have` of `count` parts so far (`0` of `0` before the first).
-    Partial { have: usize, count: usize },
-    /// Every part arrived, the reply answers this transfer and its signature verifies: the
-    /// transaction to broadcast.
-    Complete(Box<Transaction>),
-}
-
 /// The watch-only device's side of the air gap: collects the QR parts of the reply to **one**
 /// prepared transfer and turns them into the signed transaction.
-///
-/// Parts may arrive in any order and any number of times. A reply is only ever returned whole
-/// and checked: its parts must join into the code they were split from
-/// ([`crate::multipart_qr::PartCollector`], which starts over if a part of another code arrives),
-/// that code must be an `xcrsigned2_` reply naming this transfer, and its signature must verify
-/// for the account ([`UnsignedColdTransfer::attach_verified_signature`]). The first part of a
-/// reply starts with the transfer id, so a reply to a different transfer is refused as soon as
-/// that part is read.
-///
-/// The part checks catch accidents (a stray code in view, a misread, two replies on screen).
-/// What makes a reply valid is the last step alone: the signature check on the joined whole.
 #[derive(Clone, Debug)]
-pub struct ColdReplyCollector {
-    chain: ChainDomain,
-    unsigned: UnsignedColdTransfer,
-    account_key: PublicKey,
-    /// How every reply to this transfer starts: the prefix and the transfer id's leading
-    /// base64 characters.
-    expected_head: String,
-    parts: PartCollector,
-}
-
-/// Leading characters of a reply fixed by its transfer id alone: the prefix and the 42 base64
-/// characters that encode only `tx_id` bits (the 43rd also holds signature bits).
-const REPLY_HEAD_CHARS: usize = SignedColdTransfer::PREFIX.len() + 42;
+pub struct ColdReplyCollector(wire::ColdReplyCollector);
 
 impl ColdReplyCollector {
     /// Starts collecting the reply to `unsigned`, signed for the network `chain`, which spends
-    /// from the account `account_key`. Refuses an account key that is not hybrid or hybrid multisig, or isn't this transfer's
-    /// `from`.
+    /// from the account `account_key`.
     pub fn new(
         chain: ChainDomain,
         unsigned: UnsignedColdTransfer,
         account_key: PublicKey,
     ) -> Result<Self, ColdSignError> {
-        require_quantum_safe_account(&account_key)?;
-        if account_key.to_address() != unsigned.from {
-            return Err(ColdSignError::WrongAccountKey);
-        }
-        let mut expected_head = format!(
-            "{}{}",
-            SignedColdTransfer::PREFIX,
-            b64url_encode(unsigned.signing_digest(&chain).as_bytes())
-        );
-        expected_head.truncate(REPLY_HEAD_CHARS);
-        Ok(Self {
-            chain,
-            unsigned,
-            account_key,
-            expected_head,
-            parts: PartCollector::new(),
-        })
+        wire::ColdReplyCollector::new(chain, unsigned.to_wire(), account_key).map(Self)
     }
 
     /// Parts collected so far and how many the reply has (`(0, 0)` before the first).
     pub fn progress(&self) -> (usize, usize) {
-        self.parts.progress()
+        self.0.progress()
     }
 
     /// Forgets the parts collected so far.
     pub fn reset(&mut self) {
-        self.parts.reset();
+        self.0.reset();
     }
 
-    /// Adds one scanned QR code, or pasted text holding several parts or the whole reply. On
-    /// any error the parts collected so far are dropped, so scanning can simply start again.
+    /// Adds one scanned QR code, or pasted text holding several parts or the whole reply.
     pub fn add(&mut self, scanned: &str) -> Result<ColdReplyProgress, ColdSignError> {
-        let result = self.add_inner(scanned);
-        if result.is_err() {
-            self.parts.reset();
-        }
-        result
-    }
-
-    fn add_inner(&mut self, scanned: &str) -> Result<ColdReplyProgress, ColdSignError> {
-        for part in scanned.split_whitespace().filter_map(parse_part) {
-            if part.index == 1 {
-                self.check_head(&part.text)?;
-            }
-        }
-        match self.parts.add(scanned) {
-            PartProgress::Partial { have, count } => Ok(ColdReplyProgress::Partial { have, count }),
-            PartProgress::Whole(code) | PartProgress::Complete(code) => {
-                let signed = SignedColdTransfer::from_uri(&code)?;
-                let tx = self.unsigned.attach_verified_signature(
-                    &self.chain,
-                    &signed,
-                    &self.account_key,
-                )?;
-                Ok(ColdReplyProgress::Complete(Box::new(tx)))
-            }
-        }
-    }
-
-    /// Checks the start of a reply (its first part) against this transfer.
-    fn check_head(&self, start: &str) -> Result<(), ColdSignError> {
-        let n = start.len().min(self.expected_head.len());
-        let (start, expected) = (&start.as_bytes()[..n], &self.expected_head.as_bytes()[..n]);
-        if start == expected {
-            return Ok(());
-        }
-        let retired = SignedColdTransfer::RETIRED_PREFIX.as_bytes();
-        let current = SignedColdTransfer::PREFIX.as_bytes();
-        Err(if start.starts_with(retired) {
-            ColdSignError::RetiredReplyFormat
-        } else if start.starts_with(current) {
-            ColdSignError::DifferentTransfer
-        } else {
-            ColdSignError::NotAReply
-        })
+        self.0.add(scanned)
     }
 }
 
@@ -582,8 +277,24 @@ mod checked_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex::hex_encode;
+    use crate::multipart_qr::{MAX_PARTS, QR_PART_CHARS, b64url_encode, split_into_parts};
     use crate::wallet_keys::{account_keypair, legacy_account_keypair};
-    use xcr_crypto::{HYBRID_SIGNATURE_BYTES, Keypair, SignatureScheme};
+    use xcr_consensus::tx_signing_digest;
+    use xcr_crypto::{
+        HYBRID_SIGNATURE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, SignatureScheme,
+        verify_account_spend,
+    };
+
+    fn is_self_contained_hybrid(signature: &Signature) -> bool {
+        matches!(
+            signature,
+            Signature::Hybrid {
+                key_bundle: Some(_),
+                ..
+            }
+        )
+    }
 
     const COLD_SEED: [u8; 32] = [0x81; 32];
 
@@ -629,7 +340,7 @@ mod tests {
     fn request_fits_one_qr_and_reply_is_hybrid_in_nine_qr_parts() {
         let (kp, unsigned) = cold_account();
         let u_uri = unsigned.to_uri();
-        assert_eq!(u_uri.len(), 255); // Within the 271-byte Version 10 QR limit.
+        assert_eq!(u_uri.len(), 287);
         assert!(unsigned.to_qr_code().is_ok());
 
         let parsed_u = UnsignedColdTransfer::from_uri(&u_uri).unwrap();
@@ -1161,5 +872,21 @@ mod tests {
         );
         let other_digest = unsigned_from(kp.address(), 8).signing_digest(&crate::TEST_CHAIN);
         assert!(verify_account_spend(&key, other_digest.as_bytes(), &sig, None).is_err());
+
+        // Commitment tag matches `xcr_state_transition::fast_pay::fast_transfer_commit_tag`
+        // identically to the wire codec.
+        assert_eq!(
+            unsigned.to_transaction_kind(),
+            unsigned.to_wire().to_transaction_kind()
+        );
+        match unsigned.to_transaction_kind() {
+            TransactionKind::FastTransfer { commitment, .. } => {
+                assert_eq!(
+                    commitment,
+                    fast_transfer_commit_tag(&unsigned.value_commitment)
+                );
+            }
+            _ => unreachable!("expected FastTransfer"),
+        }
     }
 }

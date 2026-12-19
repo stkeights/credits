@@ -145,7 +145,7 @@ fn nodes_find_each_other_and_find_the_network_again_without_seeds() {
             .map(|s| s.parse().expect("seed address"))
             .collect();
         run_mesh_peer(MeshPeerConfig {
-            network: xcr_node::NetworkProfile::TestnetBeta,
+            network: xcr_node::NetworkProfile::LocalDevnet,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: PathBuf::from(dir),
             seed_peers,

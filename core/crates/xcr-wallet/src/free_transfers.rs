@@ -34,7 +34,7 @@
 
 //! Zero-fee daily transfers (`FreeDailyTransfer`).
 
-use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
@@ -169,16 +169,21 @@ pub fn cli_free_transfer(
     now_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let chain = crate::cli_chain();
-    let sender = xcr_sdk::account_keypair(&seed).address();
+    let sender = xcr_sdk::account_keypair(seed.as_bytes()).address();
     let utc_day = now_unix / 86_400;
-    let _ = load_wallet_used_slots(wallet_path, chain.genesis_hash, sender, utc_day);
-    let resp = cli_free_transfer_with_seed(&seed, recipient_str, amount, now_unix, node_addr)?;
-    if matches!(
-        resp,
-        NodeRpcResponse::ContractReceipt { accepted: true, .. }
-    ) {
+    if !role.is_decoy() {
+        let _ = load_wallet_used_slots(wallet_path, chain.genesis_hash, sender, utc_day);
+    }
+    let resp =
+        cli_free_transfer_with_seed(seed.as_bytes(), recipient_str, amount, now_unix, node_addr)?;
+    if !role.is_decoy()
+        && matches!(
+            resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        )
+    {
         let used = current_used_slots(chain.genesis_hash, sender, utc_day);
         save_wallet_used_slots(wallet_path, chain.genesis_hash, utc_day, used);
     }

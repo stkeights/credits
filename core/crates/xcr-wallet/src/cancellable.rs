@@ -53,7 +53,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{CancellableSendWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::cancellable_sends::{
     CancellableStatus, DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS, SignedCancellableSend,
     cancellable_send_cancel_id, cancellable_send_settle_id, offer_window_by_default,
@@ -78,9 +78,9 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The fee of a cancellable send: the same as an ordinary payment. Cancelling costs nothing.
+/// The weight-scaled fee of a cancellable send. Cancelling costs nothing.
 pub fn fee() -> Amount {
-    Amount::from_bits(MIN_BASE_FEE_BITS)
+    Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
 /// Parses a window: `10m`, `1h`, `24h`, `90s` or plain seconds.

@@ -36,6 +36,11 @@
 //! spending and alert settings. It stays on the device, sealed with a key from the wallet's seed,
 //! so nothing in it can be read without unlocking the wallet.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `XCRNOTE1` blob sealing/opening now delegates to
+//!   `xcr-protocol` (`xcr_contracts::sealed_blobs`), while local OS randomness, owner-only file
+//!   persistence, and notebook state helpers remain here.
+//!
 //! **Envelopes** are budget categories. Each send can go in one, an envelope can have a monthly
 //! limit (UTC calendar month, counted separately on the practice and main networks), and
 //! [`WalletNotebook::spend_warning`] says before a send when it would take an envelope near or
@@ -45,13 +50,12 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
+use xcr_contracts::sealed_blobs::{open_notebook_bytes, seal_notebook_bytes};
+use xcr_crypto::os_random_fill;
 use xcr_primitives::Amount;
 
 use crate::address_check::{KnownRecipient, canonical_address};
 use crate::history::utc_date_string;
-
-const NOTEBOOK_MAGIC: [u8; 8] = *b"XCRNOTE1";
 
 /// Most addresses remembered as paid before; the oldest go first.
 pub const MAX_PAID_TO: usize = 1_000;
@@ -137,7 +141,7 @@ impl LimitStatus {
             },
             core::cmp::Ordering::Equal => Self::Reached,
             core::cmp::Ordering::Less => {
-                let percent = (u128::from(spent.bits()) * 100 / u128::from(limit.bits())) as u64;
+                let percent = (spent.bits() * 100 / limit.bits()) as u64;
                 if percent >= NEAR_LIMIT_PERCENT {
                     Self::Near { percent }
                 } else {
@@ -489,35 +493,20 @@ impl WalletNotebook {
 
     /// Seals the notebook with a key from `seed`.
     pub fn seal(&self, seed: &[u8; 32]) -> Vec<u8> {
-        let pt = self.encode().into_bytes();
-        let key = notebook_key(seed);
+        let mut pt = self.encode().into_bytes();
         let mut nonce = [0u8; 16];
         os_random_fill(&mut nonce);
-        let ct = xor_stream(&key, &nonce, &pt);
-        let mac = domain_hash("XCR.NOTEBOOK.MAC.V1", &[&key, &NOTEBOOK_MAGIC, &nonce, &ct]).0;
-        let mut out = Vec::with_capacity(8 + 16 + ct.len() + 16);
-        out.extend_from_slice(&NOTEBOOK_MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        out.extend_from_slice(&mac[..16]);
+        let out = seal_notebook_bytes(seed, &nonce, &pt);
+        xcr_secrets::wipe_vec(&mut pt);
         out
     }
 
     /// Opens a sealed notebook. `None` if it isn't one or `seed` is the wrong wallet's.
     pub fn open(raw: &[u8], seed: &[u8; 32]) -> Option<Self> {
-        if raw.len() < 40 || raw[..8] != NOTEBOOK_MAGIC {
-            return None;
-        }
-        let key = notebook_key(seed);
-        let nonce = &raw[8..24];
-        let ct = &raw[24..raw.len() - 16];
-        let tag = &raw[raw.len() - 16..];
-        let mac = domain_hash("XCR.NOTEBOOK.MAC.V1", &[&key, &NOTEBOOK_MAGIC, nonce, ct]).0;
-        if !ct_eq_slice(tag, &mac[..16]) {
-            return None;
-        }
-        let pt = xor_stream(&key, nonce, ct);
-        Some(Self::decode(&String::from_utf8(pt).ok()?))
+        let mut pt = open_notebook_bytes(seed, raw)?;
+        let decoded = std::str::from_utf8(&pt).ok().map(Self::decode);
+        xcr_secrets::wipe_vec(&mut pt);
+        decoded
     }
 
     /// Reads the notebook at `path`; empty if there is none yet.
@@ -532,23 +521,6 @@ impl WalletNotebook {
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
         xcr_secrets::write_owner_only_file(path, &self.seal(seed))
     }
-}
-
-fn notebook_key(seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.NOTEBOOK.KEY.V1", &[seed]).0
-}
-
-fn xor_stream(key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    for (i, chunk) in data.chunks(32).enumerate() {
-        let ks = domain_hash(
-            "XCR.NOTEBOOK.STREAM.V1",
-            &[key, nonce, &(i as u64).to_le_bytes()],
-        )
-        .0;
-        out.extend(chunk.iter().zip(ks).map(|(b, k)| b ^ k));
-    }
-    out
 }
 
 /// Trims, drops control characters and caps the length of a name typed by the user.
@@ -592,7 +564,7 @@ mod tests {
     const NOW: u64 = 1_797_336_000;
     const SEED: [u8; 32] = [9; 32];
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 

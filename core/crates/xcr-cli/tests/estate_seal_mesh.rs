@@ -176,7 +176,7 @@ fn epoch(node: SocketAddr) -> Option<u64> {
     }
 }
 
-fn account_bits(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account_bits(wallet: &Path, node: SocketAddr) -> Option<u128> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
         NodeRpcResponse::AccountInfo {
             found: true,
@@ -207,7 +207,7 @@ fn refusal(resp: &NodeRpcResponse) -> &str {
 
 /// Value of the unspent shielded notes that the viewing half of a legacy sweep key shows, and
 /// the pool's whole balance.
-fn seen_with_legacy_key(key_uri: &str, node: SocketAddr) -> (u64, Amount) {
+fn seen_with_legacy_key(key_uri: &str, node: SocketAddr) -> (u128, Amount) {
     let key = LegacySweepKey::from_uri(key_uri).unwrap();
     let view = scan_pool(node, &key.fvk.incoming, Some(&key.fvk.nk), None).unwrap();
     (view.unspent_value(), view.pool_balance)

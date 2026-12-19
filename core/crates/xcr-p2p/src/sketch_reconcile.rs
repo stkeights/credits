@@ -35,6 +35,11 @@
 //! Salted 64-bit short-ID set-sketch reconciliation for PoNC share and contract-operation gossip
 //! (`IFR-20`).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Frozen pure per-link salted SipHash-2-4 short-ID derivation and
+//!   sketch reconciliation logic live in `xcr_wire_protocol::discovery_wire` and are re-exported
+//!   and delegated here.
+//!
 //! Each node pushes newly admitted shares and contract operations immediately to up to
 //! [`EAGER_GOSSIP_FANOUT`] (`3`) eager peers for low-latency propagation, while reconciling with
 //! all remaining lazy peers via compact per-link salted SipHash-2-4 `64-bit` short-ID sketches
@@ -43,203 +48,23 @@
 //! independent unpredictable SipHash keys so no external party can precompute cross-link short-ID
 //! collisions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use xcr_crypto::domain_hash;
 use xcr_primitives::{Address, EpochId, Hash32};
+use xcr_wire_protocol::discovery_wire::{derive_sketch_rotation_seed, fingerprint_sketch_ids};
 use xcr_wire_protocol::p2p::{
     GOSSIP_SKETCH_KIND_CONTRACT_OPS, GOSSIP_SKETCH_KIND_SHARES, MAX_GOSSIP_SKETCH_IDS, P2pMessage,
 };
 
-/// Number of connected peers that receive immediate full-envelope push for low latency (`IFR-20`).
-pub const EAGER_GOSSIP_FANOUT: usize = 3;
+pub use xcr_wire_protocol::discovery_wire::{
+    EAGER_GOSSIP_FANOUT, build_sketch, compute_short_id, derive_link_sketch_keys,
+    diff_incoming_sketch, resolve_requested_short_ids, siphash24,
+};
 
 /// Cadence (`250 ms`) at which batched 64-bit short-ID sketches are reconciled across lazy peers.
 pub const GOSSIP_SKETCH_INTERVAL: Duration = Duration::from_millis(250);
-
-#[inline]
-const fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
-    *v0 = v0.wrapping_add(*v1);
-    *v1 = v1.rotate_left(13);
-    *v1 ^= *v0;
-    *v0 = v0.rotate_left(32);
-
-    *v2 = v2.wrapping_add(*v3);
-    *v3 = v3.rotate_left(16);
-    *v3 ^= *v2;
-
-    *v0 = v0.wrapping_add(*v3);
-    *v3 = v3.rotate_left(21);
-    *v3 ^= *v0;
-
-    *v2 = v2.wrapping_add(*v1);
-    *v1 = v1.rotate_left(17);
-    *v1 ^= *v2;
-    *v2 = v2.rotate_left(32);
-}
-
-/// Zero-dependency **SipHash-2-4** keyed PRF (`2` compression rounds, `4` finalization rounds).
-pub fn siphash24(k0: u64, k1: u64, msg: &[u8]) -> u64 {
-    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
-    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
-    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
-    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
-
-    let (chunks, rem) = msg.as_chunks::<8>();
-    for chunk in chunks {
-        let m = u64::from_le_bytes(*chunk);
-        v3 ^= m;
-        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-        v0 ^= m;
-    }
-
-    let mut last = ((msg.len() as u64) & 0xff) << 56;
-    for (idx, &byte) in rem.iter().enumerate() {
-        last |= (byte as u64) << (idx * 8);
-    }
-    v3 ^= last;
-    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-    v0 ^= last;
-
-    v2 ^= 0xff;
-    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
-
-    v0 ^ v1 ^ v2 ^ v3
-}
-
-/// Derives symmetric per-link SipHash-2-4 keys `(k0, k1)` from the ordered pair of endpoint
-/// addresses, `epoch`, and `salt_nonce` so both endpoints compute identical keys while distinct
-/// peer links never share a key pair.
-pub fn derive_link_sketch_keys(
-    peer_a: &Address,
-    peer_b: &Address,
-    epoch: EpochId,
-    salt_nonce: u64,
-) -> (u64, u64) {
-    let (lo, hi) = if peer_a.as_bytes() <= peer_b.as_bytes() {
-        (peer_a, peer_b)
-    } else {
-        (peer_b, peer_a)
-    };
-    let digest = domain_hash(
-        "XCR.P2P.SKETCH_LINK_KEY.V1",
-        &[
-            lo.as_bytes(),
-            hi.as_bytes(),
-            &epoch.0.to_le_bytes(),
-            &salt_nonce.to_le_bytes(),
-        ],
-    );
-    let k0 = u64::from_le_bytes(digest.0[0..8].try_into().expect("first 8 digest bytes"));
-    let k1 = u64::from_le_bytes(digest.0[8..16].try_into().expect("second 8 digest bytes"));
-    (k0, k1)
-}
-
-/// Computes the 64-bit link-salted short ID of `item_id`.
-#[inline]
-pub fn compute_short_id(k0: u64, k1: u64, item_id: &Hash32) -> u64 {
-    siphash24(k0, k1, item_id.as_bytes())
-}
-
-/// Builds a bounded [`P2pMessage::GossipSketch`] carrying up to [`MAX_GOSSIP_SKETCH_IDS`] (`256`)
-/// deduplicated 64-bit short IDs for the link `(local_peer, remote_peer)`.
-pub fn build_sketch(
-    local_peer: &Address,
-    remote_peer: &Address,
-    kind: u8,
-    epoch: EpochId,
-    salt_nonce: u64,
-    item_ids: &[Hash32],
-) -> P2pMessage {
-    let (k0, k1) = derive_link_sketch_keys(local_peer, remote_peer, epoch, salt_nonce);
-    let mut seen = BTreeSet::new();
-    let mut short_ids = Vec::with_capacity(item_ids.len().min(MAX_GOSSIP_SKETCH_IDS));
-    for id in item_ids {
-        if short_ids.len() >= MAX_GOSSIP_SKETCH_IDS {
-            break;
-        }
-        let sid = compute_short_id(k0, k1, id);
-        if seen.insert(sid) {
-            short_ids.push(sid);
-        }
-    }
-    P2pMessage::GossipSketch {
-        kind,
-        epoch,
-        salt_nonce,
-        short_ids,
-    }
-}
-
-/// Returns the deduplicated 64-bit short IDs from `remote_short_ids` that are absent from
-/// `local_item_ids`, bounded to [`MAX_GOSSIP_SKETCH_IDS`].
-pub fn diff_incoming_sketch(
-    local_peer: &Address,
-    remote_peer: &Address,
-    kind: u8,
-    epoch: EpochId,
-    salt_nonce: u64,
-    remote_short_ids: &[u64],
-    local_item_ids: &[Hash32],
-) -> Vec<u64> {
-    if (kind != GOSSIP_SKETCH_KIND_SHARES && kind != GOSSIP_SKETCH_KIND_CONTRACT_OPS)
-        || remote_short_ids.is_empty()
-    {
-        return Vec::new();
-    }
-    let (k0, k1) = derive_link_sketch_keys(local_peer, remote_peer, epoch, salt_nonce);
-    let local_short_ids: BTreeSet<u64> = local_item_ids
-        .iter()
-        .map(|id| compute_short_id(k0, k1, id))
-        .collect();
-    let mut seen = BTreeSet::new();
-    let mut missing = Vec::new();
-    for &sid in remote_short_ids.iter().take(MAX_GOSSIP_SKETCH_IDS) {
-        if !local_short_ids.contains(&sid) && seen.insert(sid) {
-            missing.push(sid);
-        }
-    }
-    missing
-}
-
-/// Resolves `requested_short_ids` back to matching full [`Hash32`] item IDs from `local_item_ids`
-/// in `local_item_ids` order, bounded to [`MAX_GOSSIP_SKETCH_IDS`].
-pub fn resolve_requested_short_ids(
-    local_peer: &Address,
-    remote_peer: &Address,
-    epoch: EpochId,
-    salt_nonce: u64,
-    requested_short_ids: &[u64],
-    local_item_ids: &[Hash32],
-) -> Vec<Hash32> {
-    if requested_short_ids.is_empty() || local_item_ids.is_empty() {
-        return Vec::new();
-    }
-    let (k0, k1) = derive_link_sketch_keys(local_peer, remote_peer, epoch, salt_nonce);
-    let wanted: BTreeSet<u64> = requested_short_ids
-        .iter()
-        .copied()
-        .take(MAX_GOSSIP_SKETCH_IDS)
-        .collect();
-    let mut seen_items = BTreeSet::new();
-    let mut out = Vec::new();
-    for id in local_item_ids {
-        if out.len() >= MAX_GOSSIP_SKETCH_IDS {
-            break;
-        }
-        if wanted.contains(&compute_short_id(k0, k1, id)) && seen_items.insert(*id) {
-            out.push(*id);
-        }
-    }
-    out
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PeerSentSnapshot {
@@ -248,17 +73,6 @@ struct PeerSentSnapshot {
     op_count: usize,
     shares_fp: u64,
     ops_fp: u64,
-}
-
-fn fingerprint_ids(epoch: EpochId, ids: &[Hash32]) -> u64 {
-    let mut xor_acc = 0u64;
-    let mut sum_acc = 0u64;
-    for id in ids {
-        let h = siphash24(0x5843_525f_534b_5443, epoch.0, id.as_bytes());
-        xor_acc ^= h;
-        sum_acc = sum_acc.wrapping_add(h.rotate_left(7));
-    }
-    xor_acc ^ sum_acc
 }
 
 /// Per-node tracker partitioning peers into eager full-push neighbors (`<= 3`) and lazy sketch
@@ -307,10 +121,7 @@ impl GossipSketchTracker {
 
     /// Creates a tracker deterministically rotated for `local_peer` with explicit start `now`.
     pub fn for_node_at(local_peer: &Address, now: Instant) -> Self {
-        let seed_hash = domain_hash("XCR.P2P.SKETCH_ROTATION.V1", &[local_peer.as_bytes()]);
-        let rotation_seed = u64::from_le_bytes(seed_hash.0[0..8].try_into().expect("8-byte slice"));
-        let initial_nonce =
-            u64::from_le_bytes(seed_hash.0[8..16].try_into().expect("8-byte slice")).max(1);
+        let (rotation_seed, initial_nonce) = derive_sketch_rotation_seed(local_peer);
         Self {
             rotation_seed,
             last_sketch_at: now,
@@ -434,8 +245,8 @@ impl GossipSketchTracker {
         let op_window = Self::next_sketch_window(contract_op_ids, &mut self.op_cursor);
         let share_slice = share_window.as_slice();
         let op_slice = op_window.as_slice();
-        let shares_fp = fingerprint_ids(epoch, share_slice);
-        let ops_fp = fingerprint_ids(epoch, op_slice);
+        let shares_fp = fingerprint_sketch_ids(epoch, share_slice);
+        let ops_fp = fingerprint_sketch_ids(epoch, op_slice);
 
         let mut out = Vec::new();
         for peer_sock in lazy_socks {
@@ -521,6 +332,7 @@ impl GossipSketchTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::domain_hash;
 
     fn peer_addr(tag: u8) -> Address {
         Address::from_bytes([tag; 32])
@@ -653,6 +465,7 @@ mod tests {
                 let id = domain_hash("XCR.TEST.PQ_ENVELOPE", &[&payload]);
                 (
                     id,
+                    #[allow(deprecated)]
                     P2pMessage::ContractOp {
                         encoded_rpc: payload,
                     },

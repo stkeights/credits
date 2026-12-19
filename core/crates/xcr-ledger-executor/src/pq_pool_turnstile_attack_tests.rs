@@ -49,13 +49,20 @@ use xcr_wal_store::{PersistentLedger, WalRecord};
 use crate::pq_pool::execute_pq_pool_rpc;
 
 const FEE: u64 = 10;
-const START_BITS: u64 = 100 * xcr_primitives::BITS_PER_CREDIT;
+const START_BITS: u128 = 100 * xcr_primitives::BITS_PER_CREDIT;
+
+fn pool_rules() -> ProtocolRules {
+    ProtocolRules {
+        min_base_fee_bits: u128::from(FEE),
+        ..crate::test_genesis_rules()
+    }
+}
 
 /// One node: its ledger and the fees its seal has yet to settle.
 struct Node {
     dir: std::path::PathBuf,
     ledger: PersistentLedger,
-    fees: i64,
+    fees: i128,
 }
 
 impl Node {
@@ -64,6 +71,15 @@ impl Node {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+        ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: xcr_primitives::EpochId(1),
+                minted_emission: Amount::from_bits(START_BITS),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         ledger
             .append(WalRecord::UpsertAccount {
                 address: account.address(),
@@ -105,7 +121,7 @@ impl Node {
     }
 
     fn submit(&mut self, tx: &PoolTx) -> (bool, String) {
-        self.submit_with(tx, &crate::test_genesis_rules())
+        self.submit_with(tx, &pool_rules())
     }
 
     /// Account balances, the pool, everything burned and the fees waiting for the seal: all the
@@ -115,16 +131,16 @@ impl Node {
             .ledger
             .accounts
             .values()
-            .map(|p| u128::from(p.state.balance.bits()))
+            .map(|p| p.state.balance.bits())
             .sum();
         accounts
-            + u128::from(self.ledger.pq_pool_balance.bits())
-            + u128::from(self.ledger.total_burned.bits())
+            + self.ledger.pq_pool_balance.bits()
+            + self.ledger.total_burned.bits()
             + u128::try_from(self.fees).unwrap()
     }
 
     /// What a cheating client cannot change by sending a refused transaction.
-    fn snapshot(&self) -> (Amount, u64, Hash32, i64) {
+    fn snapshot(&self) -> (Amount, u64, Hash32, i128) {
         (
             self.ledger.pq_pool_balance,
             self.ledger.record_count(),
@@ -137,13 +153,13 @@ impl Node {
     fn input(&self, key: &SpendingKey, pos: u32) -> SpendInput {
         let mut tree = NoteTree::new();
         for n in &self.ledger.pq_pool_notes {
-            tree.append(note_from_bytes(n).unwrap().cm);
+            tree.append(note_from_bytes(n).unwrap().cm).unwrap();
         }
         let enc = note_from_bytes(&self.ledger.pq_pool_notes[pos as usize]).unwrap();
         SpendInput {
             note: key.incoming_viewing_key().decrypt(&enc).unwrap(),
             position: pos,
-            path: tree.path(pos).unwrap(),
+            path: tree.path(u64::from(pos)).unwrap(),
             ask: key.ask,
             nk: key.nk,
         }
@@ -152,7 +168,7 @@ impl Node {
     fn tree_root(&self) -> xcr_stark::rpo::Digest {
         let mut tree = NoteTree::new();
         for n in &self.ledger.pq_pool_notes {
-            tree.append(note_from_bytes(n).unwrap().cm);
+            tree.append(note_from_bytes(n).unwrap().cm).unwrap();
         }
         tree.root()
     }
@@ -234,24 +250,25 @@ fn a_withdrawal_the_pool_cannot_cover_is_refused_by_every_node() {
     let dep = deposit_tx(&nodes[0], &mut key, 1_000_000, 0x10);
     for n in &mut nodes {
         assert!(n.submit(&dep).0);
-        assert_eq!(n.ledger.pq_pool_balance, Amount::from_bits(1_000_000 - FEE));
+        assert_eq!(
+            n.ledger.pq_pool_balance,
+            Amount::from_bits(u128::from(1_000_000 - FEE))
+        );
     }
 
     // The pool on nodes a and b now holds a tenth of its one note, by the same restatement.
     let short = Amount::from_bits(100_000);
     for n in &mut nodes[..2] {
-        n.ledger
-            .append(WalRecord::UpsertPqPool {
-                tx_id: dep.tx_id(&chain()),
+        n.ledger.apply_snapshot_record(
+            WalRecord::SnapshotPqPool {
                 nullifiers: Vec::new(),
                 notes: Vec::new(),
                 roots: Vec::new(),
                 frontier: Vec::new(),
-                new_pool_balance: short,
-                account_updates: Vec::new(),
-                fee_burned: Amount::ZERO,
-            })
-            .unwrap();
+                pool_balance: short,
+            },
+            true,
+        );
     }
     assert_eq!(
         nodes[0].ledger.state_merkle_root(),
@@ -287,7 +304,10 @@ fn a_withdrawal_the_pool_cannot_cover_is_refused_by_every_node() {
     let honest = &mut nodes[2];
     let (accepted, msg) = honest.submit(&tx);
     assert!(accepted, "{msg}");
-    assert_eq!(honest.ledger.pq_pool_balance, Amount::from_bits(FEE));
+    assert_eq!(
+        honest.ledger.pq_pool_balance,
+        Amount::from_bits(u128::from(FEE))
+    );
     for n in &nodes {
         let _ = std::fs::remove_dir_all(&n.dir);
     }
@@ -311,7 +331,7 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
     let mut node = Node::new("conserve", &key);
     let to = key.address();
     let start = node.all_money();
-    assert_eq!(start, u128::from(START_BITS));
+    assert_eq!(start, START_BITS);
     // Alice's unspent notes: position and value.
     let mut notes: Vec<(u32, u64)> = Vec::new();
     let mut spent: Vec<u32> = Vec::new();
@@ -335,7 +355,7 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
                 assert!(ok, "step {step}: {msg}");
                 assert_eq!(
                     node.ledger.pq_pool_balance.bits(),
-                    before.0.bits() + amount - FEE,
+                    before.0.bits() + u128::from(amount) - u128::from(FEE),
                     "a deposit adds exactly its amount, less the fee"
                 );
                 let pos = node.ledger.pq_pool_notes.len() as u32 - 1;
@@ -344,7 +364,7 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
             // A deposit of more than the Account holds.
             1 => {
                 let held = node.ledger.accounts[&key.address()].state.balance.bits();
-                let tx = deposit_tx(&node, &mut key, held + 1, seed);
+                let tx = deposit_tx(&node, &mut key, u64::try_from(held + 1).unwrap(), seed);
                 assert!(!node.submit(&tx).0, "step {step}");
                 assert_eq!(node.snapshot(), before);
             }
@@ -357,7 +377,7 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
                 assert!(ok, "step {step}: {msg}");
                 assert_eq!(
                     node.ledger.pq_pool_balance.bits(),
-                    before.0.bits() - withdraw - FEE
+                    before.0.bits() - u128::from(withdraw) - u128::from(FEE)
                 );
                 spent.push(pos);
                 let new_pos = node.ledger.pq_pool_notes.len() as u32 - 1;
@@ -394,7 +414,7 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
             "step {step}: money was created or lost"
         );
         assert_eq!(
-            u128::from(node.ledger.pq_pool_balance.bits()),
+            node.ledger.pq_pool_balance.bits(),
             notes.iter().map(|(_, v)| u128::from(*v)).sum::<u128>(),
             "step {step}: the pool holds exactly its unspent notes"
         );
@@ -432,8 +452,8 @@ fn pool_operations_conserve_money_and_the_pool_total_survives_restart() {
 fn a_deposit_before_the_pool_opens_is_refused_but_spends_and_withdrawals_are_not() {
     let mainnet =
         *RuleSchedule::for_network(NetworkProfile::Mainnet).rules_at(xcr_primitives::EpochId(0));
-    assert!(!mainnet.shielded_pool_deposits);
-    let open = crate::test_genesis_rules();
+    assert!(mainnet.shielded_pool_deposits);
+    let open = pool_rules();
     assert!(open.shielded_pool_deposits);
     let closed = ProtocolRules {
         shielded_pool_deposits: false,

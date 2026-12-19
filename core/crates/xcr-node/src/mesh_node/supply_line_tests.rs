@@ -46,7 +46,7 @@ const ALICE: [u8; 32] = [0xA7; 32];
 const BOB: [u8; 32] = [0xB7; 32];
 const SEAL_TIME: u64 = 1_800_000_000;
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -60,7 +60,7 @@ fn floor_rules() -> RuleSchedule {
 }
 
 /// A ledger that has issued `issued` and burned `burned` of it; Alice and Bob hold the rest.
-fn world(name: &str, burned: u64) -> (PersistentLedger, std::path::PathBuf) {
+fn world(name: &str, burned: u128) -> (PersistentLedger, std::path::PathBuf) {
     let emission_xcr =
         EpochShareDag::phase1_epoch_emission(EpochId(1)).bits() / xcr_primitives::BITS_PER_CREDIT;
     let issued_xcr = (emission_xcr * 20).max(400);
@@ -69,7 +69,7 @@ fn world(name: &str, burned: u64) -> (PersistentLedger, std::path::PathBuf) {
     fs::create_dir_all(&dir).unwrap();
     let mut l = PersistentLedger::open(dir.join("credit.wal")).unwrap();
     l.append(WalRecord::RecordEpochSettlement {
-        epoch: EpochId(0),
+        epoch: EpochId(1),
         minted_emission: xcr(issued_xcr),
         worker_fees: Amount::ZERO,
         burned_fees: xcr(burned),
@@ -90,23 +90,23 @@ fn world(name: &str, burned: u64) -> (PersistentLedger, std::path::PathBuf) {
 }
 
 /// Everything held (ledger, fees waiting for the seal, the pool), and the burned total.
-fn held_and_burned(l: &PersistentLedger, fees: i64, pool: &SecurityEndurancePool) -> (u128, u64) {
+fn held_and_burned(l: &PersistentLedger, fees: i128, pool: &SecurityEndurancePool) -> (u128, u128) {
     (
-        l.total_live_accounted_bits() + fees as u128 + pool.balance.bits() as u128,
+        l.total_live_accounted_bits() + fees as u128 + pool.balance.bits(),
         l.total_burned.bits(),
     )
 }
 
 struct Settled {
     fees: Amount,
-    burned_by_seal: u64,
-    pool_deposit: u64,
-    worker_fees: u64,
+    burned_by_seal: u128,
+    pool_deposit: u128,
+    worker_fees: u128,
 }
 
 /// Charges an instant payment from Bob and a cancellable send from Alice under the supply-line
 /// rules, as a node does, then applies the seal that settles their fees.
-fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) -> Settled {
+fn charge_and_seal(name: &str, burned_before: u128, trailing_fee_ems_bits: u128) -> Settled {
     let mut schedule = floor_rules();
     let rules = *schedule.rules_at(EpochId(0));
     let (mut l, dir) = world(name, burned_before);
@@ -117,7 +117,7 @@ fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) 
         })
         .unwrap();
     }
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let mut pool = SecurityEndurancePool::new();
     let start = held_and_burned(&l, fees, &pool);
 
@@ -135,12 +135,12 @@ fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) 
         commitment: Hash32::ZERO,
         innocence_nullifier: None,
     };
-    let tx = Transaction {
-        id: tx_signing_digest(&crate::test_chain(), &kind),
+    let tx = Transaction::new(
+        tx_signing_digest(&crate::test_chain(), &kind),
         kind,
-        signature_bytes: Vec::new(),
-    };
-    let floor_bps = effective_legacy_floor_bps(schedule.rules_at(EpochId(0)));
+        Vec::new(),
+    );
+    let floor_bps = schedule.rules_at(EpochId(0)).effective_legacy_floor_bps();
     assert!(
         apply_finalized_tx_to_wal(
             &tx,
@@ -161,7 +161,7 @@ fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) 
         &xcr_contracts::keys::account_keypair(&BOB).address(),
         xcr(5),
         SEAL_TIME + 600,
-        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS + 3),
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 100 + 3),
         [9; 16],
     )
     .unwrap();
@@ -197,14 +197,14 @@ fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) 
     // Nothing burned when the fees were charged: both wait whole for the seal.
     let charged = held_and_burned(&l, fees, &pool);
     assert_eq!(charged, start, "a charge burns nothing and moves every bit");
-    assert_eq!(fees as u64, fee.bits() + op_fee.bits());
+    assert_eq!(fees as u128, fee.bits() + op_fee.bits());
 
-    // The seal of Epoch 1 settles them (the ledger was funded by a settlement at Epoch 0).
+    // The seal of Epoch 2 settles them (the ledger was funded by a settlement at Epoch 1).
     let seed = Hash32::from_bytes([0x7b; 32]);
-    let r1 = schedule.rules_at(EpochId(1));
+    let r1 = schedule.rules_at(EpochId(2));
     let miner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x72; 32]);
     let share = ComputeShare::mine_cpu_share(
-        EpochId(1),
+        EpochId(2),
         &seed,
         miner.address(),
         None,
@@ -214,12 +214,12 @@ fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) 
         &r1.ponc_vm,
     );
     let sealed = [(share, miner.public_key(), miner.public_key())];
-    let (mut epoch, mut epoch_seed) = (EpochId(1), seed);
+    let (mut epoch, mut epoch_seed) = (EpochId(2), seed);
     let mut dag = new_share_dag(&schedule, epoch, epoch_seed);
-    let settled = Amount::from_bits(fees as u64);
+    let settled = Amount::from_bits(fees as u128);
     apply_epoch_seal(
         &mut schedule,
-        EpochId(1),
+        EpochId(2),
         settled,
         SEAL_TIME,
         &sealed,
@@ -243,7 +243,7 @@ fn charge_and_seal(name: &str, burned_before: u64, trailing_fee_ems_bits: u128) 
     let (held, burned) = held_and_burned(&l, fees, &pool);
     let burned_by_seal = burned - charged.1;
     // Conservation: what is held grows by the emission less what the seal burned.
-    assert_eq!(held + burned_by_seal as u128, charged.0 + minted as u128);
+    assert_eq!(held + burned_by_seal, charged.0 + minted);
     let paid = l.accounts[&miner.address()].state.balance.bits();
     let _ = fs::remove_dir_all(dir);
     Settled {
@@ -275,7 +275,7 @@ fn the_seal_burns_fees_above_the_supply_floor_and_pools_the_burn_below_it() {
 
     // Live supply below the supply line (trailing fee EMS > live supply): burn is capped at epoch
     // emission and the diverted burn share goes to the Security Endurance Pool.
-    let below = charge_and_seal("below", 100, u128::from(emission) * 100);
+    let below = charge_and_seal("below", 100, emission * 100);
     assert_eq!(below.fees, above.fees);
     assert_eq!(below.burned_by_seal, emission);
     assert_eq!(
@@ -288,9 +288,9 @@ fn the_seal_burns_fees_above_the_supply_floor_and_pools_the_burn_below_it() {
 /// What one charge did: the fee it took, what it burned at once, and what it left for the seal.
 struct Charge {
     what: &'static str,
-    fee: u64,
-    burned_now: u64,
-    left_for_seal: u64,
+    fee: u128,
+    burned_now: u128,
+    left_for_seal: u128,
 }
 
 /// Runs every operation that used to burn its fee when charged (a Safety Vault deposit and a
@@ -309,7 +309,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
     let (mut l, dir) = world(name, 0);
     let mut owner = xcr_contracts::keys::account_keypair(&ALICE);
     let bob = xcr_contracts::keys::account_keypair(&BOB).address();
-    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 3 + 7);
+    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 100 + 7);
 
     let dep_salt = [1u8; 16];
     let dep_id = vault_deposit_digest(
@@ -398,7 +398,7 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         signature_bytes: lock_sig,
     };
 
-    let mut fees = 0i64;
+    let mut fees = 0i128;
     let mut charges = Vec::new();
     for (what, req, paid) in [
         ("Safety Vault deposit", deposit, fee),
@@ -426,9 +426,9 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
         .unwrap();
         assert!(mutated, "{what}: {reply:?}");
         let burned_now = l.total_burned.bits() - burned.bits();
-        let left_for_seal = (fees - fees_before) as u64;
+        let left_for_seal = (fees - fees_before) as u128;
         assert_eq!(
-            l.total_live_accounted_bits() + fees as u128 + burned_now as u128,
+            l.total_live_accounted_bits() + fees as u128 + burned_now,
             held,
             "{what}: money conserved"
         );
@@ -529,22 +529,23 @@ fn mainnet_supply_line_relief_branches_match_freeze_pins() {
     let mainnet = schedule.rules_at(EpochId(0));
     assert!(mainnet.supply_line);
 
+    let bpc = xcr_primitives::BITS_PER_CREDIT;
     let emission = Amount::from_credits(5).unwrap();
     let fee = Amount::from_credits(100).unwrap();
-    let line = 52_560_000u128 * 1_000_000;
+    let line = 52_560_000u128 * bpc;
 
     let (spam, relief0) = FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 0);
     assert_eq!(relief0, 0);
-    assert_eq!(spam.burned.bits(), 5_000_000);
-    assert_eq!(spam.endurance_deposit.bits(), 25_000_000);
-    assert_eq!(spam.worker_reward.bits(), 70_000_000);
+    assert_eq!(spam.burned.bits(), 5 * bpc);
+    assert_eq!(spam.endurance_deposit.bits(), 25 * bpc);
+    assert_eq!(spam.worker_reward.bits(), 70 * bpc);
 
     let (key_loss, relief) =
-        FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 10_000_000);
-    assert_eq!(relief, 2_500_000);
-    assert_eq!(key_loss.burned.bits(), 2_500_000);
-    assert_eq!(key_loss.endurance_deposit.bits(), 27_500_000);
-    assert_eq!(key_loss.worker_reward.bits(), 70_000_000);
+        FeeSplit::compute_with_supply_line(fee, emission, line / 2, line, 10 * bpc);
+    assert_eq!(relief, 2 * bpc + bpc / 2);
+    assert_eq!(key_loss.burned.bits(), 2 * bpc + bpc / 2);
+    assert_eq!(key_loss.endurance_deposit.bits(), 27 * bpc + bpc / 2);
+    assert_eq!(key_loss.worker_reward.bits(), 70 * bpc);
     assert_eq!(
         key_loss.worker_reward.bits() + key_loss.endurance_deposit.bits() + key_loss.burned.bits(),
         fee.bits()

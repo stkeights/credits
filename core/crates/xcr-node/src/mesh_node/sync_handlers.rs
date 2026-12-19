@@ -35,7 +35,7 @@
 //! Serving and receiving ledger sync chunks.
 
 use super::*;
-use xcr_epoch_kernel::seal::seal_body_digest_after_apply;
+use xcr_epoch_kernel::seal::seal_body_digest_v3;
 use xcr_epoch_kernel::seal_chain::{
     ChainRejected, ChainTip, backs_rival_genesis, check_certified_snapshot_commitment,
 };
@@ -50,7 +50,8 @@ impl NodeState {
         let P2pMessage::SyncChunkRequest { snapshot_id, page } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked {
+        let now = Instant::now();
+        if self.standby_locked || !self.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         // Only a snapshot whose root the next seal's certificate attests is served: a joiner
@@ -106,6 +107,12 @@ impl NodeState {
             total_pages: served.items.page_count(),
             items: items.to_vec(),
         };
+        if !self
+            .p2p_request_budget
+            .allow_response_bytes(src, resp.encoded_size_hint(), true, now)
+        {
+            return Ok(Flow::Continue);
+        }
         let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &resp);
         Ok(Flow::Continue)
     }
@@ -202,8 +209,26 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if self.standby_locked || self.wan_sync.peer != Some(src) {
+            if self.standby_locked || !self.wan_sync.accepts_peer(src) {
                 return Ok(Flow::Continue);
+            }
+            // C-3: Handle mirror-peer probe response (page 0) separately without disturbing primary.
+            if self.wan_sync.peer != Some(src) {
+                if self.wan_sync.mirror_probes.remove(&src) {
+                    if snapshot_id != 0
+                        && page == 0
+                        && u64::from(total_pages) == self.wan_sync.total_pages
+                        && self.wan_sync.page0_digest
+                            == Some(InFlightWanSync::page_items_digest(&items))
+                    {
+                        self.wan_sync.mirror_peers.insert(src, snapshot_id);
+                    }
+                    return Ok(Flow::Continue);
+                }
+                if self.wan_sync.mirror_peers.get(&src) != Some(&snapshot_id) {
+                    self.wan_sync.mirror_peers.remove(&src);
+                    return Ok(Flow::Continue);
+                }
             }
             if snapshot_id == 0 && total_pages == 0 {
                 // The peer has no attested snapshot yet: ask again in a while. If we are still
@@ -219,6 +244,11 @@ impl NodeState {
                 self.back_off_sync_peer(src, retry);
                 return Ok(Flow::Continue);
             }
+            let effective_snapshot_id = if self.wan_sync.peer == Some(src) {
+                snapshot_id
+            } else {
+                self.wan_sync.snapshot_id
+            };
             let now_page = Instant::now();
             let byte_cap = if self.wan_sync.chain_verified {
                 MAX_UNCERTIFIED_SYNC_BYTES
@@ -233,7 +263,7 @@ impl NodeState {
             let stall_before = self.wan_sync.last_progress_at;
             let verified_links_before = self.wan_sync.verified_links;
             let progress = self.wan_sync.accept_bounded(
-                snapshot_id,
+                effective_snapshot_id,
                 page,
                 total_pages,
                 items,
@@ -247,7 +277,7 @@ impl NodeState {
                     eprintln!(
                         "[sync] not adopting the state {src} sent: it is larger than this node will hold before a certificate proves it"
                     );
-                    self.failed_sync_peers.insert(src, Instant::now());
+                    self.record_failed_sync_peer(src, Instant::now());
                     self.wan_sync = InFlightWanSync::default();
                     return Ok(Flow::Continue);
                 }
@@ -273,7 +303,7 @@ impl NodeState {
                     eprintln!(
                         "[sync] refusing uncertified sync stream from {src} during link verification: {reason}"
                     );
-                    self.failed_sync_peers.insert(src, Instant::now());
+                    self.record_failed_sync_peer(src, Instant::now());
                     self.wan_sync = InFlightWanSync::default();
                     return Ok(Flow::Continue);
                 }
@@ -288,7 +318,7 @@ impl NodeState {
                         self.wan_sync.chain_verified = true;
                     }
                     Err(SyncRefused::NotNewer) => {
-                        self.failed_sync_peers.insert(src, Instant::now());
+                        self.back_off_sync_peer(src, Duration::from_secs(3));
                         self.wan_sync = InFlightWanSync::default();
                         return Ok(Flow::Continue);
                     }
@@ -296,7 +326,7 @@ impl NodeState {
                         eprintln!(
                             "[sync] refusing uncertified sync stream from {src} before staging: {reason}"
                         );
-                        self.failed_sync_peers.insert(src, Instant::now());
+                        self.record_failed_sync_peer(src, Instant::now());
                         self.wan_sync = InFlightWanSync::default();
                         return Ok(Flow::Continue);
                     }
@@ -319,8 +349,16 @@ impl NodeState {
                 self.wan_sync.last_progress_at = stall_before;
             }
             if matches!(progress, SyncProgress::Progress) {
-                for request in self.wan_sync.requests_due(now_page) {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &request);
+                let eligible = self.eligible_sync_peers();
+                for (target_peer, request) in
+                    self.wan_sync.requests_due_multi_peer(now_page, &eligible)
+                {
+                    let _ = send_encrypted(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        target_peer,
+                        &request,
+                    );
                 }
                 return Ok(Flow::Continue);
             }
@@ -334,15 +372,30 @@ impl NodeState {
                     self.awaiting_initial_sync = false;
                 }
                 Err(SyncRefused::NotNewer) => {
-                    self.failed_sync_peers.insert(src, Instant::now());
+                    self.back_off_sync_peer(src, Duration::from_secs(3));
                 }
                 Err(SyncRefused::Invalid(reason)) => {
                     eprintln!("[sync] not adopting the state {src} sent: {reason}");
-                    self.failed_sync_peers.insert(src, Instant::now());
+                    self.record_failed_sync_peer(src, Instant::now());
                 }
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// Ready peer sockets not currently quarantined from sync (`C-3`).
+    pub(super) fn eligible_sync_peers(&self) -> Vec<SocketAddr> {
+        self.sessions
+            .iter()
+            .filter_map(|(&addr, p)| {
+                (p.hello.is_some()
+                    && !self
+                        .failed_sync_peers
+                        .get(&addr)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(120)))
+                .then_some(addr)
+            })
+            .collect()
     }
 
     /// Keeps catch-up from `peer` from starting again for `wait`.
@@ -351,6 +404,27 @@ impl NodeState {
         let since = Instant::now()
             .checked_sub(quarantine.saturating_sub(wait))
             .unwrap_or_else(Instant::now);
+        self.record_failed_sync_peer(peer, since);
+    }
+
+    /// Inserts `peer` into `self.failed_sync_peers` under a strict `MAX_FAILED_SYNC_PEERS` cap (`H-4`).
+    pub(super) fn record_failed_sync_peer(&mut self, peer: SocketAddr, since: Instant) {
+        const MAX_FAILED_SYNC_PEERS: usize = 4_096;
+        if !self.failed_sync_peers.contains_key(&peer)
+            && self.failed_sync_peers.len() >= MAX_FAILED_SYNC_PEERS
+        {
+            self.failed_sync_peers
+                .retain(|_, t| t.elapsed() < Duration::from_secs(120));
+            if self.failed_sync_peers.len() >= MAX_FAILED_SYNC_PEERS
+                && let Some(oldest) = self
+                    .failed_sync_peers
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(&k, _)| k)
+            {
+                self.failed_sync_peers.remove(&oldest);
+            }
+        }
         self.failed_sync_peers.insert(peer, since);
     }
 
@@ -476,26 +550,12 @@ impl NodeState {
         // that record's commitment (zero without one), so the root the certificate attests
         // commits to who may spend (`docs/KEY_ROTATION_PLAN.md` §4, problem 2).
         let target_rules = self.rules.rules_at(finished.active_epoch);
-        let synced_key_records: BTreeMap<Address, xcr_contracts::key_rotation::KeyRecord> =
-            contract_records
-                .iter()
-                .filter_map(|rec| match rec {
-                    WalRecord::SetKeyRecord {
-                        address, record, ..
-                    } => Some((*address, *record)),
-                    _ => None,
-                })
-                .collect();
-        if finished.accounts.iter().any(|(addr, sp)| {
-            let record = synced_key_records.get(addr);
-            !xcr_contracts::key_rotation::authorised_spend_key(addr, record, &sp.public_key)
-                || sp.state.aux_commitment
-                    != xcr_contracts::key_rotation::key_record_commitment(addr, record)
-                || (target_rules.hybrid_accounts_only
-                    && !sp.public_key.scheme.is_quantum_safe_account())
-        }) {
-            return Err(SyncRefused::Invalid("a Pocket whose key is not its own"));
-        }
+        xcr_epoch_kernel::snapshot_commitment::validate_synced_accounts_with_records(
+            &finished.accounts,
+            &contract_records,
+            target_rules,
+        )
+        .map_err(|_| SyncRefused::Invalid("a Pocket whose key is not its own"))?;
         let Some((body_epoch, ops, reserves, settled_fees, body_shares)) =
             finished.seal_body.clone()
         else {
@@ -517,13 +577,25 @@ impl NodeState {
             for (&addr, bundle) in &self.ledger.key_bundles {
                 staged.key_bundles.insert(addr, bundle.clone());
             }
+            // Open HTLC snapshot records re-insert their `htlc_opened_marker` when replayed by
+            // `import_synced_contracts`, and `apply_upsert_htlc` refuses an open HTLC whose
+            // marker is already in `spent_nullifiers`. Defer those markers until the HTLCs apply.
+            let mut synced_nullifiers = finished.spent_nullifiers;
+            for rec in &contract_records {
+                if let WalRecord::UpsertHtlc { htlc, .. } = rec
+                    && htlc.status == 0
+                {
+                    synced_nullifiers
+                        .remove(&xcr_state::htlc_opened_marker(htlc.escrow_id.as_bytes()));
+                }
+            }
             staged.import_synced_state(
                 finished.settled_epoch,
                 finished.circulating_supply,
                 finished.total_burned,
                 finished.accounts,
                 finished.stealth_utxos,
-                finished.spent_nullifiers,
+                synced_nullifiers,
                 finished.finalized_txs,
             )?;
             for (address, bundle) in finished.key_bundles {
@@ -546,6 +618,8 @@ impl NodeState {
                 })?;
             }
             staged.flush_wal()?;
+            xcr_epoch_kernel::validate_synced_account_keys(&staged, target_rules)
+                .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
             Ok(staged)
         })();
         let (staged_commitment, staged_fee_year_bits) = match stage_result {
@@ -577,16 +651,23 @@ impl NodeState {
                 .iter()
                 .find(|link| link.header.epoch.0 + 1 == at.next_epoch.0)
                 .ok_or(ChainRejected("the snapshot's seal is not in its chain"))?;
-            if body_epoch.0 + 1 != at.next_epoch.0
-                || seal_body_digest_after_apply(
-                    self.rules.rules_at(body_epoch),
-                    staged_fee_year_bits,
-                    &ops,
-                    &reserves,
-                    settled_fees,
-                    &body_shares,
-                ) != link.header.body_digest
-            {
+            let expected_body = seal_body_digest_v3(
+                &ops,
+                &reserves,
+                settled_fees,
+                &body_shares,
+                self.rules
+                    .rules_at(body_epoch)
+                    .supply_line
+                    .then_some(staged_fee_year_bits),
+                link.header.relay_context_digest,
+                link.header.payout_root,
+                link.header.cumulative_ponc_work,
+                link.header.shard_id,
+                link.header.chain_domain_hash,
+                link.header.state_root,
+            );
+            if body_epoch.0 + 1 != at.next_epoch.0 || expected_body != link.header.body_digest {
                 return Err(ChainRejected(
                     "the seal the snapshot follows is not the one its header names",
                 ));
@@ -709,6 +790,12 @@ impl NodeState {
                 .is_some_and(|a| !a.is_zero())
         });
         self.stealth_memos.retain(|addr, _| {
+            self.ledger
+                .stealth_utxos
+                .get(addr)
+                .is_some_and(|a| !a.is_zero())
+        });
+        self.stealth_v3_meta.retain(|(addr, _), _| {
             self.ledger
                 .stealth_utxos
                 .get(addr)

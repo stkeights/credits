@@ -55,7 +55,7 @@ use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note};
 use xcr_stark_circuits::pool_tx::{Deposit, build_pool_tx};
 use xcr_wal_store::PersistentLedger;
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -66,7 +66,7 @@ fn rules() -> ProtocolRules {
 fn register_funded_account(
     chain: &ChainDomain,
     ledger: &mut PersistentLedger,
-    fees: &mut i64,
+    fees: &mut i128,
     seed: &[u8; 32],
     grant: Amount,
 ) -> Address {
@@ -141,8 +141,17 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+    ledger
+        .append(xcr_wal_store::WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: xcr(100),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let mut fees = 0i64;
+    let mut fees = 0i128;
 
     // 1. Seed two live custodian accounts through `xcr-ledger-executor` (`25 + 25 = 50 XCR`).
     let hot_seed = [0x41u8; 32];
@@ -353,8 +362,8 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
     //    real `xcr-ledger-executor` `PqPoolTransact` deposit so `hot_addr` drops from 25 -> 15 XCR.
     let mut hot_kp = xcr_sdk::account_keypair(&hot_seed);
     let pool_owner = SpendingKey::from_seed(&[0x77; 32]);
-    let drain = xcr(10).bits();
-    let fee = MIN_BASE_FEE_BITS;
+    let drain = u64::try_from(xcr(10).bits()).unwrap();
+    let fee = u64::try_from(MIN_BASE_FEE_BITS).unwrap();
     let note_out =
         create_note(&pool_owner.tagged_address(), drain - fee, b"", &[0x78; 32]).unwrap();
     let deposit = Deposit {

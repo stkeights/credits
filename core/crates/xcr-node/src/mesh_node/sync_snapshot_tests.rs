@@ -122,7 +122,7 @@ fn digest_of(items: &[SyncItem]) -> Hash32 {
     digest.finish()
 }
 
-fn header(unsettled_fee_bits: i64) -> SyncItem {
+fn header(unsettled_fee_bits: i128) -> SyncItem {
     SyncItem::Header {
         active_epoch: EpochId(7),
         settled_epoch: EpochId(6),

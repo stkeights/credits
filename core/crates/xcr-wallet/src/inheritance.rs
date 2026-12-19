@@ -54,8 +54,8 @@ use xcr_p2p::{
     ProofOfLifeWire,
 };
 use xcr_primitives::{
-    Address, Amount, EpochId, Hash32, LEGACY_BPS_TOTAL, LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
-    MIN_BASE_FEE_BITS,
+    Address, Amount, EpochId, Hash32, LEGACY_BPS_TOTAL, LEGACY_POLICY_VERSION_V1,
+    LegacySplitPolicy, MAX_LEGACY_RECIPIENTS, MIN_BASE_FEE_BITS,
 };
 use xcr_sdk::{
     EncryptedActivityLog, HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS,
@@ -249,6 +249,7 @@ pub fn build_legacy_policy_from_specs(
         }
     }
     let policy = LegacySplitPolicy {
+        version: LEGACY_POLICY_VERSION_V1,
         owner,
         allocations,
         inactivity_epochs,
@@ -532,11 +533,14 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
                 let mut claimed_amount = Amount::ZERO;
                 let mut claimed = false;
                 if claim_now {
-                    let claim_sig = stealth_kp.sign_claim(
-                        &crate::cli_chain(),
-                        &one_time_address,
-                        &account_addr,
-                    );
+                    let claim_sig = stealth_kp
+                        .sign_claim(
+                            &crate::cli_chain(),
+                            &one_time_address,
+                            &account_addr,
+                            &stealth_tweak,
+                        )
+                        .to_bytes();
                     if let Ok(NodeRpcResponse::StealthClaimReceipt {
                         accepted: true,
                         claimed_amount: amt,

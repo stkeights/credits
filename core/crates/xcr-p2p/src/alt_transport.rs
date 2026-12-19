@@ -34,6 +34,11 @@
 
 //! **Alternative Non-IP Transport Drivers (`CLAIM-SAFE-07b`)**.
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[P2P-WIRE-FROZEN]`: Frozen pure `XAL1` envelopes, `XRF1` KISS radio fragments, `XDTN`
+//!   bundle framing, overlay bridge packet codec, and `XCR.NET.ALT_LINK.V1` MAC tags live in
+//!   `xcr_wire_protocol::alt_wire` and are re-exported/delegated here.
+//!
 //! Pure-`std` drivers for Credits' four non-IP [`TransportLocator`] kinds
 //! (`docs/LONG_TERM_SUSTAINABILITY.md` #7):
 //!
@@ -60,70 +65,33 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
+use xcr_crypto::os_random_fill;
 use xcr_durable_fs::replace_file_durably;
 use xcr_net_socket::bind_dual_stack_udp;
-use xcr_primitives::{Amount, EpochId, Hash32};
+use xcr_primitives::Hash32;
 
-use crate::delay_tolerant_bridge::LocalityBridgeCommit;
 use crate::peer_locator::{MAX_DTN_ENDPOINT_LEN, TransportLocator};
 use crate::transport::{canonical_peer_addr, wire_peer_addr};
+use xcr_wire_protocol::alt_wire::{
+    OVERLAY_BRIDGE_HEADER_LEN, decode_overlay_bridge_packet, encode_overlay_bridge_packet,
+};
 
-/// Wire magic for authenticated alternative-transport link envelopes.
-pub const ALT_LINK_MAGIC: [u8; 4] = *b"XAL1";
-/// Domain separator for 16-byte truncated keyed MACs on [`AltLinkEnvelope`].
-pub const ALT_LINK_MAC_DOMAIN: &str = "XCR.NET.ALT_LINK.V1";
-/// Length in bytes of the keyed authentication tag appended to every [`AltLinkEnvelope`].
-pub const ALT_LINK_MAC_LEN: usize = 16;
-/// Maximum payload carried inside one [`AltLinkEnvelope`].
-pub const MAX_ALT_ENVELOPE_PAYLOAD: usize = 8_192;
-/// Canonical wire size of a [`LocalityBridgeCommit`].
-pub const BRIDGE_COMMIT_WIRE_LEN: usize = 64;
-
-/// Maximum datagram payload for [`OverlayBridgeDriver`].
-pub const OVERLAY_MTU: usize = 1_200;
-/// Maximum pre-KISS frame size for [`TransportLocator::SubGhzLoRa`].
-pub const LORA_MTU: usize = 222;
-/// Maximum pre-KISS frame size for [`TransportLocator::BleLocalMesh`].
-pub const BLE_MTU: usize = 244;
-/// Maximum authenticated envelope size carried inside one `XDTN` v1 bundle.
-pub const DTN_MTU: usize = 8_192 + 256;
+pub use xcr_wire_protocol::alt_wire::{
+    ALT_LINK_MAC_DOMAIN, ALT_LINK_MAC_LEN, ALT_LINK_MAGIC, AltLinkEnvelope, AltMessageClass,
+    BLE_MTU, BRIDGE_COMMIT_WIRE_LEN, DEFAULT_DTN_TTL_SECS, DTN_BUNDLE_MAGIC, DTN_BUNDLE_VERSION,
+    DTN_MTU, DtnBundle, KISS_DATA_CMD, KISS_FEND, KISS_FESC, KISS_TFEND, KISS_TFESC, KissDecoder,
+    LORA_MTU, MAX_ALT_ENVELOPE_PAYLOAD, MAX_RADIO_FRAGMENTS, OVERLAY_MTU, RADIO_FRAG_HEADER_LEN,
+    RADIO_FRAG_MAGIC, RadioFragment, compute_alt_link_mac, decode_bridge_commit,
+    decode_radio_fragment, derive_overlay_link_key, encode_bridge_commit, encode_radio_fragment,
+    is_non_ip_locator, kiss_decode_frame, kiss_encode, non_ip_locator_tag, same_non_ip_kind,
+};
 
 /// Maximum route entries cached in [`OverlayBridgeDriver`].
 pub const MAX_OVERLAY_ROUTES: usize = 512;
-/// Fixed header size on the overlay UDP bridge wire: `[dest_pk: 32][src_pk: 32][len: u16]`.
-const OVERLAY_BRIDGE_HEADER_LEN: usize = 32 + 32 + 2;
-
-/// Standard KISS frame end delimiter (`0xC0`).
-pub const KISS_FEND: u8 = 0xC0;
-/// Standard KISS frame escape byte (`0xDB`).
-pub const KISS_FESC: u8 = 0xDB;
-/// Standard KISS transposed frame end (`0xDC`).
-pub const KISS_TFEND: u8 = 0xDC;
-/// Standard KISS transposed frame escape (`0xDD`).
-pub const KISS_TFESC: u8 = 0xDD;
-/// KISS command byte for data frames on TNC port 0 (`0x00`).
-pub const KISS_DATA_CMD: u8 = 0x00;
-/// Hard cap on one unescaped KISS frame buffered by [`KissDecoder`].
-const MAX_KISS_DECODED_BYTES: usize = 1_500;
-
-/// Wire magic for radio fragment payloads carried inside `AltMessageClass::Fragment`.
-pub const RADIO_FRAG_MAGIC: [u8; 4] = *b"XRF1";
-/// Radio fragment header size: `magic (4) + message_id (8) + index (1) + count (1)`.
-pub const RADIO_FRAG_HEADER_LEN: usize = 4 + 8 + 1 + 1;
-/// Hard cap on fragments per radio message.
-pub const MAX_RADIO_FRAGMENTS: usize = 32;
 /// Expiry window for incomplete radio fragment reassemblies.
 pub const RADIO_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum concurrent incomplete radio reassemblies kept in memory.
 pub const MAX_PENDING_RADIO_REASSEMBLIES: usize = 64;
-
-/// Binary magic for persistent Delay-Tolerant Network bundle files (`*.xdtn`).
-pub const DTN_BUNDLE_MAGIC: [u8; 4] = *b"XDTN";
-/// Current wire format version for persistent `XDTN` bundles.
-pub const DTN_BUNDLE_VERSION: u8 = 1;
-/// Default bundle time-to-live (7 days, covering terrestrial/lunar/interplanetary store-and-forward).
-pub const DEFAULT_DTN_TTL_SECS: u64 = 7 * 24 * 3_600;
 /// Maximum polls drained in one `poll_recv` tick on a non-blocking socket.
 const MAX_RECV_PER_POLL: usize = 64;
 
@@ -139,329 +107,6 @@ pub trait AltTransportDriver: Send {
     fn poll_recv(&mut self) -> io::Result<Vec<(TransportLocator, Vec<u8>)>>;
 }
 
-/// Payload class byte inside an [`AltLinkEnvelope`] (`XAL1`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum AltMessageClass {
-    /// Opaque application/mesh payload bytes.
-    RawPayload = 1,
-    /// Fixed 64-byte canonical [`LocalityBridgeCommit`].
-    LocalityBridgeCommit = 2,
-    /// Serialized [`crate::MultiTransportPeerRecord`].
-    PeerLocatorRecord = 3,
-    /// `XRF1` radio fragment payload carrying a slice of a larger frame.
-    Fragment = 4,
-}
-
-impl AltMessageClass {
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    #[inline]
-    pub const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::RawPayload),
-            2 => Some(Self::LocalityBridgeCommit),
-            3 => Some(Self::PeerLocatorRecord),
-            4 => Some(Self::Fragment),
-            _ => None,
-        }
-    }
-}
-
-/// Wire tag for the four non-IP [`TransportLocator`] kinds (`3..=6`); returns `None` for IP/invalid locators.
-pub fn non_ip_locator_tag(locator: &TransportLocator) -> Option<u8> {
-    match locator {
-        TransportLocator::OverlayPubkeyRoute(_) => Some(3),
-        TransportLocator::SubGhzLoRa { .. } => Some(4),
-        TransportLocator::BleLocalMesh(_) => Some(5),
-        TransportLocator::DelayTolerantBundle { endpoint_id, .. }
-            if !endpoint_id.is_empty() && endpoint_id.len() <= MAX_DTN_ENDPOINT_LEN =>
-        {
-            Some(6)
-        }
-        _ => None,
-    }
-}
-
-/// Returns `true` iff `locator` is one of the four valid non-IP transport variants.
-#[inline]
-pub fn is_non_ip_locator(locator: &TransportLocator) -> bool {
-    non_ip_locator_tag(locator).is_some()
-}
-
-/// Returns `true` iff `a` and `b` share the same valid non-IP locator kind.
-#[inline]
-pub fn same_non_ip_kind(a: &TransportLocator, b: &TransportLocator) -> bool {
-    match (non_ip_locator_tag(a), non_ip_locator_tag(b)) {
-        (Some(l), Some(r)) => l == r,
-        _ => false,
-    }
-}
-
-/// Computes the 16-byte keyed MAC authenticating `covered` under `link_key`.
-pub fn compute_alt_link_mac(link_key: &[u8; 32], covered: &[u8]) -> [u8; ALT_LINK_MAC_LEN] {
-    let digest = domain_hash(ALT_LINK_MAC_DOMAIN, &[link_key, covered]);
-    let mut tag = [0u8; ALT_LINK_MAC_LEN];
-    tag.copy_from_slice(&digest.as_bytes()[..ALT_LINK_MAC_LEN]);
-    tag
-}
-
-/// Derives a symmetric pairwise link key for two [`TransportLocator::OverlayPubkeyRoute`] endpoints
-/// when no explicit pre-shared overlay key is configured.
-pub fn derive_overlay_link_key(pk_a: &[u8; 32], pk_b: &[u8; 32]) -> [u8; 32] {
-    let (lo, hi) = if pk_a <= pk_b {
-        (pk_a, pk_b)
-    } else {
-        (pk_b, pk_a)
-    };
-    domain_hash("XCR.NET.OVERLAY_PAIR_KEY.V1", &[lo, hi]).0
-}
-
-/// Encodes `commit` into its canonical 64-byte little-endian wire representation.
-pub fn encode_bridge_commit(commit: &LocalityBridgeCommit) -> [u8; BRIDGE_COMMIT_WIRE_LEN] {
-    let mut out = [0u8; BRIDGE_COMMIT_WIRE_LEN];
-    out[0..4].copy_from_slice(&commit.source_zone_id.to_le_bytes());
-    out[4..8].copy_from_slice(&commit.target_zone_id.to_le_bytes());
-    out[8..16].copy_from_slice(&commit.source_epoch.0.to_le_bytes());
-    out[16..24].copy_from_slice(&commit.burned_on_source.bits().to_le_bytes());
-    out[24..32].copy_from_slice(&commit.claimable_on_target.bits().to_le_bytes());
-    out[32..64].copy_from_slice(commit.stark_state_root.as_bytes());
-    out
-}
-
-/// Decodes a canonical 64-byte [`LocalityBridgeCommit`].
-pub fn decode_bridge_commit(bytes: &[u8]) -> Option<LocalityBridgeCommit> {
-    if bytes.len() != BRIDGE_COMMIT_WIRE_LEN {
-        return None;
-    }
-    Some(LocalityBridgeCommit {
-        source_zone_id: u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?),
-        target_zone_id: u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?),
-        source_epoch: EpochId(u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?)),
-        burned_on_source: Amount::from_bits(u64::from_le_bytes(
-            bytes.get(16..24)?.try_into().ok()?,
-        )),
-        claimable_on_target: Amount::from_bits(u64::from_le_bytes(
-            bytes.get(24..32)?.try_into().ok()?,
-        )),
-        stark_state_root: Hash32::from_bytes(bytes.get(32..64)?.try_into().ok()?),
-    })
-}
-
-/// Keyed-MAC authenticated link frame (`XAL1`) shared across Overlay, LoRa, BLE, and DTN links.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AltLinkEnvelope {
-    pub source: TransportLocator,
-    pub class: AltMessageClass,
-    pub payload: Vec<u8>,
-}
-
-impl AltLinkEnvelope {
-    /// Seals this envelope with `link_key`, returning `None` if `source` is not a valid non-IP
-    /// locator, `payload` is empty/oversized, or a `LocalityBridgeCommit` fails conservation.
-    pub fn seal(&self, link_key: &[u8; 32]) -> Option<Vec<u8>> {
-        if self.class == AltMessageClass::LocalityBridgeCommit {
-            let commit = decode_bridge_commit(&self.payload)?;
-            if !commit.is_conservation_valid() {
-                return None;
-            }
-        }
-        self.seal_unchecked_commit(link_key)
-    }
-
-    fn seal_unchecked_commit(&self, link_key: &[u8; 32]) -> Option<Vec<u8>> {
-        if !is_non_ip_locator(&self.source)
-            || self.payload.is_empty()
-            || self.payload.len() > MAX_ALT_ENVELOPE_PAYLOAD
-        {
-            return None;
-        }
-        let payload_len = u16::try_from(self.payload.len()).ok()?;
-        let mut frame = Vec::with_capacity(64 + self.payload.len());
-        frame.extend_from_slice(&ALT_LINK_MAGIC);
-        if !self.source.encode_into(&mut frame) {
-            return None;
-        }
-        frame.push(self.class.as_u8());
-        frame.extend_from_slice(&payload_len.to_le_bytes());
-        frame.extend_from_slice(&self.payload);
-        let mac = compute_alt_link_mac(link_key, &frame);
-        frame.extend_from_slice(&mac);
-        Some(frame)
-    }
-
-    /// Convenience helper sealing an opaque `RawPayload` frame.
-    pub fn seal_payload(
-        source: &TransportLocator,
-        link_key: &[u8; 32],
-        payload: &[u8],
-    ) -> Option<Vec<u8>> {
-        Self {
-            source: source.clone(),
-            class: AltMessageClass::RawPayload,
-            payload: payload.to_vec(),
-        }
-        .seal(link_key)
-    }
-
-    /// Convenience helper sealing a conservation-checked [`LocalityBridgeCommit`].
-    pub fn seal_bridge_commit(
-        source: &TransportLocator,
-        link_key: &[u8; 32],
-        commit: &LocalityBridgeCommit,
-    ) -> Option<Vec<u8>> {
-        if !commit.is_conservation_valid() {
-            return None;
-        }
-        Self {
-            source: source.clone(),
-            class: AltMessageClass::LocalityBridgeCommit,
-            payload: encode_bridge_commit(commit).to_vec(),
-        }
-        .seal(link_key)
-    }
-
-    /// Convenience helper sealing a serialized [`crate::MultiTransportPeerRecord`].
-    pub fn seal_peer_locator_record(
-        source: &TransportLocator,
-        link_key: &[u8; 32],
-        record_bytes: &[u8],
-    ) -> Option<Vec<u8>> {
-        Self {
-            source: source.clone(),
-            class: AltMessageClass::PeerLocatorRecord,
-            payload: record_bytes.to_vec(),
-        }
-        .seal(link_key)
-    }
-
-    /// Convenience helper sealing an `XRF1` radio fragment payload.
-    pub fn seal_fragment(
-        source: &TransportLocator,
-        link_key: &[u8; 32],
-        frag_bytes: &[u8],
-    ) -> Option<Vec<u8>> {
-        Self {
-            source: source.clone(),
-            class: AltMessageClass::Fragment,
-            payload: frag_bytes.to_vec(),
-        }
-        .seal(link_key)
-    }
-
-    /// Authenticates and decodes an `XAL1` envelope.
-    ///
-    /// Constant-time MAC verification (`xcr_crypto::ct_eq_slice`) runs strictly **before** any
-    /// inner payload decoding, reassembly, or dispatch. `LocalityBridgeCommit` payloads must pass
-    /// [`LocalityBridgeCommit::is_conservation_valid`].
-    pub fn open(bytes: &[u8], link_key: &[u8; 32]) -> Option<Self> {
-        let min_len = ALT_LINK_MAGIC.len() + 1 + 1 + 2 + 1 + ALT_LINK_MAC_LEN;
-        if bytes.len() < min_len || bytes[..4] != ALT_LINK_MAGIC {
-            return None;
-        }
-        let body_len = bytes.len() - ALT_LINK_MAC_LEN;
-        let body = &bytes[..body_len];
-        let mac = &bytes[body_len..];
-        let expected = compute_alt_link_mac(link_key, body);
-        if !ct_eq_slice(mac, &expected) {
-            return None;
-        }
-
-        let mut pos = 4usize;
-        let source = TransportLocator::decode_from(body, &mut pos)?;
-        if !is_non_ip_locator(&source) {
-            return None;
-        }
-        let rest = body.get(pos..)?;
-        if rest.len() < 3 {
-            return None;
-        }
-        let class = AltMessageClass::from_u8(rest[0])?;
-        let payload_len = u16::from_le_bytes(rest.get(1..3)?.try_into().ok()?) as usize;
-        if payload_len == 0
-            || payload_len > MAX_ALT_ENVELOPE_PAYLOAD
-            || rest.len() != 3 + payload_len
-        {
-            return None;
-        }
-        let payload = rest[3..].to_vec();
-        if class == AltMessageClass::LocalityBridgeCommit {
-            let commit = decode_bridge_commit(&payload)?;
-            if !commit.is_conservation_valid() {
-                return None;
-            }
-        }
-        Some(Self {
-            source,
-            class,
-            payload,
-        })
-    }
-
-    /// Opens an `XAL1` envelope and additionally requires its source locator kind to match
-    /// `expected_local` (so a LoRa frame cannot be accepted by a BLE, Overlay, or DTN endpoint).
-    pub fn open_for_kind(
-        bytes: &[u8],
-        link_key: &[u8; 32],
-        expected_local: &TransportLocator,
-    ) -> Option<Self> {
-        let env = Self::open(bytes, link_key)?;
-        same_non_ip_kind(&env.source, expected_local).then_some(env)
-    }
-
-    /// Decodes a validated [`LocalityBridgeCommit`] when `self.class == LocalityBridgeCommit`.
-    pub fn bridge_commit(&self) -> Option<LocalityBridgeCommit> {
-        if self.class != AltMessageClass::LocalityBridgeCommit {
-            return None;
-        }
-        let commit = decode_bridge_commit(&self.payload)?;
-        commit.is_conservation_valid().then_some(commit)
-    }
-}
-
-/// Decoded `XRF1` radio fragment header and slice.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RadioFragment {
-    pub message_id: u64,
-    pub index: u8,
-    pub count: u8,
-    pub chunk: Vec<u8>,
-}
-
-/// Encodes one `XRF1` fragment body: `[b"XRF1"][message_id: u64 LE][index: u8][count: u8][chunk]`.
-pub fn encode_radio_fragment(message_id: u64, index: u8, count: u8, chunk: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RADIO_FRAG_HEADER_LEN + chunk.len());
-    out.extend_from_slice(&RADIO_FRAG_MAGIC);
-    out.extend_from_slice(&message_id.to_le_bytes());
-    out.push(index);
-    out.push(count);
-    out.extend_from_slice(chunk);
-    out
-}
-
-/// Decodes and validates one `XRF1` fragment body.
-pub fn decode_radio_fragment(bytes: &[u8]) -> Option<RadioFragment> {
-    if bytes.len() <= RADIO_FRAG_HEADER_LEN || bytes[..4] != RADIO_FRAG_MAGIC {
-        return None;
-    }
-    let message_id = u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
-    let index = *bytes.get(12)?;
-    let count = *bytes.get(13)?;
-    let count_usize = usize::from(count);
-    if !(2..=MAX_RADIO_FRAGMENTS).contains(&count_usize) || usize::from(index) >= count_usize {
-        return None;
-    }
-    Some(RadioFragment {
-        message_id,
-        index,
-        count,
-        chunk: bytes[RADIO_FRAG_HEADER_LEN..].to_vec(),
-    })
-}
-
 /// Splits `frame` into MAC-authenticated `XAL1(Fragment, XRF1)` radio packets, each guaranteed
 /// `<= mtu` bytes before KISS framing.
 pub fn fragment_for_radio(
@@ -471,58 +116,8 @@ pub fn fragment_for_radio(
     message_id: u64,
     frame: &[u8],
 ) -> io::Result<Vec<Vec<u8>>> {
-    if frame.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot fragment an empty radio frame",
-        ));
-    }
-    let mut encoded_src = Vec::new();
-    if !is_non_ip_locator(source) || !source.encode_into(&mut encoded_src) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid non-IP source locator for radio fragmentation",
-        ));
-    }
-    // Overhead = XAL1(4) + encoded_src + class(1) + len(2) + mac(16) + XRF1(14).
-    let overhead =
-        ALT_LINK_MAGIC.len() + encoded_src.len() + 1 + 2 + ALT_LINK_MAC_LEN + RADIO_FRAG_HEADER_LEN;
-    let max_chunk = mtu
-        .checked_sub(overhead)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "radio MTU too small for authenticated fragment header",
-            )
-        })?;
-    let count = frame.len().div_ceil(max_chunk);
-    if count > MAX_RADIO_FRAGMENTS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "frame of {} bytes requires {count} radio fragments (max {MAX_RADIO_FRAGMENTS})",
-                frame.len()
-            ),
-        ));
-    }
-    if count < 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "frame fits without radio fragmentation",
-        ));
-    }
-    let count_u8 = count as u8;
-    let mut out = Vec::with_capacity(count);
-    for (i, chunk) in frame.chunks(max_chunk).enumerate() {
-        let xrf = encode_radio_fragment(message_id, i as u8, count_u8, chunk);
-        let sealed = AltLinkEnvelope::seal_fragment(source, link_key, &xrf).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "failed to seal radio fragment")
-        })?;
-        debug_assert!(sealed.len() <= mtu);
-        out.push(sealed);
-    }
-    Ok(out)
+    xcr_wire_protocol::alt_wire::fragment_for_radio(source, link_key, mtu, message_id, frame)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))
 }
 
 struct PendingRadioMessage {
@@ -627,114 +222,6 @@ impl RadioReassembler {
     }
 }
 
-/// Encodes `payload` into a standard KISS port-0 data frame (`FEND 0x00 <escaped> FEND`).
-pub fn kiss_encode(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 8);
-    out.push(KISS_FEND);
-    out.push(KISS_DATA_CMD);
-    for &b in payload {
-        match b {
-            KISS_FEND => {
-                out.push(KISS_FESC);
-                out.push(KISS_TFEND);
-            }
-            KISS_FESC => {
-                out.push(KISS_FESC);
-                out.push(KISS_TFESC);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push(KISS_FEND);
-    out
-}
-
-/// Decodes a single standalone KISS port-0 data frame, returning `None` on malformed escapes,
-/// non-data commands, or trailing garbage.
-pub fn kiss_decode_frame(wire: &[u8]) -> Option<Vec<u8>> {
-    let mut dec = KissDecoder::default();
-    let mut frames = dec.feed(wire);
-    if frames.len() == 1 {
-        frames.pop()
-    } else {
-        None
-    }
-}
-
-/// Streaming KISS TNC decoder handling both datagram and byte-stream (`TcpStream`) framing.
-#[derive(Default)]
-pub struct KissDecoder {
-    in_frame: bool,
-    seen_cmd: bool,
-    is_data_frame: bool,
-    escaped: bool,
-    corrupt: bool,
-    buf: Vec<u8>,
-}
-
-impl KissDecoder {
-    /// Feeds raw bytes from a TNC socket and returns all complete valid port-0 data frames.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut completed = Vec::new();
-        for &b in bytes {
-            if b == KISS_FEND {
-                if self.in_frame
-                    && self.seen_cmd
-                    && self.is_data_frame
-                    && !self.escaped
-                    && !self.corrupt
-                    && !self.buf.is_empty()
-                {
-                    completed.push(std::mem::take(&mut self.buf));
-                } else {
-                    self.buf.clear();
-                }
-                self.in_frame = true;
-                self.seen_cmd = false;
-                self.is_data_frame = false;
-                self.escaped = false;
-                self.corrupt = false;
-                continue;
-            }
-            if !self.in_frame || self.corrupt {
-                continue;
-            }
-            if !self.seen_cmd {
-                self.seen_cmd = true;
-                self.is_data_frame = b == KISS_DATA_CMD;
-                continue;
-            }
-            if !self.is_data_frame {
-                continue;
-            }
-            let decoded = if self.escaped {
-                self.escaped = false;
-                match b {
-                    KISS_TFEND => KISS_FEND,
-                    KISS_TFESC => KISS_FESC,
-                    _ => {
-                        self.corrupt = true;
-                        self.buf.clear();
-                        continue;
-                    }
-                }
-            } else if b == KISS_FESC {
-                self.escaped = true;
-                continue;
-            } else {
-                b
-            };
-            if self.buf.len() >= MAX_KISS_DECODED_BYTES {
-                self.corrupt = true;
-                self.buf.clear();
-                continue;
-            }
-            self.buf.push(decoded);
-        }
-        completed
-    }
-}
-
 /// Driver 1: Cryptographic pubkey-routed overlay bridge (`OverlayPubkeyRoute([u8; 32])`).
 ///
 /// Maps 32-byte overlay public keys to UDP bridge addresses and frames packets as
@@ -819,26 +306,22 @@ impl AltTransportDriver for OverlayBridgeDriver {
                 "OverlayBridgeDriver requires an OverlayPubkeyRoute destination",
             ));
         };
-        if frame.is_empty() || frame.len() > OVERLAY_MTU {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "overlay frame length {} out of bounds (1..={OVERLAY_MTU})",
-                    frame.len()
-                ),
-            ));
-        }
+        let packet =
+            encode_overlay_bridge_packet(dest_pk, &self.local_pk, frame).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "overlay frame length {} out of bounds (1..={OVERLAY_MTU})",
+                        frame.len()
+                    ),
+                )
+            })?;
         let target = self.peer_routes.get(dest_pk).copied().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "no bridge route configured for target overlay pubkey",
             )
         })?;
-        let mut packet = Vec::with_capacity(OVERLAY_BRIDGE_HEADER_LEN + frame.len());
-        packet.extend_from_slice(dest_pk);
-        packet.extend_from_slice(&self.local_pk);
-        packet.extend_from_slice(&(frame.len() as u16).to_le_bytes());
-        packet.extend_from_slice(frame);
         let wire_target = wire_peer_addr(self.local_bind.is_ipv6(), target);
         self.socket.send_to(&packet, wire_target)?;
         Ok(())
@@ -850,30 +333,18 @@ impl AltTransportDriver for OverlayBridgeDriver {
         for _ in 0..MAX_RECV_PER_POLL {
             match self.socket.recv_from(&mut buf) {
                 Ok((len, src_addr)) => {
-                    if len <= OVERLAY_BRIDGE_HEADER_LEN {
+                    let Some((dest_pk, src_pk, payload)) =
+                        decode_overlay_bridge_packet(&buf[..len])
+                    else {
                         continue;
-                    }
-                    let dest_pk: [u8; 32] = match buf[0..32].try_into() {
-                        Ok(pk) => pk,
-                        Err(_) => continue,
                     };
-                    let src_pk: [u8; 32] = match buf[32..64].try_into() {
-                        Ok(pk) => pk,
-                        Err(_) => continue,
-                    };
-                    let declared_len = u16::from_le_bytes([buf[64], buf[65]]) as usize;
-                    if dest_pk != self.local_pk
-                        || src_pk == self.local_pk
-                        || declared_len == 0
-                        || declared_len > OVERLAY_MTU
-                        || len != OVERLAY_BRIDGE_HEADER_LEN + declared_len
-                    {
+                    if dest_pk != self.local_pk || src_pk == self.local_pk {
                         continue;
                     }
                     self.add_route(src_pk, src_addr);
                     out.push((
                         TransportLocator::OverlayPubkeyRoute(src_pk),
-                        buf[OVERLAY_BRIDGE_HEADER_LEN..len].to_vec(),
+                        payload.to_vec(),
                     ));
                 }
                 Err(e)
@@ -1166,199 +637,6 @@ impl AltTransportDriver for PacketRadioKissDriver {
     }
 }
 
-/// Deterministic `XDTN` v1 Delay-Tolerant Network store-and-forward bundle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DtnBundle {
-    pub bundle_id: Hash32,
-    pub source_endpoint: String,
-    pub dest_endpoint: String,
-    pub created_unix: u64,
-    pub ttl_secs: u64,
-    pub one_way_light_secs: u32,
-    pub envelope_bytes: Vec<u8>,
-}
-
-impl DtnBundle {
-    /// Computes the deterministic content-addressed `bundle_id` for the given fields.
-    pub fn compute_id(
-        source_endpoint: &str,
-        dest_endpoint: &str,
-        created_unix: u64,
-        ttl_secs: u64,
-        one_way_light_secs: u32,
-        envelope_bytes: &[u8],
-    ) -> Hash32 {
-        domain_hash(
-            "XCR.NET.DTN_BUNDLE_ID.V1",
-            &[
-                source_endpoint.as_bytes(),
-                dest_endpoint.as_bytes(),
-                &created_unix.to_le_bytes(),
-                &ttl_secs.to_le_bytes(),
-                &one_way_light_secs.to_le_bytes(),
-                envelope_bytes,
-            ],
-        )
-    }
-
-    /// Constructs a new bundle with its canonical `bundle_id`.
-    pub fn new(
-        source_endpoint: String,
-        dest_endpoint: String,
-        created_unix: u64,
-        ttl_secs: u64,
-        one_way_light_secs: u32,
-        envelope_bytes: Vec<u8>,
-    ) -> Option<Self> {
-        if source_endpoint.is_empty()
-            || source_endpoint.len() > MAX_DTN_ENDPOINT_LEN
-            || dest_endpoint.is_empty()
-            || dest_endpoint.len() > MAX_DTN_ENDPOINT_LEN
-            || envelope_bytes.is_empty()
-            || envelope_bytes.len() > DTN_MTU
-        {
-            return None;
-        }
-        let bundle_id = Self::compute_id(
-            &source_endpoint,
-            &dest_endpoint,
-            created_unix,
-            ttl_secs,
-            one_way_light_secs,
-            &envelope_bytes,
-        );
-        Some(Self {
-            bundle_id,
-            source_endpoint,
-            dest_endpoint,
-            created_unix,
-            ttl_secs,
-            one_way_light_secs,
-            envelope_bytes,
-        })
-    }
-
-    /// Returns `true` iff this bundle has expired at `now_unix`.
-    #[inline]
-    pub const fn is_expired(&self, now_unix: u64) -> bool {
-        now_unix > self.created_unix.saturating_add(self.ttl_secs)
-    }
-
-    /// Encodes the bundle in deterministic `XDTN` v1 binary format.
-    pub fn encode(&self) -> Option<Vec<u8>> {
-        if self.source_endpoint.is_empty()
-            || self.source_endpoint.len() > MAX_DTN_ENDPOINT_LEN
-            || self.dest_endpoint.is_empty()
-            || self.dest_endpoint.len() > MAX_DTN_ENDPOINT_LEN
-            || self.envelope_bytes.is_empty()
-            || self.envelope_bytes.len() > DTN_MTU
-        {
-            return None;
-        }
-        let expected_id = Self::compute_id(
-            &self.source_endpoint,
-            &self.dest_endpoint,
-            self.created_unix,
-            self.ttl_secs,
-            self.one_way_light_secs,
-            &self.envelope_bytes,
-        );
-        if self.bundle_id != expected_id {
-            return None;
-        }
-        let cap = 4
-            + 1
-            + 32
-            + 1
-            + self.source_endpoint.len()
-            + 1
-            + self.dest_endpoint.len()
-            + 8
-            + 8
-            + 4
-            + 4
-            + self.envelope_bytes.len();
-        let mut out = Vec::with_capacity(cap);
-        out.extend_from_slice(&DTN_BUNDLE_MAGIC);
-        out.push(DTN_BUNDLE_VERSION);
-        out.extend_from_slice(self.bundle_id.as_bytes());
-        out.push(self.source_endpoint.len() as u8);
-        out.extend_from_slice(self.source_endpoint.as_bytes());
-        out.push(self.dest_endpoint.len() as u8);
-        out.extend_from_slice(self.dest_endpoint.as_bytes());
-        out.extend_from_slice(&self.created_unix.to_le_bytes());
-        out.extend_from_slice(&self.ttl_secs.to_le_bytes());
-        out.extend_from_slice(&self.one_way_light_secs.to_le_bytes());
-        out.extend_from_slice(&(self.envelope_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.envelope_bytes);
-        Some(out)
-    }
-
-    /// Decodes an `XDTN` v1 bundle and verifies its deterministic `bundle_id`.
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 4 + 1 + 32 + 1 + 1 + 8 + 8 + 4 + 4
-            || bytes[..4] != DTN_BUNDLE_MAGIC
-            || bytes[4] != DTN_BUNDLE_VERSION
-        {
-            return None;
-        }
-        let bundle_id = Hash32::from_bytes(bytes.get(5..37)?.try_into().ok()?);
-        let mut pos = 37usize;
-        let src_len = usize::from(*bytes.get(pos)?);
-        pos += 1;
-        if src_len == 0 || src_len > MAX_DTN_ENDPOINT_LEN {
-            return None;
-        }
-        let source_endpoint = std::str::from_utf8(bytes.get(pos..pos + src_len)?)
-            .ok()?
-            .to_owned();
-        pos += src_len;
-
-        let dst_len = usize::from(*bytes.get(pos)?);
-        pos += 1;
-        if dst_len == 0 || dst_len > MAX_DTN_ENDPOINT_LEN {
-            return None;
-        }
-        let dest_endpoint = std::str::from_utf8(bytes.get(pos..pos + dst_len)?)
-            .ok()?
-            .to_owned();
-        pos += dst_len;
-
-        let created_unix = u64::from_le_bytes(bytes.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-        let ttl_secs = u64::from_le_bytes(bytes.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-        let one_way_light_secs = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?);
-        pos += 4;
-        let env_len = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        pos += 4;
-        if env_len == 0 || env_len > DTN_MTU || bytes.len() != pos + env_len {
-            return None;
-        }
-        let envelope_bytes = bytes[pos..].to_vec();
-        let expected_id = Self::compute_id(
-            &source_endpoint,
-            &dest_endpoint,
-            created_unix,
-            ttl_secs,
-            one_way_light_secs,
-            &envelope_bytes,
-        );
-        if bundle_id != expected_id {
-            return None;
-        }
-        Some(Self {
-            bundle_id,
-            source_endpoint,
-            dest_endpoint,
-            created_unix,
-            ttl_secs,
-            one_way_light_secs,
-            envelope_bytes,
-        })
-    }
-}
-
 fn hex_encode_32(bytes: &[u8; 32]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(64);
@@ -1608,8 +886,10 @@ impl AltTransportDriver for DtnBundleSpoolDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delay_tolerant_bridge::LocalityBridgeCommit;
     use std::net::TcpListener;
     use std::thread;
+    use xcr_primitives::{Amount, EpochId};
 
     const KEY: [u8; 32] = [0x42; 32];
 

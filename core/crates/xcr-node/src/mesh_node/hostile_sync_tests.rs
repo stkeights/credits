@@ -68,7 +68,7 @@ fn samples() -> Vec<WalRecord> {
                 .map(|i| {
                     (
                         Address::from_bytes([i; 32]),
-                        Amount::from_bits(u64::from(i)),
+                        Amount::from_bits(u128::from(i)),
                     )
                 })
                 .collect(),

@@ -146,7 +146,7 @@ fn total_burned(node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -173,7 +173,7 @@ fn together_features_on_a_real_daemon() {
     fs::create_dir_all(&dir).unwrap();
     let daemon = spawn_daemon(&dir);
     let node = daemon.addr;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
 
     let alice_seed = [0x61; 32];
     let bob_seed = [0x62; 32];
@@ -233,15 +233,16 @@ fn together_features_on_a_real_daemon() {
         "goal met, so it can close early"
     );
     let (paid, _) = ok(group_pledge_close(&roof, node));
-    assert_eq!(paid, xcr(5));
-    // Bob pledged 2 (+fee) and received all 5.
+    let finalize_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    assert_eq!(paid, xcr(5).checked_sub(finalize_fee).unwrap());
+    // Bob pledged 2 (+fee) and received all 5 minus the finalize fee.
     assert_eq!(
         balance(bob, node),
         b0.checked_sub(xcr(2))
             .unwrap()
             .checked_sub(fee)
             .unwrap()
-            .checked_add(xcr(5))
+            .checked_add(paid)
             .unwrap()
     );
 
@@ -332,7 +333,7 @@ fn together_features_on_a_real_daemon() {
     let (receipt, resp) = burn_with_seed(
         &alice_seed,
         None,
-        xcr(1).bits(),
+        u64::try_from(xcr(1).bits()).unwrap(),
         "for the commons",
         [8; 16],
         node,

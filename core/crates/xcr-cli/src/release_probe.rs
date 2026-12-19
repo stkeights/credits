@@ -51,7 +51,8 @@ fn flip_last(text: &str) -> String {
 /// Runs the library's parsers and the argument checks that return before a socket.
 pub fn release_probe() -> Result<Vec<String>, String> {
     let path = std::env::temp_dir().join(format!("xcr-cli-release-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&path).map_err(|e| format!("release_probe temp_dir {e}"))?;
+    let _ = std::fs::remove_dir_all(&path);
+    xcr_secrets::create_owner_only_dir(&path).map_err(|e| format!("release_probe temp_dir {e}"))?;
     let _scratch = Scratch(path.clone());
     let mut lines = vec![
         audit_bench()?,

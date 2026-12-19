@@ -284,13 +284,13 @@ fn duress_pin(dir: &Path) -> Result<String, String> {
         return fail("duress_pin", "refuse_missing");
     }
     if !matches!(
-        xcr_sdk::set_decoy(b"not-a-wallet", "passphrase", &[0x22; 32], "12"),
+        xcr_sdk::set_decoy(b"not-a-wallet", "passphrase", &[0x22; 32], "1234567"),
         Err(xcr_sdk::DuressError::PinTooShort)
     ) {
         return fail("duress_pin", "refuse_short_pin");
     }
     if !matches!(
-        xcr_sdk::set_decoy(b"not-a-wallet", "passphrase", &[0x22; 32], "2580"),
+        xcr_sdk::set_decoy(b"not-a-wallet", "passphrase", &[0x22; 32], "25809999"),
         Err(xcr_sdk::DuressError::WrongPassword)
     ) {
         return fail("duress_pin", "accept_pin_length");

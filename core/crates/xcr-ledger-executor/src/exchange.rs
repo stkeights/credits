@@ -45,8 +45,11 @@ use xcr_primitives::ChainDomain;
 
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+#[cfg(test)]
 use xcr_primitives::Amount;
-use xcr_wal_store::{PersistentLedger, WalRecord};
+use xcr_wal_store::PersistentLedger;
+#[cfg(test)]
+use xcr_wal_store::WalRecord;
 
 mod handles;
 
@@ -66,7 +69,7 @@ pub use handles::{HANDLE_SWEEP_EVERY_EPOCHS, release_abandoned_handles_at_epoch}
 pub fn execute_exchange_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     execute_exchange_rpc_with_rules(
         &crate::test_chain(),
@@ -81,7 +84,7 @@ pub fn execute_exchange_rpc_with_rules(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<(NodeRpcResponse, bool)> {
     let now_unix = std::time::SystemTime::now()
@@ -96,7 +99,7 @@ pub fn execute_exchange_rpc_at(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {

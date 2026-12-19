@@ -49,9 +49,9 @@ use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::load_wallet_seed;
 
-/// Weight-scaled fee (`12 * MIN_BASE_FEE_BITS` = `120 bits`) covering `~5.5 KB` hybrid-signed
+/// Weight-scaled fee (`12 * MIN_BASE_FEE_BITS`) covering `~5.5 KB` hybrid-signed
 /// contract requests (`11` 512-byte weight units at Epoch 0).
-const HYBRID_POOL_OP_FEE_BITS: u64 = MIN_BASE_FEE_BITS * 12;
+const HYBRID_POOL_OP_FEE_BITS: u128 = MIN_BASE_FEE_BITS * 12;
 
 fn resolve_tiered_pool_key(asset_id_hex: &str, fee_tier_bps: u16) -> io::Result<Hash32> {
     let base_asset_id = Hash32::from_bytes(decode_hex32_cli(asset_id_hex).ok_or_else(|| {
@@ -238,8 +238,8 @@ pub fn cli_best_price_swap_with_seed(
         seed,
         &asset_id,
         is_buy_asset,
-        amount_in_bits_or_units,
-        min_out_units_or_bits,
+        u128::from(amount_in_bits_or_units),
+        u128::from(min_out_units_or_bits),
         fee,
         salt,
     )
@@ -252,8 +252,8 @@ pub fn cli_best_price_swap_with_seed(
             trader_pubkey,
             asset_id,
             is_buy_asset,
-            amount_in_bits_or_units,
-            min_out_units_or_bits,
+            amount_in_bits_or_units: u128::from(amount_in_bits_or_units),
+            min_out_units_or_bits: u128::from(min_out_units_or_bits),
             fee,
             salt,
             signature_bytes,

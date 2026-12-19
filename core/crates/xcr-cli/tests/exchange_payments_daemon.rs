@@ -135,7 +135,7 @@ fn wallet(dir: &Path, name: &str, byte: u8, node: SocketAddr) -> Wallet {
         // Its keys on the network the CLI runs for.
         seed: xcr_cli::cli_keys_seed(&[byte; 32]),
         path,
-        handle: Hash32(addr.0).to_hex(),
+        handle: xcr_sdk::format_payable_address(&addr),
     }
 }
 
@@ -192,12 +192,12 @@ fn salt(n: u8) -> [u8; 16] {
 
 /// Issues `ticker` from `w` and returns its asset id.
 fn issue(w: &Wallet, ticker: &str, supply: u64, s: u8, node: SocketAddr) -> Hash32 {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
     let id = TokenIssue::sign_new(
         &xcr_cli::cli_chain(),
         &w.seed,
         ticker,
-        supply,
+        u128::from(supply),
         0,
         fee,
         salt(s),
@@ -245,12 +245,15 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
         node,
     ));
     // Bob bids 0.05 XCR for USDX; Carol asks 0.02 XCR for USDY.
+    let bid_5c = u64::try_from(Amount::from_chips(5).unwrap().bits()).unwrap();
+    let ask_2c = u64::try_from(Amount::from_chips(2).unwrap().bits()).unwrap();
+    let one_xcr_bits = u64::try_from(Amount::from_credits(1).unwrap().bits()).unwrap();
     accepted(cli_place_order_with_seed(
         &bob.seed,
         &usdx.to_hex(),
         false,
         100,
-        50_000,
+        bid_5c,
         false,
         salt(4),
         node,
@@ -260,7 +263,7 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
         &usdy.to_hex(),
         true,
         100,
-        20_000,
+        ask_2c,
         false,
         salt(5),
         node,
@@ -268,9 +271,9 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
 
     // 1. Dave gets exactly 1.00 XCR, paid in USDX with 1% room: 20 needed, 21 signed.
     let (x_bids, _) = book(&usdx, node);
-    let q = xcr_sdk::quote_converting_payment(&x_bids, None, 1_000_000, 100).unwrap();
+    let q = xcr_sdk::quote_converting_payment(&x_bids, None, one_xcr_bits, 100).unwrap();
     assert_eq!((q.needed_in_units, q.max_in_units), (20, 21));
-    assert_eq!(q.expected_change_bits, 50_000);
+    assert_eq!(q.expected_change_bits, bid_5c);
     let (alice_xcr, dave_xcr) = (xcr(&alice, node), xcr(&dave, node));
     accepted(cli_converting_payment_with_seed(
         &alice.seed,
@@ -284,18 +287,19 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
     ));
     assert_eq!(
         xcr(&dave, node),
-        dave_xcr.saturating_add(Amount::from_bits(1_000_000))
+        dave_xcr.saturating_add(Amount::from_credits(1).unwrap())
     );
-    assert_eq!(units(&alice, &usdx, node), 1_000 - 21);
-    assert_eq!(units(&bob, &usdx, node), 21, "the bid filled");
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    assert_eq!(units(&alice, &usdx, node), 1_000 - 20);
+    assert_eq!(
+        units(&bob, &usdx, node),
+        20,
+        "only the 20 needed units filled"
+    );
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
     assert_eq!(
         xcr(&alice, node),
-        alice_xcr
-            .checked_sub(fee)
-            .unwrap()
-            .saturating_add(Amount::from_bits(50_000)),
-        "the spare USDX came back as XCR change"
+        alice_xcr.checked_sub(fee).unwrap(),
+        "the spare USDX stayed with Alice instead of being dumped into the book"
     );
 
     // 2. Dave gets at least 10 USDY, paid in USDX: 4 needed, 5 signed, which buys 12.
@@ -317,7 +321,7 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
         node,
     ));
     assert_eq!(units(&dave, &usdy, node), q.expected_out);
-    assert_eq!(units(&alice, &usdx, node), 1_000 - 21 - 5);
+    assert_eq!(units(&alice, &usdx, node), 1_000 - 20 - 5);
 
     // 3. A payment the book can't cover is refused, and nothing moves.
     let (before_usdx, before_dave) = (units(&alice, &usdx, node), xcr(&dave, node));
@@ -327,7 +331,7 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
         usdx,
         10,
         None,
-        5_000_000, // 10 USDX raise 0.50 XCR at most
+        one_xcr_bits, // 10 USDX raise 0.50 XCR at most, below 1.00 XCR
         salt(8),
         node,
     )
@@ -379,9 +383,11 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
     let bob = wallet(&dir, "bob", 0xB2, node);
     let carol = wallet(&dir, "carol", 0xC3, node);
     let dave = wallet(&dir, "dave", 0xD4, node);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
 
     // Alice issues USDX. Bob bids 0.05 XCR for 100; Carol asks 0.06 XCR for 50.
+    let bid_5c = u64::try_from(Amount::from_chips(5).unwrap().bits()).unwrap();
+    let ask_6c = u64::try_from(Amount::from_chips(6).unwrap().bits()).unwrap();
     let usdx = issue(&alice, "USDX", 1_000, 1, node);
     accepted(cli_send_token_with_seed(
         &alice.seed,
@@ -396,7 +402,7 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
         &usdx.to_hex(),
         false,
         100,
-        50_000,
+        bid_5c,
         false,
         salt(3),
         node,
@@ -406,7 +412,7 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
         &usdx.to_hex(),
         true,
         50,
-        60_000,
+        ask_6c,
         false,
         salt(4),
         node,
@@ -454,13 +460,13 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
     assert_eq!(units(&dave, &usdx, node), 5);
     assert_eq!(
         xcr(&dave, node),
-        dave_xcr.saturating_add(Amount::from_bits(1_000_000))
+        dave_xcr.saturating_add(Amount::from_credits(1).unwrap())
     );
     // +2.00 (sale) - 1.00 (Dave) - 0.60 (buy at Carol's 0.06) - fee.
     assert_eq!(
         xcr(&alice, node),
         alice_xcr
-            .saturating_add(Amount::from_bits(400_000))
+            .saturating_add(Amount::from_chips(40).unwrap())
             .checked_sub(fee)
             .unwrap()
     );
@@ -470,7 +476,7 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
     let doomed = [
         BundleStep::PayXcr {
             to: dave.handle.clone(),
-            amount: Amount::from_bits(1_000_000),
+            amount: Amount::from_credits(1).unwrap(),
         },
         BundleStep::Sell {
             asset_id: usdx,
@@ -495,12 +501,12 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
     // The signed XCR limit holds: paying 1 XCR under a 0.50 XCR limit is refused.
     let pay = [BundleStep::PayXcr {
         to: dave.handle.clone(),
-        amount: Amount::from_bits(1_000_000),
+        amount: Amount::from_credits(1).unwrap(),
     }];
     let refused = cli_run_bundle_steps_with_seed(
         &alice.seed,
         &pay,
-        Amount::from_bits(500_000),
+        Amount::from_chips(50).unwrap(),
         salt(7),
         node,
     )

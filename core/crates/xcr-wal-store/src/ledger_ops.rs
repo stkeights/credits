@@ -84,8 +84,9 @@ impl PersistentLedger {
         Ok(Some(batch))
     }
 
-    /// Wakes an archived account, durably ([`xcr_state::LedgerState::revival_record`]), and
-    /// publishes `key_bundle` with it when it fits the revived account's key.
+    /// Wakes an archived account, durably ([`xcr_state::LedgerState::revival_records`]),
+    /// decrementing `unreplenished_archived_bits` and publishing `key_bundle` atomically in a
+    /// single WAL batch (`Boundary Audit P0.2`).
     pub fn revive_archived_account(
         &mut self,
         archive_root: Hash32,
@@ -93,29 +94,11 @@ impl PersistentLedger {
         proof: &ArchiveInclusionProof,
         key_bundle: Option<HybridKeyBundle>,
     ) -> Result<(), RevivalError> {
-        let record = self.revival_record(archive_root, leaf, proof, key_bundle.as_ref())?;
-        let io_err = |e: io::Error| RevivalError::StorageIo(e.to_string());
-        self.append(record).map_err(io_err)?;
-        if self.unreplenished_archived_bits > 0 && !leaf.balance.is_zero() {
-            let next_unrepl = self
-                .unreplenished_archived_bits
-                .saturating_sub(leaf.balance.bits());
-            self.append(WalRecord::SetTrailingFeeEms {
-                trailing_fee_ems_bits: self.trailing_fee_ems_bits,
-                unreplenished_archived_bits: next_unrepl,
-            })
-            .map_err(io_err)?;
-        }
-        if let Some(bundle) = key_bundle
-            && self.key_bundle_fits(&leaf.address, &bundle)
-        {
-            self.append(WalRecord::PublishKeyBundle {
-                address: leaf.address,
-                bundle,
-            })
-            .map_err(io_err)?;
-        }
-        Ok(())
+        let records = self
+            .state
+            .revival_records(archive_root, leaf, proof, key_bundle)?;
+        self.append_batch(records)
+            .map_err(|e| RevivalError::StorageIo(e.to_string()))
     }
 
     /// Durably upserts `state` for `owner` via [`WalRecord::UpsertLegacyState`].

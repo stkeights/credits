@@ -33,12 +33,27 @@
 // ============================================================================================== //
 
 //! The node's own identity key and its node wallet: created on first run, loaded afterwards.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: On-disk `XCRNKEY1` (`node_identity.bin`), `XCRSEED1` (`node.wallet`),
+//!   `pay_to.pub`, and `XCRPOL01` (`pay_to.policy`) pure binary codecs and policy verification/selection
+//!   now delegate to `xcr_state::disk_formats`, while owner-only file I/O, refuse-newer guards, and
+//!   ledger-backed reward resolution remain here.
 
 use super::*;
 use xcr_secrets::key_file::{NODE_IDENTITY, PLAIN_WALLET, SEALED_WALLET};
-
-pub(super) const NODE_KEY_MAGIC: [u8; 8] = *b"XCRNKEY1";
-pub(super) const WALLET_FILE_MAGIC: [u8; 8] = *b"XCRSEED1";
+pub(super) use xcr_state::disk_formats::NODE_WALLET_FILE;
+pub use xcr_state::disk_formats::{
+    MAX_REWARD_POLICY_TARGETS, PAY_TO_FILE, PAY_TO_POLICY_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
+    RewardTargetSpec, SignedRewardPolicy, pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey,
+    pay_to_target, reward_policy_digest,
+};
+use xcr_state::disk_formats::{
+    NODE_IDENTITY_FILE, decode_node_key_file, decode_wallet_seed_file, encode_node_key_file,
+    encode_wallet_seed_file,
+};
+#[cfg(test)]
+pub(super) use xcr_state::disk_formats::{NODE_KEY_MAGIC, WALLET_FILE_MAGIC};
 
 /// Loads this node's peer and validator identity, or makes one.
 ///
@@ -52,21 +67,11 @@ pub(super) const WALLET_FILE_MAGIC: [u8; 8] = *b"XCRSEED1";
 /// is written so only this user can read it ([`xcr_secrets::write_owner_only_file`]). A key an
 /// older build left readable by others is rewritten the same way the next time it loads.
 pub(super) fn load_or_create_node_identity(data_dir: &Path) -> io::Result<PeerIdentity> {
-    let key_path = data_dir.join("node_identity.bin");
+    let key_path = data_dir.join(NODE_IDENTITY_FILE);
     if key_path.exists() {
         let raw = fs::read(&key_path)?;
         NODE_IDENTITY.refuse_newer(&key_path, &raw)?;
-        if raw.len() != 40 || raw[..8] != NODE_KEY_MAGIC {
-            let aside = data_dir.join("node_identity.unreadable.bin");
-            xcr_durable_fs::rename_durably(&key_path, &aside)?;
-            println!(
-                "{} could not be read, so this node has a new identity. The old file is in {}.",
-                key_path.display(),
-                aside.display()
-            );
-        } else {
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&raw[8..40]);
+        if let Some(seed) = decode_node_key_file(&raw) {
             if xcr_secrets::is_current_seed(&seed) {
                 // An identity from before this write was a normal file (readable by every
                 // user on the machine). Replace it with the same bytes, owner-only. One that
@@ -82,12 +87,18 @@ pub(super) fn load_or_create_node_identity(data_dir: &Path) -> io::Result<PeerId
                 "Replaced this node's identity: it was made by an earlier build and could be guessed. The old key is in {}.",
                 old.display()
             );
+        } else {
+            let aside = data_dir.join("node_identity.unreadable.bin");
+            xcr_durable_fs::rename_durably(&key_path, &aside)?;
+            println!(
+                "{} could not be read, so this node has a new identity. The old file is in {}.",
+                key_path.display(),
+                aside.display()
+            );
         }
     }
     let seed = xcr_secrets::new_master_seed();
-    let mut out = Vec::with_capacity(40);
-    out.extend_from_slice(&NODE_KEY_MAGIC);
-    out.extend_from_slice(&seed);
+    let out = encode_node_key_file(&seed);
     // Owner-only from the moment the file exists, and the folder is synced, so the move of
     // an old key aside above is durable too: a power cut never leaves the node without a
     // key file it already announced, and never leaves the seed readable by another user.
@@ -95,8 +106,6 @@ pub(super) fn load_or_create_node_identity(data_dir: &Path) -> io::Result<PeerId
     Ok(PeerIdentity::from_seed(seed))
 }
 
-/// The node's own wallet file. An earlier build called it `miner.wallet`.
-pub(super) const NODE_WALLET_FILE: &str = "node.wallet";
 const EARLIER_NODE_WALLET_FILE: &str = "miner.wallet";
 
 /// Loads or creates `<data_dir>/node.wallet` in standard `XCRSEED1` format so the node can
@@ -126,32 +135,27 @@ pub(super) fn load_or_create_node_wallet_pubkey(
         let raw = fs::read(&wallet_path)?;
         PLAIN_WALLET.refuse_newer(&wallet_path, &raw)?;
         SEALED_WALLET.refuse_newer(&wallet_path, &raw)?;
-        if raw.len() == 40 && raw[..8] == WALLET_FILE_MAGIC {
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&raw[8..40]);
-            if !xcr_secrets::is_current_seed(&seed) {
-                let fix = format!(
-                    "{} was made by an earlier build and its key can be guessed. Move its money with `xcr-cli move-wallet --wallet {} --new-wallet <new file>`, then delete it so the node makes a new one",
-                    wallet_path.display(),
-                    wallet_path.display()
-                );
-                if network == NetworkProfile::Mainnet {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, fix));
-                }
-                println!("Warning: {fix}.");
-            }
-            seed
-        } else {
+        let Some(seed) = decode_wallet_seed_file(&raw) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "corrupted node.wallet header",
             ));
+        };
+        if !xcr_secrets::is_current_seed(&seed) {
+            let fix = format!(
+                "{} was made by an earlier build and its key can be guessed. Move its money with `xcr-cli move-wallet --wallet {} --new-wallet <new file>`, then delete it so the node makes a new one",
+                wallet_path.display(),
+                wallet_path.display()
+            );
+            if network == NetworkProfile::Mainnet {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, fix));
+            }
+            println!("Warning: {fix}.");
         }
+        seed
     } else {
         let seed = xcr_secrets::new_master_seed();
-        let mut buf = Vec::with_capacity(40);
-        buf.extend_from_slice(&WALLET_FILE_MAGIC);
-        buf.extend_from_slice(&seed);
+        let buf = encode_wallet_seed_file(&seed);
         xcr_secrets::write_owner_only_file(&wallet_path, &buf)?;
         seed
     };
@@ -178,450 +182,19 @@ pub fn load_node_wallet_seed(data_dir: &Path) -> io::Result<Option<[u8; 32]>> {
     let raw = fs::read(&wallet_path)?;
     PLAIN_WALLET.refuse_newer(&wallet_path, &raw)?;
     SEALED_WALLET.refuse_newer(&wallet_path, &raw)?;
-    if raw.len() != 40 || raw[..8] != WALLET_FILE_MAGIC {
+    let Some(seed) = decode_wallet_seed_file(&raw) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "corrupted node.wallet header",
         ));
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&raw[8..40]);
+    };
     Ok(Some(seed))
-}
-
-/// File in the node data folder that names the wallet new rewards should reach.
-///
-/// Holds either a 33-byte [`PublicKey`] ([`pay_to_bytes`]) or a UTF-8 `@handle.xcr` string
-/// ([`pay_to_handle_bytes`]). The wallet seed and passphrase never go in it.
-pub const PAY_TO_FILE: &str = "pay_to.pub";
-
-/// Owner-signed reward routing policy file in the node data folder.
-///
-/// Binds reward routing and optional weighted multi-recipient splits to the initial node owner's
-/// account key so guest wallet logins on a shared machine cannot redirect epoch rewards.
-pub const PAY_TO_POLICY_FILE: &str = "pay_to.policy";
-
-/// Domain-separation tag for [`SignedRewardPolicy`] signatures.
-pub const REWARD_POLICY_DOMAIN: &str = "XCR.NODE.REWARD_POLICY.V1";
-
-/// Maximum weighted payout destinations permitted in one [`SignedRewardPolicy`].
-pub const MAX_REWARD_POLICY_TARGETS: usize = 32;
-
-const REWARD_POLICY_MAGIC: [u8; 8] = *b"XCRPOL01";
-const MAX_REWARD_POLICY_SIG_BYTES: usize = 16_384;
-const MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT: u64 = 1_024;
-
-/// 1 scheme byte and 32 merkle-root bytes.
-pub fn pay_to_bytes(pk: &PublicKey) -> [u8; 33] {
-    let mut out = [0u8; 33];
-    out[0] = pk.scheme as u8;
-    out[1..].copy_from_slice(pk.merkle_root.as_bytes());
-    out
-}
-
-/// The public key in a [`PAY_TO_FILE`], or `None` when the bytes are not that format.
-pub fn pay_to_pubkey(bytes: &[u8]) -> Option<PublicKey> {
-    if bytes.len() != 33 {
-        return None;
-    }
-    let scheme = SignatureScheme::from_u8(bytes[0])?;
-    let mut root = [0u8; 32];
-    root.copy_from_slice(&bytes[1..]);
-    Some(PublicKey {
-        scheme,
-        merkle_root: Hash32(root),
-    })
-}
-
-/// Encodes a human-readable `@handle.xcr` string in canonical UTF-8 form for [`PAY_TO_FILE`].
-pub fn pay_to_handle_bytes(raw_handle: &str) -> Option<Vec<u8>> {
-    let norm = xcr_contracts::handles::normalize_xcr_handle(raw_handle)?;
-    Some(format!("@{norm}.xcr").into_bytes())
-}
-
-/// Destination named by [`PAY_TO_FILE`] or an entry in [`SignedRewardPolicy`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RewardTarget {
-    /// Direct 33-byte account public key (follows rotated active spend key in the ledger).
-    Pubkey(PublicKey),
-    /// Canonical lowercase normalized handle (`"alice"` for `@alice.xcr`).
-    Handle(String),
-}
-
-impl RewardTarget {
-    /// Builds a [`RewardTarget::Handle`] after normalizing `raw_handle`.
-    pub fn from_handle(raw_handle: &str) -> Option<Self> {
-        xcr_contracts::handles::normalize_xcr_handle(raw_handle).map(Self::Handle)
-    }
-
-    fn normalized(&self) -> Option<Self> {
-        match self {
-            Self::Pubkey(pk) => Some(Self::Pubkey(*pk)),
-            Self::Handle(raw) => Self::from_handle(raw),
-        }
-    }
-
-    fn is_canonical(&self) -> bool {
-        match self {
-            Self::Pubkey(_) => true,
-            Self::Handle(h) => {
-                xcr_contracts::handles::normalize_xcr_handle(h).as_deref() == Some(h.as_str())
-            }
-        }
-    }
-}
-
-/// Parses [`PAY_TO_FILE`] bytes as either a 33-byte [`PublicKey`] or a UTF-8 `@handle.xcr` target.
-pub fn pay_to_target(bytes: &[u8]) -> Option<RewardTarget> {
-    if let Some(pk) = pay_to_pubkey(bytes) {
-        return Some(RewardTarget::Pubkey(pk));
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    RewardTarget::from_handle(text)
 }
 
 /// Reads `<data_dir>/pay_to.pub` as either a 33-byte [`PublicKey`] or a UTF-8 `@handle.xcr` target.
 pub fn read_pay_to_target(data_dir: &Path) -> Option<RewardTarget> {
     let raw = fs::read(data_dir.join(PAY_TO_FILE)).ok()?;
     pay_to_target(&raw)
-}
-
-/// Weighted payout entry inside a [`SignedRewardPolicy`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RewardTargetSpec {
-    pub target: RewardTarget,
-    pub weight: u16,
-}
-
-impl RewardTargetSpec {
-    /// Creates a weighted direct-key reward destination (`weight >= 1`).
-    pub fn pubkey(pk: PublicKey, weight: u16) -> Option<Self> {
-        (weight >= 1).then_some(Self {
-            target: RewardTarget::Pubkey(pk),
-            weight,
-        })
-    }
-
-    /// Creates a weighted `@handle.xcr` reward destination (`weight >= 1`), normalizing the handle.
-    pub fn handle(raw_handle: &str, weight: u16) -> Option<Self> {
-        if weight == 0 {
-            return None;
-        }
-        Some(Self {
-            target: RewardTarget::from_handle(raw_handle)?,
-            weight,
-        })
-    }
-
-    fn normalized(&self) -> Option<Self> {
-        if self.weight == 0 {
-            return None;
-        }
-        Some(Self {
-            target: self.target.normalized()?,
-            weight: self.weight,
-        })
-    }
-}
-
-/// Computes the domain-separated signing digest (`"XCR.NODE.REWARD_POLICY.V1"`) for a reward policy.
-pub fn reward_policy_digest(
-    owner_pubkey: &PublicKey,
-    revision: u64,
-    targets: &[RewardTargetSpec],
-) -> Hash32 {
-    let mut canonical = Vec::with_capacity(64 + targets.len() * 40);
-    canonical.extend_from_slice(&pay_to_bytes(owner_pubkey));
-    canonical.extend_from_slice(&revision.to_le_bytes());
-    canonical.extend_from_slice(&(targets.len() as u32).to_le_bytes());
-    for spec in targets {
-        canonical.extend_from_slice(&spec.weight.to_le_bytes());
-        match &spec.target {
-            RewardTarget::Pubkey(pk) => {
-                canonical.push(1u8);
-                canonical.extend_from_slice(&pay_to_bytes(pk));
-            }
-            RewardTarget::Handle(norm) => {
-                canonical.push(2u8);
-                canonical.extend_from_slice(&(norm.len() as u16).to_le_bytes());
-                canonical.extend_from_slice(norm.as_bytes());
-            }
-        }
-    }
-    domain_hash(REWARD_POLICY_DOMAIN, &[&canonical])
-}
-
-/// Owner-authenticated reward routing policy persisted in [`PAY_TO_POLICY_FILE`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedRewardPolicy {
-    pub owner_pubkey: PublicKey,
-    pub revision: u64,
-    pub targets: Vec<RewardTargetSpec>,
-    pub signature_bytes: Vec<u8>,
-}
-
-impl SignedRewardPolicy {
-    /// Signs a reward policy with the hybrid account keypair derived from `account_seed`
-    /// ([`xcr_contracts::keys::account_keypair`]).
-    pub fn sign(
-        account_seed: &[u8; 32],
-        revision: u64,
-        targets: Vec<RewardTargetSpec>,
-    ) -> io::Result<Self> {
-        let mut kp = xcr_contracts::keys::account_keypair(account_seed);
-        Self::sign_with_keypair(&mut kp, revision, targets)
-    }
-
-    /// Signs a reward policy for `network` from a wallet `master_seed`
-    /// (`xcr_secrets::network_seed(master_seed, network)`).
-    pub fn sign_for_network(
-        master_seed: &[u8; 32],
-        network: NetworkProfile,
-        revision: u64,
-        targets: Vec<RewardTargetSpec>,
-    ) -> io::Result<Self> {
-        let net_seed = xcr_secrets::network_seed(master_seed, network);
-        Self::sign(&net_seed, revision, targets)
-    }
-
-    /// Signs a reward policy using `kp`, normalizing any handle targets and rejecting empty or
-    /// zero-weight target lists.
-    pub fn sign_with_keypair(
-        kp: &mut Keypair,
-        revision: u64,
-        targets: Vec<RewardTargetSpec>,
-    ) -> io::Result<Self> {
-        if targets.is_empty() || targets.len() > MAX_REWARD_POLICY_TARGETS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "reward policy must contain 1..=32 targets",
-            ));
-        }
-        let mut normalized_targets = Vec::with_capacity(targets.len());
-        for spec in &targets {
-            let Some(clean) = spec.normalized() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "reward policy target has zero weight or invalid @handle.xcr",
-                ));
-            };
-            normalized_targets.push(clean);
-        }
-        let owner_pubkey = kp.public_key();
-        let digest = reward_policy_digest(&owner_pubkey, revision, &normalized_targets);
-        let signature_bytes = xcr_contracts::keys::sign_self_contained(kp, digest.as_bytes());
-        Ok(Self {
-            owner_pubkey,
-            revision,
-            targets: normalized_targets,
-            signature_bytes,
-        })
-    }
-
-    /// Verifies target invariants and the self-contained post-quantum/hybrid owner signature.
-    pub fn verify(&self) -> bool {
-        if self.targets.is_empty()
-            || self.targets.len() > MAX_REWARD_POLICY_TARGETS
-            || self.signature_bytes.is_empty()
-            || self.signature_bytes.len() > MAX_REWARD_POLICY_SIG_BYTES
-        {
-            return false;
-        }
-        if self
-            .targets
-            .iter()
-            .any(|t| t.weight == 0 || !t.target.is_canonical())
-        {
-            return false;
-        }
-        let digest = reward_policy_digest(&self.owner_pubkey, self.revision, &self.targets);
-        let owner_addr = self.owner_pubkey.to_address();
-        xcr_contracts::handles::verify_handle_sig(
-            &self.owner_pubkey,
-            &owner_addr,
-            &digest,
-            &self.signature_bytes,
-        )
-    }
-
-    /// Deterministically selects the active [`RewardTargetSpec`] for `epoch` using GCD-reduced
-    /// smooth weighted round-robin scheduling so `50/50` (`[1, 1]` or `[50, 50]`) alternates
-    /// cleanly every single epoch (`epoch % total_weight`).
-    pub fn select_target(&self, epoch: EpochId) -> Option<&RewardTargetSpec> {
-        if self.targets.is_empty() || self.targets.iter().any(|t| t.weight == 0) {
-            return None;
-        }
-        if self.targets.len() == 1 {
-            return self.targets.first();
-        }
-        let mut g = u64::from(self.targets[0].weight);
-        for spec in &self.targets[1..] {
-            g = gcd_u64(g, u64::from(spec.weight));
-        }
-        let g = g.max(1);
-        let reduced: Vec<u64> = self
-            .targets
-            .iter()
-            .map(|t| (u64::from(t.weight) / g).max(1))
-            .collect();
-        let total: u64 = reduced.iter().copied().sum();
-        if total == 0 {
-            return self.targets.first();
-        }
-        let slot = epoch.0 % total;
-        if total <= MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT {
-            let n = reduced.len();
-            let mut current = vec![0i64; n];
-            let total_i64 = total as i64;
-            let mut chosen = 0usize;
-            for _ in 0..=slot {
-                let mut best_idx = 0usize;
-                for i in 0..n {
-                    current[i] += reduced[i] as i64;
-                    if current[i] > current[best_idx] {
-                        best_idx = i;
-                    }
-                }
-                current[best_idx] -= total_i64;
-                chosen = best_idx;
-            }
-            return self.targets.get(chosen);
-        }
-        let mut acc = 0u64;
-        for (idx, &w) in reduced.iter().enumerate() {
-            acc += w;
-            if slot < acc {
-                return self.targets.get(idx);
-            }
-        }
-        self.targets.last()
-    }
-
-    /// Serializes this policy into its versioned `XCRPOL01` binary envelope.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.targets.len() * 36 + self.signature_bytes.len());
-        out.extend_from_slice(&REWARD_POLICY_MAGIC);
-        out.extend_from_slice(&pay_to_bytes(&self.owner_pubkey));
-        out.extend_from_slice(&self.revision.to_le_bytes());
-        out.extend_from_slice(&(self.targets.len() as u16).to_le_bytes());
-        for spec in &self.targets {
-            out.extend_from_slice(&spec.weight.to_le_bytes());
-            match &spec.target {
-                RewardTarget::Pubkey(pk) => {
-                    out.push(1u8);
-                    out.extend_from_slice(&pay_to_bytes(pk));
-                }
-                RewardTarget::Handle(norm) => {
-                    out.push(2u8);
-                    out.push(norm.len() as u8);
-                    out.extend_from_slice(norm.as_bytes());
-                }
-            }
-        }
-        out.extend_from_slice(&(self.signature_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.signature_bytes);
-        out
-    }
-
-    /// Decodes and verifies a `XCRPOL01` binary policy envelope.
-    pub fn from_bytes(raw: &[u8]) -> io::Result<Self> {
-        let bad = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
-        if raw.len() < 8 + 33 + 8 + 2 + 4 || raw[..8] != REWARD_POLICY_MAGIC {
-            return Err(bad("invalid pay_to.policy header"));
-        }
-        let mut pos = 8usize;
-        let owner_pubkey =
-            pay_to_pubkey(&raw[pos..pos + 33]).ok_or_else(|| bad("invalid policy owner key"))?;
-        pos += 33;
-        let revision = u64::from_le_bytes(
-            raw[pos..pos + 8]
-                .try_into()
-                .map_err(|_| bad("truncated policy revision"))?,
-        );
-        pos += 8;
-        let count = u16::from_le_bytes(
-            raw[pos..pos + 2]
-                .try_into()
-                .map_err(|_| bad("truncated policy target count"))?,
-        ) as usize;
-        pos += 2;
-        if count == 0 || count > MAX_REWARD_POLICY_TARGETS {
-            return Err(bad("invalid policy target count"));
-        }
-        let mut targets = Vec::with_capacity(count);
-        for _ in 0..count {
-            if pos + 3 > raw.len() {
-                return Err(bad("truncated policy target"));
-            }
-            let weight = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
-            if weight == 0 {
-                return Err(bad("policy target weight cannot be zero"));
-            }
-            let kind = raw[pos + 2];
-            pos += 3;
-            let target = match kind {
-                1 => {
-                    if pos + 33 > raw.len() {
-                        return Err(bad("truncated policy pubkey target"));
-                    }
-                    let pk = pay_to_pubkey(&raw[pos..pos + 33])
-                        .ok_or_else(|| bad("invalid policy target pubkey"))?;
-                    pos += 33;
-                    RewardTarget::Pubkey(pk)
-                }
-                2 => {
-                    if pos >= raw.len() {
-                        return Err(bad("truncated policy handle length"));
-                    }
-                    let h_len = raw[pos] as usize;
-                    pos += 1;
-                    if pos + h_len > raw.len() {
-                        return Err(bad("truncated policy handle bytes"));
-                    }
-                    let text = std::str::from_utf8(&raw[pos..pos + h_len])
-                        .map_err(|_| bad("non-utf8 policy handle"))?;
-                    pos += h_len;
-                    if xcr_contracts::handles::normalize_xcr_handle(text).as_deref() != Some(text) {
-                        return Err(bad("non-canonical policy handle"));
-                    }
-                    RewardTarget::Handle(text.to_owned())
-                }
-                _ => return Err(bad("unknown policy target variant")),
-            };
-            targets.push(RewardTargetSpec { target, weight });
-        }
-        if pos + 4 > raw.len() {
-            return Err(bad("truncated policy signature length"));
-        }
-        let sig_len = u32::from_le_bytes(
-            raw[pos..pos + 4]
-                .try_into()
-                .map_err(|_| bad("truncated policy signature length"))?,
-        ) as usize;
-        pos += 4;
-        if sig_len == 0 || sig_len > MAX_REWARD_POLICY_SIG_BYTES || pos + sig_len != raw.len() {
-            return Err(bad("invalid policy signature length"));
-        }
-        let policy = Self {
-            owner_pubkey,
-            revision,
-            targets,
-            signature_bytes: raw[pos..].to_vec(),
-        };
-        if !policy.verify() {
-            return Err(bad("pay_to.policy signature verification failed"));
-        }
-        Ok(policy)
-    }
-}
-
-const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
 }
 
 /// Loads and cryptographically verifies `<data_dir>/pay_to.policy`, returning `Ok(None)` when the
@@ -633,7 +206,9 @@ pub fn load_reward_policy_from_dir(data_dir: &Path) -> io::Result<Option<SignedR
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    SignedRewardPolicy::from_bytes(&raw).map(Some)
+    SignedRewardPolicy::from_bytes(&raw)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.message()))
 }
 
 /// Verifies and persists `policy` to `<data_dir>/pay_to.policy` with owner-only permissions.
@@ -1053,14 +628,16 @@ mod pay_to_tests {
         assert!(node.refresh_reward_pubkey());
         assert_eq!(node.local_reward_pk, alice_pk);
 
-        // Background peer discovery self-healing merges newly discovered peer endpoints without duplicates.
+        // C-1: Background peer discovery stores discovered endpoints in `discovered_candidates`
+        // and `known_targets` without ever promoting untrusted DHT/LAN peers into `cfg.seed_peers`.
         let new_seed: SocketAddr = "127.0.0.1:19502".parse().unwrap();
         let (tx, rx) = mpsc::channel();
         tx.send(vec![new_seed, node.actual_bind]).unwrap();
         node.peer_discovery_rx = Some(rx);
         node.last_peer_discovery_refresh = Some(Instant::now());
         node.poll_peer_discovery_refresh();
-        assert!(node.cfg.seed_peers.contains(&new_seed));
+        assert!(!node.cfg.seed_peers.contains(&new_seed));
+        assert!(node.discovered_candidates.contains(&new_seed));
         assert!(node.known_targets.contains(&new_seed));
         assert!(!node.cfg.seed_peers.contains(&node.actual_bind));
 

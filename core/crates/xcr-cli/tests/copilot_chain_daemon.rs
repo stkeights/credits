@@ -125,7 +125,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn balance(addr: Address, node: SocketAddr) -> u64 {
+fn balance(addr: Address, node: SocketAddr) -> u128 {
     match rpc_call(
         node,
         &NodeRpcRequest::GetAccount { address: addr },
@@ -142,11 +142,11 @@ fn balance(addr: Address, node: SocketAddr) -> u64 {
     }
 }
 
-fn xcr(n: u64) -> u64 {
+fn xcr(n: u128) -> u128 {
     Amount::from_credits(n).unwrap().bits()
 }
 
-const FEE: u64 = MIN_BASE_FEE_BITS;
+const FEE: u128 = MIN_BASE_FEE_BITS * 12;
 
 fn hex(a: &Address) -> String {
     xcr_sdk::format_payable_address(a)
@@ -261,7 +261,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     let channel = field(&out, "Channel ID     : ");
     assert_eq!(balance(erin, node), e0 - xcr(5) - FEE);
 
-    // Erin signs a sub-bit voucher offline: 1,234,567.890123 bits in all.
+    // Erin signs a sub-bit voucher offline: 12,345,678.901234 bits in all (>= min_fee delta).
     let voucher_line = "Off-Chain Streaming Voucher: ";
     let out = cli(
         &erin_w,
@@ -271,7 +271,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
             "--channel-id",
             &channel,
             "--pico",
-            "1234567890123",
+            "12345678901234",
         ],
     );
     let voucher = field(&out, voucher_line);
@@ -285,7 +285,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
             "--channel-id",
             &channel,
             "--pico",
-            "4000000000000",
+            "4000000000000000000",
         ],
     );
     let forged = field(&out, voucher_line);
@@ -294,10 +294,11 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     assert!(out.contains("signature"), "{out}");
     assert_eq!(balance(frank, node), f0);
 
-    // Frank closes with Erin's voucher: he is paid the whole bits, and not the fraction.
+    // Frank closes with Erin's voucher: he is paid the whole bits minus the partial-close min_fee,
+    // and not the fraction.
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &voucher]);
     assert!(out.contains("PayChan Closed : true"), "{out}");
-    assert_eq!(balance(frank, node), f0 + 1_234_567);
+    assert_eq!(balance(frank, node), f0 + 12_345_678 - MIN_BASE_FEE_BITS);
     assert!(
         now() + 5 < opened_at + channel_secs,
         "this machine took most of the channel's minute to open it and close once: run this test alone"
@@ -307,7 +308,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &voucher]);
     assert!(out.contains("PayChan Closed : false"), "{out}");
     assert!(out.contains("stale"), "{out}");
-    assert_eq!(balance(frank, node), f0 + 1_234_567);
+    assert_eq!(balance(frank, node), f0 + 12_345_678 - MIN_BASE_FEE_BITS);
 
     // ------------------------------------------------------------------------------------
     // 2. The co-pilot on chain.
@@ -473,14 +474,17 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
             "--channel-id",
             &channel,
             "--pico",
-            "2000000500000",
+            "30000000500000",
         ],
     );
     let mid = field(&out, voucher_line);
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &mid]);
     assert!(out.contains("PayChan Closed : true"), "{out}");
-    assert_eq!(balance(frank, node), f4 + (2_000_000 - 1_234_567));
-    // Remaining 3,000,000 bits stay escrowed throughout the 3-day grace period.
+    assert_eq!(
+        balance(frank, node),
+        f4 + (30_000_000 - 12_345_678) - MIN_BASE_FEE_BITS
+    );
+    // Remaining escrow stays locked throughout the 3-day grace period.
     assert_eq!(balance(erin, node), e4);
     let out = cli(
         &erin_w,
@@ -490,7 +494,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     assert!(out.contains("grace period"), "{out}");
     assert_eq!(balance(erin, node), e4);
 
-    // Exhausting the full 5 XCR deposit finalizes and closes the channel immediately.
+    // Exhausting the full 5 XCR deposit finalizes and closes the channel immediately (no fee on final close).
     let out = cli(
         &erin_w,
         node,
@@ -499,17 +503,24 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
             "--channel-id",
             &channel,
             "--pico",
-            "5000000000000",
+            "5000000000000000000",
         ],
     );
     let last = field(&out, voucher_line);
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &last]);
     assert!(out.contains("PayChan Closed : true"), "{out}");
-    assert_eq!(balance(frank, node), f4 + (xcr(5) - 1_234_567));
+    assert_eq!(
+        balance(frank, node),
+        f4 + (xcr(5) - 12_345_678) - MIN_BASE_FEE_BITS
+    );
     assert_eq!(balance(erin, node), e4);
     let (ef, ff) = (balance(erin, node), balance(frank, node));
     let out = cli(&frank_w, node, &["channel-close", "--voucher", &last]);
-    assert!(out.contains("already closed"), "{out}");
+    assert!(out.contains("PayChan Closed : false"), "{out}");
+    assert!(
+        out.contains("already closed") || out.contains("PayChan not found"),
+        "{out}"
+    );
     assert_eq!((balance(erin, node), balance(frank, node)), (ef, ff));
 
     assert_eq!(

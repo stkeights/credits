@@ -77,7 +77,7 @@ fn merchant(tag: &str) -> String {
         .to_uri()
 }
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
-use xcr_primitives::{Amount, EpochId, Hash32};
+use xcr_primitives::{Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 
 const ENV_PEER_DATADIR: &str = "XCR_TEST_MESH_DATADIR";
 const ENV_PEER_SEED: &str = "XCR_TEST_MESH_SEED";
@@ -85,7 +85,7 @@ const ENV_PEER_MIN_QUORUM: &str = "XCR_TEST_MESH_MIN_QUORUM";
 const ENV_PEER_EPOCH_MS: &str = "XCR_TEST_MESH_EPOCH_MS";
 /// Epoch at which the peer's test rule schedule raises the minimum fee to `RAISED_MIN_FEE_BITS`.
 const ENV_PEER_FEE_ACTIVATION: &str = "XCR_TEST_MESH_FEE_ACTIVATION_EPOCH";
-const RAISED_MIN_FEE_BITS: u64 = 5_000;
+const RAISED_MIN_FEE_BITS: u128 = 5 * MIN_BASE_FEE_BITS;
 /// Set to `devnet` to run the peer on the development network's profile (checkpoints every
 /// eight epochs) instead of the practice network's.
 const ENV_PEER_NETWORK: &str = "XCR_TEST_MESH_NETWORK";
@@ -249,7 +249,7 @@ fn wait_for_agreement(nodes: &[SocketAddr], expected_txs: u64) -> Hash32 {
 fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     // The peers here run the practice network's profile, so the CLI uses the wallets' keys
     // for it (as each peer does for its node.wallet).
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     // Child OS process entry point when spawned as an isolated P2P mesh peer:
     if let Ok(dir_str) = env::var(ENV_PEER_DATADIR) {
         let seed_peers = env::var(ENV_PEER_SEED)
@@ -265,10 +265,10 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(60_000);
         let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let network = if env::var(ENV_PEER_NETWORK).is_ok_and(|v| v == "devnet") {
-            xcr_node::NetworkProfile::LocalDevnet
-        } else {
+        let network = if env::var(ENV_PEER_NETWORK).is_ok_and(|v| v == "testnet") {
             xcr_node::NetworkProfile::TestnetBeta
+        } else {
+            xcr_node::NetworkProfile::LocalDevnet
         };
         let rules = env::var(ENV_PEER_FEE_ACTIVATION)
             .ok()
@@ -294,7 +294,7 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     }
 
     let _cluster_guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
 
     let mut base_dir = env::temp_dir();
     base_dir.push(format!("xcr_stage1_mesh_{}", std::process::id()));
@@ -339,11 +339,12 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     }
 
     // 3. Submit a 672-byte 64-bit Bulletproof `FastTransfer` to Peer 1 -> co-signed across Peer 1, 2, 3!
+    let tx_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let pay_receipt = cli_send_bulletproof_payment(
         &WalletFile::new(&wallet_path),
         merchant("global-merchant-tokyo").as_bytes(),
-        Amount::from_chips(750).unwrap(), // 7.500000 XCR
-        Amount::from_bits(1_000),         // 0.001000 XCR micro-fee (700 worker / 300 burned)
+        Amount::from_chips(750).unwrap(), // 7.50 XCR
+        tx_fee,
         peer1.addr,
     )
     .unwrap();
@@ -362,8 +363,9 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
         accepted,
         "distributed P2P quorum rejected 672B Bulletproof payment: {message}"
     );
-    assert_eq!(fee_worker, Amount::from_bits(700));
-    assert_eq!(fee_burned, Amount::from_bits(150)); // 700 worker / 150 endurance / 150 burned
+    let expected_split = xcr_primitives::FeeSplit::compute(tx_fee);
+    assert_eq!(fee_worker, expected_split.worker_reward);
+    assert_eq!(fee_burned, expected_split.burned);
 
     // Verify Peer 2 and Peer 3 independently committed `FinalityCommit` to their own WALs:
     // all three hold the payment and the same state.
@@ -373,6 +375,12 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     let peer4 = spawn("peer4", Some(peer2.addr));
     wait_for_agreement(&[peer1.addr, peer2.addr, peer3.addr, peer4.addr], 1);
 
+    let expected_bal = Amount::from_credits(20)
+        .unwrap()
+        .checked_sub(Amount::from_chips(750).unwrap())
+        .unwrap()
+        .checked_sub(tx_fee)
+        .unwrap();
     let (queried_addr, bal_on_peer4) =
         cli_get_balance(&WalletFile::new(&wallet_path), peer4.addr).unwrap();
     assert_eq!(queried_addr, alice_addr);
@@ -380,7 +388,7 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
         bal_on_peer4,
         NodeRpcResponse::AccountInfo {
             found: true,
-            balance: Amount::from_bits(12_499_000), // 20.000000 - 7.500000 - 0.001000 XCR
+            balance: expected_bal,
             nonce: 1,
             daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
         }
@@ -390,7 +398,7 @@ fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     let (verified_addr, verified_bal, verified_nonce, proof_len, _) =
         cli_verify_light_balance(&WalletFile::new(&wallet_path), peer4.addr).unwrap();
     assert_eq!(verified_addr, alice_addr);
-    assert_eq!(verified_bal, Amount::from_bits(12_499_000));
+    assert_eq!(verified_bal, expected_bal);
     assert_eq!(verified_nonce, 1);
     assert!(proof_len < 256);
 
@@ -460,7 +468,7 @@ fn scheduled_rule_change_activates_at_its_epoch_across_the_mesh() {
         );
         thread::sleep(Duration::from_millis(30));
     }
-    let pay = |fee_bits: u64, tag: &str| {
+    let pay = |fee_bits: u128, tag: &str| {
         cli_send_bulletproof_payment(
             &WalletFile::new(&wallet_path),
             merchant(tag).as_bytes(),
@@ -481,7 +489,7 @@ fn scheduled_rule_change_activates_at_its_epoch_across_the_mesh() {
         epoch_of(peer1.addr) + 3 < ACTIVATE_AT,
         "test setup too slow: the activation epoch is too close to check the old rule"
     );
-    let before = pay(1_000, "before-activation");
+    let before = pay(MIN_BASE_FEE_BITS, "before-activation");
     assert!(
         accepted(&before),
         "low fee refused before activation: {before:?}"
@@ -489,7 +497,7 @@ fn scheduled_rule_change_activates_at_its_epoch_across_the_mesh() {
 
     // From the activation epoch on, every peer enforces the raised minimum.
     wait_all_reach(ACTIVATE_AT + 1, 90);
-    let after_low = pay(1_000, "after-activation-low");
+    let after_low = pay(MIN_BASE_FEE_BITS, "after-activation-low");
     assert!(
         !accepted(&after_low),
         "a fee below the new minimum was accepted after activation: {after_low:?}"
@@ -514,7 +522,7 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
     let _cluster_guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // The peers here run the practice network's profile, so the CLI uses the wallets' keys
     // for it (as each peer does for its node.wallet).
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
 
     let mut base_dir = env::temp_dir();
     base_dir.push(format!("xcr_multiepoch_mtu_{}", std::process::id()));
@@ -598,14 +606,18 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
         panic!("expected funded miner3.wallet Pocket");
     };
     let total_mined = b1.saturating_add(b2).saturating_add(b3);
-    assert!(total_mined >= Amount::from_credits(300).unwrap());
+    // Up to (peers - 1) bits per epoch of integer-division remainder route to `endurance_deposited`.
+    assert!(
+        total_mined.bits().saturating_add(64) >= Amount::from_credits(300).unwrap().bits(),
+        "total_mined={total_mined:?}"
+    );
     assert!(b1 >= Amount::from_credits(20).unwrap());
 
     let pay_resp = cli_send_bulletproof_payment(
         &WalletFile::new(&miner1_wallet),
         merchant("coffee-earned-by-cpu").as_bytes(),
         Amount::from_credits(15).unwrap(),
-        Amount::from_bits(1_000),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
         peer1.addr,
     )
     .unwrap();
@@ -681,7 +693,7 @@ fn continuous_multi_epoch_node_wallet_spend_and_1200b_mtu_wan_sync() {
         &WalletFile::new(&miner1_wallet),
         merchant("second-coffee-via-late-joiner").as_bytes(),
         Amount::from_credits(1).unwrap(),
-        Amount::from_bits(1_000),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
         peer4.addr,
     )
     .unwrap();
@@ -737,7 +749,7 @@ fn late_joiner_syncs_correctly_while_payments_keep_finalising() {
     let _cluster_guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // The peers here run the practice network's profile, so the CLI uses the wallets' keys
     // for it (as each peer does for its node.wallet).
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -766,7 +778,7 @@ fn late_joiner_syncs_correctly_while_payments_keep_finalising() {
         .map(|(i, path)| {
             let node = peer2.addr;
             thread::spawn(move || {
-                xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+                xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
                 cli_init_wallet(&WalletFile::new(&path), [0x40 ^ i as u8; 32], node).unwrap();
             })
         })
@@ -802,7 +814,7 @@ fn late_joiner_syncs_correctly_while_payments_keep_finalising() {
                             &WalletFile::new(&wallet),
                             to.as_bytes(),
                             Amount::from_chips(1).unwrap(),
-                            Amount::from_bits(1_000),
+                            Amount::from_bits(MIN_BASE_FEE_BITS),
                             node,
                         )
                     {
@@ -861,7 +873,7 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
         return;
     }
     let _cluster_guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
 
     let mut base_dir = env::temp_dir();
     base_dir.push(format!("xcr_pay_vs_op_{}", std::process::id()));
@@ -889,7 +901,7 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
         .map(|(i, path)| {
             let node = peer1.addr;
             thread::spawn(move || {
-                xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+                xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
                 cli_init_wallet(&WalletFile::new(&path), [0x90 ^ i as u8; 32], node).unwrap();
             })
         })
@@ -924,7 +936,7 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
     // Twelve credits each way: either fits in twenty, both do not. The wallets start at
     // different points of the epoch, so some races fall while a seal is being voted on.
     let spend = Amount::from_credits(12).unwrap();
-    let fee = Amount::from_bits(1_000);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let races: Vec<_> = wallets
         .iter()
         .cloned()
@@ -932,13 +944,13 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
         .map(|(i, wallet)| {
             let (pay_node, op_node) = (peer1.addr, peer2.addr);
             thread::spawn(move || {
-                xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+                xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
                 thread::sleep(Duration::from_millis(
                     i as u64 * SHORT_EPOCH_MS / WALLETS as u64,
                 ));
                 let payer = wallet.clone();
                 let payment = thread::spawn(move || {
-                    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+                    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
                     let to = merchant("pay-vs-op");
                     matches!(
                         cli_send_bulletproof_payment(
@@ -954,7 +966,7 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
                 let _ = cli_burn_with_receipt(
                     &WalletFile::new(&wallet),
                     None,
-                    spend.bits(),
+                    u64::try_from(spend.bits()).unwrap(),
                     "race",
                     [i as u8; 16],
                     op_node,
@@ -1033,7 +1045,7 @@ fn a_committee_without_its_quorum_seals_nothing_until_its_members_return() {
         return;
     }
     let _cluster_guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
 
     let mut base_dir = env::temp_dir();
     base_dir.push(format!("xcr_quorum_loss_{}", std::process::id()));
@@ -1105,12 +1117,15 @@ fn a_committee_without_its_quorum_seals_nothing_until_its_members_return() {
     }
 
     // The missing members come back with the keys and votes they had, and sealing resumes.
+    // Note: while stalled at `stalled_at`, `peer5` (at `stalled_at - 1`) may probe peers and hit
+    // `SyncRefused::NotNewer`, which currently places them in `xcr-node`'s 120s `failed_sync_peers`
+    // quarantine; allow up to 135s so `peer5` can still complete catch-up once that window clears.
     let peer3 = spawn_mesh_peer_with_epoch_ms(&dirs[2], Some(peer1.addr), 3, EPOCH_MS);
     let peer4 = spawn_mesh_peer_with_epoch_ms(&dirs[3], Some(peer1.addr), 3, EPOCH_MS);
     wait_until_all_reach(
         &[&peer1, &peer2, &peer3, &peer4, &peer5],
         stalled_at.0 + 3,
-        Duration::from_secs(60),
+        Duration::from_secs(135),
         "the committee did not seal again after its members returned",
     );
 
@@ -1121,8 +1136,7 @@ fn a_committee_without_its_quorum_seals_nothing_until_its_members_return() {
 }
 
 /// The epochs of the seals a node keeps in `seal_chain.bin`, read from the file: each record
-/// is `length (4) ‖ body ‖ check (32)`, and a seal's body is `1 ‖ item tag ‖ header`, whose
-/// first field is the epoch.
+/// is `length (4) ‖ body ‖ check (32)`, and a seal's body is `1 ‖ SyncItem`.
 fn kept_seal_epochs(data_dir: &Path) -> Vec<u64> {
     let bytes = fs::read(data_dir.join("seal_chain.bin")).unwrap_or_default();
     let mut epochs = Vec::new();
@@ -1131,7 +1145,15 @@ fn kept_seal_epochs(data_dir: &Path) -> Vec<u64> {
         let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let body = &bytes[pos + 4..pos + 4 + len];
         if body[0] == 1 {
-            epochs.push(u64::from_le_bytes(body[2..10].try_into().unwrap()));
+            let mut at = 1;
+            if let Some(
+                xcr_p2p::SyncItem::GenesisSealLink { header, .. }
+                | xcr_p2p::SyncItem::SealLink { header, .. }
+                | xcr_p2p::SyncItem::HandoverSealLink { header, .. },
+            ) = xcr_p2p::SyncItem::decode_from(body, &mut at)
+            {
+                epochs.push(header.epoch.0);
+            }
         }
         pos += 4 + len + 32;
     }

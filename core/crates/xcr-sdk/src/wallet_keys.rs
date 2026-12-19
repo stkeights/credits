@@ -32,21 +32,23 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! How a wallet's keys are derived from its 32-byte master seed. This is the only place the
-//! derivation tags appear; every wallet, signer and contract calls these functions.
+//! How a wallet's keys are derived from its 32-byte master seed.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure master-to-subkey derivation tags and stealth/guardian key
+//!   derivation now delegate to `xcr-protocol` (`xcr_crypto::wallet_derivation` and
+//!   `xcr_contracts::keys`); local network-scoped seed wrapper, signing orchestration, and OS
+//!   randomness remain here.
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::{Keypair, StealthKeypair, StealthViewKey, domain_hash};
+use xcr_crypto::{Keypair, domain_hash};
 use xcr_primitives::{ChainDomain, Hash32, TransactionKind};
 
 pub use xcr_contracts::keys::*;
+pub use xcr_crypto::wallet_derivation::{
+    PQ_GUARDIAN_TAG, STEALTH_KEY_TAG, stealth_keypair, stealth_view_key,
+};
 pub use xcr_secrets::network_seed::*;
-
-/// Domain tag for the private (stealth) receiving key.
-pub const STEALTH_KEY_TAG: &str = "XCR.WALLET.STEALTH_KEY.V1";
-
-/// Domain tag for the Safety Vault's hash-based (WOTS+) guardian key.
-pub const PQ_GUARDIAN_TAG: &str = "XCR.WALLET.PQ_GUARDIAN.V1";
 
 /// An unlocked wallet in an app: its master seed and the seed for the network in use
 /// ([`network_seed`]). [`Self::as_bytes`] is the network's seed, so code that signs, receives or
@@ -118,17 +120,6 @@ pub fn sign_fast_transfer(
     (tx_id, sig)
 }
 
-/// The wallet's stealth keypair: its private `address/private:` receiving address.
-pub fn stealth_keypair(master_seed: &[u8; 32]) -> StealthKeypair {
-    StealthKeypair::from_seed(&domain_hash(STEALTH_KEY_TAG, &[master_seed]).0)
-}
-
-/// The watch-only half of [`stealth_keypair`]: finds and reads the wallet's private payments but
-/// can't claim them.
-pub fn stealth_view_key(master_seed: &[u8; 32]) -> StealthViewKey {
-    StealthViewKey::from_seed(&domain_hash(STEALTH_KEY_TAG, &[master_seed]).0)
-}
-
 /// Sixteen fresh random bytes for a transaction salt, domain-separated by `tag`. Salts only
 /// need to be unique, so this mixes OS randomness with the process id; nothing comes from the
 /// seed.
@@ -143,7 +134,7 @@ pub fn random_salt16(tag: &str) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_crypto::SignatureScheme;
+    use xcr_crypto::{SignatureScheme, StealthKeypair};
 
     #[test]
     fn derivation_is_stable() {

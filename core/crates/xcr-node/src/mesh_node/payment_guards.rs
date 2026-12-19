@@ -35,6 +35,13 @@
 //! What a validator must remember so that an instant payment and a seal can never both take
 //! the same money (`docs/CONSENSUS_PONC.md` §4.3).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure cross-path `SealReserves`/fast-pay conflict checks delegate to
+//!   `xcr_state_transition::fast_pay`; this module retains live P2P adoption/request orchestration
+//!   and durable journal file I/O.
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `payment_guards.bin` (`XCRPGRD1`) journal entry codecs
+//!   delegate to `xcr_state::disk_formats`.
+//!
 //! A payment is final once members holding a quorum of the committee's weight have voted for
 //! it. A seal's contract operations are final once the same committee has decided the seal.
 //! The two are decided separately, so an Account's owner could try to spend one balance both
@@ -69,9 +76,12 @@
 //! asked for.
 
 use super::*;
+use xcr_state::disk_formats::{
+    PAYMENT_GUARDS_FILE, PaymentGuardEntry, decode_payment_guards_journal,
+    encode_payment_guard_entry_into, encode_payment_guards_journal,
+};
+pub(crate) use xcr_state_transition::fast_pay::ReserveCheck;
 
-const PAYMENT_GUARDS_FILE: &str = "payment_guards.bin";
-const PAYMENT_GUARDS_MAGIC: [u8; 8] = *b"XCRPGRD1";
 /// The shortest time between two attempts by this node to finish the same payment.
 const ADOPT_EVERY: Duration = Duration::from_secs(3);
 /// Where the replies to a payment this node took up itself are addressed: nowhere.
@@ -127,10 +137,6 @@ pub(crate) struct PaymentGuards {
     tidy_at: usize,
 }
 
-const ENTRY_FROZEN_EPOCH: u8 = 1;
-const ENTRY_FROZEN_ACCOUNT: u8 = 2;
-const ENTRY_LOCKED_PAYMENT: u8 = 3;
-const ENTRY_FROZEN_STEALTH: u8 = 4;
 /// Remembered payments are checked against the ledger once this many have gathered.
 const TIDY_LOCKED_AT: usize = 4_096;
 
@@ -148,6 +154,7 @@ impl PaymentGuards {
     }
 
     /// Whether a locked unapplied `DirectStealthTransfer` currently guards `stealth_addr` (`IFR-10`, rule 1).
+    #[cfg(test)]
     pub(crate) fn has_locked_stealth(&self, stealth_addr: &Address) -> bool {
         self.locked.contains_key(&(*stealth_addr, 0))
     }
@@ -158,10 +165,7 @@ impl PaymentGuards {
         &self,
         reserves: &xcr_p2p::SealReserves,
     ) -> Option<Address> {
-        reserves
-            .stealth
-            .iter()
-            .find_map(|&(addr, _)| self.has_locked_stealth(&addr).then_some(addr))
+        xcr_state_transition::fast_pay::blocked_stealth_reserve(reserves, &self.locked)
     }
 
     #[allow(dead_code)]
@@ -179,16 +183,25 @@ impl PaymentGuards {
             self.frozen_epoch = epoch;
             self.frozen.clear();
             self.frozen_stealth.clear();
-            Self::frozen_epoch_entry(epoch, &mut self.unsaved);
+            let _ = encode_payment_guard_entry_into(
+                &PaymentGuardEntry::FrozenEpoch(epoch),
+                &mut self.unsaved,
+            );
         }
         for account in accounts {
             if self.frozen.insert(account) {
-                Self::frozen_account_entry(&account, &mut self.unsaved);
+                let _ = encode_payment_guard_entry_into(
+                    &PaymentGuardEntry::FrozenAccount(account),
+                    &mut self.unsaved,
+                );
             }
         }
         for output in stealth {
             if self.frozen_stealth.insert(output) {
-                Self::frozen_stealth_entry(&output, &mut self.unsaved);
+                let _ = encode_payment_guard_entry_into(
+                    &PaymentGuardEntry::FrozenStealth(output),
+                    &mut self.unsaved,
+                );
             }
         }
     }
@@ -198,100 +211,71 @@ impl PaymentGuards {
             return;
         };
         if let std::collections::btree_map::Entry::Vacant(vacant) = self.locked.entry(slot) {
-            Self::locked_payment_entry(&payment, &mut self.unsaved);
+            let encoded = payment.to_message(0).encode();
+            let _ = encode_payment_guard_entry_into(
+                &PaymentGuardEntry::LockedPayment(&encoded),
+                &mut self.unsaved,
+            );
             vacant.insert(payment);
         }
     }
 
-    fn frozen_epoch_entry(epoch: EpochId, out: &mut Vec<u8>) {
-        out.push(ENTRY_FROZEN_EPOCH);
-        out.extend_from_slice(&epoch.0.to_le_bytes());
-    }
-
-    fn frozen_account_entry(account: &Address, out: &mut Vec<u8>) {
-        out.push(ENTRY_FROZEN_ACCOUNT);
-        out.extend_from_slice(account.as_bytes());
-    }
-
-    fn frozen_stealth_entry(output: &Address, out: &mut Vec<u8>) {
-        out.push(ENTRY_FROZEN_STEALTH);
-        out.extend_from_slice(output.as_bytes());
-    }
-
-    fn locked_payment_entry(payment: &LockedPayment, out: &mut Vec<u8>) {
-        let encoded = payment.to_message(0).encode();
-        out.push(ENTRY_LOCKED_PAYMENT);
-        out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-        out.extend_from_slice(&encoded);
-    }
-
     /// The whole journal for what is held now.
     fn encode(&self) -> Vec<u8> {
-        let mut out = PAYMENT_GUARDS_MAGIC.to_vec();
-        Self::frozen_epoch_entry(self.frozen_epoch, &mut out);
-        for account in &self.frozen {
-            Self::frozen_account_entry(account, &mut out);
-        }
-        for output in &self.frozen_stealth {
-            Self::frozen_stealth_entry(output, &mut out);
-        }
-        for payment in self.locked.values() {
-            Self::locked_payment_entry(payment, &mut out);
-        }
-        out
+        let encoded_msgs: Vec<Vec<u8>> = self
+            .locked
+            .values()
+            .map(|p| p.to_message(0).encode())
+            .collect();
+        encode_payment_guards_journal(
+            self.frozen_epoch,
+            &self.frozen,
+            &self.frozen_stealth,
+            encoded_msgs.iter().map(Vec::as_slice),
+        )
+        .expect("locked payment messages fit u32 length")
     }
 
     /// Reads a journal. An entry cut short at the end is one whose vote was never sent (the
     /// vote waits for the journal to reach the disk), so reading stops there.
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut rest = bytes.strip_prefix(&PAYMENT_GUARDS_MAGIC)?;
+        let entries = decode_payment_guards_journal(bytes)?;
         let mut guards = Self::default();
-        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, tail) = rest.split_at_checked(n)?;
-            *rest = tail;
-            Some(head)
-        }
-        let entry = |rest: &mut &[u8], guards: &mut Self| -> Option<()> {
-            match take(rest, 1)?[0] {
-                ENTRY_FROZEN_EPOCH => {
-                    guards.frozen_epoch =
-                        EpochId(u64::from_le_bytes(take(rest, 8)?.try_into().ok()?));
+        for entry in entries {
+            match entry {
+                PaymentGuardEntry::FrozenEpoch(epoch) => {
+                    guards.frozen_epoch = epoch;
                     guards.frozen.clear();
                     guards.frozen_stealth.clear();
                 }
-                ENTRY_FROZEN_ACCOUNT => {
-                    guards
-                        .frozen
-                        .insert(Address::from_bytes(take(rest, 32)?.try_into().ok()?));
+                PaymentGuardEntry::FrozenAccount(account) => {
+                    guards.frozen.insert(account);
                 }
-                ENTRY_FROZEN_STEALTH => {
-                    guards
-                        .frozen_stealth
-                        .insert(Address::from_bytes(take(rest, 32)?.try_into().ok()?));
+                PaymentGuardEntry::FrozenStealth(output) => {
+                    guards.frozen_stealth.insert(output);
                 }
-                ENTRY_LOCKED_PAYMENT => {
-                    let len = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?) as usize;
-                    let P2pMessage::QuorumVoteRequest {
+                PaymentGuardEntry::LockedPayment(raw_msg) => {
+                    let Some(P2pMessage::QuorumVoteRequest {
                         tx,
                         value_commitment,
                         bulletproof_672,
                         ..
-                    } = P2pMessage::decode(take(rest, len)?)?
+                    }) = P2pMessage::decode(raw_msg)
                     else {
-                        return None;
+                        break;
                     };
                     let payment = LockedPayment {
                         tx,
                         value_commitment,
                         bulletproof_672,
                     };
-                    guards.locked.entry(payment.slot()?).or_insert(payment);
+                    let Some(slot) = payment.slot() else {
+                        break;
+                    };
+                    guards.locked.entry(slot).or_insert(payment);
                 }
-                _ => return None,
             }
-            Some(())
-        };
-        while !rest.is_empty() && entry(&mut rest, &mut guards).is_some() {}
+        }
         Some(guards)
     }
 
@@ -353,73 +337,12 @@ impl PaymentGuards {
     }
 }
 
-/// Whether a node can run a seal's operations with what it holds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReserveCheck {
-    /// Accounts that have made fewer payments here than the seal says, with the number this
-    /// node has: payments are still on their way.
-    pub(crate) accounts_behind: Vec<(Address, u64)>,
-    /// Stealth outputs holding less here than the seal reserves.
-    pub(crate) stealth_behind: Vec<Address>,
-    /// An Account that has made more payments here than the seal says. The seal's operations
-    /// cannot run on this ledger.
-    pub(crate) account_ahead: Option<Address>,
-}
-
-impl ReserveCheck {
-    pub(crate) fn ready(&self) -> bool {
-        self.accounts_behind.is_empty()
-            && self.stealth_behind.is_empty()
-            && self.account_ahead.is_none()
-    }
-}
-
 /// Compares what `reserves` says a seal's operations start from with what `ledger` holds.
 pub(crate) fn check_reserves(
     reserves: &xcr_p2p::SealReserves,
     ledger: &PersistentLedger,
 ) -> ReserveCheck {
-    let mut check = ReserveCheck::default();
-    for &(account, payments_made) in &reserves.account_nonce_pins {
-        let here = ledger
-            .accounts
-            .get(&account)
-            .map_or(0, |held| held.state.nonce);
-        if here < payments_made {
-            check.accounts_behind.push((account, here));
-        } else if here > payments_made {
-            check.account_ahead.get_or_insert(account);
-        }
-    }
-    for &(output, amount) in &reserves.stealth {
-        let here = ledger
-            .stealth_utxos
-            .get(&output)
-            .copied()
-            .unwrap_or(Amount::ZERO);
-        if here < amount {
-            check.stealth_behind.push(output);
-        }
-    }
-    check
-}
-
-/// A direct stealth spend applies only while the live output holds the signed input.
-/// After a credit changes that amount the certified spend can never apply, and its vote
-/// must be dropped so a replacement spend and a seal claim can use the coins.
-fn direct_stealth_spend_cannot_apply(ledger: &PersistentLedger, tx: &Transaction) -> bool {
-    let TransactionKind::DirectStealthTransfer {
-        input_one_time_address,
-        input_amount,
-        ..
-    } = &tx.kind
-    else {
-        return false;
-    };
-    ledger
-        .stealth_utxos
-        .get(input_one_time_address)
-        .is_some_and(|live| live != input_amount)
+    xcr_state_transition::fast_pay::check_reserves(reserves, ledger)
 }
 
 /// Drops payment votes that have been applied or can no longer be applied.
@@ -430,49 +353,35 @@ fn release_applied_payment_votes(
     equivocation: &mut BTreeMap<(Address, u64), Hash32>,
     adopted_at: &mut BTreeMap<(Address, u64), Instant>,
 ) {
-    let signed_by_an_old_key: Vec<((Address, u64), Hash32)> = locked
+    let superseded: Vec<((Address, u64), Hash32)> = locked
         .iter()
-        .filter(|((account, _), _)| ledger.key_records.contains_key(account))
-        .filter(|(_, payment)| {
-            SenderKey::of(&payment.tx, ledger)
-                .is_none_or(|key| check_fast_transfer_signature(chain, &payment.tx, &key).is_err())
+        .filter(|((addr, _), payment)| {
+            xcr_state_transition::fast_pay::locked_payment_superseded(
+                chain,
+                ledger,
+                addr,
+                &payment.tx,
+            )
         })
         .map(|(slot, payment)| (*slot, payment.tx.id))
         .collect();
-    for (slot, tx_id) in signed_by_an_old_key {
+    for (slot, tx_id) in superseded {
         locked.remove(&slot);
         if equivocation.get(&slot) == Some(&tx_id) {
             equivocation.remove(&slot);
         }
     }
-    // The output is still live, so the spent-nullifier check below does not see this vote.
-    let amount_moved: Vec<((Address, u64), Hash32)> = locked
-        .iter()
-        .filter(|(_, payment)| direct_stealth_spend_cannot_apply(ledger, &payment.tx))
-        .map(|(slot, payment)| (*slot, payment.tx.id))
-        .collect();
-    for (slot, tx_id) in amount_moved {
-        locked.remove(&slot);
-        if equivocation.get(&slot) == Some(&tx_id) {
-            equivocation.remove(&slot);
-        }
-    }
-    let slot_spent = |addr: &Address, number: u64, tx_id: &Hash32| {
-        if ledger.finalized_txs.contains(tx_id) {
-            return true;
-        }
-        if let Some(held) = ledger.accounts.get(addr) {
-            return held.state.nonce > number;
-        }
-        number == 0
-            && !ledger.stealth_utxos.contains_key(addr)
-            && ledger.spent_nullifiers.contains(&domain_hash(
-                "XCR.STEALTH.CLAIM_NULL.V1",
-                &[addr.as_bytes()],
-            ))
-    };
-    locked.retain(|(addr, number), payment| !slot_spent(addr, *number, &payment.tx.id));
-    equivocation.retain(|(addr, number), tx_id| !slot_spent(addr, *number, tx_id));
+    locked.retain(|(addr, number), payment| {
+        !xcr_state_transition::fast_pay::payment_slot_is_spent(
+            ledger,
+            addr,
+            *number,
+            &payment.tx.id,
+        )
+    });
+    equivocation.retain(|(addr, number), tx_id| {
+        !xcr_state_transition::fast_pay::payment_slot_is_spent(ledger, addr, *number, tx_id)
+    });
     adopted_at.retain(|slot, _| locked.contains_key(slot));
 }
 
@@ -559,22 +468,23 @@ impl NodeState {
         account: Address,
         from_number: u64,
     ) -> Option<(u64, Hash32)> {
-        self.non_equivocation_locks
-            .range((account, from_number)..=(account, u64::MAX))
-            .find(|(_, tx_id)| !self.ledger.finalized_txs.contains(tx_id))
-            .map(|(&(_, number), &tx_id)| (number, tx_id))
+        xcr_state_transition::fast_pay::unapplied_payment_vote(
+            &self.ledger,
+            &self.non_equivocation_locks,
+            account,
+            from_number,
+        )
     }
 
     /// A `DirectStealthTransfer` spending `stealth_addr` that this validator has voted for, or
     /// holds a lock for, and has not yet seen applied (`IFR-10`, rule 1).
     pub(super) fn unapplied_stealth_payment_vote(&self, stealth_addr: Address) -> Option<Hash32> {
-        let slot = (stealth_addr, 0);
-        let tx_id = self
-            .non_equivocation_locks
-            .get(&slot)
-            .copied()
-            .or_else(|| self.payment_guards.locked.get(&slot).map(|p| p.tx.id))?;
-        (!self.ledger.finalized_txs.contains(&tx_id)).then_some(tx_id)
+        xcr_state_transition::fast_pay::unapplied_stealth_payment_vote_with(
+            &self.ledger,
+            &self.non_equivocation_locks,
+            |slot| self.payment_guards.locked.get(slot).map(|p| p.tx.id),
+            stealth_addr,
+        )
     }
 
     /// The first Account or stealth output among `reserves` that this validator must not let a
@@ -584,21 +494,12 @@ impl NodeState {
         &self,
         reserves: &xcr_p2p::SealReserves,
     ) -> Option<(Address, u64)> {
-        if let Some(blocked_account) =
-            reserves
-                .account_nonce_pins
-                .iter()
-                .find_map(|&(account, payments_made)| {
-                    self.unapplied_payment_vote(account, payments_made)
-                        .map(|(number, _)| (account, number))
-                })
-        {
-            return Some(blocked_account);
-        }
-        reserves.stealth.iter().find_map(|&(stealth_addr, _)| {
-            self.unapplied_stealth_payment_vote(stealth_addr)
-                .map(|_| (stealth_addr, 0))
-        })
+        xcr_state_transition::fast_pay::reserve_blocked_by_payment_with(
+            &self.ledger,
+            reserves,
+            &self.non_equivocation_locks,
+            |slot| self.payment_guards.locked.get(slot).map(|p| p.tx.id),
+        )
     }
 
     /// Records that this validator is voting for a seal that reserves `accounts` and `stealth`
@@ -691,10 +592,11 @@ impl NodeState {
         let P2pMessage::RequestStealthFunding { one_time_addresses } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked {
+        let now = Instant::now();
+        if self.standby_locked || !self.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
-        let wanted: BTreeSet<Address> = one_time_addresses.into_iter().collect();
+        let wanted: BTreeSet<Address> = one_time_addresses.into_iter().take(64).collect();
         let replies: Vec<P2pMessage> = self
             .commit_tracker
             .by_id
@@ -708,6 +610,14 @@ impl NodeState {
             .map(CertifiedCommit::to_message)
             .collect();
         for reply in &replies {
+            if !self.p2p_request_budget.allow_response_bytes(
+                src,
+                reply.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                break;
+            }
             let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, reply);
         }
         Ok(Flow::Continue)
@@ -771,11 +681,11 @@ mod tests {
             stealth_view_tag: 0,
         };
         LockedPayment {
-            tx: Transaction {
-                id: tx_signing_digest(&crate::test_chain(), &kind),
+            tx: Transaction::new(
+                tx_signing_digest(&crate::test_chain(), &kind),
                 kind,
-                signature_bytes: vec![seed; 64],
-            },
+                vec![seed; 64],
+            ),
             value_commitment: [seed; 32],
             bulletproof_672: vec![seed; 672],
         }
@@ -874,11 +784,7 @@ mod tests {
         };
         let tx_id = tx_signing_digest(&crate::test_chain(), &kind);
         let locked_direct = LockedPayment {
-            tx: Transaction {
-                id: tx_id,
-                kind,
-                signature_bytes: vec![0x77; 65],
-            },
+            tx: Transaction::new(tx_id, kind, vec![0x77; 65]),
             value_commitment: xcr_consensus::plain_wire_value_commitment(&tx_id),
             bulletproof_672: Vec::new(),
         };
@@ -939,11 +845,7 @@ mod tests {
         };
         let id = tx_signing_digest(&crate::test_chain(), &kind);
         LockedPayment {
-            tx: Transaction {
-                id,
-                kind,
-                signature_bytes: vec![out_seed; 64],
-            },
+            tx: Transaction::new(id, kind, vec![out_seed; 64]),
             value_commitment: xcr_consensus::plain_wire_value_commitment(&id),
             bulletproof_672: Vec::new(),
         }
@@ -957,8 +859,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
 
-        let signed = Amount::from_bits(5_000);
-        let extra = Amount::from_bits(250);
+        let signed = Amount::from_credits(5).unwrap();
+        let extra = Amount::from_credits(1).unwrap();
         let credited = Address::from_bytes([0x11; 32]);
         let exact = Address::from_bytes([0x22; 32]);
         let pending = Address::from_bytes([0x33; 32]);

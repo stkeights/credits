@@ -180,11 +180,7 @@ fn addresses() -> Result<(), String> {
 }
 
 fn peer(id: u8, socket: SocketAddr) -> PeerDescriptor {
-    PeerDescriptor {
-        address: addr_bytes(id),
-        static_x25519: [id; 32],
-        socket_addr: socket,
-    }
+    PeerDescriptor::new(addr_bytes(id), [id; 32], socket)
 }
 
 fn dht_table() -> Result<(), String> {
@@ -192,17 +188,14 @@ fn dht_table() -> Result<(), String> {
     let mut table = KademliaRoutingTable::new(local);
     decision(
         "xcr-p2p.dht the local address was inserted as a peer",
-        !table.upsert_peer(PeerDescriptor {
-            address: local,
-            static_x25519: [0; 32],
-            socket_addr: sock("127.0.0.1:1"),
-        }) && table.peer_count() == 0
+        !table.upsert_peer(PeerDescriptor::new(local, [0; 32], sock("127.0.0.1:1")))
+            && table.peer_count() == 0
             && table.get_peer(&local).is_none(),
     )?;
     let one = peer(1, sock("127.0.0.1:9001"));
     decision(
         "xcr-p2p.dht one peer was refused",
-        table.upsert_peer(one) && table.get_peer(&one.address) == Some(one),
+        table.upsert_peer(one.clone()) && table.get_peer(&one.address) == Some(one.clone()),
     )?;
     decision(
         "xcr-p2p.dht a missing peer was returned",
@@ -214,11 +207,7 @@ fn dht_table() -> Result<(), String> {
     )?;
     let mut far_id = [0xff; 32];
     far_id[31] = 9;
-    let far = PeerDescriptor {
-        address: Address::from_bytes(far_id),
-        static_x25519: [9; 32],
-        socket_addr: sock("127.0.0.1:9002"),
-    };
+    let far = PeerDescriptor::new(Address::from_bytes(far_id), [9; 32], sock("127.0.0.1:9002"));
     decision(
         "xcr-p2p.dht a second peer was refused",
         table.upsert_peer(far),
@@ -235,11 +224,11 @@ fn dht_table() -> Result<(), String> {
         let mut id = [0u8; 32];
         id[0] = 0x80;
         id[31] = i;
-        if loopback.upsert_peer(PeerDescriptor {
-            address: Address::from_bytes(id),
-            static_x25519: [i; 32],
-            socket_addr: v4([127, 0, 0, 1], 10_000 + i as u16),
-        }) {
+        if loopback.upsert_peer(PeerDescriptor::new(
+            Address::from_bytes(id),
+            [i; 32],
+            v4([127, 0, 0, 1], 10_000 + i as u16),
+        )) {
             filled += 1;
         }
     }
@@ -250,11 +239,11 @@ fn dht_table() -> Result<(), String> {
         "xcr-p2p.dht a full loopback bucket did not take 16 and refuse the 17th",
         filled == K_BUCKET_SIZE
             && loopback.peer_count() == K_BUCKET_SIZE
-            && !loopback.upsert_peer(PeerDescriptor {
-                address: Address::from_bytes(overflow),
-                static_x25519: [0xff; 32],
-                socket_addr: sock("127.0.0.1:10999"),
-            }),
+            && !loopback.upsert_peer(PeerDescriptor::new(
+                Address::from_bytes(overflow),
+                [0xff; 32],
+                sock("127.0.0.1:10999"),
+            )),
     )?;
 
     let mut public = KademliaRoutingTable::new(local);
@@ -263,11 +252,11 @@ fn dht_table() -> Result<(), String> {
         let mut id = [0u8; 32];
         id[0] = 0x80;
         id[31] = i;
-        if public.upsert_peer(PeerDescriptor {
-            address: Address::from_bytes(id),
-            static_x25519: [i; 32],
-            socket_addr: v4([203, 0, 1, i], 9501),
-        }) {
+        if public.upsert_peer(PeerDescriptor::new(
+            Address::from_bytes(id),
+            [i; 32],
+            v4([203, 0, 1, i], 9501),
+        )) {
             same_range += 1;
         }
     }
@@ -278,20 +267,20 @@ fn dht_table() -> Result<(), String> {
     let mut other = [0u8; 32];
     other[0] = 0x80;
     other[30] = 1;
-    let diverse = PeerDescriptor {
-        address: Address::from_bytes(other),
-        static_x25519: [0xaa; 32],
-        socket_addr: sock("198.51.100.7:9501"),
-    };
+    let diverse = PeerDescriptor::new(
+        Address::from_bytes(other),
+        [0xaa; 32],
+        sock("198.51.100.7:9501"),
+    );
     decision(
         "xcr-p2p.dht a peer from a fresh range was refused",
-        public.upsert_peer(diverse),
+        public.upsert_peer(diverse.clone()),
     )?;
     let mut hijack = diverse;
     hijack.socket_addr = sock("203.0.9.9:9501");
     decision(
         "xcr-p2p.dht a peer was allowed to move into a full /16",
-        !public.upsert_peer(hijack),
+        !public.upsert_peer(hijack.clone()),
     )?;
     hijack.socket_addr = sock("[::ffff:203.0.8.8]:9501");
     decision(
@@ -299,13 +288,22 @@ fn dht_table() -> Result<(), String> {
         !public.upsert_peer(hijack),
     )?;
 
+    let mut unspec_peer = peer(1, sock("0.0.0.0:9001"));
+    unspec_peer.socket_addr = sock("0.0.0.0:9001");
+    let mut unspec_bytes = Vec::new();
+    unspec_peer.encode_into(&mut unspec_bytes);
+    decision(
+        "xcr-p2p.peer_descriptor an unspecified peer decoded on the wire",
+        PeerDescriptor::decode_from(&unspec_bytes, &mut 0).is_none(),
+    )?;
+    let wire_peer = peer(1, sock("8.8.8.8:9001"));
     let mut bytes = Vec::new();
-    one.encode_into(&mut bytes);
+    wire_peer.encode_into(&mut bytes);
     let mut pos = 0;
     let decoded = PeerDescriptor::decode_from(&bytes, &mut pos);
     decision(
         "xcr-p2p.peer_descriptor one peer did not decode, or bytes were left over",
-        decoded == Some(one) && pos == bytes.len(),
+        decoded == Some(wire_peer) && pos == bytes.len(),
     )?;
     decision(
         "xcr-p2p.peer_descriptor an empty buffer decoded as a peer",
@@ -315,7 +313,7 @@ fn dht_table() -> Result<(), String> {
         "xcr-p2p.peer_descriptor a truncated peer decoded",
         PeerDescriptor::decode_from(&bytes[..20], &mut 0).is_none(),
     )?;
-    bytes[64] = 9;
+    bytes[98] = 9;
     decision(
         "xcr-p2p.peer_descriptor garbage in the address family decoded",
         PeerDescriptor::decode_from(&bytes, &mut 0).is_none(),
@@ -331,49 +329,44 @@ fn nat() -> Result<(), String> {
         det.classify() == NatTopology::Unknown && det.observation_count() == 0,
     )?;
     let r1 = sock("198.51.100.1:9400");
+    let r2 = sock("203.0.113.2:9400");
+    let r3 = sock("192.0.2.3:9400");
     decision(
-        "xcr-p2p.nat a reflection of the bind address was not PublicDirect",
-        det.record_observation(r1, bind) == NatTopology::PublicDirect(bind),
+        "xcr-p2p.nat fewer than 3 distinct /16 reporters must stay Unknown",
+        det.record_observation(r1, bind) == NatTopology::Unknown
+            && det.record_observation(r2, bind) == NatTopology::Unknown,
+    )?;
+    decision(
+        "xcr-p2p.nat 3 distinct /16 reflections of the bind address were not PublicDirect",
+        det.record_observation(r3, bind) == NatTopology::PublicDirect(bind),
     )?;
     let ext = sock("203.0.113.9:51200");
     let mut cone = NatDetector::new(bind);
     decision(
-        "xcr-p2p.nat one consistent mapping was not an endpoint-independent cone",
-        cone.record_observation(r1, ext)
-            == NatTopology::EndpointIndependentCone {
-                local_bind: bind,
-                external_mapped: ext,
-            },
+        "xcr-p2p.nat 3 distinct /16 consistent mappings were not an endpoint-independent cone",
+        cone.record_observation(r1, ext) == NatTopology::Unknown
+            && cone.record_observation(r2, ext) == NatTopology::Unknown
+            && cone.record_observation(r3, ext)
+                == NatTopology::EndpointIndependentCone {
+                    local_bind: bind,
+                    external_mapped: ext,
+                },
     )?;
-    let r2 = sock("198.51.100.2:9400");
+    let other1 = sock("203.0.113.9:51999");
+    let other2 = sock("203.0.113.9:52000");
+    let mut sym = NatDetector::new(bind);
+    let _ = sym.record_observation(r1, ext);
+    let _ = sym.record_observation(r2, other1);
     decision(
-        "xcr-p2p.nat a second identical mapping left the cone",
-        cone.record_observation(r2, ext)
-            == NatTopology::EndpointIndependentCone {
-                local_bind: bind,
-                external_mapped: ext,
-            },
-    )?;
-    let other = sock("203.0.113.9:51999");
-    let r3 = sock("198.51.100.3:9400");
-    decision(
-        "xcr-p2p.nat a different port was not classified as symmetric",
-        cone.record_observation(r3, other)
+        "xcr-p2p.nat 3 distinct /16 conflicting ports were not classified as symmetric",
+        sym.record_observation(r3, other2)
             == NatTopology::SymmetricNatRelayRequired {
-                latest_observed: other,
-            },
-    )?;
-    let again = sock("203.0.113.9:52000");
-    decision(
-        "xcr-p2p.nat re-recording a reporter did not make that observation the latest",
-        cone.record_observation(r1, again)
-            == NatTopology::SymmetricNatRelayRequired {
-                latest_observed: again,
+                latest_observed: other2,
             },
     )?;
     let mut capped = NatDetector::new(bind);
     for i in 0..100u16 {
-        let reporter = v4([1, 2, (i >> 8) as u8, (i & 0xff) as u8], 1);
+        let reporter = v4([1, (i & 0xff) as u8, 1, 1], 1);
         let _ = capped.record_observation(reporter, ext);
         if capped.observation_count() > NatDetector::MAX_OBSERVATIONS {
             return Err("xcr-p2p.nat kept more than 64 observations".to_owned());
@@ -1377,7 +1370,7 @@ fn handshakes() -> Result<(), String> {
         .answer(&alice, &resp)
         .ok_or("xcr-p2p.handshake flight 2 was refused")?;
     let mut changed = flight3.clone();
-    changed.static_pub[0] ^= 1;
+    changed.ciphertext[0] ^= 1;
     decision(
         "xcr-p2p.handshake a flight 3 for another handshake was accepted or dropped the real one",
         inbound.on_auth(&bob, alice_addr, &changed, t0).is_none()

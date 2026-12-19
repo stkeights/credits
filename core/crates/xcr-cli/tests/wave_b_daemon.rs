@@ -142,7 +142,7 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
         &alice_wf,
         carol_stealth.as_bytes(),
         compact_amt,
-        Amount::from_bits(500),
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
         "compact-v1",
         node,
     )
@@ -174,7 +174,7 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
         },
         BatchPaymentItem {
             recipient: erin_stealth.clone(),
-            amount: Amount::from_bits(500_000),
+            amount: Amount::from_chips(50).unwrap(),
             memo: "erin-batch".to_owned(),
         },
     ];
@@ -298,9 +298,13 @@ fn wave_b_compact_batch_direct_stealth_nonce_cancel_and_presigned_heartbeats_e2e
         node,
     )
     .expect("build legacy policy");
-    let set_plan =
-        set_legacy_policy_with_seed(&alice_seed, Some(policy), Amount::from_bits(500), node)
-            .expect("set inheritance plan");
+    let set_plan = set_legacy_policy_with_seed(
+        &alice_seed,
+        Some(policy),
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+        node,
+    )
+    .expect("set inheritance plan");
     assert!(
         matches!(
             set_plan,

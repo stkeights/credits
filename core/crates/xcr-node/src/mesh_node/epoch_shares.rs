@@ -34,6 +34,10 @@
 
 //! The saved shares of the last seal. The rules of an epoch's work (its seed and difficulty,
 //! which shares a node takes and where their rewards go) are in `xcr_epoch_kernel::epoch`.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: Pure `XCRLSS02` `last_seal_shares.bin` envelope framing
+//!   delegates to `xcr_state::disk_formats`; this module retains local file persistence.
 
 use super::*;
 
@@ -64,8 +68,8 @@ pub(super) fn collect_ordered_shares(
     out
 }
 
-pub(super) const LAST_SEAL_SHARES_FILE: &str = "last_seal_shares.bin";
-pub(super) const LAST_SEAL_SHARES_MAGIC: [u8; 8] = *b"XCRLSS02";
+pub(super) use xcr_state::disk_formats::LAST_SEAL_SHARES_FILE;
+use xcr_state::disk_formats::{decode_last_seal_shares_envelope, encode_last_seal_shares_envelope};
 
 /// Keeps the last applied seal's time and shares across restarts: the next epoch's difficulty
 /// is derived from the shares, and the next seal's time may not be earlier than this one's.
@@ -83,10 +87,7 @@ pub(super) fn save_last_seal_shares(
         time_unix: seal_time_unix,
         shares: shares.to_vec(),
     };
-    let mut out = Vec::with_capacity(16 + contents.encoded_size_hint());
-    out.extend_from_slice(&LAST_SEAL_SHARES_MAGIC);
-    out.extend_from_slice(&epoch.0.to_le_bytes());
-    out.extend_from_slice(&contents.encode());
+    let out = encode_last_seal_shares_envelope(epoch, &contents.encode());
     let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(LAST_SEAL_SHARES_FILE), &out);
 }
 
@@ -97,10 +98,7 @@ pub(super) fn load_last_seal_shares(
     let Ok(bytes) = fs::read(data_dir.join(LAST_SEAL_SHARES_FILE)) else {
         return (0, Vec::new());
     };
-    let Some(contents) = bytes
-        .strip_prefix(&LAST_SEAL_SHARES_MAGIC)
-        .and_then(|rest| rest.get(8..))
-    else {
+    let Some((_epoch, contents)) = decode_last_seal_shares_envelope(&bytes) else {
         return (0, Vec::new());
     };
     match P2pMessage::decode(contents) {

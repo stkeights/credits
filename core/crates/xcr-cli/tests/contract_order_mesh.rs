@@ -141,7 +141,7 @@ fn past_genesis(node: SocketAddr) -> bool {
     )
 }
 
-fn account(wallet: &Path, node: SocketAddr) -> Option<u64> {
+fn account(wallet: &Path, node: SocketAddr) -> Option<u128> {
     match cli_get_balance(&WalletFile::new(wallet), node).ok()?.1 {
         NodeRpcResponse::AccountInfo {
             found: true,
@@ -162,10 +162,10 @@ fn is_accepted(resp: &NodeRpcResponse) -> bool {
 #[test]
 fn two_conflicting_operations_sent_to_two_nodes_end_the_same_way_everywhere() {
     // The wallet signs for the network the peers run: a node refuses anything signed for another.
-    xcr_cli::set_cli_network(xcr_node::NetworkProfile::TestnetBeta);
+    xcr_cli::set_cli_network(xcr_node::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(ENV_DIR) {
         run_mesh_peer(MeshPeerConfig {
-            network: xcr_node::NetworkProfile::TestnetBeta,
+            network: xcr_node::NetworkProfile::LocalDevnet,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: PathBuf::from(dir),
             seed_peers: env::var(ENV_SEED)

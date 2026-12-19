@@ -132,7 +132,9 @@ pub(super) fn verify_certified_commit(
         return false;
     }
     let fs = crate::charge_split(
-        effective_legacy_floor_bps(rules.rules_at(commit.certificate.epoch)),
+        rules
+            .rules_at(commit.certificate.epoch)
+            .effective_legacy_floor_bps(),
         commit.tx.fee(),
     );
     commit.tx.id == tx_signing_digest(chain, &commit.tx.kind)
@@ -161,8 +163,9 @@ pub(super) fn record_vote(
     commit_tracker: &mut CommitTracker,
     ledger: &mut PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
-    unsettled_fee_bits: &mut i64,
+    unsettled_fee_bits: &mut i128,
     endpoint: &mut DatagramEndpoint,
+    rpc_rate_limiter: &mut RpcRateLimiter,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     rules: &RuleSchedule,
 ) -> io::Result<Option<u16>> {
@@ -198,7 +201,7 @@ pub(super) fn record_vote(
     // Split as the rules of the certificate's epoch charge it, which is what every node checks
     // ([`verify_certified_commit`]).
     let fee_split = crate::charge_split(
-        effective_legacy_floor_bps(rules.rules_at(comm.epoch)),
+        rules.rules_at(comm.epoch).effective_legacy_floor_bps(),
         completed.tx.fee(),
     );
     let commit = CertifiedCommit {
@@ -228,7 +231,12 @@ pub(super) fn record_vote(
         message: format!("1-RTT P2P quorum finalized ({voters} independent validators)"),
     };
     if NodeState::is_real_client(completed.client_addr) {
-        let _ = send_rpc_reply(endpoint, completed.client_addr, &client_reply);
+        let _ = send_rpc_reply_limited(
+            endpoint,
+            rpc_rate_limiter,
+            completed.client_addr,
+            &client_reply,
+        );
     }
     Ok(Some(rtt_ms))
 }

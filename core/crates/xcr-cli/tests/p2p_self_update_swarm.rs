@@ -62,7 +62,7 @@ use xcr_cli::{
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_node::{MeshPeerConfig, run_mesh_peer};
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{Amount, EpochId};
+use xcr_primitives::{Amount, EpochId, MIN_BASE_FEE_BITS};
 use xcr_sdk::new_master_seed;
 
 const ENV_SWARM_DIR: &str = "XCR_TEST_SWARM_UPD_DIR";
@@ -134,7 +134,7 @@ fn child_peer_entrypoint() -> bool {
         Some(
             RuleSchedule::for_network(NetworkProfile::LocalDevnet)
                 .with_local_test_signalled_activation(2, EpochId(5), 2, 2, |r| {
-                    r.min_base_fee_bits = 5_000;
+                    r.min_base_fee_bits = 5 * MIN_BASE_FEE_BITS;
                 })
                 .unwrap(),
         )
@@ -391,7 +391,7 @@ fn phase_b_compute_signalling_locks_in_at_85_percent_and_activates_across_live_m
         &WalletFile::new(&alice_wallet),
         bob_stealth.as_bytes(),
         Amount::from_chips(25).unwrap(),
-        Amount::from_bits(1_000),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
         "pre-activation base-fee ok",
         peer_a.addr,
     )
@@ -444,7 +444,7 @@ fn phase_b_compute_signalling_locks_in_at_85_percent_and_activates_across_live_m
         &WalletFile::new(&alice_wallet),
         bob_stealth.as_bytes(),
         Amount::from_chips(25).unwrap(),
-        Amount::from_bits(1_000),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
         "post-activation low-fee check",
         peer_a.addr,
     )
@@ -466,7 +466,7 @@ fn phase_b_compute_signalling_locks_in_at_85_percent_and_activates_across_live_m
         &WalletFile::new(&alice_wallet),
         bob_stealth.as_bytes(),
         Amount::from_chips(25).unwrap(),
-        Amount::from_bits(5_000),
+        Amount::from_bits(5 * MIN_BASE_FEE_BITS),
         "post-activation 5000-bit fee ok",
         peer_a.addr,
     )
@@ -585,13 +585,46 @@ fn p2p_merkle_swarm_distributes_multi_chunk_release_and_executes_live_binary_swa
     )
     .unwrap();
     fs::write(&broken_manifest_path, &broken_signed.manifest_text).unwrap();
-    let broken_seed_err =
-        cli_node_release_seed(&broken_manifest_path, &broken_bin, "", peer_a.addr)
-            .expect_err("Peer A must reject a binary that fails pre-flight --self-check");
-    assert!(
-        broken_seed_err.to_string().contains("--self-check"),
-        "unexpected error for broken --self-check binary: {broken_seed_err}"
-    );
+    // Peer A runs pre-flight `--self-check` on a background worker thread (`WAL Audit C-10`) so
+    // the node's consensus event loop is never blocked. Wait for Peer A to quarantine the broken
+    // build in `releases/build-<N>/rejected.txt` and refuse it from staging.
+    match cli_node_release_seed(&broken_manifest_path, &broken_bin, "", peer_a.addr) {
+        Err(broken_seed_err) => {
+            assert!(
+                broken_seed_err.to_string().contains("--self-check"),
+                "unexpected error for broken --self-check binary: {broken_seed_err}"
+            );
+        }
+        Ok((b, _tgt, _chunks, msg)) => {
+            assert_eq!(b, broken_build);
+            assert!(
+                msg.contains("pre-flight verification running in background"),
+                "unexpected accepted seed reply for broken binary: {msg}"
+            );
+            let rejected_marker = peer_a_dir
+                .join("releases")
+                .join(format!("build-{broken_build}"))
+                .join("rejected.txt");
+            let q_deadline = Instant::now() + Duration::from_secs(20);
+            while !rejected_marker.exists() && Instant::now() < q_deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                rejected_marker.exists(),
+                "Peer A must quarantine broken build {broken_build} after background --self-check"
+            );
+            let reason = fs::read_to_string(&rejected_marker).unwrap_or_default();
+            assert!(
+                reason.contains("self-check") || reason.contains("--self-check"),
+                "unexpected quarantine reason for broken build {broken_build}: {reason:?}"
+            );
+            let st_a = cli_node_update_status(peer_a.addr).unwrap();
+            assert_ne!(
+                st_a.staged_ready_build, broken_build,
+                "broken build {broken_build} must never become staged_ready_build"
+            );
+        }
+    }
 
     // 5. Sign `good_bin` (`> 200 KiB`, 7 x 32 KiB chunks, empty HTTPS URL -> 100% P2P swarm!)
     //    with post-quantum `XCR_NODE_RELEASE_V1` and seed ONLY `Peer A`!

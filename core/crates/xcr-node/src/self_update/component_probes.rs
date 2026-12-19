@@ -54,7 +54,7 @@ fn node_lines() -> Result<Vec<String>, String> {
     let network = NetworkProfile::LocalDevnet;
     let chain = network.chain_domain();
     let rules = *RuleSchedule::for_network(network).rules_at(EpochId(0));
-    let mut fees = 0i64;
+    let mut fees = 0i128;
 
     let seed = [0x61; 32];
     let limit = Amount::from_credits(40).ok_or("limit")?;
@@ -418,6 +418,10 @@ fn limited_grant() -> xcr_contracts::session_keys::LimitedKeyGrant {
         salt: [0; 16],
         owner_signature_bytes: Vec::new(),
         session_secret: None,
+        allowed_opcodes: Vec::new(),
+        per_asset_caps: Vec::new(),
+        allowed_recipients: None,
+        p256_webauthn_pk: None,
     }
 }
 

@@ -47,10 +47,12 @@ const BOB: [u8; 32] = [0xB7; 32];
 const MALLORY: [u8; 32] = [0x3E; 32];
 const T0: u64 = 1_900_000_000;
 const EXPIRY: u64 = T0 + 3_600;
-/// The channel's deposit: 5 XCR, in bits.
-const DEPOSIT_BITS: u64 = 5_000_000;
+/// The channel's deposit, in bits.
+const DEPOSIT_BITS: u128 = 5_000_000;
+const ALICE_START: u128 = 50 * xcr_primitives::BITS_PER_CREDIT;
+const BOB_START: u128 = 10 * xcr_primitives::BITS_PER_CREDIT;
 
-fn bits(n: u64) -> Amount {
+fn bits(n: u128) -> Amount {
     Amount::from_bits(n)
 }
 
@@ -58,19 +60,23 @@ fn addr(seed: &[u8; 32]) -> Address {
     xcr_contracts::keys::account_keypair(seed).address()
 }
 
-fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> u64 {
+fn balance(l: &PersistentLedger, seed: &[u8; 32]) -> u128 {
     l.accounts[&addr(seed)].state.balance.bits()
 }
 
 /// Runs `req` at seal time `now`: `(accepted, message, changed the ledger)`.
 fn run(l: &mut PersistentLedger, req: &NodeRpcRequest, now: u64) -> (bool, String, bool) {
+    let rules = ProtocolRules {
+        min_base_fee_bits: 0,
+        ..crate::test_genesis_rules()
+    };
     let (resp, mutated) = execute_contract_rpc_at(
         &crate::test_chain(),
         req,
         l,
         &mut BTreeMap::new(),
-        &mut 0i64,
-        &crate::test_genesis_rules(),
+        &mut 0i128,
+        &rules,
         now,
     )
     .unwrap();
@@ -84,7 +90,7 @@ fn run(l: &mut PersistentLedger, req: &NodeRpcRequest, now: u64) -> (bool, Strin
 
 /// A ledger where Alice (50 XCR) has opened a 5 XCR channel to Bob (10 XCR) until [`EXPIRY`].
 /// Returns the ledger, its log's path, the channel id and Alice's balance after opening.
-fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
+fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u128) {
     let dir = std::env::temp_dir().join(format!("xcr_subbit_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -112,7 +118,7 @@ fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
             })
             .unwrap();
     }
-    let fee = bits(MIN_BASE_FEE_BITS);
+    let fee = bits(32 * MIN_BASE_FEE_BITS);
     let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
         &crate::test_chain(),
         &ALICE,
@@ -136,7 +142,7 @@ fn open_channel(name: &str) -> (PersistentLedger, PathBuf, Hash32, u64) {
     let (ok, msg, mutated) = run(&mut ledger, &open, T0);
     assert!(ok && mutated, "{msg}");
     let alice = balance(&ledger, &ALICE);
-    assert_eq!(alice, 50_000_000 - DEPOSIT_BITS - MIN_BASE_FEE_BITS);
+    assert_eq!(alice, ALICE_START - DEPOSIT_BITS - fee.bits());
     (ledger, path, channel_id, alice)
 }
 
@@ -150,7 +156,7 @@ fn sub_bit_close(signer: &[u8; 32], channel_id: Hash32, pico: u128) -> NodeRpcRe
     }
 }
 
-fn whole_bit_close(signer: &[u8; 32], channel_id: Hash32, amount_bits: u64) -> NodeRpcRequest {
+fn whole_bit_close(signer: &[u8; 32], channel_id: Hash32, amount_bits: u128) -> NodeRpcRequest {
     let v = PayChanVoucher::sign_tick(&crate::test_chain(), signer, channel_id, bits(amount_bits));
     NodeRpcRequest::ClosePayChannel {
         channel_id,
@@ -168,7 +174,7 @@ fn reclaim(signer: &[u8; 32], channel_id: Hash32) -> NodeRpcRequest {
 
 /// Accounts, the channel's deposit and burned fees together: a close never changes the sum.
 fn accounted(l: &PersistentLedger) -> u128 {
-    l.total_live_accounted_bits() + l.total_burned.bits() as u128
+    l.total_live_accounted_bits() + l.total_burned.bits()
 }
 
 /// Proves CLAIM-SAFE-13.
@@ -184,7 +190,7 @@ fn sub_bit_close_pays_the_rounded_down_amount_and_returns_the_rest_to_the_payer(
     let pico = 1_234_567 * PICO_PER_BIT + 890_123;
     let (ok, msg, mutated) = run(&mut l, &sub_bit_close(&ALICE, cid, pico), EXPIRY);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 10_000_000 + 1_234_567);
+    assert_eq!(balance(&l, &BOB), BOB_START + 1_234_567);
     assert_eq!(balance(&l, &ALICE), alice);
     assert!(!l.pay_channels[&cid].closed);
     assert_eq!(l.pay_channels[&cid].settled_amount, bits(1_234_567));
@@ -196,14 +202,12 @@ fn sub_bit_close_pays_the_rounded_down_amount_and_returns_the_rest_to_the_payer(
     let (ok, msg, mutated) = run(&mut l, &reclaim(&ALICE, cid), reclaim_at);
     assert!(ok && mutated, "{msg}");
     assert_eq!(balance(&l, &ALICE), alice + DEPOSIT_BITS - 1_234_567);
-    let ch = &l.pay_channels[&cid];
-    assert!(ch.closed && ch.deposit.is_zero());
-    assert_eq!(ch.settled_amount, bits(1_234_567));
+    assert!(!l.pay_channels.contains_key(&cid));
     assert_eq!(accounted(&l), total);
 
-    // The voucher again: the channel is closed and nothing moves.
+    // The voucher again: the closed channel was evicted and nothing moves.
     let (ok, msg, mutated) = run(&mut l, &sub_bit_close(&ALICE, cid, pico), reclaim_at + 1);
-    assert!(ok && !mutated && msg.contains("already closed"), "{msg}");
+    assert!(!ok && !mutated && msg.contains("not found"), "{msg}");
     // Nor does a larger one.
     let (_, _, mutated) = run(
         &mut l,
@@ -211,7 +215,7 @@ fn sub_bit_close_pays_the_rounded_down_amount_and_returns_the_rest_to_the_payer(
         reclaim_at + 1,
     );
     assert!(!mutated);
-    assert_eq!(balance(&l, &BOB), 10_000_000 + 1_234_567);
+    assert_eq!(balance(&l, &BOB), BOB_START + 1_234_567);
     assert_eq!(accounted(&l), total);
 
     // Once the closed channel is cleared away, the voucher finds no channel.
@@ -223,7 +227,7 @@ fn sub_bit_close_pays_the_rounded_down_amount_and_returns_the_rest_to_the_payer(
         reclaim_at + 32 * 86_400,
     );
     assert!(!ok && !mutated);
-    assert_eq!(balance(&l, &BOB), 10_000_000 + 1_234_567);
+    assert_eq!(balance(&l, &BOB), BOB_START + 1_234_567);
 }
 
 /// Before expiry a sub-bit close settles like a whole-bit one: the payee is paid the whole bits
@@ -236,7 +240,7 @@ fn sub_bit_close_before_expiry_settles_and_keeps_the_rest_in_the_channel() {
     let first = 1_000_000 * PICO_PER_BIT + 999_999;
     let (ok, msg, mutated) = run(&mut l, &sub_bit_close(&ALICE, cid, first), T0 + 10);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 11_000_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 1_000_000);
     assert_eq!(balance(&l, &ALICE), alice, "nothing back before expiry");
     let ch = l.pay_channels[&cid].clone();
     assert!(!ch.closed);
@@ -253,7 +257,7 @@ fn sub_bit_close_before_expiry_settles_and_keeps_the_rest_in_the_channel() {
     let second = 2_500_000 * PICO_PER_BIT + 1;
     let (ok, msg, mutated) = run(&mut l, &sub_bit_close(&ALICE, cid, second), T0 + 30);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 12_500_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 2_500_000);
 
     // At expiry the same voucher pays nothing more, so it closes nothing (anyone could send
     // it to cut off a newer one). After the grace period the payer's signed reclaim returns
@@ -266,9 +270,9 @@ fn sub_bit_close_before_expiry_settles_and_keeps_the_rest_in_the_channel() {
         paychan_reclaim_opens_at(EXPIRY),
     );
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 12_500_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 2_500_000);
     assert_eq!(balance(&l, &ALICE), alice + DEPOSIT_BITS - 2_500_000);
-    assert!(l.pay_channels[&cid].closed);
+    assert!(!l.pay_channels.contains_key(&cid));
     assert_eq!(accounted(&l), total);
 }
 
@@ -281,11 +285,9 @@ fn a_sub_bit_voucher_above_the_deposit_is_capped_at_the_deposit() {
     let over = 9_000_000 * PICO_PER_BIT + 5;
     let (ok, msg, mutated) = run(&mut l, &sub_bit_close(&ALICE, cid, over), T0 + 10);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 10_000_000 + DEPOSIT_BITS);
+    assert_eq!(balance(&l, &BOB), BOB_START + DEPOSIT_BITS);
     assert_eq!(balance(&l, &ALICE), alice);
-    let ch = &l.pay_channels[&cid];
-    assert!(ch.closed && ch.deposit.is_zero());
-    assert_eq!(ch.settled_amount, bits(DEPOSIT_BITS));
+    assert!(!l.pay_channels.contains_key(&cid));
     assert_eq!(accounted(&l), total);
 
     // After part of the channel has been paid out, the cap is still everything the channel
@@ -301,9 +303,9 @@ fn a_sub_bit_voucher_above_the_deposit_is_capped_at_the_deposit() {
     );
     let (ok, msg, mutated) = run(&mut l, &sub_bit_close(&ALICE, cid, u128::MAX), T0 + 2);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 10_000_000 + DEPOSIT_BITS);
+    assert_eq!(balance(&l, &BOB), BOB_START + DEPOSIT_BITS);
     assert_eq!(balance(&l, &ALICE), alice);
-    assert!(l.pay_channels[&cid].closed);
+    assert!(!l.pay_channels.contains_key(&cid));
 }
 
 #[test]
@@ -374,7 +376,7 @@ fn a_forged_misplaced_or_worthless_sub_bit_voucher_is_refused() {
 
     assert_eq!(l.state_merkle_root(), root);
     assert_eq!(balance(&l, &ALICE), alice);
-    assert_eq!(balance(&l, &BOB), 10_000_000);
+    assert_eq!(balance(&l, &BOB), BOB_START);
 
     // Only the payer's signed reclaim, after the grace period, returns the deposit.
     let (ok, msg, mutated) = run(
@@ -383,7 +385,7 @@ fn a_forged_misplaced_or_worthless_sub_bit_voucher_is_refused() {
         paychan_reclaim_opens_at(EXPIRY),
     );
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 10_000_000);
+    assert_eq!(balance(&l, &BOB), BOB_START);
     assert_eq!(balance(&l, &ALICE), alice + DEPOSIT_BITS);
 }
 
@@ -406,7 +408,7 @@ fn whole_bit_close_is_unchanged_and_counts_on_the_same_total() {
     assert!(!ok && !mutated && msg.contains("stale"), "{msg}");
     let (ok, msg, mutated) = run(&mut l, &whole_bit_close(&ALICE, cid, 1_750_000), T0 + 3);
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 11_750_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 1_750_000);
     // A whole-bit voucher above the deposit is still refused outright, not capped.
     let (ok, msg, mutated) = run(
         &mut l,
@@ -421,7 +423,7 @@ fn whole_bit_close_is_unchanged_and_counts_on_the_same_total() {
         T0 + 5,
     );
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 12_000_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 2_000_000);
     assert_eq!(balance(&l, &ALICE), alice);
 
     // Nobody may close the channel with no voucher, before expiry or after; the payer's
@@ -441,7 +443,7 @@ fn whole_bit_close_is_unchanged_and_counts_on_the_same_total() {
         paychan_reclaim_opens_at(EXPIRY),
     );
     assert!(ok && mutated, "{msg}");
-    assert_eq!(balance(&l, &BOB), 12_000_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 2_000_000);
     assert_eq!(balance(&l, &ALICE), alice + DEPOSIT_BITS - 2_000_000);
     assert_eq!(accounted(&l), total);
 
@@ -451,7 +453,7 @@ fn whole_bit_close_is_unchanged_and_counts_on_the_same_total() {
     let (ok, msg, mutated) = run(&mut l, &whole_bit_close(&ALICE, cid, 1_250_000), EXPIRY);
     assert!(ok && mutated, "{msg}");
     assert!(msg.contains("PayChan settled"), "{msg}");
-    assert_eq!(balance(&l, &BOB), 11_250_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 1_250_000);
     assert_eq!(balance(&l, &ALICE), alice);
     assert!(!l.pay_channels[&cid].closed);
     let (ok, msg, mutated) = run(
@@ -536,16 +538,16 @@ fn after_expiry_the_payee_voucher_wins_until_the_payer_signs_a_reclaim() {
     let (ok, msg, mutated) = run(&mut l, &whole_bit_close(&ALICE, cid, 3_000_000), opens - 1);
     assert!(ok && mutated, "{msg}");
     assert!(!l.pay_channels[&cid].closed);
-    assert_eq!(balance(&l, &BOB), 13_000_000);
+    assert_eq!(balance(&l, &BOB), BOB_START + 3_000_000);
     assert_eq!(balance(&l, &ALICE), alice);
     // After the grace window, the payer's reclaim closes the channel and returns the remaining 2 XCR.
     let (ok, msg, mutated) = run(&mut l, &reclaim(&ALICE, cid), opens);
     assert!(ok && mutated, "{msg}");
-    assert!(l.pay_channels[&cid].closed);
+    assert!(!l.pay_channels.contains_key(&cid));
     assert_eq!(balance(&l, &ALICE), alice + DEPOSIT_BITS - 3_000_000);
     // A second reclaim moves nothing.
     let (ok, _, mutated) = run(&mut l, &reclaim(&ALICE, cid), opens + 1);
-    assert!(ok && !mutated);
+    assert!(!ok && !mutated);
     assert_eq!(accounted(&l), total);
 
     // On a second channel the payee never closes: the payer's reclaim after the grace period
@@ -555,7 +557,7 @@ fn after_expiry_the_payee_voucher_wins_until_the_payer_signs_a_reclaim() {
     assert!(ok && mutated, "{msg}");
     assert_eq!(balance(&l2, &ALICE), alice2 + DEPOSIT_BITS);
     let (ok, _, mutated) = run(&mut l2, &reclaim(&ALICE, cid2), opens + 1);
-    assert!(ok && !mutated);
+    assert!(!ok && !mutated);
     let root = l2.state_merkle_root();
     drop(l2);
     assert_eq!(

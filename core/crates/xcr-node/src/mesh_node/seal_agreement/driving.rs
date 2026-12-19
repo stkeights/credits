@@ -34,6 +34,11 @@
 
 //! Moving the vote along: starting a round, running what the engine asks for, and applying the
 //! seal the committee decided.
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CONSENSUS-FROZEN]`: Pure canonical seal-apply order and committee-weighted median-time-past
+//!   updates delegate to `xcr_epoch_kernel::seal_apply_plan`; this module retains live seal-round
+//!   timers, gossip orchestration, and local WAL/storage lifecycle.
 
 use super::*;
 
@@ -82,12 +87,16 @@ impl NodeState {
         }
 
         // Replay any signed leader proposal that arrived before this validator's seal window
-        // opened or for a round this validator just entered (`NODE-02`):
+        // opened, for a round this validator just entered, or while awaiting missing `EdgeRelay`
+        // receipt bundles (`NODE-02`, `Boundary Audit P0.3`):
         if let Some((src, deferred_msg)) = self.seal.round.as_mut().and_then(|round| {
-            round
-                .started
-                .then(|| round.deferred_proposals.remove(&round.engine.round()))
-                .flatten()
+            let target_round = round
+                .certificate
+                .as_ref()
+                .map(|c| c.round)
+                .filter(|r| round.deferred_proposals.contains_key(r))
+                .or_else(|| round.started.then(|| round.engine.round()));
+            target_round.and_then(|r| round.deferred_proposals.remove(&r))
         }) {
             self.on_seal_proposal(src, deferred_msg)?;
             if self.seal.round.is_none() {
@@ -107,16 +116,15 @@ impl NodeState {
                 }
             });
         }
-        // While datagrams are still unread, the round has not failed: those packets may be
-        // the votes. The wait stops after one hybrid check per member, so a full socket
-        // cannot hold a silent proposer in place forever.
-        let members_now = self.seal_committee_len().max(1) as u64;
-        let backlog_cap = Duration::from_millis(members_now.saturating_mul(2_000).min(45_000));
+        // H-2: Round timeouts must NEVER be starved for 45 seconds by continuous inbound UDP spam!
+        // `NodeState::step` already drains up to a bounded batch of pending datagrams before
+        // calling `maintenance()` -> `drive_seal()`; cap any single backlog hold to 150 ms.
+        const MAX_ROUND_TIMEOUT_BACKLOG_HOLD: Duration = Duration::from_millis(150);
         let pending = !due.is_empty() && self.endpoint.has_pending_datagram();
         let within_cap = self.seal.round.as_ref().is_some_and(|round| {
-            round
-                .timeout_hold_until
-                .is_none_or(|started| now.saturating_duration_since(started) < backlog_cap)
+            round.timeout_hold_until.is_none_or(|started| {
+                now.saturating_duration_since(started) < MAX_ROUND_TIMEOUT_BACKLOG_HOLD
+            })
         });
         if pending && within_cap {
             if let Some(round) = self.seal.round.as_mut() {
@@ -252,12 +260,7 @@ impl NodeState {
                     }
                     None => {
                         for message in &messages {
-                            broadcast_encrypted(
-                                &mut self.endpoint,
-                                &mut self.sessions,
-                                None,
-                                message,
-                            );
+                            self.broadcast_to_committee(None, message);
                         }
                     }
                 }
@@ -282,14 +285,11 @@ impl NodeState {
         self.seal_committee_len() > SEAL_DIRECT_MESH && self.sessions.len() > SEAL_DIRECT_MESH
     }
 
-    /// Peers that should hear `msg` from this node now, excluding `exclude`.
+    /// Peers that should hear `msg` from this node now, excluding `exclude`. Prefers active
+    /// committee sessions (`C-2`), falling back to bounded eager mesh only when no committee
+    /// session is mapped.
     fn seal_relay_targets(&mut self, exclude: Option<SocketAddr>) -> Vec<SocketAddr> {
-        let mut peers: Vec<SocketAddr> = self
-            .sessions
-            .keys()
-            .copied()
-            .filter(|addr| Some(*addr) != exclude)
-            .collect();
+        let mut peers = self.committee_or_mesh_targets(exclude);
         if peers.len() <= SEAL_DIRECT_MESH {
             return peers;
         }
@@ -309,12 +309,11 @@ impl NodeState {
             .collect()
     }
 
-    /// Passes a seal proposal or vote on. A small mesh sends it to every other peer. A wide
-    /// mesh sends it to the next window of peers, so the copies do not crowd out the votes
-    /// this node has already checked.
+    /// Passes a seal proposal or vote on strictly to active committee sessions (`C-2`),
+    /// windowing relays on wide committees so copies never flood non-committee peers.
     pub(super) fn relay_seal(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
         if !self.seal_mesh_is_wide() {
-            broadcast_encrypted(&mut self.endpoint, &mut self.sessions, exclude, msg);
+            self.broadcast_to_committee(exclude, msg);
             return;
         }
         for addr in self.seal_relay_targets(exclude) {
@@ -410,7 +409,6 @@ impl NodeState {
             &self.last_seal_shares,
         );
         self.share_dag.set_baseline_difficulty_q8(next_bounded_q8);
-        self.after_seal_pool_spends(epoch)?;
         self.ledger.commit_group()?;
         self.seal_chain.append(link, &self.validator_bundles)?;
         tidy_ledger_after_seal(&mut self.ledger, epoch, time_unix);
@@ -462,63 +460,14 @@ impl NodeState {
         // CLAIM-SAFE-10b: Derive committee-weighted median-time-past directly from all signed
         // validator clock samples in the certified seal's precommits.
         let interval_ms = seal_agreement::epoch_interval_ms(self.cfg.epoch_interval);
-        let floor_secs = xcr_epoch_kernel::seal::seal_time_floor_secs(interval_ms);
-        let cap_secs = xcr_epoch_kernel::seal::seal_time_cap_secs(interval_ms);
-        let mut updated_from_cert = false;
-        if let (SealProof::Certified(cert), Some(sealing_comm)) =
-            (&link_proof, sealing_committee.as_ref())
-        {
-            let samples: Vec<xcr_consensus::bft_median_clock::ValidatorTimeSample> = cert
-                .precommits
-                .iter()
-                .filter_map(|p| {
-                    let reported_unix = p.reported_unix?;
-                    let member = sealing_comm.get_member(&p.validator)?;
-                    Some(xcr_consensus::bft_median_clock::ValidatorTimeSample {
-                        validator: p.validator,
-                        weight: member.weight,
-                        reported_unix,
-                    })
-                })
-                .collect();
-            if !samples.is_empty() {
-                if self.consensus_clock.current_mtp_unix == 0 {
-                    if let Some(raw_mtp) = xcr_consensus::bft_median_clock::weighted_median_unix(
-                        &samples,
-                        u128::from(sealing_comm.quorum_threshold()),
-                    ) {
-                        self.consensus_clock = xcr_consensus::bft_median_clock::ConsensusClock {
-                            current_mtp_unix: raw_mtp,
-                            last_epoch: epoch,
-                        };
-                        self.seal.prev_cert_mtp_unix = Some(raw_mtp);
-                        updated_from_cert = true;
-                    }
-                } else if let Some(mtp) = self.consensus_clock.advance_from_quorum_bounded(
-                    epoch,
-                    &samples,
-                    u128::from(sealing_comm.quorum_threshold()),
-                    floor_secs,
-                    cap_secs,
-                ) {
-                    self.seal.prev_cert_mtp_unix = Some(mtp);
-                    updated_from_cert = true;
-                }
-            }
-        }
-        if !updated_from_cert {
-            self.seal.prev_cert_mtp_unix = None;
-            if self.consensus_clock.current_mtp_unix == 0 {
-                self.consensus_clock = xcr_consensus::bft_median_clock::ConsensusClock {
-                    current_mtp_unix: time_unix,
-                    last_epoch: epoch,
-                };
-            } else {
-                self.consensus_clock.current_mtp_unix =
-                    self.consensus_clock.current_mtp_unix.max(time_unix);
-                self.consensus_clock.last_epoch = epoch;
-            }
-        }
+        self.seal.prev_cert_mtp_unix = xcr_epoch_kernel::seal_apply_plan::advance_consensus_clock(
+            &mut self.consensus_clock,
+            epoch,
+            time_unix,
+            &link_proof,
+            sealing_committee.as_ref(),
+            interval_ms,
+        );
         // The seal opened an epoch and may have created or funded Accounts: certified payments
         // that waited for either can be applied now.
         self.commit_tracker

@@ -158,17 +158,17 @@ fn epoch_state_line(dir: &Path) -> Result<String, String> {
 fn fast_pay_line(dir: &Path) -> Result<String, String> {
     let ledger = PersistentLedger::open(dir.join("fast.wal")).map_err(|e| e.to_string())?;
     let chain = NetworkProfile::LocalDevnet.chain_domain();
-    let vault = Transaction {
-        id: Hash32([1; 32]),
-        kind: TransactionKind::VaultQueueWithdrawal {
+    let vault = Transaction::new(
+        Hash32([1; 32]),
+        TransactionKind::VaultQueueWithdrawal {
             vault_owner: Address::from_bytes([2; 32]),
             destination: Address::from_bytes([3; 32]),
             amount: Amount::from_bits(1),
             fee: Amount::from_bits(1),
             nonce: 0,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     let mut locks = BTreeMap::new();
     let not_fast = validate_fast_transfer_state(
         &chain,
@@ -185,9 +185,9 @@ fn fast_pay_line(dir: &Path) -> Result<String, String> {
         None,
     );
     let commitment = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&[4; 32]]);
-    let fast = Transaction {
-        id: Hash32([5; 32]),
-        kind: TransactionKind::FastTransfer {
+    let fast = Transaction::new(
+        Hash32([5; 32]),
+        TransactionKind::FastTransfer {
             from: Address::from_bytes([6; 32]),
             to_stealth: Address::from_bytes([7; 32]),
             stealth_view_tag: 1,
@@ -197,8 +197,8 @@ fn fast_pay_line(dir: &Path) -> Result<String, String> {
             commitment,
             innocence_nullifier: None,
         },
-        signature_bytes: Vec::new(),
-    };
+        Vec::new(),
+    );
     let unknown = validate_fast_transfer_state(
         &chain,
         &fast,

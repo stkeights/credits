@@ -115,13 +115,29 @@ pub(crate) fn keystore_io_err(e: KeystoreError) -> io::Error {
 /// ([`migrate_wallet_file`]), so every wallet the apps hold looks the same on disk. A file a
 /// newer version wrote is refused and left as it is.
 pub fn unlock_and_pair(path: &Path, passphrase: &str) -> io::Result<OpenedWallet> {
-    let raw = read_wallet_file(path)?;
-    let (opened, converted) = open_and_pair(&raw, passphrase).map_err(keystore_io_err)?;
-    match converted {
-        Some(file) => migrate_wallet_file(path, &raw, &file)?,
-        None if !keystore_needs_upgrade(&raw) => forget_migration_backups(path),
-        None => {}
-    }
+    let mut raw = read_wallet_file(path)?;
+    let res = open_and_pair(&raw, passphrase).map_err(keystore_io_err);
+    let (opened, converted) = match res {
+        Ok(pair) => pair,
+        Err(e) => {
+            xcr_sdk::zeroize_vec(&mut raw);
+            return Err(e);
+        }
+    };
+    let write_res = match converted {
+        Some(mut file) => {
+            let r = migrate_wallet_file(path, &raw, &file);
+            xcr_sdk::zeroize_bytes(&mut file);
+            r
+        }
+        None if !keystore_needs_upgrade(&raw) => {
+            forget_migration_backups(path);
+            Ok(())
+        }
+        None => Ok(()),
+    };
+    xcr_sdk::zeroize_vec(&mut raw);
+    write_res?;
     Ok(opened)
 }
 
@@ -142,31 +158,62 @@ pub fn set_duress_pin(
     pin: &str,
     decoy_words: Option<&str>,
 ) -> Result<[u8; 32], String> {
-    let raw = read_for_duress(path)?;
-    let raw = if is_paired_wallet_bytes(&raw) {
-        raw
+    let mut raw_orig = read_for_duress(path)?;
+    let mut raw = if is_paired_wallet_bytes(&raw_orig) {
+        std::mem::take(&mut raw_orig)
     } else {
-        let (_, converted) =
-            open_and_pair(&raw, password).map_err(|_| DuressError::WrongPassword.to_string())?;
-        converted
-            .ok_or("Protect this wallet with a password before adding a duress PIN.")?
-            .to_vec()
+        let converted = open_and_pair(&raw_orig, password)
+            .map_err(|_| DuressError::WrongPassword.to_string())
+            .and_then(|(_, c)| {
+                c.ok_or_else(|| {
+                    "Protect this wallet with a password before adding a duress PIN.".to_owned()
+                })
+            });
+        xcr_sdk::zeroize_vec(&mut raw_orig);
+        let mut c = converted?;
+        let vec = c.to_vec();
+        xcr_sdk::zeroize_bytes(&mut c);
+        vec
     };
-    let decoy = match decoy_words.map(str::trim).filter(|w| !w.is_empty()) {
-        Some(w) => decode_mnemonic_24(w).map_err(|e| format!("Decoy recovery words: {e}"))?,
+    let mut decoy = match decoy_words.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => match decode_mnemonic_24(w) {
+            Ok(s) => s,
+            Err(e) => {
+                xcr_sdk::zeroize_vec(&mut raw);
+                return Err(format!("Decoy recovery words: {e}"));
+            }
+        },
         None => xcr_sdk::new_master_seed(),
     };
-    let file = set_decoy(&raw, password, &decoy, pin).map_err(|e| e.to_string())?;
-    write_wallet_file(path, &file).map_err(|e| format!("Couldn't save the wallet: {e}"))?;
+    let file_res = set_decoy(&raw, password, &decoy, pin).map_err(|e| e.to_string());
+    xcr_sdk::zeroize_vec(&mut raw);
+    let mut file = match file_res {
+        Ok(f) => f,
+        Err(e) => {
+            xcr_sdk::zeroize_bytes(&mut decoy);
+            return Err(e);
+        }
+    };
+    let write_res =
+        write_wallet_file(path, &file).map_err(|e| format!("Couldn't save the wallet: {e}"));
+    xcr_sdk::zeroize_bytes(&mut file);
+    if let Err(e) = write_res {
+        xcr_sdk::zeroize_bytes(&mut decoy);
+        return Err(e);
+    }
     Ok(decoy)
 }
 
 /// Removes the duress PIN: the decoy's slot becomes random bytes again. The decoy wallet itself
 /// still exists on the network; its recovery words still open it.
 pub fn remove_duress_pin(path: &Path, password: &str) -> Result<(), String> {
-    let raw = read_for_duress(path)?;
-    let file = clear_decoy(&raw, password).map_err(|e| e.to_string())?;
-    write_wallet_file(path, &file).map_err(|e| format!("Couldn't save the wallet: {e}"))
+    let mut raw = read_for_duress(path)?;
+    let file_res = clear_decoy(&raw, password).map_err(|e| e.to_string());
+    xcr_sdk::zeroize_vec(&mut raw);
+    let mut file = file_res?;
+    let res = write_wallet_file(path, &file).map_err(|e| format!("Couldn't save the wallet: {e}"));
+    xcr_sdk::zeroize_bytes(&mut file);
+    res
 }
 
 /// The folder a decoy session uses for everything it would otherwise write to the app's data
@@ -223,8 +270,11 @@ mod tests {
         assert_eq!(o.seed.as_bytes(), &main);
         assert!(is_paired_wallet_bytes(&fs::read(&path).unwrap()));
 
-        let decoy = set_duress_pin(&path, "hunter22", "2580", None).unwrap();
-        let d = unlock_and_pair(&path, "2580").unwrap();
+        // Short 4-char PIN is refused per `MIN_DURESS_PIN_LEN = 8`.
+        assert!(set_duress_pin(&path, "hunter22", "2580", None).is_err());
+
+        let decoy = set_duress_pin(&path, "hunter22", "25809999", None).unwrap();
+        let d = unlock_and_pair(&path, "25809999").unwrap();
         assert!(d.role.is_decoy());
         assert_eq!(d.seed.as_bytes(), &decoy);
         assert_eq!(
@@ -232,18 +282,18 @@ mod tests {
             xcr_sdk::SlotRole::Guarded
         );
         // The decoy can't remove the duress PIN.
-        assert!(remove_duress_pin(&path, "2580").is_err());
+        assert!(remove_duress_pin(&path, "25809999").is_err());
 
         // Restoring a known decoy from its words.
         let words = encode_mnemonic_24(&decoy);
         assert_eq!(
-            set_duress_pin(&path, "hunter22", "1470", Some(&words)).unwrap(),
+            set_duress_pin(&path, "hunter22", "14709999", Some(&words)).unwrap(),
             decoy
         );
-        assert!(unlock_and_pair(&path, "2580").is_err());
+        assert!(unlock_and_pair(&path, "25809999").is_err());
 
         remove_duress_pin(&path, "hunter22").unwrap();
-        assert!(unlock_and_pair(&path, "1470").is_err());
+        assert!(unlock_and_pair(&path, "14709999").is_err());
         assert_eq!(
             unlock_and_pair(&path, "hunter22").unwrap().role,
             xcr_sdk::SlotRole::Alone

@@ -146,20 +146,34 @@ impl NodeState {
             return;
         };
         let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return;
+        }
         self.genesis_proof_served
             .retain(|_, at| now.saturating_duration_since(*at) < GENESIS_PROOF_SERVE_INTERVAL);
         if self.genesis_proof_served.contains_key(&src) {
             return;
         }
+        let reply = P2pMessage::AnnounceGenesisProof {
+            headers: unlock.proof.headers.clone(),
+        };
+        if !self
+            .p2p_request_budget
+            .allow_response_bytes(src, reply.encoded_size_hint(), false, now)
+        {
+            return;
+        }
+        if self.genesis_proof_served.len() >= MAX_ESTABLISHED_SESSIONS
+            && let Some(oldest) = self
+                .genesis_proof_served
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(&k, _)| k)
+        {
+            self.genesis_proof_served.remove(&oldest);
+        }
         self.genesis_proof_served.insert(src, now);
-        let _ = send_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
-            src,
-            &P2pMessage::AnnounceGenesisProof {
-                headers: unlock.proof.headers.clone(),
-            },
-        );
+        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
     }
 
     /// While in standby after the genesis time, asks one peer at a time, in turn, for the
@@ -191,49 +205,6 @@ impl NodeState {
         );
     }
 
-    /// Retired: a bare Bitcoin block hash proves nothing, so it never unlocks `Epoch 0` on any
-    /// network. Only a header chain does (`on_announce_genesis_proof`).
-    pub(super) fn on_announce_genesis_beacon(
-        &mut self,
-        _src: SocketAddr,
-        _msg: P2pMessage,
-    ) -> io::Result<Flow> {
-        Ok(Flow::Continue)
-    }
-
-    /// `UnlockMainnetGenesis` carries a bare Bitcoin block hash, which proves nothing. It is
-    /// answered, and always refused, on every network; `Epoch 0` is unlocked only by
-    /// `UnlockGenesisWithHeaders`.
-    pub(super) fn rpc_unlock_mainnet_genesis(
-        &mut self,
-        src: SocketAddr,
-        admin_verified: bool,
-        _req: NodeRpcRequest,
-    ) -> io::Result<Flow> {
-        if !src.ip().is_loopback() || !admin_verified {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
-                src,
-                &NodeRpcResponse::Error(
-                    "UnlockMainnetGenesis requires loopback and valid admin.cookie".to_owned(),
-                ),
-            );
-            return Ok(Flow::Continue);
-        }
-        let _ = send_rpc_reply(
-            &mut self.endpoint,
-            src,
-            &NodeRpcResponse::GenesisUnlocked {
-                unlocked: false,
-                active_epoch: self.active_epoch,
-                epoch0_seed: self.active_epoch_seed,
-                message: "a Bitcoin block hash alone cannot unlock Epoch 0; Mainnet requires the Bitcoin header chain from the pinned checkpoint (unlock-genesis-headers)"
-                    .to_owned(),
-            },
-        );
-        Ok(Flow::Continue)
-    }
-
     pub(super) fn rpc_unlock_genesis_with_headers(
         &mut self,
         src: SocketAddr,
@@ -243,9 +214,8 @@ impl NodeState {
         let NodeRpcRequest::UnlockGenesisWithHeaders { headers } = req else {
             unreachable!("dispatched by message type")
         };
-        if !src.ip().is_loopback() || !admin_verified {
-            let _ = send_rpc_reply(
-                &mut self.endpoint,
+        if !self.endpoint.admin_received_on_loopback(src) || !admin_verified {
+            let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::Error(
                     "UnlockGenesisWithHeaders requires loopback and valid admin.cookie".to_owned(),
@@ -275,16 +245,13 @@ impl NodeState {
                 ),
                 Err(why) => (false, why.to_owned()),
             };
-        let _ = send_rpc_reply(
-            &mut self.endpoint,
-            src,
-            &NodeRpcResponse::GenesisUnlocked {
-                unlocked,
-                active_epoch: self.active_epoch,
-                epoch0_seed: self.active_epoch_seed,
-                message,
-            },
-        );
+        let resp = NodeRpcResponse::GenesisUnlocked {
+            unlocked,
+            active_epoch: self.active_epoch,
+            epoch0_seed: self.active_epoch_seed,
+            message,
+        };
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
         Ok(Flow::Continue)
     }
 }
