@@ -38,6 +38,11 @@
 // a file with two of them, or with one whose value is not a licence name.
 // SPDX-License-Identifier: Apache-2.0
 
+// POST-LAUNCH CHANGE IMPACT: [CUSTODY-STORAGE-FROZEN] (once deployed)
+// Currently unaudited and undeployed; once deployed on EVM chains, the SHA-256 HTLC preimage
+// check, `_escrowId` derivation, public ABI, and L2 timelock staggers are immutable on-chain.
+// See xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md.
+
 // The compiler is pinned to the exact version the tests compile it with (package.json,
 // EVM version `cancun`), so every chain gets the same runtime bytecode from the same source.
 pragma solidity 0.8.38;
