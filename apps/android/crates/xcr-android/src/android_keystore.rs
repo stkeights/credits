@@ -72,6 +72,13 @@
 //! code. It needs a small Kotlin/Java shim (a `GameActivity`, or a dex built with Gradle) that
 //! calls back into Rust; `biometric()` returns `None` until then. The system confirm-credential
 //! screen above offers the phone's biometric itself where Android supports it (Android 10+).
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing Android Keystore key aliases (`credits-secure-store-v2` / `credits-secure-store`),
+//! AES-256-GCM wrapped-file layout, or migration logic locks existing local Android installs
+//! (24-word recovery phrase restore still works).
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

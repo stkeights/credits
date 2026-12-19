@@ -45,6 +45,12 @@
 //!
 //! Keychain reads block until the user answers the prompt, so the wallet calls this only from
 //! its worker thread.
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing the iOS Keychain `SERVICE` (`org.credits.mobile`), account names, or item-class
+//! attributes locks existing local iOS installs (24-word recovery phrase restore still works).
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::ffi::{c_ulong, c_void};
 use std::ptr;

@@ -45,6 +45,12 @@
 //! - **Biometric unlock.** When turned on, the seed is stored a second time under biometric
 //!   access control. Reading it shows the system Face ID / fingerprint prompt; if the enrolled
 //!   biometrics change, the OS deletes it and the passcode is needed again.
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Changing the device passphrase wrapper (`wallet_passphrase`), secure-store slot names, or
+//! key-wrapping conventions locks existing local device installs (24-word recovery phrase
+//! restore still works). See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
