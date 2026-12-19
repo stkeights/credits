@@ -34,37 +34,29 @@
 
 //! Files kept encrypted under the wallet's master seed: ChaCha20-Poly1305 with a key derived
 //! for one kind of file, so a file of one kind never opens as another.
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Zero L1 fork impact, but changing this AEAD envelope layout, domain-separated key/nonce
+//! derivation, or magic AAD strands users' encrypted multichain history and state files.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::domain_hash;
+use xcr_crypto::multichain_hd::{
+    SealedRecordKind, open_multichain_record, seal_multichain_record,
+};
 use zeroize::Zeroize;
 
 /// One kind of sealed file.
-pub(crate) struct Kind {
-    /// The first eight bytes of the file, also bound into the encryption.
-    pub magic: [u8; 8],
-    pub key_domain: &'static str,
-    pub nonce_domain: &'static str,
-}
+pub(crate) type Kind = SealedRecordKind;
 
 /// Encrypts `data`. The nonce is derived from the key and the contents, so equal contents give
 /// equal files and a nonce is never used for two different plaintexts.
 pub(crate) fn seal(kind: &Kind, master_seed: &[u8; 32], mut data: Vec<u8>) -> Vec<u8> {
-    let mut key = domain_hash(kind.key_domain, &[master_seed]).0;
-    let nonce_hash = domain_hash(kind.nonce_domain, &[&key, &data]).0;
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&nonce_hash[..12]);
-    let tag = seal_in_place(&key, &nonce, &kind.magic, &mut data);
-    key.zeroize();
-    let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
-    out.extend_from_slice(&kind.magic);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&data);
-    out.extend_from_slice(&tag);
+    let out = seal_multichain_record(kind, master_seed, &data);
     data.zeroize();
     out
 }
@@ -72,20 +64,7 @@ pub(crate) fn seal(kind: &Kind, master_seed: &[u8; 32], mut data: Vec<u8>) -> Ve
 /// Decrypts a file made by [`seal`]. `None` if it is another kind of file, is damaged, or
 /// belongs to another wallet.
 pub(crate) fn open(kind: &Kind, master_seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 8 + 12 + 16 || raw[..8] != kind.magic {
-        return None;
-    }
-    let nonce: [u8; 12] = raw[8..20].try_into().expect("12 bytes");
-    let tag: [u8; 16] = raw[raw.len() - 16..].try_into().expect("16 bytes");
-    let mut data = raw[20..raw.len() - 16].to_vec();
-    let mut key = domain_hash(kind.key_domain, &[master_seed]).0;
-    let ok = open_in_place(&key, &nonce, &kind.magic, &mut data, &tag);
-    key.zeroize();
-    if !ok {
-        data.zeroize();
-        return None;
-    }
-    Some(data)
+    open_multichain_record(kind, master_seed, raw)
 }
 
 /// Replaces the file at `path` in one step, so a crash cannot leave half a file.

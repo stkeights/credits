@@ -39,253 +39,52 @@
 //! BIP-39 phrase, so there is no PBKDF2 step: the master seed is the seed both schemes start
 //! from. Other wallets therefore cannot restore these keys from the words alone, which is why
 //! the app can export every external key in the format each chain's own wallets import.
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Zero L1 fork impact, but changing BIP-32/SLIP-0010 HMAC keys or derivation mechanics strands
+//! users' external-chain funds derived from their Credits recovery phrase.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
-use k256::elliptic_curve::PrimeField;
-use k256::elliptic_curve::sec1::ToSec1Point;
-use k256::{NonZeroScalar, PublicKey, Scalar};
-use zeroize::{Zeroize, ZeroizeOnDrop};
-
-use crate::base58;
-use crate::hash::{hash160, hmac_sha512};
-
-/// Marks a path step as hardened.
-pub const HARDENED: u32 = 0x8000_0000;
-
-/// A hardened path step, written `n'`.
-pub const fn h(n: u32) -> u32 {
-    n | HARDENED
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HdError {
-    /// The derived key is not a valid secp256k1 scalar. BIP-32 says to move to the next index;
-    /// the chance is below one in 2^127.
-    InvalidKey,
-    /// SLIP-0010 Ed25519 has hardened children only.
-    #[cfg(any(feature = "solana", feature = "xrpl"))]
-    NotHardened,
-    /// More than 255 steps.
-    TooDeep,
-}
-
-/// The HMAC-SHA512 key of BIP-32 master key generation (secp256k1). Frozen.
-pub const BIP32_HMAC_KEY: &[u8] = b"Bitcoin seed";
-/// The HMAC-SHA512 key of SLIP-0010 master key generation for Ed25519. Frozen.
 #[cfg(any(feature = "solana", feature = "xrpl"))]
-pub const SLIP10_ED25519_HMAC_KEY: &[u8] = b"ed25519 seed";
-
-/// A BIP-32 extended private key. Wiped when dropped.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct ExtendedKey {
-    key: [u8; 32],
-    chain_code: [u8; 32],
-    depth: u8,
-    parent_fingerprint: [u8; 4],
-    child_number: u32,
-}
-
-impl ExtendedKey {
-    /// The root key for `seed` (BIP-32 "master key generation").
-    pub fn master(seed: &[u8]) -> Result<Self, HdError> {
-        let mut i = hmac_sha512(BIP32_HMAC_KEY, seed);
-        let mut key = [0u8; 32];
-        let mut chain_code = [0u8; 32];
-        key.copy_from_slice(&i[..32]);
-        chain_code.copy_from_slice(&i[32..]);
-        i.zeroize();
-        let ok = scalar(&key).is_some();
-        let out = Self {
-            key,
-            chain_code,
-            depth: 0,
-            parent_fingerprint: [0; 4],
-            child_number: 0,
-        };
-        // The arrays are `Copy`: wipe the stack copies the struct was built from.
-        key.zeroize();
-        chain_code.zeroize();
-        if ok {
-            Ok(out)
-        } else {
-            Err(HdError::InvalidKey)
-        }
-    }
-
-    /// The child at `index`; hardened when [`HARDENED`] is set.
-    pub fn child(&self, index: u32) -> Result<Self, HdError> {
-        let mut parent = scalar(&self.key).ok_or(HdError::InvalidKey)?;
-        let public = compressed_public(&parent);
-        let mut data = Vec::with_capacity(37);
-        if index & HARDENED != 0 {
-            data.push(0);
-            data.extend_from_slice(&self.key);
-        } else {
-            data.extend_from_slice(&public);
-        }
-        data.extend_from_slice(&index.to_be_bytes());
-        let mut i = hmac_sha512(&self.chain_code, &data);
-        data.zeroize();
-
-        let mut il = [0u8; 32];
-        il.copy_from_slice(&i[..32]);
-        let mut chain_code = [0u8; 32];
-        chain_code.copy_from_slice(&i[32..]);
-        i.zeroize();
-
-        // A tweak at or above the curve order, or a zero child key, is invalid.
-        let tweak: Option<Scalar> = Scalar::from_repr(il.into()).into();
-        il.zeroize();
-        let Some(mut tweak) = tweak else {
-            parent.zeroize();
-            chain_code.zeroize();
-            return Err(HdError::InvalidKey);
-        };
-        let mut sum = tweak + *parent;
-        tweak.zeroize();
-        parent.zeroize();
-        let child: Option<NonZeroScalar> = NonZeroScalar::new(sum).into();
-        sum.zeroize();
-        let Some(mut child) = child else {
-            chain_code.zeroize();
-            return Err(HdError::InvalidKey);
-        };
-        let mut key: [u8; 32] = child.to_bytes().into();
-        child.zeroize();
-
-        let mut fingerprint = [0u8; 4];
-        fingerprint.copy_from_slice(&hash160(&public)[..4]);
-        let depth = self.depth.checked_add(1).ok_or(HdError::TooDeep);
-        let out = depth.map(|depth| Self {
-            key,
-            chain_code,
-            depth,
-            parent_fingerprint: fingerprint,
-            child_number: index,
-        });
-        key.zeroize();
-        chain_code.zeroize();
-        out
-    }
-
-    /// Follows `path` from this key.
-    pub fn derive(&self, path: &[u32]) -> Result<Self, HdError> {
-        let mut key = self.clone();
-        for &index in path {
-            key = key.child(index)?;
-        }
-        Ok(key)
-    }
-
-    pub fn private_key(&self) -> &[u8; 32] {
-        &self.key
-    }
-
-    /// The 33-byte compressed public key.
-    pub fn public_key(&self) -> [u8; 33] {
-        compressed_public(&scalar(&self.key).expect("checked when derived"))
-    }
-
-    /// The 65-byte uncompressed public key (`0x04 || X || Y`).
-    #[cfg(feature = "evm")]
-    pub fn public_key_uncompressed(&self) -> [u8; 65] {
-        let nz = scalar(&self.key).expect("checked when derived");
-        let point = PublicKey::from_secret_scalar(&nz).to_sec1_point(false);
-        point.as_bytes().try_into().expect("65 bytes")
-    }
-
-    /// Serialises the private key under four `version` bytes: `xprv`, or SLIP-132's `zprv` for
-    /// a native-SegWit account. This string spends every address below this key.
-    pub fn to_extended_private(&self, version: [u8; 4]) -> String {
-        let mut raw = Vec::with_capacity(78);
-        raw.extend_from_slice(&version);
-        raw.push(self.depth);
-        raw.extend_from_slice(&self.parent_fingerprint);
-        raw.extend_from_slice(&self.child_number.to_be_bytes());
-        raw.extend_from_slice(&self.chain_code);
-        raw.push(0);
-        raw.extend_from_slice(&self.key);
-        let out = base58::encode_check(base58::BITCOIN, &raw);
-        raw.zeroize();
-        out
-    }
-}
-
-/// `xprv`: a mainnet BIP-32 private key.
-pub const VERSION_XPRV: [u8; 4] = [0x04, 0x88, 0xad, 0xe4];
-/// `zprv`: a mainnet BIP-84 (native SegWit) account private key, as wallets import it.
-pub const VERSION_ZPRV: [u8; 4] = [0x04, 0xb2, 0x43, 0x0c];
-/// `vprv`: the test-network BIP-84 account private key.
-pub const VERSION_VPRV: [u8; 4] = [0x04, 0x5f, 0x18, 0xbc];
-
-fn scalar(key: &[u8; 32]) -> Option<NonZeroScalar> {
-    NonZeroScalar::from_repr((*key).into()).into()
-}
-
-fn compressed_public(key: &NonZeroScalar) -> [u8; 33] {
-    let point = PublicKey::from_secret_scalar(key).to_sec1_point(true);
-    point.as_bytes().try_into().expect("33 bytes")
-}
+pub use xcr_crypto::multichain_hd::SLIP10_ED25519_HMAC_KEY;
+pub use xcr_crypto::multichain_hd::{
+    BIP32_HMAC_KEY, ExtendedKey, HARDENED, MultichainHdError as HdError, VERSION_VPRV,
+    VERSION_XPRV, VERSION_ZPRV, hardened as h,
+};
 
 /// A SLIP-0010 Ed25519 node: a 32-byte secret (the Ed25519 seed) and its chain code. Wiped
 /// when dropped.
 #[cfg(any(feature = "solana", feature = "xrpl"))]
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Ed25519Node {
-    key: [u8; 32],
-    chain_code: [u8; 32],
-}
+#[derive(Clone)]
+pub struct Ed25519Node(xcr_crypto::multichain_hd::Ed25519Node);
 
 #[cfg(any(feature = "solana", feature = "xrpl"))]
 impl Ed25519Node {
     pub fn master(seed: &[u8]) -> Self {
-        Self::split(hmac_sha512(SLIP10_ED25519_HMAC_KEY, seed))
+        Self(xcr_crypto::multichain_hd::Ed25519Node::master(seed))
     }
 
     /// The hardened child at `index`. Ed25519 has no other kind.
     pub fn child(&self, index: u32) -> Result<Self, HdError> {
-        if index & HARDENED == 0 {
-            return Err(HdError::NotHardened);
-        }
-        let mut data = Vec::with_capacity(37);
-        data.push(0);
-        data.extend_from_slice(&self.key);
-        data.extend_from_slice(&index.to_be_bytes());
-        let node = Self::split(hmac_sha512(&self.chain_code, &data));
-        data.zeroize();
-        Ok(node)
+        self.0.child(index).map(Self)
     }
 
     pub fn derive(&self, path: &[u32]) -> Result<Self, HdError> {
-        let mut node = self.clone();
-        for &index in path {
-            node = node.child(index)?;
-        }
-        Ok(node)
+        self.0.derive(path).map(Self)
     }
 
     /// The Ed25519 secret seed (RFC 8032's 32-byte private key).
     pub fn secret(&self) -> &[u8; 32] {
-        &self.key
+        self.0.secret()
     }
 
     pub fn signing_key(&self) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&self.key)
+        ed25519_dalek::SigningKey::from_bytes(self.0.secret())
     }
 
     pub fn public_key(&self) -> [u8; 32] {
-        self.signing_key().verifying_key().to_bytes()
-    }
-
-    fn split(mut i: [u8; 64]) -> Self {
-        let mut key = [0u8; 32];
-        let mut chain_code = [0u8; 32];
-        key.copy_from_slice(&i[..32]);
-        chain_code.copy_from_slice(&i[32..]);
-        i.zeroize();
-        let out = Self { key, chain_code };
-        key.zeroize();
-        chain_code.zeroize();
-        out
+        self.0.public_key()
     }
 }
 

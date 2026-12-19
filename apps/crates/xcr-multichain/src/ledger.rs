@@ -43,6 +43,12 @@
 //!
 //! The file is ChaCha20-Poly1305 under a key derived from the wallet's master seed. Nothing in
 //! it is readable, or alterable without detection, while the wallet is locked.
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Zero L1 fork impact, but changing `XCRXHST1` magic, key/nonce domain tags, or binary record
+//! encoding strands users' encrypted external-chain tax and transaction history.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fs;
 use std::io;

@@ -35,6 +35,12 @@
 //! What the other-chain wallet keeps on the device besides its history: the owner's choices
 //! (plain text, nothing secret) and, encrypted, the last balances seen and the payments still
 //! on their way.
+//!
+//! # Post-Launch Change Impact: `[CUSTODY-STORAGE-FROZEN]`
+//!
+//! Zero L1 fork impact, but changing `XCRXSTA1` encrypted state keys/format or persisted store
+//! encoding breaks existing wallets' encrypted multichain state and in-flight payment records.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::BTreeMap;
 use std::fs;

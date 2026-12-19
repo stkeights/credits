@@ -48,6 +48,12 @@
 //! - Brand drawing: the [`gradient`], the [`logo`], [`qr`] codes and [`address_groups`].
 //! - [`gallery`]: every component on one page; `tests/snapshots/gallery_*.png` are its renders
 //!   and `cargo run -p xcr-ui --example gallery` opens it.
+//!
+//! # Post-Launch Change Impact: `[SAFE-LOCAL]`
+//!
+//! Pure egui design system (tokens, typography, icons, components, brand drawing); no consensus,
+//! custody, storage, or wire ABI surface. Safe to evolve post-launch.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 #![forbid(unsafe_code)]
 
