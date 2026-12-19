@@ -1091,13 +1091,13 @@ impl WalEngine {
         let Some(staged) = self.staged_op.take() else {
             return Err(WalEngineError::NoStageOpen);
         };
-        if self.preflight {
-            staged.undo.rollback(&mut self.state);
-            return Err(WalEngineError::PreflightStop);
-        }
         if staged.records.is_empty() {
             staged.undo.commit();
             return Ok(());
+        }
+        if self.preflight {
+            staged.undo.rollback(&mut self.state);
+            return Err(WalEngineError::PreflightStop);
         }
 
         // Encode all staged frames sequentially from `self.next_seq`.
