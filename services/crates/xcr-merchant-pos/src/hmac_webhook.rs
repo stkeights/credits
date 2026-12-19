@@ -3,6 +3,12 @@
 
 //! HMAC-SHA256 merchant webhook payload signing, verification, anti-replay tracking, and DNS-pinned
 //! HTTPS delivery (`hmac_webhook.rs`).
+//!
+//! # Post-Launch Change Impact: `[INTEROP-FROZEN]`
+//!
+//! Changing the `X-XCR-Signature` header format (`t=...,v1=...`), HMAC-SHA256 signing string, or
+//! webhook JSON payload schema breaks existing merchant webhook receivers.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};

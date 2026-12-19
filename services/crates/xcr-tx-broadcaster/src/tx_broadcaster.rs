@@ -7,6 +7,12 @@
 //! Security invariant: this crate holds **zero keys** and has **zero dependency on `xcr-wallet`**.
 //! Every submitted `xcrrelay1_…` or `xcroffline1_…` payload is cryptographically verified locally
 //! before any node RPC or disk persistence occurs.
+//!
+//! # Post-Launch Change Impact: `[INTEROP-FROZEN]`
+//!
+//! Changing `xcrrelay1_` / `xcroffline1_` payload codecs, multipart QR framing, or the
+//! `POST /api/relay` and `GET /api/relay-status` HTTP wire contract breaks offline/air-gapped
+//! wallet relay interoperability. See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

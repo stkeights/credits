@@ -2,6 +2,12 @@
 // Copyright (c) 2026 Credits
 
 //! Merchant-signed checkout intents (`CheckoutIntent`, `sign_checkout_intent`).
+//!
+//! # Post-Launch Change Impact: `[INTEROP-FROZEN]`
+//!
+//! Changing the `xcr-checkout-intent.v1.*` HMAC-SHA256 message format or query parameters breaks
+//! existing merchant servers and checkout pay-button integrations.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use xcr_crypto::ct_eq_slice;
 use xcr_http_kit::{percent_decode, query_param};

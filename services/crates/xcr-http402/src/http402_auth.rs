@@ -3,6 +3,12 @@
 
 //! Stateless-MAC `HTTP 402 Payment Required` challenges and single-use anti-replay verification
 //! (`Http402Challenge`, `Http402Credential`, `Http402Gate`).
+//!
+//! # Post-Launch Change Impact: `[INTEROP-FROZEN]`
+//!
+//! Changing the `XCR-402` `WWW-Authenticate` / `Authorization` header syntax, JSON body fields,
+//! or stateless MAC input format breaks deployed HTTP 402 clients and gateways.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

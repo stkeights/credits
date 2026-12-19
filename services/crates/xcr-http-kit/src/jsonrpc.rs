@@ -2,6 +2,12 @@
 // Copyright (c) 2026 Credits
 
 //! **`JSON-RPC 2.0` Developer Endpoint** (`POST /rpc`).
+//!
+//! # Post-Launch Change Impact: `[INTEROP-FROZEN]`
+//!
+//! Changing existing `JSON-RPC 2.0` method names (`xcr_*`), request parameter layouts, response
+//! schemas, or error codes breaks deployed SDKs, explorers, wallets, and third-party indexers.
+//! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
