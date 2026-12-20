@@ -122,6 +122,15 @@ impl TextRole {
         }
     }
 
+    /// The design-system line height matching a font `size`, when `size` corresponds to a
+    /// [`TextRole`]. Keeps `LayoutJob` calls aligned with `docs/DESIGN.md` §3.
+    pub fn line_height_for_size(size: f32) -> Option<f32> {
+        Self::ALL
+            .into_iter()
+            .find(|role| (role.size() - size).abs() < 0.01)
+            .map(Self::line_height)
+    }
+
     /// The doc asks for 650 on Display and Title 1; the apps embed 600, the nearest static
     /// weight (see `assets/fonts/README.md`).
     pub const fn weight(self) -> Weight {

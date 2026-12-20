@@ -54,8 +54,9 @@ pub const ACCENT_CTA: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 /// `accent-cta-text` (`#0b5eaa`): text on [`ACCENT_CTA`].
 pub const ON_ACCENT_CTA: Color32 = Color32::from_rgb(0x0b, 0x5e, 0xaa);
 
-/// Text and icons drawn on the brand gradient. The gradient is darkened under text by
-/// [`crate::gradient`]'s `dim` so white keeps at least 3:1 for large text (see the tests).
+/// Text and icons drawn on the brand gradient. When `dim` is set on [`crate::gradient`], the
+/// top stop takes a subtle `credits.css` navy hero scrim so small white text passes WCAG AA
+/// (≥ 4.5:1) from top to bottom.
 pub const ON_GRADIENT: Color32 = Color32::WHITE;
 
 // Earlier names, kept so existing screens build. New code uses the names above.
@@ -281,6 +282,129 @@ impl Palette {
         }
     }
 
+    /// High-contrast light theme: pure light surfaces with WCAG AAA (≥ 7:1) text and
+    /// strong control boundaries for low-vision and bright-glare environments.
+    pub const fn high_contrast_light() -> Self {
+        let primary = hex(0x004488);
+        let primary_soft = hex(0xe2eefb);
+        let bg = hex(0xffffff);
+        let surface = hex(0xffffff);
+        let surface_sunken = hex(0xf0f3f7);
+        let border = hex(0x4a5568);
+        let text_muted = hex(0x1e2430);
+        let success = hex(0x005a32);
+        let warning = hex(0x733600);
+        let danger = hex(0x9e140c);
+        Self {
+            is_dark: false,
+            primary,
+            primary_hover: hex(0x002e5c),
+            primary_soft,
+            on_primary: hex(0xffffff),
+            bg,
+            surface,
+            surface_raised: hex(0xffffff),
+            surface_sunken,
+            border,
+            border_strong: hex(0x1a202c),
+            text: hex(0x000000),
+            text_muted,
+            text_faint: hex(0x333c4d),
+            success,
+            success_soft: hex(0xe0f4ea),
+            warning,
+            warning_soft: hex(0xfae9d7),
+            danger,
+            danger_soft: hex(0xfce2e2),
+            info: primary,
+            info_soft: primary_soft,
+            scrim: Color32::from_rgba_premultiplied(0, 0, 0, 140),
+
+            backdrop: bg,
+            container_border: border,
+            card: surface,
+            input: surface_sunken,
+            muted: text_muted,
+            hero: primary,
+            blue: primary,
+            green: success,
+            gold: warning,
+            red: danger,
+            btn: primary,
+            btn_green: success,
+            btn_red: danger,
+            progress_green: success,
+            progress_blue: primary,
+            tint: primary_soft,
+        }
+    }
+
+    /// High-contrast dark theme: deep obsidian surfaces with WCAG AAA (≥ 7:1) text and
+    /// crisp high-luminance borders.
+    pub const fn high_contrast_dark() -> Self {
+        let primary = hex(0x73c8ff);
+        let primary_soft = hex(0x0b2438);
+        let bg = hex(0x000000);
+        let surface = hex(0x080a0d);
+        let surface_sunken = hex(0x000000);
+        let border = hex(0x8a95a8);
+        let text_muted = hex(0xdce3ee);
+        let success = hex(0x5ce8b3);
+        let warning = hex(0xffd24c);
+        let danger = hex(0xff8f8f);
+        Self {
+            is_dark: true,
+            primary,
+            primary_hover: hex(0xa6dcff),
+            primary_soft,
+            on_primary: hex(0x000000),
+            bg,
+            surface,
+            surface_raised: hex(0x12151b),
+            surface_sunken,
+            border,
+            border_strong: hex(0xc9d2e0),
+            text: hex(0xffffff),
+            text_muted,
+            text_faint: hex(0xbcc6d6),
+            success,
+            success_soft: hex(0x07291e),
+            warning,
+            warning_soft: hex(0x2b2005),
+            danger,
+            danger_soft: hex(0x330f0f),
+            info: primary,
+            info_soft: primary_soft,
+            scrim: Color32::from_rgba_premultiplied(0, 0, 0, 180),
+
+            backdrop: bg,
+            container_border: border,
+            card: surface,
+            input: surface_sunken,
+            muted: text_muted,
+            hero: primary,
+            blue: primary,
+            green: success,
+            gold: warning,
+            red: danger,
+            btn: hex(0x004488),
+            btn_green: hex(0x005a32),
+            btn_red: hex(0x9e140c),
+            progress_green: success,
+            progress_blue: primary,
+            tint: primary_soft,
+        }
+    }
+
+    /// High-contrast palette for `dark` mode.
+    pub const fn high_contrast(dark: bool) -> Self {
+        if dark {
+            Self::high_contrast_dark()
+        } else {
+            Self::high_contrast_light()
+        }
+    }
+
     pub const fn for_mode(dark: bool) -> Self {
         if dark { Self::dark() } else { Self::light() }
     }
@@ -480,35 +604,47 @@ pub mod motion {
 /// heights for a thumb and a pointer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Density {
-    /// Touch: 48 pt targets, Title 2 screen titles, 24 px icons.
+    /// Touch (phone): 48 pt targets, Title 2 screen titles, 24 px icons.
     #[default]
     Phone,
-    /// Pointer: 32 px minimum targets, 40 px buttons, Title 1 screen titles, 20 px icons.
+    /// Pointer (desktop comfortable): 32 px minimum targets, 40 px buttons, Title 1 screen titles, 20 px icons.
     Desktop,
+    /// Dense pointer layout: 32 px minimum targets, 36 px buttons, tighter row & spacing metrics.
+    Compact,
+    /// Standard desktop pointer layout (matches [`Self::Desktop`]).
+    Comfortable,
+    /// Touch-first layout (matches [`Self::Phone`]).
+    Touch,
 }
 
 impl Density {
-    /// Smallest hit target: 48 on phones, 32 on desktop.
+    /// Whether this density uses touch-first metrics (`Phone` or `Touch`).
+    pub const fn is_touch(self) -> bool {
+        matches!(self, Self::Phone | Self::Touch)
+    }
+
+    /// Smallest hit target: 48 on touch, 32 on desktop.
     pub const fn min_target(self) -> f32 {
         match self {
-            Self::Phone => 48.0,
-            Self::Desktop => 32.0,
+            Self::Phone | Self::Touch => 48.0,
+            Self::Desktop | Self::Comfortable | Self::Compact => 32.0,
         }
     }
 
-    /// Button height: 48 on phones, 40 on desktop (36 for [`Self::compact_height`]).
+    /// Button height: 48 on touch, 40 on desktop/comfortable, 36 on compact.
     pub const fn button_height(self) -> f32 {
         match self {
-            Self::Phone => 48.0,
-            Self::Desktop => 40.0,
+            Self::Phone | Self::Touch => 48.0,
+            Self::Desktop | Self::Comfortable => 40.0,
+            Self::Compact => 36.0,
         }
     }
 
     /// Small controls: segmented controls, toolbar buttons.
     pub const fn compact_height(self) -> f32 {
         match self {
-            Self::Phone => 40.0,
-            Self::Desktop => 32.0,
+            Self::Phone | Self::Touch => 40.0,
+            Self::Desktop | Self::Comfortable | Self::Compact => 32.0,
         }
     }
 
@@ -520,48 +656,53 @@ impl Density {
     /// A list or activity row with a title and a subtitle.
     pub const fn row_height(self) -> f32 {
         match self {
-            Self::Phone => 64.0,
-            Self::Desktop => 52.0,
+            Self::Phone | Self::Touch => 64.0,
+            Self::Desktop | Self::Comfortable => 52.0,
+            Self::Compact => 44.0,
         }
     }
 
     /// The avatar or icon tile at the start of a row.
     pub const fn avatar(self) -> f32 {
         match self {
-            Self::Phone => 40.0,
-            Self::Desktop => 32.0,
+            Self::Phone | Self::Touch => 40.0,
+            Self::Desktop | Self::Comfortable => 32.0,
+            Self::Compact => 28.0,
         }
     }
 
     /// Icon size in controls and rows.
     pub const fn icon(self) -> f32 {
         match self {
-            Self::Phone => 24.0,
-            Self::Desktop => 20.0,
+            Self::Phone | Self::Touch => 24.0,
+            Self::Desktop | Self::Comfortable => 20.0,
+            Self::Compact => 18.0,
         }
     }
 
     /// The round quick-action buttons on the balance card.
     pub const fn quick_action(self) -> f32 {
         match self {
-            Self::Phone => 52.0,
-            Self::Desktop => 44.0,
+            Self::Phone | Self::Touch => 52.0,
+            Self::Desktop | Self::Comfortable => 44.0,
+            Self::Compact => 40.0,
         }
     }
 
     /// Screen margin (phones) or content gutter (desktop).
     pub const fn gutter(self) -> f32 {
         match self {
-            Self::Phone => space::SCREEN_MARGIN,
-            Self::Desktop => space::DESKTOP_GUTTER,
+            Self::Phone | Self::Touch => space::SCREEN_MARGIN,
+            Self::Desktop | Self::Comfortable => space::DESKTOP_GUTTER,
+            Self::Compact => space::MD,
         }
     }
 
     /// The type role for a screen title.
     pub const fn screen_title(self) -> crate::TextRole {
         match self {
-            Self::Phone => crate::TextRole::Title2,
-            Self::Desktop => crate::TextRole::Title1,
+            Self::Phone | Self::Touch => crate::TextRole::Title2,
+            Self::Desktop | Self::Comfortable | Self::Compact => crate::TextRole::Title1,
         }
     }
 }

@@ -39,11 +39,19 @@ use egui::{
     WidgetInfo, WidgetType,
 };
 
-use super::{Theme, baseline, controls::icon_button_coloured, line};
+use super::{Theme, baseline, controls::icon_button_on_gradient, focus_ring_on_gradient, line};
 use crate::{
-    BRAND_BLUE, Icon, IconStyle, ON_GRADIENT, TextRole, Weight, gradient_rounded, lerp, radius,
-    space,
+    BRAND_BLUE, Icon, IconStyle, ON_GRADIENT, TextRole, Weight, gradient_rounded, lerp, motion,
+    radius, space,
 };
+
+/// High-contrast light tint for quick-action circles under pointer hover.
+/// Always stays bright in both light and dark themes so the [`BRAND_BLUE`] icon keeps ≥ 7:1
+/// contrast (never lerping toward dark mode's `#132738` `primary_soft`).
+pub(crate) const QUICK_ACTION_HOVER_FILL: Color32 = Color32::from_rgb(0xe6, 0xf2, 0xfa);
+
+/// Pressed fill for quick-action circles; also maintains ≥ 7:1 contrast with [`BRAND_BLUE`].
+pub(crate) const QUICK_ACTION_PRESSED_FILL: Color32 = Color32::from_rgb(0xd8, 0xec, 0xf8);
 
 /// A labelled round button under the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,36 +169,41 @@ impl<'a> BalanceCard<'a> {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let icon = if *hidden { Icon::Show } else { Icon::Hide };
                         let hover = Color32::from_white_alpha(40);
-                        if icon_button_coloured(ui, theme, icon, white, hover).clicked() {
+                        if icon_button_on_gradient(ui, theme, icon, white, hover).clicked() {
                             *hidden = !*hidden;
                             hide_toggled = true;
                         }
                     });
                 });
 
-                // The amount, with the unit on the same baseline.
+                // The amount, with the unit on the same baseline. Measure the unit first and
+                // subtract its width + 6 pt before ellipsizing the figure so the unit never
+                // clips past the card edge.
                 let amount = if *hidden { HIDDEN } else { self.amount };
-                let big = line(
-                    ui,
-                    amount,
-                    TextRole::Display.font(),
-                    white,
-                    ui.available_width(),
-                );
-                let unit = line(
-                    ui,
-                    self.unit,
-                    TextRole::Title2.font_weighted(Weight::Medium),
-                    white,
-                    f32::INFINITY,
-                );
-                let w = big.size().x + space::XS + unit.size().x;
+                let avail = ui.available_width().max(1.0);
+                let unit = if self.unit.is_empty() {
+                    None
+                } else {
+                    Some(line(
+                        ui,
+                        self.unit,
+                        TextRole::Title2.font_weighted(Weight::Medium),
+                        white,
+                        (avail * 0.4).max(24.0),
+                    ))
+                };
+                let unit_reserve = unit.as_ref().map_or(0.0, |u| u.size().x + 6.0);
+                let max_amount_w = (avail - unit_reserve).max(24.0);
+                let big = line(ui, amount, TextRole::Display.font(), white, max_amount_w);
+                let w = (big.size().x + unit_reserve).min(avail);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, big.size().y), Sense::hover());
                 let base = r.top() + baseline(&big);
-                let unit_pos =
-                    Pos2::new(r.left() + big.size().x + space::XS, base - baseline(&unit));
-                ui.painter().galley(r.min, big, white);
-                ui.painter().galley(unit_pos, unit, white);
+                let painter = ui.painter_at(r);
+                painter.galley(r.min, big.clone(), white);
+                if let Some(u) = unit {
+                    let unit_pos = Pos2::new(r.left() + big.size().x + 6.0, base - baseline(&u));
+                    painter.galley(unit_pos, u, white);
+                }
 
                 if let Some(f) = self.fiat {
                     let f = if *hidden { HIDDEN } else { f };
@@ -220,26 +233,39 @@ impl<'a> BalanceCard<'a> {
                 if !self.actions.is_empty() {
                     ui.add_space(space::MD);
                     let n = self.actions.len();
-                    let col_w = ui.available_width() / n as f32;
-                    let dia = d.quick_action();
+                    let gap = space::TARGET_GAP;
+                    let total_w = ui.available_width().max(1.0);
+                    let col_w = ((total_w - gap * n.saturating_sub(1) as f32) / n as f32).max(1.0);
+                    let dia = d.quick_action().min(col_w);
                     let label_h = 18.0;
                     let h = dia + space::XS + label_h;
-                    let (row, _) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+                    let (row, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+                    let dur = motion::duration(motion::FAST, theme.reduce_motion);
                     for (i, qa) in self.actions.iter().enumerate() {
                         let col = Rect::from_min_size(
-                            Pos2::new(row.left() + col_w * i as f32, row.top()),
+                            Pos2::new(row.left() + (col_w + gap) * i as f32, row.top()),
                             Vec2::new(col_w, h),
                         );
-                        let r = ui.interact(col, row_id(ui, i), Sense::click());
+                        let id = row_id(ui, i);
+                        let r = ui.interact(col, id, Sense::click());
                         let c = Pos2::new(col.center().x, col.top() + dia / 2.0);
-                        let fill = if r.hovered() || r.is_pointer_button_down_on() {
-                            lerp(Color32::WHITE, pal.primary_soft, 0.9)
+                        let hover_t =
+                            ui.ctx()
+                                .animate_bool_with_time(id.with("hover"), r.hovered(), dur);
+                        let fill = if r.is_pointer_button_down_on() {
+                            QUICK_ACTION_PRESSED_FILL
                         } else {
-                            Color32::WHITE
+                            lerp(Color32::WHITE, QUICK_ACTION_HOVER_FILL, hover_t)
                         };
                         let painter = ui.painter();
                         painter.circle_filled(c, dia / 2.0, fill);
+                        if r.hovered() || r.is_pointer_button_down_on() {
+                            painter.circle_stroke(
+                                c,
+                                dia / 2.0 + 1.0,
+                                Stroke::new(1.5_f32, Color32::from_white_alpha(220)),
+                            );
+                        }
                         qa.icon
                             .paint(painter, c, d.icon(), BRAND_BLUE, IconStyle::Regular);
                         let g = line(
@@ -259,12 +285,7 @@ impl<'a> BalanceCard<'a> {
                         }
                         if r.has_focus() {
                             let ring = Rect::from_center_size(c, Vec2::splat(dia));
-                            ui.painter().rect_stroke(
-                                ring.expand(3.0),
-                                CornerRadius::same(radius::PILL),
-                                Stroke::new(2.0_f32, white),
-                                egui::StrokeKind::Outside,
-                            );
+                            focus_ring_on_gradient(ui.painter(), ring, radius::PILL);
                         }
                         if r.clicked() {
                             action = Some(i);

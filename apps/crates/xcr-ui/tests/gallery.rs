@@ -60,8 +60,8 @@ struct Page {
 fn harness(density: Density, dark: bool, part: Part, render: bool) -> Harness<'static, Page> {
     let theme = Theme::new(Palette::for_mode(dark), density).with_reduce_motion(true);
     let (width, ppp) = match density {
-        Density::Phone => (390.0, 1.5),
-        Density::Desktop => (1180.0, 1.0),
+        Density::Phone | Density::Touch => (390.0, 1.5),
+        Density::Desktop | Density::Comfortable | Density::Compact => (1180.0, 1.0),
     };
     let mut builder = Harness::builder()
         .with_size(Vec2::new(width, 4000.0))

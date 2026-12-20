@@ -36,7 +36,7 @@
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, WidgetInfo, WidgetType};
 
-use super::{StatusChip, Theme, interact_feedback, line};
+use super::{StatusChip, Theme, interact_feedback, line, line_multiline};
 use crate::{Icon, IconStyle, Palette, TextRole, Tone, Weight, lerp, radius, space, token_color};
 
 /// What sits at the start of a row.
@@ -168,12 +168,98 @@ impl<'a> ListRow<'a> {
     pub fn show(self, ui: &mut Ui, theme: &Theme) -> Response {
         let pal = &theme.pal;
         let d = theme.density;
-        let width = ui.available_width();
-        let height = if self.subtitle.is_some() || self.chip.is_some() || self.detail.is_some() {
+        let width = ui.available_width().max(1.0);
+        let pad = space::XXS;
+        let avatar_reserve = if self.avatar != Avatar::None {
+            d.avatar() + space::SM
+        } else {
+            0.0
+        };
+        let chevron_reserve = if self.chevron { 16.0 + space::XS } else { 0.0 };
+        let body_w = (width - 2.0 * pad - avatar_reserve - chevron_reserve).max(40.0);
+        let tight = body_w < 280.0;
+        let trail_gap = if tight { space::XS } else { space::SM };
+
+        // Give trailing values a sensible cap so phone-width activity counterparties
+        // ("Received from @sam", "Swap XCR → USDC") stay legible without premature ellipsis.
+        let max_trailing_w = (body_w * 0.44).max(48.0);
+        let value_font = if tight && theme.phone() {
+            egui::FontId::new(15.0, Weight::Semibold.family())
+        } else {
+            TextRole::Body.font_weighted(Weight::Semibold)
+        };
+        let value_g = self.value.map(|v| {
+            line(
+                ui,
+                v,
+                value_font.clone(),
+                self.value_color.unwrap_or(pal.text),
+                max_trailing_w,
+            )
+        });
+        let chip = self
+            .chip
+            .as_ref()
+            .map(|c| (c, c.layout_max(ui, theme, max_trailing_w)));
+        let detail_g = self.detail.map(|t| {
+            line(
+                ui,
+                t,
+                TextRole::Subhead.font(),
+                pal.text_muted,
+                max_trailing_w,
+            )
+        });
+        let second_h = chip
+            .as_ref()
+            .map(|(_, (s, _))| s.y)
+            .or(detail_g.as_ref().map(|g| g.size().y));
+        let trailing_w = [
+            value_g.as_ref().map(|g| g.size().x),
+            chip.as_ref().map(|(_, (s, _))| s.x),
+            detail_g.as_ref().map(|g| g.size().x),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0.0, f32::max);
+        let trailing_h =
+            value_g.as_ref().map_or(0.0, |g| g.size().y) + second_h.map_or(0.0, |h| h + 2.0);
+
+        let text_w = if trailing_w > 0.0 {
+            (body_w - trailing_w - trail_gap).max(48.0)
+        } else {
+            body_w
+        };
+        let title_font = if tight && theme.phone() {
+            egui::FontId::new(15.0, Weight::Medium.family())
+        } else {
+            TextRole::Body.font_weighted(Weight::Medium)
+        };
+        // Try 1 line first; if the title would clip on a narrow phone row, allow up to 2
+        // clean lines so counterparties remain readable.
+        let single_title = line(ui, self.title, title_font.clone(), pal.text, text_w);
+        let title_clipped = single_title
+            .rows
+            .first()
+            .is_some_and(|row| row.text().ends_with('…') && !self.title.ends_with('…'));
+        let title = if title_clipped && tight {
+            line_multiline(ui, self.title, title_font, pal.text, text_w, 2)
+        } else {
+            single_title
+        };
+        let sub = self
+            .subtitle
+            .map(|s| line(ui, s, TextRole::Subhead.font(), pal.text_muted, text_w));
+        let left_h = title.size().y + sub.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+
+        let base_height = if self.subtitle.is_some() || self.chip.is_some() || self.detail.is_some()
+        {
             d.row_height()
         } else {
             d.row_height().min(52.0).max(d.min_target())
         };
+        let height = base_height.max(left_h.max(trailing_h) + space::XS * 2.0);
+
         let sense = if self.clickable {
             Sense::click()
         } else {
@@ -204,7 +290,6 @@ impl<'a> ListRow<'a> {
         if !ui.is_rect_visible(rect) {
             return resp;
         }
-        let pad = space::XXS;
         if self.clickable && (resp.hovered() || resp.is_pointer_button_down_on()) {
             ui.painter().rect_filled(
                 rect,
@@ -232,42 +317,7 @@ impl<'a> ListRow<'a> {
             right -= 16.0 + space::XS;
         }
 
-        // Trailing column: value over chip or detail, right-aligned.
-        let value_font = TextRole::Body.font_weighted(Weight::Semibold);
-        let value_g = self.value.map(|v| {
-            line(
-                ui,
-                v,
-                value_font.clone(),
-                self.value_color.unwrap_or(pal.text),
-                width * 0.45,
-            )
-        });
-        let chip = self.chip.as_ref().map(|c| (c, c.layout(ui, theme)));
-        let detail_g = self.detail.map(|t| {
-            line(
-                ui,
-                t,
-                TextRole::Subhead.font(),
-                pal.text_muted,
-                width * 0.45,
-            )
-        });
-        let second_h = chip
-            .as_ref()
-            .map(|(_, (s, _))| s.y)
-            .or(detail_g.as_ref().map(|g| g.size().y));
-        let trailing_w = [
-            value_g.as_ref().map(|g| g.size().x),
-            chip.as_ref().map(|(_, (s, _))| s.x),
-            detail_g.as_ref().map(|g| g.size().x),
-        ]
-        .into_iter()
-        .flatten()
-        .fold(0.0, f32::max);
-        let block_h =
-            value_g.as_ref().map_or(0.0, |g| g.size().y) + second_h.map_or(0.0, |h| h + 2.0);
-        let mut y = rect.center().y - block_h / 2.0;
+        let mut y = rect.center().y - trailing_h / 2.0;
         if let Some(g) = value_g {
             let h = g.size().y;
             let c = self.value_color.unwrap_or(pal.text);
@@ -281,19 +331,8 @@ impl<'a> ListRow<'a> {
             ui.painter()
                 .galley(Pos2::new(right - g.size().x, y), g, pal.text_muted);
         }
-        if trailing_w > 0.0 {
-            right -= trailing_w + space::SM;
-        }
 
-        // Title and subtitle.
-        let text_w = (right - left).max(20.0);
-        let title_font = TextRole::Body.font_weighted(Weight::Medium);
-        let title = line(ui, self.title, title_font, pal.text, text_w);
-        let sub = self
-            .subtitle
-            .map(|s| line(ui, s, TextRole::Subhead.font(), pal.text_muted, text_w));
-        let block_h = title.size().y + sub.as_ref().map_or(0.0, |g| g.size().y + 2.0);
-        let mut y = rect.center().y - block_h / 2.0;
+        let mut y = rect.center().y - left_h / 2.0;
         let th = title.size().y;
         ui.painter().galley(Pos2::new(left, y), title, pal.text);
         y += th + 2.0;

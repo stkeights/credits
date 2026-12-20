@@ -37,12 +37,27 @@
 //! placeholder alone.
 
 use egui::{
-    Color32, CornerRadius, FontId, Margin, Pos2, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, WidgetType,
+    Color32, CornerRadius, FontId, Key, Margin, Modifiers, Pos2, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
-use super::{Theme, interact_feedback, line};
-use crate::{Icon, IconStyle, Palette, TextRole, Weight, radius, space};
+use super::{Theme, focus_ring, focus_ring_on_gradient, interact_feedback, line};
+use crate::{Icon, IconStyle, Palette, TextRole, Weight, lerp, motion, radius, space};
+
+/// Track fill and border for [`SegmentedControl`]: crisp 1 px border so the recessed track
+/// stays clearly legible in Smoked Gunmetal dark mode (and high-contrast themes).
+pub(crate) fn segmented_track_colours(pal: &Palette) -> (Color32, Color32) {
+    if pal.is_dark {
+        let border = if pal.border.r() > 0x3d {
+            pal.border
+        } else {
+            lerp(pal.border, pal.border_strong, 0.35)
+        };
+        (pal.surface_sunken, border)
+    } else {
+        (pal.surface_sunken, pal.border)
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Segmented control
@@ -91,62 +106,134 @@ impl<'a> SegmentedControl<'a> {
             })
             .collect();
         let widest = widths.iter().copied().fold(0.0, f32::max);
+        let avail = ui.available_width().max(1.0);
         let width = if self.full_width {
-            ui.available_width()
+            avail
         } else {
-            (widest + 2.0 * space::MD) * n as f32 + 6.0
+            ((widest + 2.0 * space::MD) * n as f32 + 6.0).min(avail)
         };
         let hit_h = height.max(d.min_target());
         let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, hit_h), Sense::hover());
         let track = Rect::from_center_size(rect.center(), Vec2::new(width, height));
         // Equal segments when they fit; otherwise each as wide as its label plus an equal share.
-        let inner_w = track.width() - 6.0;
+        let inner_w = (track.width() - 6.0).max(1.0);
         let equal = inner_w / n as f32;
         let seg_widths: Vec<f32> = if equal >= widest + 2.0 * space::SM {
             vec![equal; n]
         } else {
             let extra = (inner_w - widths.iter().sum::<f32>()) / n as f32;
-            widths.iter().map(|w| w + extra.max(0.0)).collect()
+            widths
+                .iter()
+                .map(|w| (w + extra.max(0.0)).max(1.0))
+                .collect()
         };
+        let mut seg_rects = Vec::with_capacity(n);
         let mut seg_x = track.left() + 3.0;
+        for i in 0..self.options.len() {
+            let seg_w = seg_widths.get(i).copied().unwrap_or(equal);
+            seg_rects.push(Rect::from_min_size(
+                Pos2::new(seg_x, track.top() + 3.0),
+                Vec2::new(seg_w, (height - 6.0).max(1.0)),
+            ));
+            seg_x += seg_w;
+        }
         let id = resp.id;
 
-        ui.painter()
-            .rect_filled(track, CornerRadius::same(radius::PILL), pal.surface_sunken);
-        for (i, option) in self.options.iter().enumerate() {
-            let seg_w = seg_widths.get(i).copied().unwrap_or(equal);
-            let seg = Rect::from_min_size(
-                Pos2::new(seg_x, track.top() + 3.0),
-                Vec2::new(seg_w, height - 6.0),
-            );
-            seg_x += seg_w;
+        // Track fill + crisp 1 px border so the pill container never vanishes in dark mode.
+        let (track_fill, track_border) = segmented_track_colours(pal);
+        let painter = ui.painter();
+        painter.rect_filled(track, CornerRadius::same(radius::PILL), track_fill);
+        painter.rect_stroke(
+            track,
+            CornerRadius::same(radius::PILL),
+            Stroke::new(1.0_f32, track_border),
+            StrokeKind::Inside,
+        );
+
+        // Interact with each segment first so click and arrow-key focus changes update
+        // selection before painting the active pill.
+        let mut responses = Vec::with_capacity(self.options.len());
+        let mut focused_index = None;
+        for (i, seg) in seg_rects.iter().enumerate() {
             let hit = Rect::from_x_y_ranges(seg.x_range(), rect.y_range());
             let r = ui.interact(hit, id.with(i), Sense::click());
+            if r.has_focus() {
+                focused_index = Some(i);
+            }
             if r.clicked() && *self.selected != i {
                 *self.selected = i;
                 resp.mark_changed();
             }
-            let on = *self.selected == i;
-            let painter = ui.painter();
-            if on {
-                painter.add(
-                    pal.card_shadow()
-                        .as_shape(seg, CornerRadius::same(radius::PILL)),
-                );
-                painter.rect_filled(seg, CornerRadius::same(radius::PILL), pal.surface_raised);
-                if pal.is_dark {
-                    painter.rect_stroke(
-                        seg,
-                        CornerRadius::same(radius::PILL),
-                        Stroke::new(1.0_f32, pal.border),
-                        StrokeKind::Inside,
-                    );
+            responses.push(r);
+        }
+
+        // Keyboard arrow navigation (Left / Right / Home / End) when any segment has focus.
+        if focused_index.is_some() && !self.options.is_empty() {
+            let count = self.options.len();
+            let cur = (*self.selected).min(count - 1);
+            let next = ui.input_mut(|inp| {
+                if inp.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                    Some((cur + 1) % count)
+                } else if inp.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                    Some((cur + count - 1) % count)
+                } else if inp.consume_key(Modifiers::NONE, Key::Home) {
+                    Some(0)
+                } else if inp.consume_key(Modifiers::NONE, Key::End) {
+                    Some(count - 1)
+                } else {
+                    None
                 }
-            } else if r.hovered() {
-                painter.rect_filled(
-                    seg,
+            });
+            if let Some(target) = next {
+                if *self.selected != target {
+                    *self.selected = target;
+                    resp.mark_changed();
+                }
+                ui.memory_mut(|m| m.request_focus(id.with(target)));
+            }
+        }
+
+        // Paint the active pill, smoothly sliding across segments when motion is enabled.
+        if let Some(&target_seg) = seg_rects.get(*self.selected) {
+            let dur = motion::duration(motion::FAST, theme.reduce_motion);
+            let pill_x =
+                ui.ctx()
+                    .animate_value_with_time(id.with("pill-x"), target_seg.left(), dur);
+            let pill_w =
+                ui.ctx()
+                    .animate_value_with_time(id.with("pill-w"), target_seg.width(), dur);
+            let pill = Rect::from_min_size(
+                Pos2::new(pill_x, target_seg.top()),
+                Vec2::new(pill_w.max(1.0), target_seg.height()),
+            );
+            let painter = ui.painter();
+            painter.add(
+                pal.card_shadow()
+                    .as_shape(pill, CornerRadius::same(radius::PILL)),
+            );
+            painter.rect_filled(pill, CornerRadius::same(radius::PILL), pal.surface_raised);
+            if pal.is_dark {
+                painter.rect_stroke(
+                    pill,
                     CornerRadius::same(radius::PILL),
-                    crate::lerp(pal.surface_sunken, pal.border, 0.6),
+                    Stroke::new(1.0_f32, track_border),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        for (i, (option, (seg, r))) in self
+            .options
+            .iter()
+            .zip(seg_rects.iter().zip(responses.iter()))
+            .enumerate()
+        {
+            let on = *self.selected == i;
+            if !on && r.hovered() {
+                ui.painter().rect_filled(
+                    *seg,
+                    CornerRadius::same(radius::PILL),
+                    lerp(pal.surface_sunken, pal.border, 0.6),
                 );
             }
             let (f, c) = if on {
@@ -154,9 +241,9 @@ impl<'a> SegmentedControl<'a> {
             } else {
                 (font.clone(), pal.text_muted)
             };
-            let g = line(ui, *option, f, c, seg.width() - 8.0);
+            let g = line(ui, *option, f, c, (seg.width() - 8.0).max(8.0));
             ui.painter().galley(seg.center() - g.size() / 2.0, g, c);
-            interact_feedback(ui, &r, pal, seg, radius::PILL);
+            interact_feedback(ui, r, pal, *seg, radius::PILL);
             let label = (*option).to_owned();
             r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, &label));
         }
@@ -183,13 +270,13 @@ fn field_frame(pal: &Palette, focused: bool, error: bool) -> egui::Frame {
         .corner_radius(CornerRadius::same(radius::CONTROL))
 }
 
-fn field_label(ui: &mut Ui, pal: &Palette, label: &str) {
+fn field_label(ui: &mut Ui, pal: &Palette, label: &str) -> Response {
     ui.label(
         TextRole::Subhead
             .text(label)
             .font(TextRole::Subhead.font_weighted(Weight::Medium))
             .color(pal.text),
-    );
+    )
 }
 
 /// The line under a field: the error (with an icon) if there is one, else the helper.
@@ -281,24 +368,34 @@ impl<'a> TextField<'a> {
             TextRole::Body.font()
         };
         let pad = if theme.phone() { 12.0 } else { 9.0 };
+        let has_error = self.error.is_some();
         let mut resp = None;
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XS - 2.0;
-            field_label(ui, pal, self.label);
-            field_frame(pal, focused, self.error.is_some()).show(ui, |ui| {
-                let mut edit = TextEdit::singleline(self.value)
-                    .id(id)
-                    .frame(false)
-                    .font(font)
-                    .text_color(pal.text)
-                    .margin(Margin::symmetric(space::SM as i8, pad as i8))
-                    .desired_width(f32::INFINITY)
-                    .password(self.password);
-                if let Some(h) = self.hint {
-                    edit = edit.hint_text(RichText::new(h).color(pal.text_faint));
-                }
-                resp = Some(ui.add(edit));
-            });
+            let label_resp = field_label(ui, pal, self.label);
+            let frame_resp = field_frame(pal, focused, has_error)
+                .show(ui, |ui| {
+                    let mut edit = TextEdit::singleline(self.value)
+                        .id(id)
+                        .frame(false)
+                        .font(font)
+                        .text_color(pal.text)
+                        .margin(Margin::symmetric(space::SM as i8, pad as i8))
+                        .desired_width(f32::INFINITY)
+                        .password(self.password);
+                    if let Some(h) = self.hint {
+                        edit = edit.hint_text(RichText::new(h).color(pal.text_faint));
+                    }
+                    let r = ui.add(edit).labelled_by(label_resp.id);
+                    resp = Some(r);
+                })
+                .response;
+            // WCAG 2.4.7: a focused error field must show BOTH its error border and a visible
+            // 2 px outer focus ring.
+            let is_focused = focused || resp.as_ref().is_some_and(Response::has_focus);
+            if is_focused && has_error {
+                focus_ring(ui.painter(), pal, frame_resp.rect, radius::CONTROL);
+            }
             field_note(ui, pal, self.helper, self.error);
         });
         resp.expect("text edit shown")
@@ -391,13 +488,14 @@ impl<'a> AmountInput<'a> {
         let focused = ui.memory(|m| m.has_focus(id));
         let size = if theme.phone() { 34.0 } else { 28.0 };
         let font = FontId::new(size, Weight::Semibold.family());
+        let has_error = self.error.is_some();
         let mut max_clicked = false;
         let mut switch_clicked = false;
         let mut resp = None;
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XS - 2.0;
-            field_label(ui, pal, self.label);
-            field_frame(pal, focused, self.error.is_some())
+            let label_resp = field_label(ui, pal, self.label);
+            let frame_resp = field_frame(pal, focused, has_error)
                 .inner_margin(Margin::symmetric(space::MD as i8, space::SM as i8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -410,16 +508,18 @@ impl<'a> AmountInput<'a> {
                             f32::INFINITY,
                         );
                         let edit_w = (ui.available_width() - unit.size().x - space::SM).max(40.0);
-                        let r = ui.add(
-                            TextEdit::singleline(self.value)
-                                .id(id)
-                                .frame(false)
-                                .font(font)
-                                .text_color(pal.text)
-                                .margin(Margin::ZERO)
-                                .desired_width(edit_w)
-                                .hint_text(RichText::new("0.00").color(pal.text_faint)),
-                        );
+                        let r = ui
+                            .add(
+                                TextEdit::singleline(self.value)
+                                    .id(id)
+                                    .frame(false)
+                                    .font(font)
+                                    .text_color(pal.text)
+                                    .margin(Margin::ZERO)
+                                    .desired_width(edit_w)
+                                    .hint_text(RichText::new("0.00").color(pal.text_faint)),
+                            )
+                            .labelled_by(label_resp.id);
                         if r.changed() {
                             keep_number(self.value);
                         }
@@ -447,7 +547,14 @@ impl<'a> AmountInput<'a> {
                             );
                         });
                     }
-                });
+                })
+                .response;
+            // WCAG 2.4.7: a focused error field must show BOTH its error border and a visible
+            // 2 px outer focus ring.
+            let is_focused = focused || resp.as_ref().is_some_and(Response::has_focus);
+            if is_focused && has_error {
+                focus_ring(ui.painter(), pal, frame_resp.rect, radius::CONTROL);
+            }
             field_note(ui, pal, self.available, self.error);
         });
         AmountInputResponse {
@@ -530,13 +637,36 @@ pub fn icon_button(ui: &mut Ui, theme: &Theme, icon: Icon) -> Response {
     )
 }
 
-/// [`icon_button`] in given colours, e.g. white on the balance card's gradient.
+/// [`icon_button`] in given colours, using the standard theme focus ring.
 pub(crate) fn icon_button_coloured(
     ui: &mut Ui,
     theme: &Theme,
     icon: Icon,
     color: Color32,
     hover: Color32,
+) -> Response {
+    icon_button_inner(ui, theme, icon, color, hover, false)
+}
+
+/// [`icon_button`] drawn over the brand gradient: uses a high-contrast white focus ring with
+/// a subtle dark outer halo so keyboard focus stays ≥ 4.5:1 on teal/blue surfaces.
+pub(crate) fn icon_button_on_gradient(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    color: Color32,
+    hover: Color32,
+) -> Response {
+    icon_button_inner(ui, theme, icon, color, hover, true)
+}
+
+fn icon_button_inner(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    color: Color32,
+    hover: Color32,
+    on_gradient: bool,
 ) -> Response {
     let d = theme.density;
     let side = d.min_target();
@@ -546,7 +676,16 @@ pub(crate) fn icon_button_coloured(
         painter.circle_filled(rect.center(), side / 2.0 - 2.0, hover);
     }
     icon.paint(painter, rect.center(), d.icon(), color, IconStyle::Regular);
-    interact_feedback(ui, &resp, &theme.pal, rect.shrink(2.0), radius::PILL);
+    if on_gradient {
+        if resp.hovered() && resp.sense.senses_click() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.has_focus() {
+            focus_ring_on_gradient(ui.painter(), rect.shrink(2.0), radius::PILL);
+        }
+    } else {
+        interact_feedback(ui, &resp, &theme.pal, rect.shrink(2.0), radius::PILL);
+    }
     let label = icon.label();
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     resp.on_hover_text(label)

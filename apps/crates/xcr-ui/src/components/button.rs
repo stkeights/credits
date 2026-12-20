@@ -40,7 +40,7 @@ use egui::{
 };
 
 use super::{Theme, interact_feedback, line};
-use crate::{Icon, IconStyle, TextRole, Weight, lerp, radius};
+use crate::{Icon, IconStyle, TextRole, Weight, lerp, motion, radius};
 
 /// How much a button asks for attention. One primary per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,18 +147,23 @@ impl Button {
         let (fg, fill, hover_fill, stroke) = colours(pal, self.kind, enabled);
         let font = TextRole::Body.font_weighted(Weight::Semibold);
         let font = egui::FontId::new(text_size, font.family);
-        let max_text = if self.full_width {
-            ui.available_width() - 2.0 * pad_x
-        } else {
-            f32::INFINITY
-        };
-        let galley = line(ui, label.clone(), font, fg, max_text);
         let icon_w = self.icon.map_or(0.0, |_| icon_size + 8.0);
-        let content_w = galley.size().x + icon_w;
-        let width = if self.full_width {
+        // Clamp to the container width (never f32::INFINITY) so non-full-width buttons can't
+        // overflow narrow panes or 200% zoom viewports. Inside horizontal_wrapped, use the
+        // container's full wrap width so buttons wrap to a new line instead of squishing.
+        let container_w = if self.full_width || !ui.layout().main_wrap() {
             ui.available_width()
         } else {
-            (content_w + 2.0 * pad_x).max(height * 1.5)
+            ui.max_rect().width()
+        }
+        .max(1.0);
+        let max_text = (container_w - 2.0 * pad_x - icon_w).max(16.0);
+        let galley = line(ui, label.clone(), font, fg, max_text);
+        let content_w = galley.size().x + icon_w;
+        let width = if self.full_width {
+            container_w
+        } else {
+            (content_w + 2.0 * pad_x).max(height * 1.5).min(container_w)
         };
         let hit_h = height.max(d.min_target());
         let sense = if enabled {
@@ -171,17 +176,25 @@ impl Button {
 
         if ui.is_rect_visible(rect) {
             let cr = CornerRadius::same(radius::CONTROL);
-            let bg = if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
-                hover_fill
+            let active = enabled && (resp.hovered() || resp.is_pointer_button_down_on());
+            let t = ui.ctx().animate_bool_with_time(
+                resp.id.with("hover"),
+                active,
+                motion::duration(motion::FAST, theme.reduce_motion),
+            );
+            let bg = if fill == Color32::TRANSPARENT && t <= 0.01 {
+                Color32::TRANSPARENT
+            } else if fill == Color32::TRANSPARENT {
+                hover_fill.gamma_multiply(t)
             } else {
-                fill
+                lerp(fill, hover_fill, t)
             };
             let painter = ui.painter();
             painter.rect_filled(visual, cr, bg);
             if stroke.width > 0.0 {
                 painter.rect_stroke(visual, cr, stroke, StrokeKind::Inside);
             }
-            let mut x = visual.center().x - content_w / 2.0;
+            let mut x = (visual.center().x - content_w / 2.0).max(visual.left() + pad_x);
             if let Some(icon) = self.icon {
                 icon.paint(
                     painter,
@@ -193,7 +206,7 @@ impl Button {
                 x += icon_w;
             }
             let pos = Pos2::new(x, visual.center().y - galley.size().y / 2.0);
-            painter.galley(pos, galley, fg);
+            ui.painter_at(visual).galley(pos, galley, fg);
             interact_feedback(ui, &resp, pal, visual, radius::CONTROL);
         }
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &label));

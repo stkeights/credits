@@ -119,18 +119,42 @@ fn illustration(ui: &Ui, pal: &Palette, r: Rect, icon: Icon) {
 // Skeletons
 // ---------------------------------------------------------------------------------------------
 
-/// The skeleton colour: a slow pulse, or still when motion is reduced.
+/// Static reduced-motion skeleton fill: clearly visible against both `surface` and
+/// `surface_raised` in Light and Dark themes (≥ 1.25:1 luminance ratio).
+pub(crate) fn skeleton_static_colour(pal: &Palette) -> Color32 {
+    if pal.is_dark {
+        Color32::from_rgb(0x2a, 0x31, 0x3c)
+    } else {
+        Color32::from_rgb(0xce, 0xd5, 0xe0)
+    }
+}
+
+/// Animated skeleton pulse endpoints.
+fn skeleton_stops(pal: &Palette) -> (Color32, Color32) {
+    if pal.is_dark {
+        (
+            Color32::from_rgb(0x23, 0x29, 0x33),
+            Color32::from_rgb(0x32, 0x3a, 0x47),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xd8, 0xde, 0xe7),
+            Color32::from_rgb(0xc3, 0xcb, 0xd8),
+        )
+    }
+}
+
+/// The skeleton colour: a ~30 FPS slow pulse, or a crisp static tone with zero repaints when
+/// motion is reduced.
 fn skeleton_colour(ui: &Ui, theme: &Theme) -> Color32 {
     let pal = &theme.pal;
-    let (a, b) = (
-        pal.surface_sunken,
-        lerp(pal.surface_sunken, pal.border, 0.9),
-    );
     if theme.reduce_motion {
-        return lerp(a, b, 0.5);
+        return skeleton_static_colour(pal);
     }
+    let (a, b) = skeleton_stops(pal);
     let t = ui.input(|i| i.time) as f32;
-    ui.ctx().request_repaint();
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
     lerp(a, b, (t * std::f32::consts::TAU / 1.4).sin() * 0.5 + 0.5)
 }
 
@@ -239,9 +263,13 @@ impl<'a> Stepper<'a> {
                             std::cmp::Ordering::Less => (TextRole::Body.font(), pal.text_muted),
                             std::cmp::Ordering::Greater => (TextRole::Body.font(), pal.text),
                         };
-                        // Line the title up with the dot's centre.
+                        // Line the title up with the dot's centre safely even if rows is empty.
                         let title = wrapped(ui, step.title, font, color, w, false);
-                        ui.add_space(((dot - title.rows[0].rect.height()) / 2.0).max(0.0) - 2.0);
+                        let first_h = title
+                            .rows
+                            .first()
+                            .map_or(TextRole::Body.line_height(), |r| r.rect.height());
+                        ui.add_space(((dot - first_h) / 2.0 - 2.0).max(0.0));
                         ui.label(title);
                         if state != std::cmp::Ordering::Less {
                             let detail = wrapped(

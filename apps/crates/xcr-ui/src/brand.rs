@@ -47,54 +47,51 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
-/// How much [`gradient`] darkens the brand colours when `dim` is set. Chosen so white text
-/// keeps 3:1 (large text) at the teal end; the tests check it.
-pub const GRADIENT_DIM: f32 = 0.70;
+/// How much of [`BRAND_TEAL`] remains when `dim` is set on [`gradient`]: matches
+/// `credits.css`'s `--brand-hero-gradient` subtle 18% navy top scrim (`rgba(6, 22, 42, 0.18)`)
+/// so small white text passes WCAG AA (≥ 4.5:1) without a muddy 30% dark wash.
+pub const GRADIENT_DIM: f32 = 0.82;
 
-/// The gradient's two stops, darkened when `dim`.
+/// The subtle navy scrim colour (`#06162a`) from `credits.css` `--brand-hero-gradient`.
+const HERO_SCRIM: Color32 = Color32::from_rgb(0x06, 0x16, 0x2a);
+
+/// The gradient's two stops (`#1888b8` top → `#094d8e` bottom). When `dim` is set for small
+/// white text surfaces (such as the balance card), the top teal stop is gently tempered with
+/// the `credits.css` hero scrim (`#15739e`, 5.28:1 with white) while the bottom stays vibrant
+/// `#094d8e` (8.55:1 with white).
 pub fn gradient_stops(dim: bool) -> (Color32, Color32) {
     if dim {
-        (
-            lerp(Color32::BLACK, BRAND_TEAL, GRADIENT_DIM),
-            lerp(Color32::BLACK, BRAND_BLUE, GRADIENT_DIM),
-        )
+        (lerp(HERO_SCRIM, BRAND_TEAL, GRADIENT_DIM), BRAND_BLUE)
     } else {
         (BRAND_TEAL, BRAND_BLUE)
     }
 }
 
-/// `brand-gradient` filling `rect`: 135°, teal at the top-left to blue at the bottom-right,
-/// projected along the true diagonal so it looks right at any aspect ratio. `dim` darkens it
-/// for surfaces that carry white text (the balance card) and for dark mode.
+/// `brand-gradient` filling `rect`: 180° vertical, teal (`#1888b8`) at the top to blue
+/// (`#094d8e`) at the bottom, matching `credits.css` `--brand-gradient`. `dim` applies the
+/// subtle top hero scrim for surfaces carrying small white text.
 pub fn gradient(rect: Rect, dim: bool) -> egui::Shape {
     let (teal, blue) = gradient_stops(dim);
-    let w = rect.width().max(1.0);
-    let h = rect.height().max(1.0);
-    let denom = w * w + h * h;
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), teal);
-    mesh.colored_vertex(rect.right_top(), lerp(teal, blue, (w * w) / denom));
+    mesh.colored_vertex(rect.right_top(), teal);
     mesh.colored_vertex(rect.right_bottom(), blue);
-    mesh.colored_vertex(rect.left_bottom(), lerp(teal, blue, (h * h) / denom));
+    mesh.colored_vertex(rect.left_bottom(), blue);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     egui::Shape::mesh(mesh)
 }
 
-/// [`gradient`] with rounded corners, for cards: a fan mesh over the rounded outline.
+/// [`gradient`] with rounded corners, for cards: a 180° vertical fan mesh over the rounded
+/// outline.
 pub fn gradient_rounded(rect: Rect, corner: u8, dim: bool) -> egui::Shape {
     let (teal, blue) = gradient_stops(dim);
     let r = f32::from(corner)
         .min(rect.width() / 2.0)
         .min(rect.height() / 2.0);
-    // A fan of vertices around the rounded outline, each coloured by its 135° projection.
-    let w = rect.width().max(1.0);
+    // A fan of vertices around the rounded outline, each coloured by its 180° vertical position.
     let h = rect.height().max(1.0);
-    let denom = w * w + h * h;
-    let colour_at = |p: Pos2| {
-        let d = (p.x - rect.left()) * w + (p.y - rect.top()) * h;
-        lerp(teal, blue, (d / denom).clamp(0.0, 1.0))
-    };
+    let colour_at = |p: Pos2| lerp(teal, blue, ((p.y - rect.top()) / h).clamp(0.0, 1.0));
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.center(), colour_at(rect.center()));
     let corners = [
@@ -125,17 +122,18 @@ pub fn gradient_rounded(rect: Rect, corner: u8, dim: bool) -> egui::Shape {
     egui::Shape::mesh(mesh)
 }
 
-/// A circle filled with the brand gradient, e.g. behind the logo in a list.
+/// A circle filled with the 180° vertical brand gradient, e.g. behind the logo in a list.
 pub fn gradient_circle(rect: Rect) -> egui::Shape {
     let mut mesh = Mesh::default();
     let c = rect.center();
     let r = rect.width() / 2.0;
+    let h = rect.height().max(1.0);
     mesh.colored_vertex(c, lerp(BRAND_TEAL, BRAND_BLUE, 0.5));
     let n = 32;
     for i in 0..=n {
         let a = i as f32 / n as f32 * std::f32::consts::TAU;
         let p = c + Vec2::angled(a) * r;
-        let t = (((p.x - rect.left()) + (p.y - rect.top())) / (rect.width() * 2.0)).clamp(0.0, 1.0);
+        let t = ((p.y - rect.top()) / h).clamp(0.0, 1.0);
         mesh.colored_vertex(p, lerp(BRAND_TEAL, BRAND_BLUE, t));
         if i > 0 {
             mesh.add_triangle(0, i, i + 1);
@@ -346,8 +344,43 @@ pub fn logo(ui: &mut Ui, size: f32, color: Color32) -> Response {
     resp
 }
 
-/// A QR code on a white tile with a quiet zone, readable by any phone camera.
+/// ISO/IEC 18004 standard quiet zone around a QR symbol, in modules.
+pub const QR_QUIET_MODULES: usize = 4;
+
+/// A QR code on a white tile with an ISO/IEC 18004 4-module quiet zone, readable by any
+/// phone camera.
 pub fn qr(ui: &mut Ui, code: Option<&xcr_sdk::QrCode>, size: f32, border: Color32, radius: u8) {
+    qr_inner(ui, code, size, border, radius, false);
+}
+
+/// [`qr`] with a subtle white-backed Credits shield mark in the centre, sized conservatively
+/// (≤ 4% of module area, omitted automatically on compact Version 1–2 symbols) so even
+/// Level-L error correction remains reliably scannable.
+pub fn qr_with_mark(
+    ui: &mut Ui,
+    code: Option<&xcr_sdk::QrCode>,
+    size: f32,
+    border: Color32,
+    radius: u8,
+) {
+    qr_inner(ui, code, size, border, radius, true);
+}
+
+/// Module cell size and total outer quiet-zone width in points for a QR code of `modules`
+/// side length drawn in `size` points. Exposed for unit tests.
+pub(crate) fn qr_metrics(modules: usize, size: f32) -> (f32, f32) {
+    let cell = size / (modules + QR_QUIET_MODULES * 2) as f32;
+    (cell, cell * QR_QUIET_MODULES as f32)
+}
+
+fn qr_inner(
+    ui: &mut Ui,
+    code: Option<&xcr_sdk::QrCode>,
+    size: f32,
+    border: Color32,
+    radius: u8,
+    center_mark: bool,
+) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(radius), Color32::WHITE);
@@ -369,10 +402,31 @@ pub fn qr(ui: &mut Ui, code: Option<&xcr_sdk::QrCode>, size: f32, border: Color3
         return;
     };
     let n = code.size();
-    let quiet = 3;
-    let cell = size / (n + quiet * 2) as f32;
+    let quiet = QR_QUIET_MODULES;
+    let (cell, _) = qr_metrics(n, size);
+    // Keep the optional center mark well inside Level-L RS recovery (~7%): at most ~16% of
+    // symbol width (≤ 3.6% of modules) and only on Version 3+ (≥ 29 modules) at legible sizes.
+    let draw_mark = center_mark && n >= 29 && size >= 96.0;
+    let mark_modules = if draw_mark {
+        // Odd integer count of modules so the badge sits cleanly on the symbol center.
+        let raw = ((n as f32) * 0.16).floor() as usize;
+        let clamped = raw.clamp(3, 9);
+        if clamped.is_multiple_of(2) {
+            clamped.saturating_sub(1).max(3)
+        } else {
+            clamped
+        }
+    } else {
+        0
+    };
+    let hole_lo = n / 2 - mark_modules / 2;
+    let hole_hi = hole_lo + mark_modules;
+
     for y in 0..n {
         for x in 0..n {
+            if draw_mark && x >= hole_lo && x < hole_hi && y >= hole_lo && y < hole_hi {
+                continue;
+            }
             if code.is_dark(y, x) {
                 let min = Pos2::new(
                     rect.min.x + (x + quiet) as f32 * cell,
@@ -384,6 +438,16 @@ pub fn qr(ui: &mut Ui, code: Option<&xcr_sdk::QrCode>, size: f32, border: Color3
                     ink,
                 );
             }
+        }
+    }
+
+    if draw_mark {
+        let pad_side = mark_modules as f32 * cell;
+        let badge = Rect::from_center_size(rect.center(), Vec2::splat(pad_side));
+        p.rect_filled(badge, CornerRadius::same(4), Color32::WHITE);
+        let mark_rect = badge.shrink((cell * 0.45).max(1.5));
+        if mark_rect.width() > 4.0 && mark_rect.height() > 4.0 {
+            paint_mark(&p, mark_rect);
         }
     }
 }

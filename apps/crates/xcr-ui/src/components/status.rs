@@ -95,15 +95,27 @@ impl StatusChip {
     }
 
     pub(crate) fn layout(&self, ui: &Ui, theme: &Theme) -> (Vec2, Arc<Galley>) {
+        let container_w = if ui.layout().main_wrap() {
+            ui.max_rect().width()
+        } else {
+            ui.available_width()
+        }
+        .max(1.0);
+        self.layout_max(ui, theme, container_w)
+    }
+
+    pub(crate) fn layout_max(&self, ui: &Ui, theme: &Theme, max_width: f32) -> (Vec2, Arc<Galley>) {
         let (fg, _) = theme.pal.tone(self.tone);
+        let max_text = (max_width - 2.0 * CHIP_PAD - CHIP_ICON - space::XXS).max(16.0);
         let g = line(
             ui,
             self.text.clone(),
             TextRole::Caption.font(),
             fg,
-            f32::INFINITY,
+            max_text,
         );
-        let w = CHIP_PAD + CHIP_ICON + space::XXS + g.size().x + CHIP_PAD;
+        let w = (CHIP_PAD + CHIP_ICON + space::XXS + g.size().x + CHIP_PAD)
+            .min(max_width.max(CHIP_HEIGHT));
         (Vec2::new(w, CHIP_HEIGHT), g)
     }
 

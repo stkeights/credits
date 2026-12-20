@@ -183,54 +183,65 @@ impl<'a> StatTile<'a> {
     pub fn show(self, ui: &mut Ui, theme: &Theme) -> Response {
         let pal = &theme.pal;
         let out = pal.card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let avail = ui.available_width().max(1.0);
+            ui.set_width(avail);
             ui.horizontal_top(|ui| {
                 let tile = 40.0;
-                let text_w = ui.available_width()
+                let text_w = (avail
                     - if self.icon.is_some() {
                         tile + space::SM
                     } else {
                         0.0
-                    };
+                    })
+                .max(16.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
+                    ui.set_max_width(text_w);
                     ui.spacing_mut().item_spacing.y = space::XXS;
-                    ui.label(
-                        TextRole::Subhead
-                            .text(self.label)
-                            .font(TextRole::Subhead.font_weighted(Weight::Medium))
-                            .color(pal.text_muted),
+                    let label_g = line(
+                        ui,
+                        self.label,
+                        TextRole::Subhead.font_weighted(Weight::Medium),
+                        pal.text_muted,
+                        text_w,
                     );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = space::XXS + 2.0;
-                        let role = if theme.phone() {
-                            TextRole::Title2
-                        } else {
-                            TextRole::Title1
-                        };
-                        let value = line(ui, self.value, role.font(), pal.text, text_w);
-                        let unit = self.unit.map(|u| {
-                            line(
-                                ui,
-                                u,
-                                TextRole::Subhead.font_weighted(Weight::Medium),
-                                pal.text_muted,
-                                f32::INFINITY,
-                            )
-                        });
-                        let h = value.size().y;
-                        let w = value.size().x + unit.as_ref().map_or(0.0, |u| u.size().x + 6.0);
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                        let base = r.top() + super::baseline(&value);
-                        ui.painter().galley(r.min, value.clone(), pal.text);
-                        if let Some(u) = unit {
-                            let pos = Pos2::new(
-                                r.left() + value.size().x + 6.0,
-                                base - super::baseline(&u),
-                            );
-                            ui.painter().galley(pos, u, pal.text_muted);
-                        }
+                    let (lr, _) = ui.allocate_exact_size(
+                        Vec2::new(label_g.size().x.min(text_w), label_g.size().y),
+                        Sense::hover(),
+                    );
+                    ui.painter_at(lr).galley(lr.min, label_g, pal.text_muted);
+
+                    // Measure unit first and subtract (unit_w + 6.0) before ellipsizing value
+                    // so the figure and unit never overflow the tile's inner padding.
+                    let role = if theme.phone() {
+                        TextRole::Title2
+                    } else {
+                        TextRole::Title1
+                    };
+                    let unit = self.unit.filter(|u| !u.is_empty()).map(|u| {
+                        line(
+                            ui,
+                            u,
+                            TextRole::Subhead.font_weighted(Weight::Medium),
+                            pal.text_muted,
+                            (text_w * 0.45).max(16.0),
+                        )
                     });
+                    let unit_reserve = unit.as_ref().map_or(0.0, |u| u.size().x + 6.0);
+                    let max_val_w = (text_w - unit_reserve).max(16.0);
+                    let value = line(ui, self.value, role.font(), pal.text, max_val_w);
+                    let h = value.size().y;
+                    let w = (value.size().x + unit_reserve).min(text_w);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                    let base = r.top() + super::baseline(&value);
+                    let p = ui.painter_at(r);
+                    p.galley(r.min, value.clone(), pal.text);
+                    if let Some(u) = unit {
+                        let pos =
+                            Pos2::new(r.left() + value.size().x + 6.0, base - super::baseline(&u));
+                        p.galley(pos, u, pal.text_muted);
+                    }
+
                     if let Some(c) = &self.change {
                         let (color, icon) = match c.trend {
                             Trend::Up => (pal.success, Icon::ArrowUp),
@@ -239,8 +250,23 @@ impl<'a> StatTile<'a> {
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = space::XXS;
-                            ui.label(icon.text(14.0, IconStyle::Regular).color(color));
-                            ui.label(TextRole::Caption.text(&c.text).color(color));
+                            let icon_side = 14.0;
+                            let (ir, _) =
+                                ui.allocate_exact_size(Vec2::splat(icon_side), Sense::hover());
+                            icon.paint(
+                                ui.painter(),
+                                ir.center(),
+                                icon_side,
+                                color,
+                                IconStyle::Regular,
+                            );
+                            let cap_w = (text_w - icon_side - space::XXS).max(16.0);
+                            let cg = line(ui, &c.text, TextRole::Caption.font(), color, cap_w);
+                            let (cr, _) = ui.allocate_exact_size(
+                                Vec2::new(cg.size().x.min(cap_w), cg.size().y),
+                                Sense::hover(),
+                            );
+                            ui.painter_at(cr).galley(cr.min, cg, color);
                         });
                     }
                 });

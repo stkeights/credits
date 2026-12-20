@@ -100,8 +100,9 @@ pub fn show_part(ui: &mut Ui, theme: &Theme, state: &mut GalleryState, part: Par
             let title = theme.density.screen_title();
             let mode = if pal.is_dark { "dark" } else { "light" };
             let density = match theme.density {
-                Density::Phone => "phone",
-                Density::Desktop => "desktop",
+                Density::Phone | Density::Touch => "phone",
+                Density::Desktop | Density::Comfortable => "desktop",
+                Density::Compact => "compact",
             };
             let half = match part {
                 Part::All => String::new(),
@@ -114,7 +115,7 @@ pub fn show_part(ui: &mut Ui, theme: &Theme, state: &mut GalleryState, part: Par
                     .color(pal.text),
             );
             match theme.density {
-                Density::Phone => {
+                Density::Phone | Density::Touch => {
                     ui.set_width(ui.available_width());
                     if part != Part::Second {
                         column_a(ui, theme, state);
@@ -123,7 +124,7 @@ pub fn show_part(ui: &mut Ui, theme: &Theme, state: &mut GalleryState, part: Par
                         column_b(ui, theme, state);
                     }
                 }
-                Density::Desktop => {
+                Density::Desktop | Density::Comfortable | Density::Compact => {
                     stat_row(ui, theme);
                     ui.columns(2, |cols| {
                         for c in cols.iter_mut() {
